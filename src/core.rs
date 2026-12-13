@@ -23,12 +23,6 @@ impl Span {
         let valid = start.is_finite() && end.is_finite() && start >= 0.0 && start <= end;
         valid.then_some(Self { start, end })
     }
-
-    /// The length of the span in seconds.
-    #[must_use]
-    pub fn duration(self) -> f64 {
-        self.end - self.start
-    }
 }
 
 /// One recognized utterance, with the VAD span it came from.
@@ -219,6 +213,18 @@ mod tests {
         proptest::collection::vec(-1.0_f32..1.0, 1..most)
     }
 
+    /// Chunks for the window-bound property: natively always more than the
+    /// region plus the margin, so a broken trim cannot hide behind a short
+    /// input; under Miri a few short ones.
+    fn long_chunks() -> BoxedStrategy<Vec<Vec<f32>>> {
+        if cfg!(miri) {
+            proptest::collection::vec(non_empty(9), 1..5).boxed()
+        } else {
+            proptest::collection::vec(proptest::collection::vec(-1.0_f32..1.0, 500..600), 60..64)
+                .boxed()
+        }
+    }
+
     /// How many chunks a property gets. Miri runs a few short ones, the native
     /// run many long ones.
     fn chunk_count(long: bool) -> std::ops::Range<usize> {
@@ -315,10 +321,10 @@ mod tests {
         }
 
         #[test]
-        fn a_trim_rule_window_stays_bounded(
-            chunks in proptest::collection::vec(non_empty(4800), chunk_count(true)),
-        ) {
-            let rate = 48_000_u32;
+        fn a_trim_rule_window_stays_bounded(chunks in long_chunks()) {
+            // A low rate keeps the test cheap while the window still overflows
+            // its bound if the trim rule stops working.
+            let rate = 1_000_u32;
             let max_speech = 25.0_f64;
             let mut window = Window::new();
             let mut pushed_end = 0_u64;
@@ -333,6 +339,14 @@ mod tests {
                     + sample_at(IDLE_MARGIN_SECONDS, rate)
                     + chunk.len() as u64;
                 prop_assert!(window.len() as u64 <= bound);
+            }
+            // Natively the input is always past the bound, so a broken trim
+            // fails here rather than passing on a short input.
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            if !cfg!(miri) {
+                prop_assert!(
+                    total > sample_at(max_speech + IDLE_MARGIN_SECONDS, rate) as usize
+                );
             }
         }
     }
@@ -374,6 +388,14 @@ mod tests {
             window.slice(start..end),
             Err(WindowError::Reversed { start, end })
         );
+    }
+
+    #[test]
+    fn a_window_with_a_sample_is_not_empty() {
+        let mut window = Window::new();
+        assert!(window.is_empty());
+        window.push(&[0.0]);
+        assert!(!window.is_empty());
     }
 
     #[test]

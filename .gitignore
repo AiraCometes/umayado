@@ -3,3 +3,4 @@
 speech.dll
 *.part
 .ohmyrust/
+mutants.out*/
