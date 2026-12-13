@@ -9,7 +9,10 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS,
+};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -17,10 +20,10 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-#[cfg(windows)]
 use symphonia::core::units::TimeBase;
 
 use crate::core::SamplePos;
+use crate::priming::{Priming, mp4_edit_start, opus_pre_skip};
 use crate::resample::To16k;
 pub use crate::timeline::Damage;
 use crate::timeline::{Declared, Exactness, Step, Timeline};
@@ -308,6 +311,8 @@ struct SymphoniaReader {
     decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
     track_id: u32,
     interleaved: Vec<f32>,
+    time_base: Option<TimeBase>,
+    priming: Priming,
 }
 
 impl SymphoniaReader {
@@ -339,9 +344,13 @@ impl SymphoniaReader {
             .ok_or_else(|| Failure::Other(String::from("音声の形式情報がありません")))?;
         let audio = codec_params.audio().ok_or(Failure::NoAudioTrack)?.clone();
         let rate = audio.sample_rate.filter(|rate| *rate > 0);
+        let short_name = format.format_info().short_name;
+        let priming = priming(&audio, short_name, path, track_id);
+        // A count that includes the priming, as an MP4 track's or an Ogg Opus
+        // stream's does, is longer than the audio that plays.
+        let num_frames = num_frames.map(|frames| frames.saturating_sub(priming.left()));
         let duration =
             num_frames.and_then(|frames| rate.map(|rate| SamplePos::from_frames(frames, rate)));
-        let short_name = format.format_info().short_name;
         let declared = num_frames.map(|frames| Declared {
             frames,
             exact: if declares_exactly(short_name, frames, tagged_frames(short_name, path)) {
@@ -359,6 +368,8 @@ impl SymphoniaReader {
             decoder,
             track_id,
             interleaved: Vec::new(),
+            time_base,
+            priming,
         };
         let timeline = Timeline::new(time_base, rate, declared);
         Ok((Reader::Symphonia(reader), timeline, duration))
@@ -390,12 +401,76 @@ impl SymphoniaReader {
                 .chunks_exact(channels)
                 .map(|frame| frame.iter().sum::<f32>() / divisor),
         );
-        Step::Audio {
-            pts: packet.pts.get(),
-            dur: packet.dur.get(),
+        let (pts, dur) = self.priming.apply(
+            frames,
+            packet.pts.get(),
+            packet.dur.get(),
+            self.time_base,
             rate,
-        }
+        );
+        Step::Audio { pts, dur, rate }
     }
+}
+
+/// Where a track's priming is told, for a decoder that does not drop it.
+fn priming(audio: &AudioCodecParameters, short_name: &str, path: &Path, track_id: u32) -> Priming {
+    let codec = audio.codec;
+    if [CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS].contains(&codec) {
+        return Priming::ByDecoder;
+    }
+    let rate = audio.sample_rate.unwrap_or(0);
+    let left = if codec == CODEC_ID_OPUS {
+        // The pre-skip counts 48 kHz frames whatever rate the decoder gives.
+        audio
+            .extra_data
+            .as_deref()
+            .and_then(opus_pre_skip)
+            .map_or(0, |frames| frames * u64::from(rate) / 48_000)
+    } else if short_name == "isomp4" {
+        moov(path).map_or(0, |moov| mp4_edit_start(&moov, track_id, rate).unwrap_or(0))
+    } else {
+        0
+    };
+    Priming::Here { left }
+}
+
+/// The body of an MP4 file's `moov` box, which holds its edit lists.
+fn moov(path: &Path) -> Option<Vec<u8>> {
+    /// A `moov` larger than this is not a header worth reading for an edit.
+    const LARGEST: u64 = 64 << 20;
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut at = 0_u64;
+    while at + 8 <= length {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut header = [0_u8; 16];
+        file.read_exact(&mut header[..8]).ok()?;
+        let mut size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let mut skip = 8_u64;
+        if size == 1 {
+            file.read_exact(&mut header[8..]).ok()?;
+            size = u64::from_be_bytes(header[8..].try_into().ok()?);
+            skip = 16;
+        } else if size == 0 {
+            size = length - at;
+        }
+        if size < skip {
+            return None;
+        }
+        if &header[4..8] == b"moov" {
+            let body = size - skip;
+            if body > LARGEST {
+                return None;
+            }
+            let mut bytes = vec![0_u8; usize::try_from(body).ok()?];
+            file.read_exact(&mut bytes).ok()?;
+            return Some(bytes);
+        }
+        at = at.checked_add(size)?;
+    }
+    None
 }
 
 /// The step a Symphonia error means: a packet lost, a tail cut, or a stream

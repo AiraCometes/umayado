@@ -310,7 +310,7 @@ fn next_start(
 
 /// The time base ticks of `frames` frames at the nonzero `rate`, rounded to
 /// the nearest tick.
-fn frames_to_ticks(frames: u64, time_base: TimeBase, rate: u32) -> i64 {
+pub(crate) fn frames_to_ticks(frames: u64, time_base: TimeBase, rate: u32) -> i64 {
     let per_frame = u128::from(time_base.numer.get()) * u128::from(rate);
     let ticks =
         (u128::from(frames) * u128::from(time_base.denom.get()) + per_frame / 2) / per_frame;

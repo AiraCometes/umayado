@@ -5,6 +5,7 @@ pub mod core;
 pub mod decode;
 pub mod engine;
 pub mod pipeline;
+mod priming;
 pub mod refuse;
 mod resample;
 mod timeline;

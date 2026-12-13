@@ -521,3 +521,45 @@ fn a_long_output_path_transcribes_in_place() {
     let text = fs::read_to_string(&output).expect("transcript");
     assert!(text.ends_with('\n'), "書き起こしが LF で終わっていません");
 }
+
+fn samples_of(path: &Path) -> Vec<f32> {
+    let mut source = AudioSource::open(path).expect("audio");
+    let mut all = Vec::new();
+    while source.read(&mut all).expect("read") {}
+    all
+}
+
+/// The shift of `other` against `reference` that lines their audio up best,
+/// in 16 kHz samples, positive when `other` is late.
+fn lag(reference: &[f32], other: &[f32]) -> i64 {
+    let (from, to) = (16_000 * 10, 16_000 * 20);
+    let score = |shift: i64| -> f64 {
+        (from..to)
+            .map(|index| {
+                let moved = usize::try_from(index as i64 + shift).expect("inside");
+                f64::from(reference[index]) * f64::from(other[moved])
+            })
+            .sum()
+    };
+    (-400_i64..=400)
+        .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+        .expect("a shift")
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn compressed_audio_starts_where_the_file_starts() {
+    let fixtures = Fixtures::from_env();
+    let reference = samples_of(&fixtures.media.join("a.wav"));
+    let mut late = Vec::new();
+    for name in [
+        "a.flac", "a.m4a", "a.mkv", "a.mov", "a.mp3", "a.ogg", "a.opus", "a.webm", "a.wma",
+    ] {
+        let shift = lag(&reference, &samples_of(&fixtures.media.join(name)));
+        eprintln!("{name}: {shift}");
+        if shift.abs() > 2 {
+            late.push(format!("{name} {shift}"));
+        }
+    }
+    assert!(late.is_empty(), "ずれている形式があります: {late:?}");
+}
