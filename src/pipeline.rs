@@ -51,7 +51,7 @@ pub enum PipelineError {
     /// The engine refused a request.
     Engine(EngineError),
     /// The audio track held no samples.
-    EmptyAudio,
+    EmptyAudio { damaged: bool },
     /// The audio held no speech.
     NoSpeech { damaged: bool },
     /// The window did not hold a range a region needed.
@@ -134,7 +134,9 @@ pub fn run(
     }
 
     if pass.pushed == 0 {
-        return Err(PipelineError::EmptyAudio);
+        return Err(PipelineError::EmptyAudio {
+            damaged: source.damage().is_some(),
+        });
     }
     pass.detection.end()?;
     // The end releases the last region, whose audio is still in the window.

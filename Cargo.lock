@@ -604,6 +604,7 @@ dependencies = [
  "proptest",
  "symphonia",
  "symphonia-opus",
+ "tempfile",
  "windows",
 ]
 

@@ -6,6 +6,9 @@ use crate::decode::DecodeError;
 use crate::engine::EngineError;
 use crate::pipeline::PipelineError;
 
+/// What a refusal says when the decoder lost part of the audio.
+const DAMAGED: &str = "\n  ファイルに読めない箇所がありました。壊れている可能性があります。";
+
 /// Why no transcript was written.
 #[derive(Debug)]
 pub enum Refusal {
@@ -16,7 +19,7 @@ pub enum Refusal {
     /// The input is a container with no audio track.
     NoAudioTrack { path: PathBuf },
     /// The audio track decodes to no samples.
-    EmptyAudio { path: PathBuf },
+    EmptyAudio { path: PathBuf, damaged: bool },
     /// The audio plays but the VAD hears no speech in it.
     NoSpeech { path: PathBuf, damaged: bool },
     /// The transcript path is taken, and a transcript is never overwritten.
@@ -39,7 +42,7 @@ impl Refusal {
             DecodeError::Missing => Self::InputMissing { path },
             DecodeError::Unreadable(detail) => Self::Unreadable { path, detail },
             DecodeError::NoAudioTrack => Self::NoAudioTrack { path },
-            DecodeError::Empty => Self::EmptyAudio { path },
+            DecodeError::Empty { damaged } => Self::EmptyAudio { path, damaged },
         }
     }
 
@@ -52,8 +55,9 @@ impl Refusal {
         match error {
             PipelineError::Decode(error) => Self::decode(input, error),
             PipelineError::Engine(error) => Self::engine(error),
-            PipelineError::EmptyAudio => Self::EmptyAudio {
+            PipelineError::EmptyAudio { damaged } => Self::EmptyAudio {
                 path: input.to_path_buf(),
+                damaged,
             },
             PipelineError::NoSpeech { damaged } => Self::NoSpeech {
                 path: input.to_path_buf(),
@@ -120,8 +124,12 @@ impl fmt::Display for Refusal {
                 "音声トラックがないファイルです: {}",
                 path.display()
             ),
-            Self::EmptyAudio { path } => {
-                write!(formatter, "音声が入っていません: {}", path.display())
+            Self::EmptyAudio { path, damaged } => {
+                write!(formatter, "音声が入っていません: {}", path.display())?;
+                if *damaged {
+                    formatter.write_str(DAMAGED)?;
+                }
+                Ok(())
             }
             Self::NoSpeech { path, damaged } => {
                 write!(
@@ -130,9 +138,7 @@ impl fmt::Display for Refusal {
                     path.display()
                 )?;
                 if *damaged {
-                    formatter.write_str(
-                        "\n  ファイルに読めない箇所がありました。壊れている可能性があります。",
-                    )?;
+                    formatter.write_str(DAMAGED)?;
                 }
                 Ok(())
             }
@@ -158,3 +164,30 @@ impl fmt::Display for Refusal {
 }
 
 impl std::error::Error for Refusal {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty(damaged: bool) -> Refusal {
+        Refusal::EmptyAudio {
+            path: PathBuf::from("音声.wav"),
+            damaged,
+        }
+    }
+
+    #[test]
+    fn an_empty_audio_refusal_says_when_the_file_may_be_broken() {
+        let text = empty(true).to_string();
+        assert!(text.contains("音声が入っていません"), "{text}");
+        assert!(text.contains("壊れている可能性があります"), "{text}");
+        assert_eq!(empty(true).exit_code(), 2);
+    }
+
+    #[test]
+    fn an_empty_audio_refusal_without_damage_says_nothing_about_breaking() {
+        let text = empty(false).to_string();
+        assert!(text.contains("音声が入っていません"), "{text}");
+        assert!(!text.contains("壊れている"), "{text}");
+    }
+}

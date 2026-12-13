@@ -38,3 +38,4 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 proptest = "1"
+tempfile = "3"

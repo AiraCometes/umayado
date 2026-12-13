@@ -13,6 +13,9 @@
 //!
 //! `UMAYADO_LONG` optionally names a one-hour recording for the memory test,
 //! which then also checks that the window never grew beyond one region.
+//!
+//! Every test writes into a [`TempDir`] of its own, so two runs never meet on
+//! a path, and nothing outside a test's own directory is ever removed.
 
 #![allow(
     clippy::expect_used,
@@ -25,6 +28,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tempfile::TempDir;
 use umayado::app;
 use umayado::core::Utterance;
 use umayado::decode::AudioSource;
@@ -76,6 +80,11 @@ impl Fixtures {
     }
 }
 
+/// A directory of this test's own, removed when the test ends.
+fn temp() -> TempDir {
+    tempfile::tempdir().expect("一時ディレクトリを作れません")
+}
+
 fn assert_clean(output: &Path) {
     assert!(
         !output.exists(),
@@ -116,6 +125,22 @@ fn write_wav(path: &Path, seconds: f64, rate: u32) {
     fs::write(path, bytes).expect("WAV を書けません");
 }
 
+/// Writes `wav` to `output` as a 32 kbit/s 24 kHz mono MP3, with a Xing/Info
+/// header when `xing` asks for one. Returns false when ffmpeg is not there.
+fn write_mp3(wav: &Path, output: &Path, xing: bool) -> bool {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(wav);
+    if !xing {
+        command.args(["-write_xing", "0"]);
+    }
+    command
+        .args(["-c:a", "libmp3lame", "-b:a", "32k", "-ar", "24000"])
+        .arg(output);
+    command.status().is_ok_and(|status| status.success())
+}
+
 #[test]
 #[ignore = "loads the real models"]
 fn the_same_audio_gives_the_same_spans_and_text() {
@@ -146,13 +171,13 @@ fn the_same_audio_gives_the_same_spans_and_text() {
 fn a_transcript_is_one_utterance_per_lf_line() {
     let fixtures = Fixtures::from_env();
     let media = &fixtures.media;
+    let dir = temp();
     for name in ["a.opus", "a.wma", "two.mp4"] {
         let input = media.join(name);
         if !input.is_file() {
             continue;
         }
-        let output = std::env::temp_dir().join(format!("umayado-{name}.txt"));
-        fs::remove_file(&output).ok();
+        let output = dir.path().join(format!("{name}.txt"));
         let summary = fixtures
             .transcribe(&input, &output)
             .unwrap_or_else(|refusal| panic!("{name}: {refusal}"));
@@ -161,7 +186,6 @@ fn a_transcript_is_one_utterance_per_lf_line() {
         assert!(!text.contains('\r'), "{name}");
         assert!(text.ends_with('\n'), "{name}");
         assert!(summary.count > 0, "{name}");
-        fs::remove_file(&output).ok();
     }
 }
 
@@ -170,8 +194,8 @@ fn a_transcript_is_one_utterance_per_lf_line() {
 fn a_file_it_cannot_read_is_refused() {
     let fixtures = Fixtures::from_env();
     let input = fixtures.media.join("junk.mp4");
-    let output = std::env::temp_dir().join("umayado-junk.txt");
-    fs::remove_file(&output).ok();
+    let dir = temp();
+    let output = dir.path().join("junk.txt");
     let refusal = fixtures
         .transcribe(&input, &output)
         .expect_err("junk.mp4 が通りました");
@@ -184,9 +208,8 @@ fn a_file_it_cannot_read_is_refused() {
 #[ignore = "loads the real models"]
 fn a_file_with_no_audio_track_is_refused() {
     let fixtures = Fixtures::from_env();
-    let directory = std::env::temp_dir().join("umayado-no-audio");
-    fs::create_dir_all(&directory).expect("temp dir");
-    let input = directory.join("video_only.mp4");
+    let dir = temp();
+    let input = dir.path().join("video_only.mp4");
     let made = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
         .args(["-i", "color=black:s=64x64:d=1", "-an", "-c:v", "libx264"])
@@ -196,8 +219,7 @@ fn a_file_with_no_audio_track_is_refused() {
         eprintln!("ffmpeg がないため、音声トラックのないファイルを作れず、この検査を飛ばします");
         return;
     }
-    let output = directory.join("video_only.txt");
-    fs::remove_file(&output).ok();
+    let output = dir.path().join("video_only.txt");
     let refusal = fixtures
         .transcribe(&input, &output)
         .expect_err("音声トラックのないファイルが通りました");
@@ -210,12 +232,10 @@ fn a_file_with_no_audio_track_is_refused() {
 #[ignore = "loads the real models"]
 fn silence_is_refused_as_having_no_speech() {
     let fixtures = Fixtures::from_env();
-    let directory = std::env::temp_dir().join("umayado-silence");
-    fs::create_dir_all(&directory).expect("temp dir");
-    let input = directory.join("silent.wav");
+    let dir = temp();
+    let input = dir.path().join("silent.wav");
     write_wav(&input, 4.0, 16_000);
-    let output = directory.join("silent.txt");
-    fs::remove_file(&output).ok();
+    let output = dir.path().join("silent.txt");
     let refusal = fixtures
         .transcribe(&input, &output)
         .expect_err("無音が通りました");
@@ -228,12 +248,10 @@ fn silence_is_refused_as_having_no_speech() {
 #[ignore = "loads the real models"]
 fn an_empty_audio_track_is_refused() {
     let fixtures = Fixtures::from_env();
-    let directory = std::env::temp_dir().join("umayado-empty");
-    fs::create_dir_all(&directory).expect("temp dir");
-    let input = directory.join("empty.wav");
+    let dir = temp();
+    let input = dir.path().join("empty.wav");
     write_wav(&input, 0.0, 16_000);
-    let output = directory.join("empty.txt");
-    fs::remove_file(&output).ok();
+    let output = dir.path().join("empty.txt");
     let refusal = fixtures
         .transcribe(&input, &output)
         .expect_err("空の音声が通りました");
@@ -247,7 +265,8 @@ fn an_empty_audio_track_is_refused() {
 fn a_transcript_is_never_overwritten() {
     let fixtures = Fixtures::from_env();
     let input = fixtures.media.join("a.opus");
-    let output = std::env::temp_dir().join("umayado-kept.txt");
+    let dir = temp();
+    let output = dir.path().join("kept.txt");
     fs::write(&output, "利用者が直した文\n").expect("既存の出力を置けません");
     let refusal = fixtures
         .transcribe(&input, &output)
@@ -265,9 +284,9 @@ fn a_transcript_is_never_overwritten() {
 #[ignore = "loads the real models"]
 fn a_missing_input_is_refused() {
     let fixtures = Fixtures::from_env();
+    let dir = temp();
     let input = fixtures.media.join("no-such-recording.wav");
-    let output = std::env::temp_dir().join("umayado-missing.txt");
-    fs::remove_file(&output).ok();
+    let output = dir.path().join("missing.txt");
     let refusal = fixtures
         .transcribe(&input, &output)
         .expect_err("ない入力が通りました");
@@ -281,8 +300,8 @@ fn a_missing_input_is_refused() {
 fn a_model_of_the_wrong_task_is_refused() {
     let fixtures = Fixtures::from_env();
     let input = fixtures.media.join("a.opus");
-    let output = std::env::temp_dir().join("umayado-wrong-task.txt");
-    fs::remove_file(&output).ok();
+    let dir = temp();
+    let output = dir.path().join("wrong-task.txt");
     let refusal = app::transcribe(
         &input,
         &fixtures.vad,
@@ -305,8 +324,8 @@ fn one_hour_of_audio_stays_inside_the_window() {
         return;
     };
     let fixtures = Fixtures::from_env();
-    let output = std::env::temp_dir().join("umayado-long.txt");
-    fs::remove_file(&output).ok();
+    let dir = temp();
+    let output = dir.path().join("long.txt");
     let started = std::time::Instant::now();
     let summary = fixtures
         .transcribe(&long, &output)
@@ -329,7 +348,6 @@ fn one_hour_of_audio_stays_inside_the_window() {
         "1 時間: {} 発話, 窓の最大 {} サンプル, {elapsed:.0} 秒",
         summary.count, summary.max_window_samples
     );
-    fs::remove_file(&output).ok();
 }
 
 fn read_all(path: &Path) -> (f64, Option<umayado::decode::Damage>) {
@@ -355,7 +373,8 @@ fn a_damaged_stretch_is_reported_and_keeps_the_file_clock() {
     for at in (third..third + 20_000).step_by(7) {
         bytes[at] ^= 0x5A;
     }
-    let damaged = std::env::temp_dir().join("umayado-damaged.ogg");
+    let dir = temp();
+    let damaged = dir.path().join("damaged.ogg");
     fs::write(&damaged, &bytes).expect("write");
     let (seconds, damage) = read_all(&damaged);
     let damage = damage.expect("壊れた箇所が報告されません");
@@ -364,7 +383,6 @@ fn a_damaged_stretch_is_reported_and_keeps_the_file_clock() {
         (119.9..120.1).contains(&seconds),
         "長さが変わりました: {seconds}"
     );
-    fs::remove_file(&damaged).ok();
 }
 
 #[test]
@@ -372,11 +390,11 @@ fn a_damaged_stretch_is_reported_and_keeps_the_file_clock() {
 fn a_cut_tail_is_reported() {
     let fixtures = Fixtures::from_env();
     let bytes = fs::read(fixtures.media.join("a.mp3")).expect("a.mp3");
-    let cut = std::env::temp_dir().join("umayado-cut.mp3");
+    let dir = temp();
+    let cut = dir.path().join("cut.mp3");
     fs::write(&cut, &bytes[..300_000]).expect("write");
     let (_, damage) = read_all(&cut);
     assert!(damage.is_some(), "末尾が切れたことが報告されません");
-    fs::remove_file(&cut).ok();
 }
 
 #[test]
@@ -396,22 +414,70 @@ fn intact_media_reports_no_damage() {
 fn a_tail_cut_inside_the_last_half_second_is_reported() {
     let fixtures = Fixtures::from_env();
     let bytes = fs::read(fixtures.media.join("a.mp3")).expect("a.mp3");
-    let cut = std::env::temp_dir().join("umayado-cut-near-end.mp3");
+    let dir = temp();
+    let cut = dir.path().join("cut-near-end.mp3");
     fs::write(&cut, &bytes[..bytes.len() - 3_000]).expect("write");
     let (_, damage) = read_all(&cut);
     assert!(damage.is_some(), "末尾が切れたことが報告されません");
-    fs::remove_file(&cut).ok();
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn an_intact_mp3_without_a_xing_header_reports_no_damage() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("no-xing.mp3");
+    if !write_mp3(&fixtures.media.join("a.wav"), &input, false) {
+        eprintln!("ffmpeg がないため、この検査を飛ばします");
+        return;
+    }
+    // An ID3v1 tag sits in the last 128 bytes, where a reader that guesses the
+    // length from the file's size counts it as audio that never came.
+    let mut bytes = fs::read(&input).expect("no-xing.mp3");
+    bytes.extend_from_slice(b"TAG");
+    bytes.resize(bytes.len() + 125, 0);
+    fs::write(&input, &bytes).expect("write");
+
+    let (seconds, damage) = read_all(&input);
+    assert_eq!(
+        damage, None,
+        "Xing ヘッダのない無傷の MP3 が損傷と報告されました"
+    );
+    assert!(
+        (119.9..120.1).contains(&seconds),
+        "長さが変わりました: {seconds}"
+    );
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn an_mp3_with_a_xing_header_cut_short_reports_damage() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("xing.mp3");
+    if !write_mp3(&fixtures.media.join("a.wav"), &input, true) {
+        eprintln!("ffmpeg がないため、この検査を飛ばします");
+        return;
+    }
+    let mut bytes = fs::read(&input).expect("xing.mp3");
+    assert!(bytes.len() > 3_000, "MP3 が短すぎます: {}", bytes.len());
+    bytes.truncate(bytes.len() - 3_000);
+    fs::write(&input, &bytes).expect("write");
+
+    let (_, damage) = read_all(&input);
+    assert!(
+        damage.is_some(),
+        "Xing ヘッダ付きで 3000 バイト切れた MP3 が報告されませんでした"
+    );
 }
 
 #[test]
 #[ignore = "loads the real models"]
 fn an_input_named_like_the_work_file_is_never_touched() {
     let fixtures = Fixtures::from_env();
-    let dir = std::env::temp_dir().join("umayado-part-input");
-    fs::create_dir_all(&dir).expect("dir");
-    let input = dir.join("rec.txt.part");
-    let output = dir.join("rec.txt");
-    fs::remove_file(&output).ok();
+    let dir = temp();
+    let input = dir.path().join("rec.txt.part");
+    let output = dir.path().join("rec.txt");
     fs::copy(fixtures.media.join("a.wav"), &input).expect("copy");
     let before = fs::read(&input).expect("read");
     let refusal = fixtures
@@ -424,5 +490,31 @@ fn an_input_named_like_the_work_file_is_never_touched() {
         "入力が変わりました"
     );
     assert!(!output.exists());
-    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_long_output_path_transcribes_in_place() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let mut nested = dir.path().to_path_buf();
+    for _ in 0..12 {
+        nested.push("0123456789abcdef0123456789abcdef");
+    }
+    fs::create_dir_all(&nested).expect("深いディレクトリを作れません");
+    let output = nested.join("録音.txt");
+    assert!(
+        output.as_os_str().to_string_lossy().len() > 260,
+        "出力先が 260 文字に届いていません: {}",
+        output.display()
+    );
+
+    let summary = fixtures
+        .transcribe(&fixtures.media.join("a.opus"), &output)
+        .unwrap_or_else(|refusal| panic!("長い出力先が通りません: {refusal}"));
+    assert!(summary.count > 0);
+    assert!(output.is_file(), "出力先にファイルがありません");
+    assert_no_part(&output);
+    let text = fs::read_to_string(&output).expect("transcript");
+    assert!(text.ends_with('\n'), "書き起こしが LF で終わっていません");
 }

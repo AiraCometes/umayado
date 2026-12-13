@@ -135,18 +135,79 @@ impl PendingOutput {
 #[cfg(windows)]
 fn place(from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-    use windows::core::HSTRING;
-    let (from, to) = (HSTRING::from(from), HSTRING::from(to));
+    use windows::core::PCWSTR;
+    let from = verbatim(from)?;
+    let to = verbatim(to)?;
     // SAFETY: both are live wide strings for the call; without
     // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
-    unsafe { MoveFileExW(&from, &to, MOVEFILE_WRITE_THROUGH) }.map_err(io::Error::from)
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(win32_error)
+}
+
+/// The wide, absolute form of `path` that the Windows file API reads past the
+/// legacy 260 character limit: `\\?\C:\...` or `\\?\UNC\server\share\...`.
+#[cfg(windows)]
+fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path)?;
+    let given: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    if given.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "パスに NUL 文字があります",
+        ));
+    }
+    let slash = u16::from(b'\\');
+    let mut wide = Vec::with_capacity(given.len() + 8);
+    if given.starts_with(&[slash, slash, u16::from(b'?'), slash]) {
+        // Already verbatim, so the call can take it as it is.
+        wide.extend_from_slice(&given);
+    } else if given.starts_with(&[slash, slash]) {
+        // A share path spells its verbatim form through `UNC`.
+        for character in [slash, slash, u16::from(b'?'), slash] {
+            wide.push(character);
+        }
+        for character in b"UNC\\" {
+            wide.push(u16::from(*character));
+        }
+        wide.extend_from_slice(&given[2..]);
+    } else {
+        for character in [slash, slash, u16::from(b'?'), slash] {
+            wide.push(character);
+        }
+        wide.extend_from_slice(&given);
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// The `io::Error` for a failed Win32 call, which keeps the system error code
+/// so that a path already taken reads as [`io::ErrorKind::AlreadyExists`].
+#[cfg(windows)]
+fn win32_error(error: windows::core::Error) -> io::Error {
+    let code = error.code().0 as u32;
+    // Win32 codes are carried as `HRESULT_FROM_WIN32`, whose top half is 0x8007.
+    if code >> 16 == 0x8007 {
+        io::Error::from_raw_os_error((code & 0xffff) as i32)
+    } else {
+        io::Error::from(error)
+    }
 }
 
 /// Moves `from` onto `to`, failing rather than replacing a file at `to`.
 #[cfg(not(windows))]
 fn place(from: &Path, to: &Path) -> io::Result<()> {
     fs::hard_link(from, to)?;
-    fs::remove_file(from)
+    // The transcript is complete once the link exists, so a work file that
+    // will not go away leaves the run a success.
+    fs::remove_file(from).ok();
+    Ok(())
 }
 
 impl Drop for PendingOutput {
@@ -165,5 +226,61 @@ struct LineSink<'a> {
 impl Sink for LineSink<'_> {
     fn utterance(&mut self, utterance: &Utterance) -> io::Result<()> {
         self.out.write_line(&utterance.text)
+    }
+}
+
+// Miri's isolation refuses the Windows path API these tests call.
+#[cfg(all(test, windows, not(miri)))]
+mod tests {
+    use super::*;
+    use windows::core::HRESULT;
+
+    fn text_of(path: &str) -> String {
+        let wide = verbatim(Path::new(path)).unwrap_or_else(|_| unreachable!());
+        let last = wide.len().checked_sub(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(wide[last], 0, "{path}");
+        String::from_utf16(&wide[..last]).unwrap_or_else(|_| unreachable!())
+    }
+
+    #[test]
+    fn a_drive_path_becomes_verbatim() {
+        assert_eq!(text_of(r"C:\音声\録音.txt"), r"\\?\C:\音声\録音.txt");
+    }
+
+    #[test]
+    fn a_share_path_becomes_a_verbatim_unc_path() {
+        assert_eq!(
+            text_of(r"\\server\share\音声\録音.txt"),
+            r"\\?\UNC\server\share\音声\録音.txt"
+        );
+    }
+
+    #[test]
+    fn a_relative_path_becomes_absolute() {
+        let text = text_of("録音.txt");
+        assert!(text.starts_with(r"\\?\"), "{text}");
+        assert!(text.ends_with(r"\録音.txt"), "{text}");
+    }
+
+    fn failure(code: u32) -> io::Error {
+        win32_error(windows::core::Error::from_hresult(HRESULT::from_win32(
+            code,
+        )))
+    }
+
+    #[test]
+    fn a_taken_path_reads_as_already_exists() {
+        // ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS, which a move reports
+        // when the target is there.
+        for code in [80_u32, 183] {
+            let error = failure(code);
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{code}");
+            assert_eq!(error.raw_os_error(), Some(code as i32), "{code}");
+        }
+    }
+
+    #[test]
+    fn another_failure_keeps_its_system_code() {
+        assert_eq!(failure(5).kind(), io::ErrorKind::PermissionDenied);
     }
 }
