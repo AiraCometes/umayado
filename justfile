@@ -14,6 +14,16 @@ test:
   cargo nextest run || cargo test
   @if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then cargo test --doc; fi
 
+# Runs every proof harness where Kani is installed (Linux only), and lists
+# the harnesses otherwise. The CI `kani` job runs the same set.
+kani:
+  @if command -v cargo-kani >/dev/null 2>&1; then \
+    cargo kani; \
+  else \
+    echo "Kani is not installed here. The harnesses the CI kani job proves:"; \
+    awk '/#\[kani::proof\]/{found=1; next} found && /fn /{name=$2; sub(/\(.*/, "", name); print "  " FILENAME ": " name; found=0}' src/*.rs; \
+  fi
+
 cov:
   cargo llvm-cov --all-features --workspace
 

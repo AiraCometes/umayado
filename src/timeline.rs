@@ -362,6 +362,27 @@ mod tests {
         Timeline::new(Some(samples_of(1_000)), Some(1_000), declared)
     }
 
+    /// The time base and rate pairs the readers here give: one tick a frame
+    /// for a sample clock, Media Foundation's 1/10 000 000, and the 1/90 000
+    /// of an MPEG transport stream. Each resolves to a sample or finer, which
+    /// is what lets the clock be exact to the sample. A base coarser than a
+    /// sample cannot say where one sample is, and neither can the clock,
+    /// which is why no reader here gives one.
+    const READER_BASES: [(u32, u32, u32); 12] = [
+        (1, 8_000, 8_000),
+        (1, 11_025, 11_025),
+        (1, 16_000, 16_000),
+        (1, 22_050, 22_050),
+        (1, 44_100, 44_100),
+        (1, 48_000, 48_000),
+        (1, 96_000, 96_000),
+        (1, 90_000, 44_100),
+        (1, 90_000, 48_000),
+        (1, 10_000_000, 22_050),
+        (1, 10_000_000, 44_100),
+        (1, 10_000_000, 48_000),
+    ];
+
     fn audio(pts: i64, frames: u64) -> (Step, Vec<f32>) {
         (
             Step::Audio {
@@ -673,6 +694,28 @@ mod tests {
         assert_eq!(gap_samples(0, 6_040, millis, 16_000, None), 96_640);
     }
 
+    /// A packet's length in ticks is its nearest whole tick, not the one
+    /// below it: rounding down would leave the clock a fraction of a tick
+    /// short at every packet, and over a long file that drift adds up.
+    #[test]
+    #[cfg_attr(miri, ignore = "a million conversions is too slow under Miri")]
+    fn a_frame_length_is_rounded_to_the_nearest_tick() {
+        for (numer, denom, rate) in READER_BASES {
+            let base = TimeBase::try_new(numer, denom).unwrap_or_else(|| unreachable!());
+            let per_frame = u128::from(numer) * u128::from(rate);
+            for frames in (0_u64..4_000).chain((4_000..2_000_000).step_by(997)) {
+                let ticks = u128::try_from(frames_to_ticks(frames, base, rate)).unwrap_or(0);
+                let exact = u128::from(frames) * u128::from(denom);
+                let rounded = ticks * per_frame;
+                let error = rounded.max(exact) - rounded.min(exact);
+                assert!(
+                    error * 2 <= per_frame,
+                    "{numer}/{denom} at {rate} Hz, {frames} frames came to {ticks} ticks"
+                );
+            }
+        }
+    }
+
     #[test]
     fn exactly_ten_ms_is_a_gap() {
         assert_eq!(gap_samples(0, 480, samples_of(48_000), 48_000, None), 480);
@@ -682,5 +725,209 @@ mod tests {
     fn a_time_base_with_a_numerator_scales_the_gap() {
         let pairs = TimeBase::try_new(2, 96_000).unwrap_or_else(|| unreachable!());
         assert_eq!(gap_samples(0, 24_000, pairs, 48_000, None), 24_000);
+    }
+
+    /// The two conversions the clock runs, frames to ticks to move `next` on
+    /// and ticks back to samples to pay a hole, have to invert each other.
+    /// When they do not, every hole leaves the stream longer or shorter than
+    /// the file by the difference, and every timestamp after it drifts.
+    #[test]
+    #[cfg_attr(miri, ignore = "a million conversions is too slow under Miri")]
+    fn a_hole_is_owed_back_as_exactly_its_frames() {
+        for (numer, denom, rate) in READER_BASES {
+            let base = TimeBase::try_new(numer, denom).unwrap_or_else(|| unreachable!());
+            let ticks = |frames: u64| {
+                u64::try_from(frames_to_ticks(frames, base, rate)).unwrap_or(u64::MAX)
+            };
+            let length = ticks(480);
+            for missing in (0_u64..2_000)
+                .chain((2_000..40_000).step_by(97))
+                .chain([1_000_000])
+            {
+                let mut line = Timeline::new(Some(base), Some(rate), None);
+                let mut out = Vec::new();
+                let first = Step::Audio {
+                    pts: 0,
+                    dur: length,
+                    rate,
+                };
+                // The second packet starts where the first one ends, plus a
+                // hole of `missing` frames that no packet covered.
+                let second = Step::Audio {
+                    pts: i64::try_from(length.saturating_add(ticks(missing))).unwrap_or(i64::MAX),
+                    dur: length,
+                    rate,
+                };
+                for (step, frames) in [(first, 480_usize), (second, 480)] {
+                    line.take(step, &vec![0.5; frames])
+                        .unwrap_or_else(|_| unreachable!());
+                    while line.drain(&mut out) {}
+                }
+                // Under ten milliseconds the gap is container rounding, so it
+                // owes nothing; above it, the hole and nothing else.
+                let owed = if missing * 100 < u64::from(rate) {
+                    0
+                } else {
+                    missing
+                };
+                assert_eq!(
+                    out.len() as u64,
+                    480 + owed + 480,
+                    "{numer}/{denom} at {rate} Hz, {missing} frames missing"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    //! What Kani proves about the clock, for every input it can reach.
+    //!
+    //! Every harness here stays on the integer path. Two conversions are
+    //! replaced with an arbitrary result of the kind they return, so a proof
+    //! never turns on `f64`, and never asks the solver to divide by a value
+    //! it cannot fold to a constant:
+    //!
+    //! - `ticks_to_samples` runs on `f64`. The two harnesses that reach it
+    //!   prove what the integer policy does with whatever a tick count
+    //!   converts to.
+    //! - `frames_to_ticks` divides by the time base's ticks per frame, which
+    //!   is only constant once a caller picks one. The backward-step harness
+    //!   therefore takes the step for any non-negative tick count, and
+    //!   `a_frame_length_rounds_to_the_nearest_tick` is the one harness that
+    //!   runs the real division.
+    //!
+    //! `a_hole_is_owed_back_as_exactly_its_frames` in the tests below covers
+    //! what these two leave open: that the conversions agree.
+
+    use super::*;
+
+    /// The time base a reader gives for the pair named here. Both numbers
+    /// are nonzero literals, so the fallback of one tick a second is never
+    /// taken; if it were, an assertion below would fail rather than pass.
+    fn base(numer: u32, denom: u32) -> TimeBase {
+        TimeBase::try_new(numer, denom).unwrap_or_default()
+    }
+
+    /// Six years of 192 kHz audio, near 3.6e13 frames. The coarsest base here
+    /// is 10 MHz, so a file this long still keeps its tick count under
+    /// `i64::MAX`, where `frames_to_ticks` saturates.
+    const LONGEST: u64 = 192_000 * 60 * 60 * 24 * 365 * 6;
+
+    /// Stands in for the frame-to-tick conversion: any tick count it can
+    /// return, which is never negative.
+    fn any_length(_frames: u64, _base: TimeBase, _rate: u32) -> i64 {
+        i64::try_from(kani::any::<u64>()).unwrap_or(i64::MAX)
+    }
+
+    /// Stands in for the tick-to-sample conversion, the one that runs on
+    /// `f64`.
+    fn any_samples(_ticks: i64, _base: TimeBase, _rate: u32) -> u64 {
+        kani::any()
+    }
+
+    #[kani::proof]
+    #[kani::stub(frames_to_ticks, any_length)]
+    fn the_clock_never_moves_backwards() {
+        let pts: i64 = kani::any();
+        let duration: u64 = kani::any();
+        let frames: u64 = kani::any();
+        // Media Foundation's 10 MHz base.
+        let ten_mhz = Some(base(1, 10_000_000));
+        assert!(next_start(pts, duration, frames, ten_mhz, Some(48_000)) >= pts);
+        // A stream whose reader gave no base and no rate.
+        assert!(next_start(pts, duration, frames, None, None) >= pts);
+    }
+
+    #[kani::proof]
+    fn the_clock_follows_the_length_the_container_states() {
+        let pts: i64 = kani::any();
+        let duration: u64 = kani::any();
+        let frames: u64 = kani::any();
+        // A length a packet can state, which is one that fits an `i64`.
+        kani::assume(duration > 0);
+        kani::assume(duration <= i64::MAX as u64);
+        let length = i64::try_from(duration).unwrap_or(0);
+        let advanced = next_start(pts, duration, frames, Some(base(1, 90_000)), Some(44_100));
+        assert!(advanced == pts.saturating_add(length));
+    }
+
+    #[kani::proof]
+    fn a_frame_length_rounds_to_the_nearest_tick() {
+        let frames: u64 = kani::any();
+        kani::assume(frames <= LONGEST);
+        // 44.1 kHz in a 1/90 000 base: 2.04 ticks a frame.
+        nearest_tick(frames, (1, 90_000), 44_100);
+        // 48 kHz in a 1/10 000 000 base: 208.33 ticks a frame.
+        nearest_tick(frames, (1, 10_000_000), 48_000);
+        // A single-sample tick, the coarsest base here: one a frame.
+        nearest_tick(frames, (1, 48_000), 48_000);
+    }
+
+    /// Asserts that a length of `frames` lands within half a tick of its
+    /// exact time, which is what keeps a long file from drifting.
+    fn nearest_tick(frames: u64, (numer, denom): (u32, u32), rate: u32) {
+        let ticks = frames_to_ticks(frames, base(numer, denom), rate);
+        let ticks = u128::try_from(ticks).unwrap_or(u128::MAX);
+        let per_frame = u128::from(numer) * u128::from(rate);
+        let exact = u128::from(frames) * u128::from(denom);
+        let rounded = ticks * per_frame;
+        let error = rounded.max(exact) - rounded.min(exact);
+        assert!(error * 2 <= per_frame);
+    }
+
+    #[kani::proof]
+    #[kani::stub(ticks_to_samples, any_samples)]
+    fn silence_never_exceeds_what_the_file_declares_is_left() {
+        let expected: i64 = kani::any();
+        let pts: i64 = kani::any();
+        let cap: u64 = kani::any();
+        let owed = gap_samples(expected, pts, base(1, 48_000), 48_000, Some(cap));
+        assert!(owed <= cap);
+    }
+
+    #[kani::proof]
+    #[kani::stub(ticks_to_samples, any_samples)]
+    fn a_jump_the_container_rounded_away_owes_no_silence() {
+        let expected: i64 = kani::any();
+        let pts: i64 = kani::any();
+        let owed = gap_samples(expected, pts, base(1, 48_000), 48_000, None);
+        // Either nothing, or at least ten milliseconds of it: silence for a
+        // few ticks of container rounding would slow the file down packet by
+        // packet, and every timestamp after it would come late.
+        assert!(owed == 0 || owed >= 48_000 / 100);
+    }
+
+    #[kani::proof]
+    fn a_lost_stretch_is_counted_once_however_many_packets_it_swallows() {
+        // Up to six packets, each good or lost, in every order there is.
+        let lost: u8 = kani::any();
+        let time_base = base(1, 48_000);
+        let mut clock = Clock::default();
+        let mut counted = 0_u32;
+        let mut stretches = 0_u32;
+        let mut previous_lost = false;
+        for index in 0_u32..6 {
+            let lose = lost & (1 << index) != 0;
+            if lose {
+                if clock.mark_lost() {
+                    counted += 1;
+                }
+                if !previous_lost {
+                    stretches += 1;
+                }
+            } else {
+                clock.decoded(
+                    i64::from(index) * 960,
+                    960,
+                    960,
+                    Some(time_base),
+                    Some(48_000),
+                );
+            }
+            previous_lost = lose;
+        }
+        assert!(counted == stretches);
     }
 }
