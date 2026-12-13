@@ -46,12 +46,14 @@ pub fn transcribe(
         });
     }
 
+    // Opening reads up to the first sample, so audio that is missing,
+    // unreadable or empty is refused before the models take their time.
+    let mut source = AudioSource::open(input).map_err(|error| Refusal::decode(input, error))?;
     let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
     let threads = Engine::worker_threads();
     let asr =
         Model::load(&engine, asr_model, Task::Recognition, threads).map_err(Refusal::engine)?;
     let vad = Model::load(&engine, vad_model, Task::Detection, threads).map_err(Refusal::engine)?;
-    let mut source = AudioSource::open(input).map_err(|error| Refusal::decode(input, error))?;
 
     let mut pending = PendingOutput::create(output)?;
     let outcome = {
