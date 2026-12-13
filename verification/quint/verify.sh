@@ -18,7 +18,8 @@ echo "quint    $(npx --no-install quint --version)"
 echo "apalache $APALACHE_VERSION, downloaded by quint into \$HOME/.quint"
 
 npx --no-install quint typecheck timeline.qnt
-npx --no-install quint test timeline.qnt
+# The bundled evaluator avoids a GitHub API request on each fresh CI runner.
+npx --no-install quint test --backend=typescript timeline.qnt
 echo "verifying every state within $QUINT_MAX_STEPS steps"
 npx --no-install quint verify \
   --verbosity=0 \
@@ -27,4 +28,4 @@ npx --no-install quint verify \
   --invariant=inv \
   timeline.qnt
 echo "verified: no invariant broken within $QUINT_MAX_STEPS steps"
-npx --no-install quint run --max-samples=20000 --max-steps=16 --invariant=inv timeline.qnt
+npx --no-install quint run --backend=typescript --max-samples=20000 --max-steps=16 --invariant=inv timeline.qnt
