@@ -21,5 +21,8 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
+[dependencies]
+libloading = "0.8"
+
 [dev-dependencies]
 proptest = "1"
