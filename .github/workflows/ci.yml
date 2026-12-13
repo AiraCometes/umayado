@@ -51,8 +51,6 @@ jobs:
 
   kani:
     runs-on: ubuntu-latest
-    # A proof that starts solving a divisor Kani cannot fold is slow rather
-    # than wrong, so cap the job at a time a green run never reaches.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

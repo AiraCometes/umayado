@@ -997,16 +997,24 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "a million conversions is too slow under Miri")]
+    #[cfg_attr(
+        miri,
+        ignore = "twenty-four million conversions are too slow under Miri"
+    )]
     fn a_frame_length_is_rounded_to_the_nearest_tick() {
         for (numer, denom, hz) in READER_BASES {
             let base = TimeBase::try_new(numer, denom).unwrap_or_else(|| unreachable!());
             let per_frame = u128::from(numer) * u128::from(hz);
-            for frames in (0_u64..4_000).chain((4_000..2_000_000).step_by(997)) {
-                let ticks = u128::try_from(frames_to_ticks(frames, base, rate(hz))).unwrap_or(0);
+            for frames in 0..=2_000_000 {
+                let tick = frames_to_ticks(frames, base, rate(hz));
+                assert!(
+                    tick >= 0,
+                    "{numer}/{denom} at {hz} Hz, {frames} frames came to {tick} ticks"
+                );
+                let ticks = u128::from(tick.unsigned_abs());
                 let exact = u128::from(frames) * u128::from(denom);
                 let rounded = ticks * per_frame;
-                let error = rounded.max(exact) - rounded.min(exact);
+                let error = rounded.abs_diff(exact);
                 assert!(
                     error * 2 <= per_frame,
                     "{numer}/{denom} at {hz} Hz, {frames} frames came to {ticks} ticks"
@@ -1087,20 +1095,21 @@ mod verification {
     //!
     //! Every harness here stays on the integer path. Two conversions are
     //! replaced with an arbitrary result of the kind they return, so a proof
-    //! never turns on `f64`, and never asks the solver to divide by a value
-    //! it cannot fold to a constant:
+    //! never turns on `f64` and never asks the solver to model a division:
     //!
     //! - `ticks_to_samples` runs on `f64`. The two harnesses that reach it
     //!   prove what the integer policy does with whatever a tick count
     //!   converts to.
-    //! - `frames_to_ticks` divides by the time base's ticks per frame, which
-    //!   is only constant once a caller picks one. The backward-step harness
-    //!   therefore takes the step for any non-negative tick count, and
-    //!   `a_frame_length_rounds_to_the_nearest_tick` is the one harness that
-    //!   runs the real division.
+    //! - `frames_to_ticks` divides a 128-bit product. A harness for it over
+    //!   lengths up to 2^20 frames sat in bounded model checking for over
+    //!   twenty minutes, so the backward-step harness takes the step for any
+    //!   non-negative tick count instead.
     //!
-    //! `a_hole_is_owed_back_as_exactly_its_frames` in the tests below covers
-    //! what these two leave open: that the conversions agree.
+    //! Two tests above cover what these leave open.
+    //! `a_frame_length_is_rounded_to_the_nearest_tick` checks the frame-to-tick
+    //! conversion at every count up to two million frames and all twelve bases
+    //! a reader gives, and `a_hole_is_owed_back_as_exactly_its_frames` covers
+    //! the two conversions agreeing.
 
     use super::*;
 
@@ -1160,48 +1169,6 @@ mod verification {
             Some(rate(44_100)),
         );
         assert!(advanced == pts.saturating_add(length));
-    }
-
-    /// The most frames the rounding harnesses take. The rounding divides a
-    /// 128-bit product, which the solver could not finish in 25 minutes for
-    /// lengths up to six years of 192 kHz audio; longer lengths are left to the unit test
-    /// `a_frame_length_is_rounded_to_the_nearest_tick`.
-    const ROUNDING_FRAMES: u64 = 1 << 20;
-
-    fn any_rounding_frames() -> u64 {
-        let frames: u64 = kani::any();
-        kani::assume(frames <= ROUNDING_FRAMES);
-        frames
-    }
-
-    #[kani::proof]
-    fn a_frame_length_rounds_to_the_nearest_tick_at_90_khz() {
-        // 44.1 kHz in a 1/90 000 base: 2.04 ticks a frame.
-        nearest_tick(any_rounding_frames(), (1, 90_000), 44_100);
-    }
-
-    #[kani::proof]
-    fn a_frame_length_rounds_to_the_nearest_tick_at_10_mhz() {
-        // 48 kHz in a 1/10 000 000 base: 208.33 ticks a frame.
-        nearest_tick(any_rounding_frames(), (1, 10_000_000), 48_000);
-    }
-
-    #[kani::proof]
-    fn a_frame_length_rounds_to_the_nearest_tick_at_one_sample() {
-        // A single-sample tick, the coarsest base here: one a frame.
-        nearest_tick(any_rounding_frames(), (1, 48_000), 48_000);
-    }
-
-    /// Asserts that a length of `frames` lands within half a tick of its
-    /// exact time, which is what keeps a long file from drifting.
-    fn nearest_tick(frames: u64, (numer, denom): (u32, u32), hz: u32) {
-        let ticks = frames_to_ticks(frames, base(numer, denom), rate(hz));
-        let ticks = u128::try_from(ticks).unwrap_or(u128::MAX);
-        let per_frame = u128::from(numer) * u128::from(hz);
-        let exact = u128::from(frames) * u128::from(denom);
-        let rounded = ticks * per_frame;
-        let error = rounded.max(exact) - rounded.min(exact);
-        assert!(error * 2 <= per_frame);
     }
 
     #[kani::proof]
