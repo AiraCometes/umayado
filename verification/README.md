@@ -9,6 +9,31 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 | Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation. |
 | Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting within the [model bounds](quint/README.md). |
 
+## Checking the workflows
+
+Run these commands from the repository root. CI runs each one in a separate Linux job.
+
+| Check | Command | Coverage |
+| --- | --- | --- |
+| actionlint 1.7.12 | `actionlint -no-color` | Workflow syntax, expressions, job dependencies, and shell scripts when ShellCheck is installed. |
+| pinact 5.0.2 | `pinact run --check --verify-comment` | Checks action commit pins and their version comments. |
+| zizmor 1.33.1 | `uvx zizmor@1.33.1 --no-progress --persona=regular .` | Audits workflow permissions, credentials, action references, and other security risks. |
+
+## Capturing MIR with Anneal
+
+The `anneal` job compiles `src/core.rs` as a standalone library and checks that Anneal 0.2.0-alpha.18 can translate `SamplePos::new` into its model of Rust's mid-level intermediate representation (MIR). This checks compatibility with the capture driver. Proving a behavioral property would also require a Lean specification and proof.
+
+To reproduce the job on x86-64 Linux with glibc, `zstd`, and `jq`, run the following from the repository root. The driver requires a fresh output directory.
+
+```sh
+set -eu
+work=$(mktemp -d)
+curl -fsSL -o "$work/toolchain.tar.zst" https://github.com/google/anneal/releases/download/anneal-toolchain-f0489d845663-6f5c841a7b2cddad/anneal-toolchain-linux-x86_64.tar.zst
+echo "6f5c841a7b2cddada1d3663f88cf8001212da41b31d082b90ed6f9f8881e63b7  $work/toolchain.tar.zst" | sha256sum -c -
+tar --zstd -xf "$work/toolchain.tar.zst" -C "$work"
+sh verification/anneal/capture.sh "$work" "$work/capture"
+```
+
 ## Keeping the models aligned
 
 - When `frames_to_ticks` changes, compare the Rust expression with `nearestTick` and `framesToTicks` in `lean/TickRounding.lean`. The half-tick bound applies before saturation. The Rust test `a_frame_length_is_rounded_to_the_nearest_tick` checks every frame count from 0 through 2,000,000 for 12 time-base and rate pairs. The bound alone permits either direction at a tie.
