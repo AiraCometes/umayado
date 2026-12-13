@@ -121,7 +121,7 @@ fn write_wav(path: &Path, seconds: f64, rate: u32) {
     fs::write(path, bytes).expect("WAV を書けません");
 }
 
-fn write_mp3(wav: &Path, output: &Path, xing: bool) -> bool {
+fn write_mp3(wav: &Path, output: &Path, xing: bool) -> Option<PathBuf> {
     let mut command = Command::new("ffmpeg");
     command
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -132,7 +132,10 @@ fn write_mp3(wav: &Path, output: &Path, xing: bool) -> bool {
     command
         .args(["-c:a", "libmp3lame", "-b:a", "32k", "-ar", "24000"])
         .arg(output);
-    command.status().is_ok_and(|status| status.success())
+    command
+        .status()
+        .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
 }
 
 #[test]
@@ -423,11 +426,11 @@ fn a_tail_cut_inside_the_last_half_second_is_reported() {
 fn an_intact_mp3_without_a_xing_header_reports_no_damage() {
     let fixtures = Fixtures::from_env();
     let dir = temp();
-    let input = dir.path().join("no-xing.mp3");
-    if !write_mp3(&fixtures.media.join("a.wav"), &input, false) {
+    let path = dir.path().join("no-xing.mp3");
+    let Some(input) = write_mp3(&fixtures.media.join("a.wav"), &path, false) else {
         eprintln!("ffmpeg がないため、この検査を飛ばします");
         return;
-    }
+    };
     // An ID3v1 tag sits in the last 128 bytes, where a reader that guesses the
     // length from the file's size counts it as audio that never came.
     let mut bytes = fs::read(&input).expect("no-xing.mp3");
@@ -451,11 +454,11 @@ fn an_intact_mp3_without_a_xing_header_reports_no_damage() {
 fn an_mp3_with_a_xing_header_cut_short_reports_damage() {
     let fixtures = Fixtures::from_env();
     let dir = temp();
-    let input = dir.path().join("xing.mp3");
-    if !write_mp3(&fixtures.media.join("a.wav"), &input, true) {
+    let path = dir.path().join("xing.mp3");
+    let Some(input) = write_mp3(&fixtures.media.join("a.wav"), &path, true) else {
         eprintln!("ffmpeg がないため、この検査を飛ばします");
         return;
-    }
+    };
     let mut bytes = fs::read(&input).expect("xing.mp3");
     assert!(bytes.len() > 3_000, "MP3 が短すぎます: {}", bytes.len());
     bytes.truncate(bytes.len() - 3_000);
@@ -523,7 +526,9 @@ fn samples_of(path: &Path) -> Vec<f32> {
     all
 }
 
-fn lag(reference: &[f32], other: &[f32]) -> i64 {
+/// The shift that lines `other` up with `reference`, in samples: positive
+/// when `other` starts late, negative when it starts early.
+fn samples_late(reference: &[f32], other: &[f32]) -> i64 {
     let (from, to) = (16_000 * 10, 16_000 * 20);
     let score = |shift: i64| -> f64 {
         (from..to)
@@ -543,20 +548,23 @@ fn lag(reference: &[f32], other: &[f32]) -> i64 {
 fn compressed_audio_starts_where_the_file_starts() {
     let fixtures = Fixtures::from_env();
     let reference = samples_of(&fixtures.media.join("a.wav"));
-    let mut late = Vec::new();
+    let mut misplaced = Vec::new();
     for name in [
         "a.flac", "a.m4a", "a.mkv", "a.mov", "a.mp3", "a.ogg", "a.opus", "a.webm", "a.wma",
     ] {
-        let shift = lag(&reference, &samples_of(&fixtures.media.join(name)));
-        eprintln!("{name}: {shift}");
-        if shift.abs() > 2 {
-            late.push(format!("{name} {shift}"));
+        let late = samples_late(&reference, &samples_of(&fixtures.media.join(name)));
+        eprintln!("{name}: {late}");
+        if late.abs() > 2 {
+            misplaced.push(format!("{name} {late}"));
         }
     }
-    assert!(late.is_empty(), "ずれている形式があります: {late:?}");
+    assert!(
+        misplaced.is_empty(),
+        "ずれている形式があります: {misplaced:?}"
+    );
 }
 
-fn write_mp4_opus(wav: &Path, output: &Path) -> bool {
+fn write_mp4_opus(wav: &Path, output: &Path) -> Option<PathBuf> {
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(wav)
@@ -564,6 +572,7 @@ fn write_mp4_opus(wav: &Path, output: &Path) -> bool {
         .arg(output)
         .status()
         .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
 }
 
 #[test]
@@ -573,21 +582,21 @@ fn opus_inside_mp4_starts_where_the_file_starts() {
     let dir = temp();
     let wav = fixtures.media.join("a.wav");
     let input = dir.path().join("a-opus.mp4");
-    if !write_mp4_opus(&wav, &input) {
+    let Some(input) = write_mp4_opus(&wav, &input) else {
         eprintln!("ffmpeg がないため、Opus の MP4 を作れず、この検査を飛ばします");
         return;
-    }
+    };
     let reference = samples_of(&wav);
     let samples = samples_of(&input);
-    let shift = lag(&reference, &samples);
+    let late = samples_late(&reference, &samples);
     eprintln!(
-        "a-opus.mp4: {shift} サンプル、{} サンプル（原本 {}）",
+        "a-opus.mp4: {late} サンプル、{} サンプル（原本 {}）",
         samples.len(),
         reference.len()
     );
     assert!(
-        shift.abs() <= 2,
-        "Opus の MP4 が {shift} サンプルずれています"
+        late.abs() <= 2,
+        "Opus の MP4 が {late} サンプルずれています"
     );
     let missing = reference.len().abs_diff(samples.len());
     assert!(

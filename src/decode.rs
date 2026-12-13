@@ -7,6 +7,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 
 use symphonia::core::codecs::audio::well_known::{
@@ -399,11 +400,13 @@ impl SymphoniaReader {
             Ok(buffer) => buffer,
             Err(error) => return failed_step(error),
         };
-        let rate = buffer.spec().rate();
         let channels = buffer.spec().channels().count();
         if channels == 0 {
             return Step::Skip;
         }
+        let Some(rate) = NonZeroU32::new(buffer.spec().rate()) else {
+            return Step::Lost;
+        };
         self.interleaved.clear();
         buffer.copy_to_vec_interleaved(&mut self.interleaved);
         let divisor = channels as f32;
@@ -412,14 +415,18 @@ impl SymphoniaReader {
                 .chunks_exact(channels)
                 .map(|frame| frame.iter().sum::<f32>() / divisor),
         );
-        let (pts, dur) = self.priming.apply(
+        let trimmed = self.priming.apply(
             frames,
             packet.pts.get(),
-            packet.dur.get(),
+            NonZeroU64::new(packet.dur.get()),
             self.time_base,
             rate,
         );
-        Step::Audio { pts, dur, rate }
+        Step::Audio {
+            pts: trimmed.start,
+            dur: trimmed.length,
+            rate: rate.get(),
+        }
     }
 }
 
@@ -655,7 +662,7 @@ impl MediaFoundationReader {
         }
         Step::Audio {
             pts: timestamp,
-            dur: 0,
+            dur: None,
             rate: self.rate,
         }
     }

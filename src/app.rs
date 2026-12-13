@@ -113,7 +113,7 @@ impl PendingOutput {
                 .map_err(|error| Refusal::output(output, error))?;
             drop(writer);
         }
-        place(&self.path, output).map_err(|error| match error.kind() {
+        move_without_replacing(&self.path, output).map_err(|error| match error.kind() {
             io::ErrorKind::AlreadyExists => Refusal::OutputExists {
                 path: output.to_path_buf(),
             },
@@ -125,7 +125,7 @@ impl PendingOutput {
 }
 
 #[cfg(windows)]
-fn place(from: &Path, to: &Path) -> io::Result<()> {
+fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     use windows::core::PCWSTR;
     let from = verbatim(from)?;
@@ -187,7 +187,7 @@ fn win32_error(error: windows::core::Error) -> io::Error {
 }
 
 #[cfg(not(windows))]
-fn place(from: &Path, to: &Path) -> io::Result<()> {
+fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     fs::hard_link(from, to)?;
     fs::remove_file(from).ok();
     Ok(())

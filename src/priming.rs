@@ -6,6 +6,8 @@
 //! different places: an Opus stream's header, an MP4 track's edit list, or a
 //! first packet timed before 0.
 
+use std::num::{NonZeroU32, NonZeroU64};
+
 use symphonia::core::units::TimeBase;
 
 use crate::timeline::frames_to_ticks;
@@ -14,6 +16,16 @@ use crate::timeline::frames_to_ticks;
 pub(crate) enum Priming {
     ByDecoder,
     Here { left: u64 },
+}
+
+/// Where a packet's audio starts once its priming is gone, and how much of it
+/// is left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Trimmed {
+    pub(crate) start: i64,
+    /// The length the container stated, less what the priming took. `None`
+    /// when the container stated no length, or the priming took all of it.
+    pub(crate) length: Option<NonZeroU64>,
 }
 
 impl Priming {
@@ -28,37 +40,47 @@ impl Priming {
         &mut self,
         frames: &mut Vec<f32>,
         pts: i64,
-        dur: u64,
+        length: Option<NonZeroU64>,
         time_base: Option<TimeBase>,
-        rate: u32,
-    ) -> (i64, u64) {
+        rate: NonZeroU32,
+    ) -> Trimmed {
+        let mut trimmed = Trimmed { start: pts, length };
         let Self::Here { left } = self else {
-            return (pts, dur);
+            return trimmed;
         };
         let mut drop = usize::try_from(*left)
             .unwrap_or(usize::MAX)
             .min(frames.len());
         *left -= drop as u64;
         if *left == 0 && pts < 0 {
-            let end = pts.saturating_add(i64::try_from(dur).unwrap_or(i64::MAX));
-            let before = if dur > 0 && end <= 0 {
+            let ends_by_zero = length.is_some_and(|length| {
+                pts.saturating_add(i64::try_from(length.get()).unwrap_or(i64::MAX)) <= 0
+            });
+            let before = if ends_by_zero {
                 // A packet that ends by 0 is priming whole, however coarsely
                 // its container rounds its time.
                 frames.len()
             } else {
-                time_base.map_or(0, |base| ticks_to_frames(pts.saturating_neg(), base, rate))
+                time_base.map_or(0, |base| {
+                    ticks_to_frames(pts.saturating_neg(), base, rate.get())
+                })
             };
             drop = drop.max(before.min(frames.len()));
         }
         if drop == 0 {
-            return (pts, dur);
+            return trimmed;
         }
         frames.drain(..drop);
         let ticks = time_base.map_or(0, |base| frames_to_ticks(drop as u64, base, rate));
-        (
-            pts.saturating_add(ticks),
-            dur.saturating_sub(u64::try_from(ticks).unwrap_or(0)),
-        )
+        trimmed.start = pts.saturating_add(ticks);
+        trimmed.length = length.and_then(|length| {
+            NonZeroU64::new(
+                length
+                    .get()
+                    .saturating_sub(u64::try_from(ticks).unwrap_or(0)),
+            )
+        });
+        trimmed
     }
 }
 
@@ -221,6 +243,10 @@ mod tests {
         TimeBase::try_new(1, rate)
     }
 
+    fn rate(at: u32) -> NonZeroU32 {
+        NonZeroU32::new(at).unwrap_or_else(|| unreachable!())
+    }
+
     fn with_edit_count(mut trak: Vec<u8>, count: u32) -> Vec<u8> {
         let at = trak
             .windows(4)
@@ -282,15 +308,45 @@ mod tests {
     fn priming_is_dropped_across_packets() {
         let mut priming = Priming::Here { left: 1_500 };
         let mut first = vec![0.5; 1_024];
-        let (pts, dur) = priming.apply(&mut first, 0, 1_024, base(48_000), 48_000);
+        let trimmed = priming.apply(
+            &mut first,
+            0,
+            NonZeroU64::new(1_024),
+            base(48_000),
+            rate(48_000),
+        );
         assert!(first.is_empty());
-        assert_eq!((pts, dur), (1_024, 0));
+        assert_eq!(
+            trimmed,
+            Trimmed {
+                start: 1_024,
+                length: None
+            }
+        );
         let mut second = vec![0.5; 1_024];
-        let (pts, dur) = priming.apply(&mut second, 1_024, 1_024, base(48_000), 48_000);
+        let trimmed = priming.apply(
+            &mut second,
+            1_024,
+            NonZeroU64::new(1_024),
+            base(48_000),
+            rate(48_000),
+        );
         assert_eq!(second.len(), 548);
-        assert_eq!((pts, dur), (1_500, 548));
+        assert_eq!(
+            trimmed,
+            Trimmed {
+                start: 1_500,
+                length: NonZeroU64::new(548)
+            }
+        );
         let mut third = vec![0.5; 1_024];
-        priming.apply(&mut third, 2_048, 1_024, base(48_000), 48_000);
+        priming.apply(
+            &mut third,
+            2_048,
+            NonZeroU64::new(1_024),
+            base(48_000),
+            rate(48_000),
+        );
         assert_eq!(third.len(), 1_024);
     }
 
@@ -299,7 +355,13 @@ mod tests {
         // A Matroska AAC packet of 1024 frames timed in milliseconds.
         let mut priming = Priming::Here { left: 0 };
         let mut frames = vec![0.5; 1_024];
-        priming.apply(&mut frames, -21, 21, base(1_000), 48_000);
+        priming.apply(
+            &mut frames,
+            -21,
+            NonZeroU64::new(21),
+            base(1_000),
+            rate(48_000),
+        );
         assert!(frames.is_empty());
     }
 
@@ -307,18 +369,28 @@ mod tests {
     fn frames_before_zero_are_dropped() {
         let mut priming = Priming::Here { left: 0 };
         let mut frames = vec![0.5; 960];
-        let (pts, _) = priming.apply(&mut frames, -312, 960, base(48_000), 48_000);
+        let trimmed = priming.apply(
+            &mut frames,
+            -312,
+            NonZeroU64::new(960),
+            base(48_000),
+            rate(48_000),
+        );
         assert_eq!(frames.len(), 648);
-        assert_eq!(pts, 0);
+        assert_eq!(trimmed.start, 0);
     }
 
     #[test]
     fn a_decoder_that_drops_its_own_priming_is_left_alone() {
         let mut priming = Priming::ByDecoder;
         let mut frames = vec![0.5; 47];
+        let length = NonZeroU64::new(1_152);
         assert_eq!(
-            priming.apply(&mut frames, -1_105, 1_152, base(44_100), 44_100),
-            (-1_105, 1_152)
+            priming.apply(&mut frames, -1_105, length, base(44_100), rate(44_100)),
+            Trimmed {
+                start: -1_105,
+                length
+            }
         );
         assert_eq!(frames.len(), 47);
     }
@@ -336,7 +408,13 @@ mod tests {
             let mut pts = 0_i64;
             for length in &lengths {
                 let mut frames = vec![0.5; *length];
-                dropper.apply(&mut frames, pts, *length as u64, base(48_000), 48_000);
+                dropper.apply(
+                    &mut frames,
+                    pts,
+                    NonZeroU64::new(*length as u64),
+                    base(48_000),
+                    rate(48_000),
+                );
                 kept += frames.len() as u64;
                 pts += *length as i64;
             }

@@ -1,3 +1,5 @@
+use std::num::{NonZeroU32, NonZeroU64};
+
 use symphonia::core::units::TimeBase;
 
 use crate::core::SamplePos;
@@ -6,7 +8,9 @@ use crate::core::SamplePos;
 pub(crate) enum Step {
     Audio {
         pts: i64,
-        dur: u64,
+        /// How long the packet runs, in the track's time base. `None` when the
+        /// container states no length, or the priming took all of it.
+        dur: Option<NonZeroU64>,
         rate: u32,
     },
     #[cfg_attr(
@@ -47,7 +51,7 @@ pub(crate) enum Exactness {
 #[derive(Debug)]
 pub(crate) struct Timeline {
     time_base: Option<TimeBase>,
-    rate: Option<u32>,
+    rate: Option<NonZeroU32>,
     declared: Option<Declared>,
     clock: Clock,
     damage: Option<Damage>,
@@ -65,7 +69,7 @@ impl Timeline {
     ) -> Self {
         Self {
             time_base,
-            rate: rate.filter(|rate| *rate > 0),
+            rate: rate.and_then(NonZeroU32::new),
             declared,
             clock: Clock::default(),
             damage: None,
@@ -77,7 +81,7 @@ impl Timeline {
     }
 
     pub(crate) fn rate(&self) -> Option<u32> {
-        self.rate
+        self.rate.map(NonZeroU32::get)
     }
 
     pub(crate) fn damage(&self) -> Option<Damage> {
@@ -91,7 +95,7 @@ impl Timeline {
     pub(crate) fn take(&mut self, step: Step, frames: &[f32]) -> Result<(), String> {
         match step {
             Step::Audio { pts, dur, rate } => self.audio(pts, dur, rate, frames),
-            Step::Resume { pts } => self.arrive(pts, 0, &[]),
+            Step::Resume { pts } => self.arrive(pts, None, &[]),
             Step::Lost => self.note_lost(),
             Step::Skip => {}
             Step::End => {
@@ -119,7 +123,7 @@ impl Timeline {
         if self.silence_owed > 0 {
             let piece = self
                 .silence_owed
-                .min(u64::from(self.rate.unwrap_or(1)).max(1));
+                .min(u64::from(self.rate.map_or(1, NonZeroU32::get)));
             out.resize(out.len() + usize::try_from(piece).unwrap_or(0), 0.0);
             self.silence_owed -= piece;
             self.produced += piece;
@@ -133,8 +137,12 @@ impl Timeline {
         true
     }
 
-    fn audio(&mut self, pts: i64, dur: u64, rate: u32, frames: &[f32]) {
-        if rate == 0 || self.rate.is_some_and(|known| known != rate) {
+    fn audio(&mut self, pts: i64, dur: Option<NonZeroU64>, rate: u32, frames: &[f32]) {
+        let Some(rate) = NonZeroU32::new(rate) else {
+            self.note_lost();
+            return;
+        };
+        if self.rate.is_some_and(|known| known != rate) {
             self.note_lost();
             return;
         }
@@ -145,7 +153,7 @@ impl Timeline {
         self.arrive(pts, dur, frames);
     }
 
-    fn arrive(&mut self, pts: i64, dur: u64, frames: &[f32]) {
+    fn arrive(&mut self, pts: i64, dur: Option<NonZeroU64>, frames: &[f32]) {
         let gap = self.gap(pts);
         if gap > 0 {
             self.note_lost();
@@ -157,10 +165,10 @@ impl Timeline {
     }
 
     fn note_lost(&mut self) {
-        if !self.clock.mark_lost() {
+        if !self.clock.starts_lost_stretch() {
             return;
         }
-        let at = SamplePos::from_frames(self.produced, self.rate.unwrap_or(1));
+        let at = SamplePos::from_frames(self.produced, self.rate.map_or(1, NonZeroU32::get));
         match &mut self.damage {
             Some(damage) => damage.count += 1,
             None => {
@@ -195,7 +203,7 @@ impl Timeline {
                 Some(rate),
             ) => {
                 let given = self.produced + self.silence_owed + self.held.len() as u64;
-                let slack = u64::from(slack_ms) * u64::from(rate) / 1_000;
+                let slack = u64::from(slack_ms) * u64::from(rate.get()) / MILLIS_PER_SECOND;
                 given < frames.saturating_sub(slack)
             }
             _ => false,
@@ -210,14 +218,14 @@ struct Clock {
 }
 
 impl Clock {
-    fn gap(&self, pts: i64, time_base: TimeBase, rate: u32, cap: Option<u64>) -> u64 {
+    fn gap(&self, pts: i64, time_base: TimeBase, rate: NonZeroU32, cap: Option<u64>) -> u64 {
         match self.next {
             Some(expected) => gap_samples(expected, pts, time_base, rate, cap),
             None => 0,
         }
     }
 
-    fn mark_lost(&mut self) -> bool {
+    fn starts_lost_stretch(&mut self) -> bool {
         let first = !self.lost;
         self.lost = true;
         first
@@ -226,10 +234,10 @@ impl Clock {
     fn decoded(
         &mut self,
         pts: i64,
-        duration: u64,
+        duration: Option<NonZeroU64>,
         frames: u64,
         time_base: Option<TimeBase>,
-        rate: Option<u32>,
+        rate: Option<NonZeroU32>,
     ) {
         self.next = Some(next_start(pts, duration, frames, time_base, rate));
         self.lost = false;
@@ -238,14 +246,14 @@ impl Clock {
 
 fn next_start(
     pts: i64,
-    duration: u64,
+    duration: Option<NonZeroU64>,
     frames: u64,
     time_base: Option<TimeBase>,
-    rate: Option<u32>,
+    rate: Option<NonZeroU32>,
 ) -> i64 {
-    let length = match i64::try_from(duration) {
-        Ok(duration) if duration > 0 => duration,
-        _ => match (time_base, rate) {
+    let length = match duration.and_then(|duration| i64::try_from(duration.get()).ok()) {
+        Some(stated) => stated,
+        None => match (time_base, rate) {
             (Some(time_base), Some(rate)) => frames_to_ticks(frames, time_base, rate),
             _ => 0,
         },
@@ -253,8 +261,8 @@ fn next_start(
     pts.saturating_add(length)
 }
 
-pub(crate) fn frames_to_ticks(frames: u64, time_base: TimeBase, rate: u32) -> i64 {
-    let per_frame = u128::from(time_base.numer.get()) * u128::from(rate);
+pub(crate) fn frames_to_ticks(frames: u64, time_base: TimeBase, rate: NonZeroU32) -> i64 {
+    let per_frame = u128::from(time_base.numer.get()) * u128::from(rate.get());
     let ticks =
         (u128::from(frames) * u128::from(time_base.denom.get()) + per_frame / 2) / per_frame;
     i64::try_from(ticks).unwrap_or(i64::MAX)
@@ -266,13 +274,32 @@ fn ticks_to_samples(ticks: i64, time_base: TimeBase, rate: u32) -> u64 {
     (seconds * f64::from(rate)).round() as u64
 }
 
-fn gap_samples(expected: i64, pts: i64, time_base: TimeBase, rate: u32, cap: Option<u64>) -> u64 {
+/// A jump shorter than this many milliseconds is the container rounding its
+/// timestamps, not audio that went missing.
+const ROUNDING_MS: u64 = 10;
+
+/// Milliseconds in a second, the unit [`ROUNDING_MS`] is in.
+const MILLIS_PER_SECOND: u64 = 1_000;
+
+/// Whether a jump of `samples` at `rate` is short enough to be the container
+/// rounding it away.
+fn is_container_rounding(samples: u64, rate: u32) -> bool {
+    samples.saturating_mul(MILLIS_PER_SECOND) < u64::from(rate) * ROUNDING_MS
+}
+
+fn gap_samples(
+    expected: i64,
+    pts: i64,
+    time_base: TimeBase,
+    rate: NonZeroU32,
+    cap: Option<u64>,
+) -> u64 {
     let ahead = pts.saturating_sub(expected);
     if ahead <= 0 {
         return 0;
     }
-    let samples = ticks_to_samples(ahead, time_base, rate);
-    if samples.saturating_mul(100) < u64::from(rate) {
+    let samples = ticks_to_samples(ahead, time_base, rate.get());
+    if is_container_rounding(samples, rate.get()) {
         return 0;
     }
     cap.map_or(samples, |cap| samples.min(cap))
@@ -286,6 +313,11 @@ mod tests {
 
     fn samples_of(rate: u32) -> TimeBase {
         TimeBase::try_new(1, rate).unwrap_or_else(|| unreachable!())
+    }
+
+    /// The rate named here, as the clock takes it.
+    fn rate(at: u32) -> NonZeroU32 {
+        NonZeroU32::new(at).unwrap_or_else(|| unreachable!())
     }
 
     /// Miri's isolation refuses proptest's on-disk failure file.
@@ -320,7 +352,7 @@ mod tests {
         (
             Step::Audio {
                 pts,
-                dur: frames,
+                dur: NonZeroU64::new(frames),
                 rate: 1_000,
             },
             vec![0.5; usize::try_from(frames).unwrap_or(0)],
@@ -456,7 +488,7 @@ mod tests {
         let mut line = timeline(None);
         let other = Step::Audio {
             pts: 100,
-            dur: 100,
+            dur: NonZeroU64::new(100),
             rate: 2_000,
         };
         let out = run(&mut line, vec![audio(0, 100), (other, vec![0.5; 100])]);
@@ -482,40 +514,46 @@ mod tests {
     fn a_packet_with_a_length_advances_the_clock_by_that_length() {
         let base = samples_of(48_000);
         let mut clock = Clock::default();
-        clock.decoded(0, 480, 999, Some(base), Some(48_000));
-        assert_eq!(clock.gap(480, base, 48_000, None), 0);
-        assert_eq!(clock.gap(960, base, 48_000, None), 480);
+        clock.decoded(0, NonZeroU64::new(480), 999, Some(base), Some(rate(48_000)));
+        assert_eq!(clock.gap(480, base, rate(48_000), None), 0);
+        assert_eq!(clock.gap(960, base, rate(48_000), None), 480);
     }
 
     #[test]
     fn a_packet_without_a_length_advances_the_clock_by_its_frames() {
         let base = samples_of(48_000);
         let mut clock = Clock::default();
-        clock.decoded(0, 0, 480, Some(base), Some(48_000));
-        assert_eq!(clock.gap(480, base, 48_000, None), 0);
-        assert_eq!(clock.gap(960, base, 48_000, None), 480);
+        clock.decoded(0, None, 480, Some(base), Some(rate(48_000)));
+        assert_eq!(clock.gap(480, base, rate(48_000), None), 0);
+        assert_eq!(clock.gap(960, base, rate(48_000), None), 480);
     }
 
     #[test]
     fn one_lost_stretch_is_counted_once() {
         let base = samples_of(48_000);
         let mut clock = Clock::default();
-        clock.decoded(0, 960, 960, Some(base), Some(48_000));
-        assert!(clock.mark_lost());
-        assert!(!clock.mark_lost());
-        clock.decoded(3 * 960, 960, 960, Some(base), Some(48_000));
-        assert!(clock.mark_lost());
+        clock.decoded(0, NonZeroU64::new(960), 960, Some(base), Some(rate(48_000)));
+        assert!(clock.starts_lost_stretch());
+        assert!(!clock.starts_lost_stretch());
+        clock.decoded(
+            3 * 960,
+            NonZeroU64::new(960),
+            960,
+            Some(base),
+            Some(rate(48_000)),
+        );
+        assert!(clock.starts_lost_stretch());
     }
 
     #[test]
     fn a_media_foundation_gap_is_measured_in_hundred_nanoseconds() {
         let base = TimeBase::try_new(1, 10_000_000).unwrap_or_else(|| unreachable!());
-        assert_eq!(frames_to_ticks(441, base, 44_100), 100_000);
-        assert_eq!(frames_to_ticks(1, base, 44_100), 227);
+        assert_eq!(frames_to_ticks(441, base, rate(44_100)), 100_000);
+        assert_eq!(frames_to_ticks(1, base, rate(44_100)), 227);
         let mut clock = Clock::default();
-        clock.decoded(0, 0, 480, Some(base), Some(48_000));
-        assert_eq!(clock.gap(100_000, base, 48_000, None), 0);
-        assert_eq!(clock.gap(200_000, base, 48_000, None), 480);
+        clock.decoded(0, None, 480, Some(base), Some(rate(48_000)));
+        assert_eq!(clock.gap(100_000, base, rate(48_000), None), 0);
+        assert_eq!(clock.gap(200_000, base, rate(48_000), None), 480);
     }
 
     proptest! {
@@ -526,10 +564,10 @@ mod tests {
             pts in -1_000_000_i64..1_000_000,
             duration in 0_u64..100_000,
             frames in 0_u64..100_000,
-            rate in 1_u32..=192_000,
+            hz in 1_u32..=192_000,
         ) {
-            let base = samples_of(rate);
-            let end = next_start(pts, duration, frames, Some(base), Some(rate));
+            let base = samples_of(hz);
+            let end = next_start(pts, NonZeroU64::new(duration), frames, Some(base), Some(rate(hz)));
             prop_assert!(end >= pts);
         }
 
@@ -538,12 +576,12 @@ mod tests {
             pts in -1_000_000_i64..1_000_000,
             duration in 1_u64..100_000,
             frames in 0_u64..100_000,
-            rate in 1_u32..=192_000,
+            hz in 1_u32..=192_000,
         ) {
-            let base = samples_of(rate);
+            let base = samples_of(hz);
             let length = i64::try_from(duration).unwrap_or(i64::MAX);
             prop_assert_eq!(
-                next_start(pts, duration, frames, Some(base), Some(rate)),
+                next_start(pts, NonZeroU64::new(duration), frames, Some(base), Some(rate(hz))),
                 pts + length
             );
         }
@@ -552,12 +590,12 @@ mod tests {
         fn frames_in_a_sample_time_base_are_ticks(
             pts in -1_000_000_i64..1_000_000,
             frames in 0_u64..1_000_000,
-            rate in 1_u32..=192_000,
+            hz in 1_u32..=192_000,
         ) {
-            let base = samples_of(rate);
+            let base = samples_of(hz);
             let length = i64::try_from(frames).unwrap_or(i64::MAX);
             prop_assert_eq!(
-                next_start(pts, 0, frames, Some(base), Some(rate)),
+                next_start(pts, None, frames, Some(base), Some(rate(hz))),
                 pts + length
             );
         }
@@ -567,7 +605,7 @@ mod tests {
             pts in -1_000_000_i64..1_000_000,
             frames in 0_u64..1_000_000,
         ) {
-            prop_assert_eq!(next_start(pts, 0, frames, None, None), pts);
+            prop_assert_eq!(next_start(pts, None, frames, None, None), pts);
         }
 
         #[test]
@@ -585,7 +623,7 @@ mod tests {
                     Step::Lost
                 } else {
                     end_of_good = u64::try_from(pts).unwrap_or(0) + length;
-                    Step::Audio { pts, dur: *length, rate: 1_000 }
+                    Step::Audio { pts, dur: NonZeroU64::new(*length), rate: 1_000 }
                 };
                 line.take(step, &frames).unwrap_or_else(|_| unreachable!());
                 while line.drain(&mut out) {}
@@ -597,45 +635,60 @@ mod tests {
 
     #[test]
     fn a_contiguous_packet_has_no_gap() {
-        assert_eq!(gap_samples(960, 960, samples_of(48_000), 48_000, None), 0);
+        assert_eq!(
+            gap_samples(960, 960, samples_of(48_000), rate(48_000), None),
+            0
+        );
     }
 
     #[test]
     fn a_packet_that_starts_early_has_no_gap() {
-        assert_eq!(gap_samples(960, 0, samples_of(48_000), 48_000, None), 0);
+        assert_eq!(
+            gap_samples(960, 0, samples_of(48_000), rate(48_000), None),
+            0
+        );
     }
 
     #[test]
     fn container_rounding_under_ten_ms_is_not_a_gap() {
-        assert_eq!(gap_samples(0, 128, samples_of(48_000), 48_000, None), 0);
+        assert_eq!(
+            gap_samples(0, 128, samples_of(48_000), rate(48_000), None),
+            0
+        );
         let millis = TimeBase::try_new(1, 1000).unwrap_or_else(|| unreachable!());
-        assert_eq!(gap_samples(20, 21, millis, 48_000, None), 0);
+        assert_eq!(gap_samples(20, 21, millis, rate(48_000), None), 0);
     }
 
     #[test]
     fn a_lost_stretch_becomes_its_length_in_samples_at_the_output_rate() {
         assert_eq!(
-            gap_samples(1_000, 289_920 + 1_000, samples_of(48_000), 48_000, None),
+            gap_samples(
+                1_000,
+                289_920 + 1_000,
+                samples_of(48_000),
+                rate(48_000),
+                None
+            ),
             289_920
         );
         let millis = TimeBase::try_new(1, 1000).unwrap_or_else(|| unreachable!());
-        assert_eq!(gap_samples(0, 6_040, millis, 16_000, None), 96_640);
+        assert_eq!(gap_samples(0, 6_040, millis, rate(16_000), None), 96_640);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "a million conversions is too slow under Miri")]
     fn a_frame_length_is_rounded_to_the_nearest_tick() {
-        for (numer, denom, rate) in READER_BASES {
+        for (numer, denom, hz) in READER_BASES {
             let base = TimeBase::try_new(numer, denom).unwrap_or_else(|| unreachable!());
-            let per_frame = u128::from(numer) * u128::from(rate);
+            let per_frame = u128::from(numer) * u128::from(hz);
             for frames in (0_u64..4_000).chain((4_000..2_000_000).step_by(997)) {
-                let ticks = u128::try_from(frames_to_ticks(frames, base, rate)).unwrap_or(0);
+                let ticks = u128::try_from(frames_to_ticks(frames, base, rate(hz))).unwrap_or(0);
                 let exact = u128::from(frames) * u128::from(denom);
                 let rounded = ticks * per_frame;
                 let error = rounded.max(exact) - rounded.min(exact);
                 assert!(
                     error * 2 <= per_frame,
-                    "{numer}/{denom} at {rate} Hz, {frames} frames came to {ticks} ticks"
+                    "{numer}/{denom} at {hz} Hz, {frames} frames came to {ticks} ticks"
                 );
             }
         }
@@ -643,46 +696,49 @@ mod tests {
 
     #[test]
     fn exactly_ten_ms_is_a_gap() {
-        assert_eq!(gap_samples(0, 480, samples_of(48_000), 48_000, None), 480);
+        assert_eq!(
+            gap_samples(0, 480, samples_of(48_000), rate(48_000), None),
+            480
+        );
     }
 
     #[test]
     fn a_time_base_with_a_numerator_scales_the_gap() {
         let pairs = TimeBase::try_new(2, 96_000).unwrap_or_else(|| unreachable!());
-        assert_eq!(gap_samples(0, 24_000, pairs, 48_000, None), 24_000);
+        assert_eq!(gap_samples(0, 24_000, pairs, rate(48_000), None), 24_000);
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "a million conversions is too slow under Miri")]
     fn a_hole_is_owed_back_as_exactly_its_frames() {
-        for (numer, denom, rate) in READER_BASES {
+        for (numer, denom, hz) in READER_BASES {
             let base = TimeBase::try_new(numer, denom).unwrap_or_else(|| unreachable!());
             let ticks = |frames: u64| {
-                u64::try_from(frames_to_ticks(frames, base, rate)).unwrap_or(u64::MAX)
+                u64::try_from(frames_to_ticks(frames, base, rate(hz))).unwrap_or(u64::MAX)
             };
             let length = ticks(480);
             for missing in (0_u64..2_000)
                 .chain((2_000..40_000).step_by(97))
                 .chain([1_000_000])
             {
-                let mut line = Timeline::new(Some(base), Some(rate), None);
+                let mut line = Timeline::new(Some(base), Some(hz), None);
                 let mut out = Vec::new();
                 let first = Step::Audio {
                     pts: 0,
-                    dur: length,
-                    rate,
+                    dur: NonZeroU64::new(length),
+                    rate: hz,
                 };
                 let second = Step::Audio {
                     pts: i64::try_from(length.saturating_add(ticks(missing))).unwrap_or(i64::MAX),
-                    dur: length,
-                    rate,
+                    dur: NonZeroU64::new(length),
+                    rate: hz,
                 };
                 for (step, frames) in [(first, 480_usize), (second, 480)] {
                     line.take(step, &vec![0.5; frames])
                         .unwrap_or_else(|_| unreachable!());
                     while line.drain(&mut out) {}
                 }
-                let owed = if missing * 100 < u64::from(rate) {
+                let owed = if is_container_rounding(missing, hz) {
                     0
                 } else {
                     missing
@@ -690,7 +746,7 @@ mod tests {
                 assert_eq!(
                     out.len() as u64,
                     480 + owed + 480,
-                    "{numer}/{denom} at {rate} Hz, {missing} frames missing"
+                    "{numer}/{denom} at {hz} Hz, {missing} frames missing"
                 );
             }
         }
@@ -727,6 +783,12 @@ mod verification {
         TimeBase::try_new(numer, denom).unwrap_or_default()
     }
 
+    /// The rate a reader gives for the number named here, which is a nonzero
+    /// literal at every call.
+    fn rate(at: u32) -> NonZeroU32 {
+        NonZeroU32::new(at).unwrap_or(NonZeroU32::MIN)
+    }
+
     /// Six years of 192 kHz audio, near 3.6e13 frames. The coarsest base here
     /// is 10 MHz, so a file this long still keeps its tick count under
     /// `i64::MAX`, where `frames_to_ticks` saturates.
@@ -734,7 +796,7 @@ mod verification {
 
     /// Stands in for the frame-to-tick conversion: any tick count it can
     /// return, which is never negative.
-    fn any_length(_frames: u64, _base: TimeBase, _rate: u32) -> i64 {
+    fn any_length(_frames: u64, _base: TimeBase, _rate: NonZeroU32) -> i64 {
         i64::try_from(kani::any::<u64>()).unwrap_or(i64::MAX)
     }
 
@@ -748,11 +810,11 @@ mod verification {
     #[kani::stub(frames_to_ticks, any_length)]
     fn the_clock_never_moves_backwards() {
         let pts: i64 = kani::any();
-        let duration: u64 = kani::any();
+        let duration = NonZeroU64::new(kani::any());
         let frames: u64 = kani::any();
         // Media Foundation's 10 MHz base.
         let ten_mhz = Some(base(1, 10_000_000));
-        assert!(next_start(pts, duration, frames, ten_mhz, Some(48_000)) >= pts);
+        assert!(next_start(pts, duration, frames, ten_mhz, Some(rate(48_000))) >= pts);
         // A stream whose reader gave no base and no rate.
         assert!(next_start(pts, duration, frames, None, None) >= pts);
     }
@@ -760,13 +822,20 @@ mod verification {
     #[kani::proof]
     fn the_clock_follows_the_length_the_container_states() {
         let pts: i64 = kani::any();
-        let duration: u64 = kani::any();
+        let stated: u64 = kani::any();
         let frames: u64 = kani::any();
         // A length a packet can state, which is one that fits an `i64`.
-        kani::assume(duration > 0);
-        kani::assume(duration <= i64::MAX as u64);
-        let length = i64::try_from(duration).unwrap_or(0);
-        let advanced = next_start(pts, duration, frames, Some(base(1, 90_000)), Some(44_100));
+        kani::assume(stated > 0);
+        kani::assume(stated <= i64::MAX as u64);
+        let length = i64::try_from(stated).unwrap_or(0);
+        let duration = NonZeroU64::new(stated);
+        let advanced = next_start(
+            pts,
+            duration,
+            frames,
+            Some(base(1, 90_000)),
+            Some(rate(44_100)),
+        );
         assert!(advanced == pts.saturating_add(length));
     }
 
@@ -784,10 +853,10 @@ mod verification {
 
     /// Asserts that a length of `frames` lands within half a tick of its
     /// exact time, which is what keeps a long file from drifting.
-    fn nearest_tick(frames: u64, (numer, denom): (u32, u32), rate: u32) {
-        let ticks = frames_to_ticks(frames, base(numer, denom), rate);
+    fn nearest_tick(frames: u64, (numer, denom): (u32, u32), hz: u32) {
+        let ticks = frames_to_ticks(frames, base(numer, denom), rate(hz));
         let ticks = u128::try_from(ticks).unwrap_or(u128::MAX);
-        let per_frame = u128::from(numer) * u128::from(rate);
+        let per_frame = u128::from(numer) * u128::from(hz);
         let exact = u128::from(frames) * u128::from(denom);
         let rounded = ticks * per_frame;
         let error = rounded.max(exact) - rounded.min(exact);
@@ -800,7 +869,7 @@ mod verification {
         let expected: i64 = kani::any();
         let pts: i64 = kani::any();
         let cap: u64 = kani::any();
-        let owed = gap_samples(expected, pts, base(1, 48_000), 48_000, Some(cap));
+        let owed = gap_samples(expected, pts, base(1, 48_000), rate(48_000), Some(cap));
         assert!(owed <= cap);
     }
 
@@ -809,11 +878,11 @@ mod verification {
     fn a_jump_the_container_rounded_away_owes_no_silence() {
         let expected: i64 = kani::any();
         let pts: i64 = kani::any();
-        let owed = gap_samples(expected, pts, base(1, 48_000), 48_000, None);
+        let owed = gap_samples(expected, pts, base(1, 48_000), rate(48_000), None);
         // Either nothing, or at least ten milliseconds of it: silence for a
         // few ticks of container rounding would slow the file down packet by
         // packet, and every timestamp after it would come late.
-        assert!(owed == 0 || owed >= 48_000 / 100);
+        assert!(owed == 0 || owed.saturating_mul(MILLIS_PER_SECOND) >= 48_000 * ROUNDING_MS);
     }
 
     #[kani::proof]
@@ -828,7 +897,7 @@ mod verification {
         for index in 0_u32..6 {
             let lose = lost & (1 << index) != 0;
             if lose {
-                if clock.mark_lost() {
+                if clock.starts_lost_stretch() {
                     counted += 1;
                 }
                 if !previous_lost {
@@ -837,10 +906,10 @@ mod verification {
             } else {
                 clock.decoded(
                     i64::from(index) * 960,
-                    960,
+                    NonZeroU64::new(960),
                     960,
                     Some(time_base),
-                    Some(48_000),
+                    Some(rate(48_000)),
                 );
             }
             previous_lost = lose;
