@@ -7,12 +7,17 @@
 //! file plays at `n / 16000` seconds.
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Indexing, Resampler};
+use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
 use crate::core::{RATE, SamplePos};
 
 /// Input frames the resampler takes per block.
-const BLOCK: usize = 1024;
+///
+/// One sub-chunk per block leaves the anti-aliasing filter as long as the
+/// block, which keeps the band below 8 kHz flat. rubato's own default splits
+/// the block into 256-frame sub-chunks, and the short filter it gave was
+/// losing 14 dB at 7 kHz.
+const BLOCK: usize = 4096;
 
 /// Mono audio at a file's rate, turned into mono audio at [`RATE`].
 pub(crate) struct To16k {
@@ -48,9 +53,16 @@ impl To16k {
         let stage = if rate == RATE {
             Stage::Pass
         } else {
-            let resampler =
-                Fft::<f32>::new(rate as usize, RATE as usize, BLOCK, 1, FixedSync::Input)
-                    .map_err(|error| format!("{rate} Hz から 16 kHz に変換できません: {error}"))?;
+            let resampler = Fft::<f32>::new_custom(
+                rate as usize,
+                RATE as usize,
+                BLOCK,
+                1,
+                1,
+                WindowFunction::BlackmanHarris2,
+                FixedSync::Input,
+            )
+            .map_err(|error| format!("{rate} Hz から 16 kHz に変換できません: {error}"))?;
             let delay_left = resampler.output_delay();
             let out = vec![0.0; resampler.output_frames_max()];
             Stage::Fft(Box::new(FftStage {
@@ -199,6 +211,53 @@ mod tests {
     fn sixteen_khz_passes_untouched() {
         let input = tone(RATE, 5_000);
         assert_eq!(convert(RATE, &input, 333), input);
+    }
+
+    /// The RMS of the middle second of a `hertz` tone at `rate`, after
+    /// conversion, away from the first second where the filter starts up.
+    fn level(rate: u32, hertz: f32) -> f64 {
+        let frames = rate as usize * 3;
+        let input: Vec<f32> = (0..frames)
+            .map(|index| (index as f32 * hertz * std::f32::consts::TAU / rate as f32).sin() * 0.5)
+            .collect();
+        let out = convert(rate, &input, 1_152);
+        let window = &out[16_000..32_000];
+        let power: f64 = window
+            .iter()
+            .map(|sample| f64::from(*sample) * f64::from(*sample))
+            .sum();
+        (power / window.len() as f64).sqrt()
+    }
+
+    /// How far `hertz` comes out below a 440 Hz tone of the same level, in dB.
+    fn below(rate: u32, hertz: f32, reference: f64) -> f64 {
+        20.0 * (level(rate, hertz) / reference).log10()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "an FFT per block is too slow under Miri")]
+    fn a_tone_below_8_khz_survives_and_one_above_it_does_not() {
+        // A short anti-aliasing filter starts cutting well under Nyquist: the
+        // one the default sub-chunk size gives loses 14.5 dB at 7 kHz in a
+        // 48 kHz file and 28.9 dB at 7.6 kHz in a 44.1 kHz one, so speech
+        // loses its fricatives and the transcript loses words.
+        for rate in [48_000, 44_100] {
+            let reference = level(rate, 440.0);
+            for kept in [7_600.0_f32, 7_000.0] {
+                let at = below(rate, kept, reference);
+                eprintln!("{rate} Hz, {kept} Hz: {at:.2} dB");
+                assert!(at > -1.0, "{rate} Hz の {kept} Hz が {at:.2} dB 落ちました");
+            }
+            // The filter still has to remove what 16 kHz cannot hold.
+            for dropped in [8_100.0_f32, 12_000.0, 20_000.0] {
+                let at = below(rate, dropped, reference);
+                eprintln!("{rate} Hz, {dropped} Hz: {at:.2} dB");
+                assert!(
+                    at < -35.0,
+                    "{rate} Hz の {dropped} Hz が {at:.2} dB しか落ちません"
+                );
+            }
+        }
     }
 
     #[test]
