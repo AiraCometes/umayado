@@ -49,6 +49,18 @@ jobs:
       - name: Miri on the pure tests
         run: cargo +nightly miri test --lib
 
+  lean:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: verification/lean
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y elan
+      - run: lean -DwarningAsError=true TickRounding.lean
+
   kani:
     runs-on: ubuntu-latest
     timeout-minutes: 25
