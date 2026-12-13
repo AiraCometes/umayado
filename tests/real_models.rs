@@ -13,9 +13,6 @@
 //!
 //! `UMAYADO_LONG` optionally names a one-hour recording for the memory test,
 //! which then also checks that the window never grew beyond one region.
-//!
-//! Every test writes into a [`TempDir`] of its own, so two runs never meet on
-//! a path, and nothing outside a test's own directory is ever removed.
 
 #![allow(
     clippy::expect_used,
@@ -80,7 +77,6 @@ impl Fixtures {
     }
 }
 
-/// A directory of this test's own, removed when the test ends.
 fn temp() -> TempDir {
     tempfile::tempdir().expect("一時ディレクトリを作れません")
 }
@@ -125,8 +121,6 @@ fn write_wav(path: &Path, seconds: f64, rate: u32) {
     fs::write(path, bytes).expect("WAV を書けません");
 }
 
-/// Writes `wav` to `output` as a 32 kbit/s 24 kHz mono MP3, with a Xing/Info
-/// header when `xing` asks for one. Returns false when ffmpeg is not there.
 fn write_mp3(wav: &Path, output: &Path, xing: bool) -> bool {
     let mut command = Command::new("ffmpeg");
     command
@@ -529,8 +523,6 @@ fn samples_of(path: &Path) -> Vec<f32> {
     all
 }
 
-/// The shift of `other` against `reference` that lines their audio up best,
-/// in 16 kHz samples, positive when `other` is late.
 fn lag(reference: &[f32], other: &[f32]) -> i64 {
     let (from, to) = (16_000 * 10, 16_000 * 20);
     let score = |shift: i64| -> f64 {
@@ -564,8 +556,6 @@ fn compressed_audio_starts_where_the_file_starts() {
     assert!(late.is_empty(), "ずれている形式があります: {late:?}");
 }
 
-/// Writes the reference WAV to `output` as Opus inside MP4. Returns false
-/// when ffmpeg is not there.
 fn write_mp4_opus(wav: &Path, output: &Path) -> bool {
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -579,9 +569,6 @@ fn write_mp4_opus(wav: &Path, output: &Path) -> bool {
 #[test]
 #[ignore = "reads the test media"]
 fn opus_inside_mp4_starts_where_the_file_starts() {
-    // An MP4 track keeps the Opus pre-skip in its own box, in the opposite
-    // byte order to an Ogg stream's, so reading it as an Ogg header used to
-    // drop 0.28 s of audio and move everything after it.
     let fixtures = Fixtures::from_env();
     let dir = temp();
     let wav = fixtures.media.join("a.wav");
@@ -602,8 +589,6 @@ fn opus_inside_mp4_starts_where_the_file_starts() {
         shift.abs() <= 2,
         "Opus の MP4 が {shift} サンプルずれています"
     );
-    // One packet of encoder padding at the end is fine; a quarter second of
-    // the file going missing is what reading the pre-skip backwards did.
     let missing = reference.len().abs_diff(samples.len());
     assert!(
         missing <= 1_600,

@@ -1,37 +1,25 @@
-//! The file's own clock, shared by every reader.
-//!
-//! A reader reports what it got from the file as a [`Step`] at the file's own
-//! rate. The [`Timeline`] turns those steps into one gapless stream of mono
-//! frames: a packet whose timestamp jumps ahead owes the jump back as silence,
-//! a packet that fails to decode leaves its time to the next good packet, and
-//! every lost stretch is counted once.
-
 use symphonia::core::units::TimeBase;
 
 use crate::core::SamplePos;
 
-/// What a reader got from the file next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
-    /// Mono frames at `rate`, starting at `pts` and lasting `dur` ticks, or
-    /// as long as their frames when `dur` is 0. The frames are in the buffer
-    /// the reader was given.
-    Audio { pts: i64, dur: u64, rate: u32 },
-    /// The stream resumes at `pts` with no audio before it.
+    Audio {
+        pts: i64,
+        dur: u64,
+        rate: u32,
+    },
     #[cfg_attr(
         all(not(windows), not(test)),
         expect(dead_code, reason = "only Media Foundation marks a resume")
     )]
-    Resume { pts: i64 },
-    /// A packet could not be used.
+    Resume {
+        pts: i64,
+    },
     Lost,
-    /// Nothing this stream uses; ask again.
     Skip,
-    /// The file ended where it should.
     End,
-    /// The file ended before its last packet was complete.
     Truncated,
-    /// The file could not be read further.
     Failed(String),
 }
 
@@ -44,24 +32,18 @@ pub struct Damage {
     pub first_at: SamplePos,
 }
 
-/// The length a file declares for its audio track, in its own frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Declared {
     pub(crate) frames: u64,
-    /// Whether the container states the count rather than guessing it.
     pub(crate) exact: Exactness,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Exactness {
-    /// The container states the count, and a stream more than `slack_ms`
-    /// short of it was cut.
     Exact { slack_ms: u32 },
-    /// The count is guessed, so a short stream says nothing.
     Estimated,
 }
 
-/// One stream's clock, owed silence and damage.
 #[derive(Debug)]
 pub(crate) struct Timeline {
     time_base: Option<TimeBase>,
@@ -94,7 +76,6 @@ impl Timeline {
         }
     }
 
-    /// The file's rate, once a packet or the header has given it.
     pub(crate) fn rate(&self) -> Option<u32> {
         self.rate
     }
@@ -107,10 +88,6 @@ impl Timeline {
         self.ended
     }
 
-    /// Takes one step a reader reported, with the frames it decoded.
-    ///
-    /// Returns the reader's failure when the stream fails before it gave any
-    /// audio, which leaves nothing to keep.
     pub(crate) fn take(&mut self, step: Step, frames: &[f32]) -> Result<(), String> {
         match step {
             Step::Audio { pts, dur, rate } => self.audio(pts, dur, rate, frames),
@@ -138,8 +115,6 @@ impl Timeline {
         Ok(())
     }
 
-    /// Appends the next owed frames to `out`, at most one second of silence at
-    /// a time, and says whether it appended any.
     pub(crate) fn drain(&mut self, out: &mut Vec<f32>) -> bool {
         if self.silence_owed > 0 {
             let piece = self
@@ -160,8 +135,6 @@ impl Timeline {
 
     fn audio(&mut self, pts: i64, dur: u64, rate: u32, frames: &[f32]) {
         if rate == 0 || self.rate.is_some_and(|known| known != rate) {
-            // A stream that changes rate cannot stay on one clock, so a
-            // packet at another rate is audio this program cannot use.
             self.note_lost();
             return;
         }
@@ -172,8 +145,6 @@ impl Timeline {
         self.arrive(pts, dur, frames);
     }
 
-    /// Walks the clock to audio that starts at `pts`, owing the silence the
-    /// gap before it needs, and holds `frames` behind that silence.
     fn arrive(&mut self, pts: i64, dur: u64, frames: &[f32]) {
         let gap = self.gap(pts);
         if gap > 0 {
@@ -201,7 +172,6 @@ impl Timeline {
         }
     }
 
-    /// Frames the file declares are left after what is given out and owed.
     fn left(&self) -> Option<u64> {
         let owed = self.produced + self.silence_owed + self.held.len() as u64;
         self.declared
@@ -215,10 +185,6 @@ impl Timeline {
         }
     }
 
-    /// Whether the stream ended well before the length the container states.
-    ///
-    /// Only an exact count can answer that: a reader that guesses the count
-    /// from the file's size falls short on an intact file too.
     fn cut_short(&self) -> bool {
         match (self.declared, self.rate) {
             (
@@ -237,23 +203,13 @@ impl Timeline {
     }
 }
 
-/// Where a stream's clock stands, in its track's time base.
-///
-/// A packet is expected at `next`, the gap before a packet that starts later
-/// is owed back as silence, and only audio that actually decoded moves `next`
-/// on. A lost stretch is counted once, and the next good packet's gap covers
-/// all of it.
 #[derive(Clone, Copy, Debug, Default)]
 struct Clock {
-    /// Where the next good packet should start, or `None` before the first.
     next: Option<i64>,
-    /// A lost stretch is under way and has already been counted.
     lost: bool,
 }
 
 impl Clock {
-    /// The frames of silence the gap before `pts` owes at `rate`, capped at
-    /// `cap` frames, or 0 when there is no gap.
     fn gap(&self, pts: i64, time_base: TimeBase, rate: u32, cap: Option<u64>) -> u64 {
         match self.next {
             Some(expected) => gap_samples(expected, pts, time_base, rate, cap),
@@ -261,16 +217,12 @@ impl Clock {
         }
     }
 
-    /// Marks a lost stretch that starts or continues here, and says whether it
-    /// still needs counting. One stretch counts once, however many packets it
-    /// swallows.
     fn mark_lost(&mut self) -> bool {
         let first = !self.lost;
         self.lost = true;
         first
     }
 
-    /// Moves the clock past audio that starts at `pts`.
     fn decoded(
         &mut self,
         pts: i64,
@@ -284,13 +236,6 @@ impl Clock {
     }
 }
 
-/// Where the next packet starts after one that begins at `pts`, lasts
-/// `duration` ticks when the container gives a length, and otherwise decoded
-/// to `frames` frames.
-///
-/// Frames are converted with the track's `time_base` and `rate`. A container
-/// that gives neither leaves no way to advance the clock, so it stays at
-/// `pts`.
 fn next_start(
     pts: i64,
     duration: u64,
@@ -308,8 +253,6 @@ fn next_start(
     pts.saturating_add(length)
 }
 
-/// The time base ticks of `frames` frames at the nonzero `rate`, rounded to
-/// the nearest tick.
 pub(crate) fn frames_to_ticks(frames: u64, time_base: TimeBase, rate: u32) -> i64 {
     let per_frame = u128::from(time_base.numer.get()) * u128::from(rate);
     let ticks =
@@ -323,10 +266,6 @@ fn ticks_to_samples(ticks: i64, time_base: TimeBase, rate: u32) -> u64 {
     (seconds * f64::from(rate)).round() as u64
 }
 
-/// The frames of audio missing between where a packet should start and where
-/// it does, at `rate`, or 0 for a gap under 10 ms, which is container rounding.
-/// `cap` limits it to what the file declares is left, so a corrupt timestamp
-/// cannot demand hours of silence.
 fn gap_samples(expected: i64, pts: i64, time_base: TimeBase, rate: u32, cap: Option<u64>) -> u64 {
     let ahead = pts.saturating_sub(expected);
     if ahead <= 0 {
@@ -362,12 +301,6 @@ mod tests {
         Timeline::new(Some(samples_of(1_000)), Some(1_000), declared)
     }
 
-    /// The time base and rate pairs the readers here give: one tick a frame
-    /// for a sample clock, Media Foundation's 1/10 000 000, and the 1/90 000
-    /// of an MPEG transport stream. Each resolves to a sample or finer, which
-    /// is what lets the clock be exact to the sample. A base coarser than a
-    /// sample cannot say where one sample is, and neither can the clock,
-    /// which is why no reader here gives one.
     const READER_BASES: [(u32, u32, u32); 12] = [
         (1, 8_000, 8_000),
         (1, 11_025, 11_025),
@@ -577,9 +510,7 @@ mod tests {
     #[test]
     fn a_media_foundation_gap_is_measured_in_hundred_nanoseconds() {
         let base = TimeBase::try_new(1, 10_000_000).unwrap_or_else(|| unreachable!());
-        // 441 frames at 44.1 kHz is ten milliseconds, which is 100 000 units.
         assert_eq!(frames_to_ticks(441, base, 44_100), 100_000);
-        // One frame is 226.757 units, which rounds to the nearest tick.
         assert_eq!(frames_to_ticks(1, base, 44_100), 227);
         let mut clock = Clock::default();
         clock.decoded(0, 0, 480, Some(base), Some(48_000));
@@ -644,9 +575,6 @@ mod tests {
             lengths in proptest::collection::vec(10_u64..200, 1..20),
             lost in proptest::collection::vec(any::<bool>(), 1..20),
         ) {
-            // Packets of at least 10 ms laid end to end on the file's clock,
-            // some of which fail to decode: the stream still ends exactly
-            // where the last good one ends.
             let mut line = timeline(None);
             let mut out = Vec::new();
             let mut pts = 0_i64;
@@ -694,9 +622,6 @@ mod tests {
         assert_eq!(gap_samples(0, 6_040, millis, 16_000, None), 96_640);
     }
 
-    /// A packet's length in ticks is its nearest whole tick, not the one
-    /// below it: rounding down would leave the clock a fraction of a tick
-    /// short at every packet, and over a long file that drift adds up.
     #[test]
     #[cfg_attr(miri, ignore = "a million conversions is too slow under Miri")]
     fn a_frame_length_is_rounded_to_the_nearest_tick() {
@@ -727,10 +652,6 @@ mod tests {
         assert_eq!(gap_samples(0, 24_000, pairs, 48_000, None), 24_000);
     }
 
-    /// The two conversions the clock runs, frames to ticks to move `next` on
-    /// and ticks back to samples to pay a hole, have to invert each other.
-    /// When they do not, every hole leaves the stream longer or shorter than
-    /// the file by the difference, and every timestamp after it drifts.
     #[test]
     #[cfg_attr(miri, ignore = "a million conversions is too slow under Miri")]
     fn a_hole_is_owed_back_as_exactly_its_frames() {
@@ -751,8 +672,6 @@ mod tests {
                     dur: length,
                     rate,
                 };
-                // The second packet starts where the first one ends, plus a
-                // hole of `missing` frames that no packet covered.
                 let second = Step::Audio {
                     pts: i64::try_from(length.saturating_add(ticks(missing))).unwrap_or(i64::MAX),
                     dur: length,
@@ -763,8 +682,6 @@ mod tests {
                         .unwrap_or_else(|_| unreachable!());
                     while line.drain(&mut out) {}
                 }
-                // Under ten milliseconds the gap is container rounding, so it
-                // owes nothing; above it, the hole and nothing else.
                 let owed = if missing * 100 < u64::from(rate) {
                     0
                 } else {

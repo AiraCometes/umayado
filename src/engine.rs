@@ -520,7 +520,6 @@ impl<'m> Detection<'m> {
     /// does not apply.
     pub fn start(vad: &'m Model, options: VadOptions) -> Result<Self, EngineError> {
         let request = vad.request()?;
-        // Option numbers are libspeech's `speech_option` values.
         request.set_int(
             OPT_MIN_SILENCE_DURATION_MS,
             i64::from(options.min_silence_ms),

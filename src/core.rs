@@ -3,8 +3,6 @@ use std::collections::VecDeque;
 /// The one rate every stage after the decoder works at, in Hz.
 pub const RATE: u32 = 16_000;
 
-/// One past the last sample a [`SamplePos`] can index, which an `f64` holds
-/// exactly.
 const SAMPLES_LIMIT: f64 = 18_446_744_073_709_551_616.0;
 
 /// A place on the 16 kHz timeline: the index of a sample from the start of
@@ -316,7 +314,6 @@ mod tests {
         proptest::collection::vec(-1.0_f32..1.0, 1..most)
     }
 
-    /// Chunk lengths that add up to more than a region and its margin.
     fn long_chunks() -> BoxedStrategy<Vec<usize>> {
         if cfg!(miri) {
             proptest::collection::vec(1_usize..9, 1..5).boxed()
@@ -492,8 +489,6 @@ mod tests {
     fn a_time_past_the_last_sample_is_refused() {
         assert_eq!(SamplePos::from_seconds(f64::MAX), None);
         assert_eq!(SamplePos::from_seconds(1.0e300), None);
-        // 2^64 samples is 1.15e15 seconds, and the times around it are the
-        // only ones the cast could not tell apart.
         assert_eq!(SamplePos::from_seconds(1.2e15), None);
         assert_eq!(
             SamplePos::from_seconds(1.0e15),
@@ -505,7 +500,6 @@ mod tests {
     #[test]
     fn libspeech_seconds_become_16_khz_samples() {
         assert_eq!(Span::from_seconds(1.5, 2.25), Some(span(24_000, 36_000)));
-        // Half a sample rounds up, as `f64::round` does.
         assert_eq!(SamplePos::from_seconds(1.5 / 16_000.0), Some(at(2)));
     }
 

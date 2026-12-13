@@ -75,9 +75,7 @@ pub struct AudioSource {
     reader: Reader,
     timeline: Timeline,
     to_16k: Option<To16k>,
-    /// What the reader decoded last, at the file's rate.
     frames: Vec<f32>,
-    /// What the timeline gave out last, at the file's rate.
     native: Vec<f32>,
     flushed: bool,
     duration: Option<SamplePos>,
@@ -189,7 +187,6 @@ impl AudioSource {
     }
 }
 
-/// The 16 kHz stage, made at the file's `rate` once the first audio gave it.
 fn stage(to_16k: &mut Option<To16k>, rate: Option<u32>) -> Result<&mut To16k, DecodeError> {
     if let Some(stage) = to_16k {
         return Ok(stage);
@@ -236,7 +233,6 @@ fn classify(symphonia: Option<Failure>, media_foundation: Option<Failure>) -> De
 }
 
 impl Reader {
-    /// Reads the next step, leaving any mono frames it decoded in `frames`.
     fn next(&mut self, frames: &mut Vec<f32>) -> Step {
         match self {
             Self::Symphonia(reader) => reader.next(frames),
@@ -427,7 +423,6 @@ impl SymphoniaReader {
     }
 }
 
-/// Where a track's priming is told, for a decoder that does not drop it.
 fn priming(
     audio: &AudioCodecParameters,
     short_name: &str,
@@ -441,10 +436,6 @@ fn priming(
     }
     let rate = audio.sample_rate.unwrap_or(0);
     let left = if codec == CODEC_ID_OPUS {
-        // An identification header states the pre-skip little-endian and an
-        // MP4 track's copy of one big-endian, so the container says which box
-        // the extra data came from. Either way it counts 48 kHz frames,
-        // whatever rate the decoder gives.
         let header = audio.extra_data.as_deref();
         let pre_skip = delay.map(u64::from).or_else(|| {
             header.and_then(|header| match short_name {
@@ -462,8 +453,6 @@ fn priming(
     Priming::Here { left }
 }
 
-/// The frames at `rate` an MP4 file's edit list skips before it plays, and 0
-/// for a file of any other format.
 fn edit_start(short_name: &str, path: &Path, track_id: u32, rate: u32) -> u64 {
     if short_name != "isomp4" {
         return 0;
@@ -471,9 +460,7 @@ fn edit_start(short_name: &str, path: &Path, track_id: u32, rate: u32) -> u64 {
     moov(path).map_or(0, |moov| mp4_edit_start(&moov, track_id, rate).unwrap_or(0))
 }
 
-/// The body of an MP4 file's `moov` box, which holds its edit lists.
 fn moov(path: &Path) -> Option<Vec<u8>> {
-    /// A `moov` larger than this is not a header worth reading for an edit.
     const LARGEST: u64 = 64 << 20;
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
@@ -510,8 +497,6 @@ fn moov(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// The step a Symphonia error means: a packet lost, a tail cut, or a stream
-/// that cannot go on.
 fn failed_step(error: SymphoniaError) -> Step {
     match error {
         SymphoniaError::DecodeError(_) => Step::Lost,
@@ -676,8 +661,6 @@ impl MediaFoundationReader {
     }
 }
 
-/// The frames at `rate` the media source says it plays, from its duration in
-/// hundred-nanosecond units, when it says.
 #[cfg(windows)]
 fn declared_frames(reader: &IMFSourceReader, rate: u32) -> Option<u64> {
     // SAFETY: `reader` is a live source reader, and the attribute is read

@@ -10,18 +10,13 @@ use symphonia::core::units::TimeBase;
 
 use crate::timeline::frames_to_ticks;
 
-/// How a reader drops a stream's priming from what its decoder gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priming {
-    /// The decoder drops what the packets mark on its own.
     ByDecoder,
-    /// The reader drops `left` more frames from the start of the decoded
-    /// stream, then anything still timed before 0.
     Here { left: u64 },
 }
 
 impl Priming {
-    /// Frames still to drop from the start.
     pub(crate) fn left(self) -> u64 {
         match self {
             Self::ByDecoder => 0,
@@ -29,9 +24,6 @@ impl Priming {
         }
     }
 
-    /// Drops the priming from the frames of one packet that starts at `pts`
-    /// and lasts `dur` ticks, and returns the start and length the remaining
-    /// frames have.
     pub(crate) fn apply(
         &mut self,
         frames: &mut Vec<f32>,
@@ -97,8 +89,6 @@ pub(crate) fn dops_pre_skip(header: &[u8]) -> Option<u64> {
     Some(u64::from(u16::from_be_bytes([header[10], header[11]])))
 }
 
-/// The frames at `rate` that the edit list of MP4 track `track_id` skips
-/// before the media plays, read from the bytes of the file's `moov` box.
 pub(crate) fn mp4_edit_start(moov: &[u8], track_id: u32, rate: u32) -> Option<u64> {
     for trak in boxes(moov).filter(|(kind, _)| kind == b"trak") {
         let body = trak.1;
@@ -118,7 +108,6 @@ pub(crate) fn mp4_edit_start(moov: &[u8], track_id: u32, rate: u32) -> Option<u6
     None
 }
 
-/// The boxes laid end to end in `bytes`, as their four-letter type and body.
 fn boxes(bytes: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut rest = bytes;
     std::iter::from_fn(move || {
@@ -162,12 +151,9 @@ fn after_timestamps(bytes: &[u8]) -> Option<u32> {
     }
 }
 
-/// The media time of the first edit that plays media, skipping empty edits.
 fn first_media_time(elst: &[u8]) -> Option<u64> {
     let wide = *elst.first()? != 0;
     let entry = if wide { 20 } else { 12 };
-    // A corrupt box can claim more entries than it holds, and every one past
-    // its end reads nothing, so the count stops at the box.
     let held = elst.len().saturating_sub(8) / entry;
     let count = usize::try_from(be_u32(elst, 4)?).ok()?.min(held);
     (0..count).find_map(|index| {
@@ -235,7 +221,6 @@ mod tests {
         TimeBase::try_new(1, rate)
     }
 
-    /// A `trak` whose `elst` states `count` entries whatever it holds.
     fn with_edit_count(mut trak: Vec<u8>, count: u32) -> Vec<u8> {
         let at = trak
             .windows(4)
@@ -247,9 +232,6 @@ mod tests {
 
     #[test]
     fn an_edit_count_past_the_end_of_its_box_stops_at_the_box() {
-        // A corrupt MP4 states 4 294 967 295 entries in a box holding one
-        // empty edit, so every index past the first reads nothing and the
-        // search must end with the box instead of walking all of them.
         let moov = with_edit_count(trak(1, 48_000, &[-1]), u32::MAX);
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -274,7 +256,6 @@ mod tests {
 
     #[test]
     fn an_mp4_configuration_box_states_its_pre_skip_the_other_way_round() {
-        // The same 312 frames, in the byte order the box uses.
         let mut header = b"OpusHead".to_vec();
         header.extend_from_slice(&[0, 1, 0x01, 0x38, 0x80, 0xbb, 0, 0, 0, 0, 0]);
         assert_eq!(dops_pre_skip(&header), Some(312));

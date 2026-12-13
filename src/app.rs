@@ -1,8 +1,3 @@
-//! The transcript goes to `<output>.part` while it is being made, is renamed
-//! onto `<output>` only after the whole run succeeded, and is deleted from
-//! `<output>.part` on every failure, so a refused or damaged run never leaves
-//! a half transcript behind.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -46,8 +41,6 @@ pub fn transcribe(
         });
     }
 
-    // Opening reads up to the first sample, so audio that is missing,
-    // unreadable or empty is refused before the models take their time.
     let mut source = AudioSource::open(input).map_err(|error| Refusal::decode(input, error))?;
     let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
     let threads = Engine::worker_threads();
@@ -87,8 +80,6 @@ struct PendingOutput {
 impl PendingOutput {
     fn create(output: &Path) -> Result<Self, Refusal> {
         let path = part_path(output);
-        // Never truncate a file that is already there: it may be the input
-        // itself, or the `.part` of another run writing the same transcript.
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -133,7 +124,6 @@ impl PendingOutput {
     }
 }
 
-/// Moves `from` onto `to`, failing rather than replacing a file at `to`.
 #[cfg(windows)]
 fn place(from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
@@ -166,16 +156,13 @@ fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
         ));
     }
     let slash = u16::from(b'\\');
-    // Every verbatim path starts with `\\?\`.
     let prefix = [slash, slash, u16::from(b'?'), slash];
     let mut wide = Vec::with_capacity(given.len() + 8);
     if given.starts_with(&prefix) {
-        // Already verbatim, so the call can take it as it is.
         wide.extend_from_slice(&given);
     } else {
         wide.extend_from_slice(&prefix);
         if given.starts_with(&[slash, slash]) {
-            // A share path spells its verbatim form through `UNC`.
             wide.extend(b"UNC\\".iter().map(|byte| u16::from(*byte)));
             wide.extend_from_slice(&given[2..]);
         } else {
@@ -199,12 +186,9 @@ fn win32_error(error: windows::core::Error) -> io::Error {
     }
 }
 
-/// Moves `from` onto `to`, failing rather than replacing a file at `to`.
 #[cfg(not(windows))]
 fn place(from: &Path, to: &Path) -> io::Result<()> {
     fs::hard_link(from, to)?;
-    // The transcript is complete once the link exists, so a work file that
-    // will not go away leaves the run a success.
     fs::remove_file(from).ok();
     Ok(())
 }

@@ -6,7 +6,6 @@ use crate::decode::DecodeError;
 use crate::engine::EngineError;
 use crate::pipeline::PipelineError;
 
-/// What a refusal says when the decoder lost part of the audio.
 const DAMAGED: &str = "\n  ファイルに読めない箇所がありました。壊れている可能性があります。";
 
 /// Why no transcript was written.

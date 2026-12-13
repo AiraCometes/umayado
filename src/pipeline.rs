@@ -152,7 +152,6 @@ pub fn run(
         });
     }
     pass.detection.end()?;
-    // The end releases the last region, whose audio is still in the window.
     pass.emit(sink)?;
 
     let mut transcript = pass.transcript;

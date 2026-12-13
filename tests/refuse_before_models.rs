@@ -1,7 +1,3 @@
-//! Audio that cannot be transcribed is refused before the engine and the
-//! models load, so a user waits for nothing. These runs point at a DLL and
-//! models that do not exist: reaching them would refuse with an engine error.
-
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,

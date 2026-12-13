@@ -1,11 +1,3 @@
-//! The one place audio changes rate: the file's own rate in, 16 kHz out.
-//!
-//! The resampler only ever sees full fixed blocks taken from a pending buffer,
-//! so its output is the same however the decoder cut its packets. Its delay is
-//! dropped at the start and its tail is flushed at the end, then cut to the
-//! file's length at 16 kHz, so a sample at 16 kHz index `n` is the audio the
-//! file plays at `n / 16000` seconds.
-
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
@@ -19,7 +11,6 @@ use crate::core::{RATE, SamplePos};
 /// losing 14 dB at 7 kHz.
 const BLOCK: usize = 4096;
 
-/// Mono audio at a file's rate, turned into mono audio at [`RATE`].
 pub(crate) struct To16k {
     stage: Stage,
     rate: u32,
@@ -28,7 +19,6 @@ pub(crate) struct To16k {
 }
 
 enum Stage {
-    /// The file is already at 16 kHz, so its samples pass untouched.
     Pass,
     Fft(Box<FftStage>),
 }
@@ -38,17 +28,10 @@ struct FftStage {
     pending: Vec<f32>,
     block: Vec<f32>,
     out: Vec<f32>,
-    /// Output frames still to drop before the first one that lines up with
-    /// the input's first frame.
     delay_left: usize,
 }
 
 impl To16k {
-    /// A stage for mono audio at `rate`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the resampler's reason when it cannot convert from `rate`.
     pub(crate) fn new(rate: u32) -> Result<Self, String> {
         let stage = if rate == RATE {
             Stage::Pass
@@ -81,12 +64,6 @@ impl To16k {
         })
     }
 
-    /// Takes the next frames at the file's rate and appends what is ready at
-    /// 16 kHz to `out`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the resampler's reason when it refuses a block.
     pub(crate) fn push(&mut self, native: &[f32], out: &mut Vec<f32>) -> Result<(), String> {
         self.taken += native.len() as u64;
         let before = out.len();
@@ -114,12 +91,6 @@ impl To16k {
         Ok(())
     }
 
-    /// Ends the input: flushes what the resampler still holds and appends
-    /// the 16 kHz samples that make the output exactly as long as the input.
-    ///
-    /// # Errors
-    ///
-    /// Returns the resampler's reason when it refuses a block.
     pub(crate) fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
         let target = SamplePos::from_frames(self.taken, self.rate).index();
         let Stage::Fft(stage) = &mut self.stage else {
@@ -141,8 +112,6 @@ impl To16k {
 }
 
 impl FftStage {
-    /// Runs one block, whose first `partial` frames are real when given, and
-    /// appends at most `room` of its output after the delay.
     fn process(
         &mut self,
         partial: Option<usize>,
@@ -212,8 +181,6 @@ mod tests {
         assert_eq!(convert(RATE, &input, 333), input);
     }
 
-    /// The RMS of the middle second of a `hertz` tone at `rate`, after
-    /// conversion, away from the first second where the filter starts up.
     fn level(rate: u32, hertz: f32) -> f64 {
         let frames = rate as usize * 3;
         let input: Vec<f32> = (0..frames)
@@ -228,7 +195,6 @@ mod tests {
         (power / window.len() as f64).sqrt()
     }
 
-    /// How far `hertz` comes out below a 440 Hz tone of the same level, in dB.
     fn below(rate: u32, hertz: f32, reference: f64) -> f64 {
         20.0 * (level(rate, hertz) / reference).log10()
     }
@@ -236,10 +202,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "an FFT per block is too slow under Miri")]
     fn a_tone_below_8_khz_survives_and_one_above_it_does_not() {
-        // A short anti-aliasing filter starts cutting well under Nyquist: the
-        // one the default sub-chunk size gives loses 14.5 dB at 7 kHz in a
-        // 48 kHz file and 28.9 dB at 7.6 kHz in a 44.1 kHz one, so speech
-        // loses its fricatives and the transcript loses words.
         for rate in [48_000, 44_100] {
             let reference = level(rate, 440.0);
             for kept in [7_600.0_f32, 7_000.0] {
@@ -247,7 +209,6 @@ mod tests {
                 eprintln!("{rate} Hz, {kept} Hz: {at:.2} dB");
                 assert!(at > -1.0, "{rate} Hz の {kept} Hz が {at:.2} dB 落ちました");
             }
-            // The filter still has to remove what 16 kHz cannot hold.
             for dropped in [8_100.0_f32, 12_000.0, 20_000.0] {
                 let at = below(rate, dropped, reference);
                 eprintln!("{rate} Hz, {dropped} Hz: {at:.2} dB");
@@ -262,8 +223,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "an FFT per block is too slow under Miri")]
     fn a_click_stays_where_the_file_has_it() {
-        // One impulse at one second in a 48 kHz file lands at 16 000 at
-        // 16 kHz, so the resampler's delay is gone and nothing is late.
         let mut input = vec![0.0_f32; 96_000];
         input[48_000] = 1.0;
         let out = convert(48_000, &input, 1_152);

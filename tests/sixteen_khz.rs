@@ -1,5 +1,3 @@
-//! Every input rate reaches the pipeline as 16 kHz on the file's own clock.
-
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -12,7 +10,6 @@ use std::path::Path;
 
 use umayado::decode::AudioSource;
 
-/// A mono 16-bit WAV of a 440 Hz tone, `frames` long at `rate`.
 fn write_wav(path: &Path, frames: u32, rate: u32) -> Vec<i16> {
     let samples: Vec<i16> = (0..frames)
         .map(|index| {
@@ -59,7 +56,6 @@ fn every_rate_becomes_16_khz_of_the_same_length() {
         let samples = read_all(&path);
         let expected = (u64::from(frames) * 16_000 + u64::from(rate) / 2) / u64::from(rate);
         assert_eq!(samples.len() as u64, expected, "{rate} Hz");
-        // The tone survives: its level at 16 kHz is the level the file has.
         let middle = &samples[8_000..40_000];
         let peak = middle
             .iter()
