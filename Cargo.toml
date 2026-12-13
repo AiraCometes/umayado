@@ -20,3 +20,6 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+
+[dev-dependencies]
+proptest = "1"
