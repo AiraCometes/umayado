@@ -1117,11 +1117,6 @@ mod verification {
         NonZeroU32::new(at).unwrap_or(NonZeroU32::MIN)
     }
 
-    /// Six years of 192 kHz audio, near 3.6e13 frames. The coarsest base here
-    /// is 10 MHz, so a file this long still keeps its tick count under
-    /// `i64::MAX`, where `frames_to_ticks` saturates.
-    const LONGEST: u64 = 192_000 * 60 * 60 * 24 * 365 * 6;
-
     /// Stands in for the frame-to-tick conversion: any tick count it can
     /// return, which is never negative.
     fn any_length(_frames: u64, _base: TimeBase, _rate: NonZeroU32) -> i64 {
@@ -1167,16 +1162,34 @@ mod verification {
         assert!(advanced == pts.saturating_add(length));
     }
 
-    #[kani::proof]
-    fn a_frame_length_rounds_to_the_nearest_tick() {
+    /// The most frames the rounding harnesses take. The rounding divides a
+    /// 128-bit product, which the solver could not finish in 25 minutes for
+    /// lengths up to six years of 192 kHz audio; longer lengths are left to the unit test
+    /// `a_frame_length_is_rounded_to_the_nearest_tick`.
+    const ROUNDING_FRAMES: u64 = 1 << 20;
+
+    fn any_rounding_frames() -> u64 {
         let frames: u64 = kani::any();
-        kani::assume(frames <= LONGEST);
+        kani::assume(frames <= ROUNDING_FRAMES);
+        frames
+    }
+
+    #[kani::proof]
+    fn a_frame_length_rounds_to_the_nearest_tick_at_90_khz() {
         // 44.1 kHz in a 1/90 000 base: 2.04 ticks a frame.
-        nearest_tick(frames, (1, 90_000), 44_100);
+        nearest_tick(any_rounding_frames(), (1, 90_000), 44_100);
+    }
+
+    #[kani::proof]
+    fn a_frame_length_rounds_to_the_nearest_tick_at_10_mhz() {
         // 48 kHz in a 1/10 000 000 base: 208.33 ticks a frame.
-        nearest_tick(frames, (1, 10_000_000), 48_000);
+        nearest_tick(any_rounding_frames(), (1, 10_000_000), 48_000);
+    }
+
+    #[kani::proof]
+    fn a_frame_length_rounds_to_the_nearest_tick_at_one_sample() {
         // A single-sample tick, the coarsest base here: one a frame.
-        nearest_tick(frames, (1, 48_000), 48_000);
+        nearest_tick(any_rounding_frames(), (1, 48_000), 48_000);
     }
 
     /// Asserts that a length of `frames` lands within half a tick of its
