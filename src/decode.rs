@@ -9,7 +9,6 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
 
-#[cfg(windows)]
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
@@ -18,13 +17,17 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
+use symphonia::core::units::TimeBase;
+#[cfg(windows)]
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 #[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaBuffer, IMFMediaType, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFAudioFormat_Float, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-    MFSTARTUP_FULL, MFStartup,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MFAudioFormat_Float, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFSTARTUP_FULL, MFStartup,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -71,7 +74,6 @@ impl Damage {
 
     fn record(&mut self) {
         self.count += 1;
-        // The first position is the one worth naming, so it never moves.
     }
 }
 
@@ -107,31 +109,9 @@ impl AudioSource {
                 "パスがファイルではありません",
             )));
         }
-        let mut symphonia_error: Option<Failure> = None;
         let mut source = match SymphoniaSource::new(path) {
-            Ok(source) => Some(Source::Symphonia(source)),
-            Err(failure) => {
-                symphonia_error = Some(failure);
-                None
-            }
-        };
-
-        #[cfg(windows)]
-        if source.is_none() {
-            match MediaFoundationSource::new(path) {
-                Ok(fallback) => source = Some(Source::MediaFoundation(fallback)),
-                Err(failure) => return Err(classify(symphonia_error, Some(failure))),
-            }
-        }
-        #[cfg(not(windows))]
-        if source.is_none() {
-            return Err(classify(symphonia_error, None));
-        }
-
-        let Some(mut source) = source else {
-            return Err(DecodeError::Unreadable(String::from(
-                "音声を読む方法が見つかりません",
-            )));
+            Ok(source) => Source::Symphonia(source),
+            Err(failure) => fallback(path, failure)?,
         };
         let mut pending = Vec::new();
         let produced = source.read(&mut pending)?;
@@ -187,7 +167,18 @@ impl AudioSource {
     }
 }
 
-/// How a reader failed before another one got a turn.
+#[cfg(windows)]
+fn fallback(path: &Path, symphonia: Failure) -> Result<Source, DecodeError> {
+    MediaFoundationSource::new(path)
+        .map(Source::MediaFoundation)
+        .map_err(|failure| classify(Some(symphonia), Some(failure)))
+}
+
+#[cfg(not(windows))]
+fn fallback(_path: &Path, symphonia: Failure) -> Result<Source, DecodeError> {
+    Err(classify(Some(symphonia), None))
+}
+
 #[derive(Clone, Debug)]
 enum Failure {
     NoAudioTrack,
@@ -246,7 +237,6 @@ impl Source {
     }
 }
 
-/// Symphonia, with Opus registered below its own decoders.
 struct SymphoniaSource {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
@@ -257,6 +247,37 @@ struct SymphoniaSource {
     damage: Option<Damage>,
     produced: u64,
     ended: bool,
+    time_base: Option<TimeBase>,
+    /// Where the next packet should start, in the track's time base.
+    next_ts: Option<i64>,
+    silence_owed: u64,
+    held: Vec<f32>,
+}
+
+/// Seconds a stream may fall short of its declared length before it counts as
+/// cut, which covers encoder padding and priming.
+const SHORTFALL_SECONDS: f64 = 0.02;
+
+/// The samples of audio missing between where a packet should start and where
+/// it does, at `rate`, or 0 for a gap under 10 ms, which is container rounding.
+/// `cap` limits it to what the file declares is left, so a corrupt timestamp
+/// cannot demand hours of silence.
+fn ticks_to_samples(ticks: i64, time_base: TimeBase, rate: u32) -> u64 {
+    let seconds =
+        ticks as f64 * f64::from(time_base.numer.get()) / f64::from(time_base.denom.get());
+    (seconds * f64::from(rate)).round() as u64
+}
+
+fn gap_samples(expected: i64, pts: i64, time_base: TimeBase, rate: u32, cap: Option<u64>) -> u64 {
+    let ahead = pts.saturating_sub(expected);
+    if ahead <= 0 {
+        return 0;
+    }
+    let samples = ticks_to_samples(ahead, time_base, rate);
+    if samples.saturating_mul(100) < u64::from(rate) {
+        return 0;
+    }
+    cap.map_or(samples, |cap| samples.min(cap))
 }
 
 impl SymphoniaSource {
@@ -281,6 +302,7 @@ impl SymphoniaSource {
             .ok_or(Failure::NoAudioTrack)?;
         let track_id = track.id;
         let num_frames = track.num_frames;
+        let time_base = track.time_base;
         let codec_params = track
             .codec_params
             .clone()
@@ -305,6 +327,10 @@ impl SymphoniaSource {
             damage: None,
             produced: 0,
             ended: false,
+            time_base,
+            next_ts: None,
+            silence_owed: 0,
+            held: Vec::new(),
         })
     }
 
@@ -316,7 +342,73 @@ impl SymphoniaSource {
         }
     }
 
+    fn drain(&mut self, out: &mut Vec<f32>) -> bool {
+        if self.silence_owed > 0 {
+            let piece = self.silence_owed.min(u64::from(self.rate.unwrap_or(1)));
+            out.resize(out.len() + usize::try_from(piece).unwrap_or(0), 0.0);
+            self.silence_owed -= piece;
+            self.produced += piece;
+            return true;
+        }
+        if self.held.is_empty() {
+            return false;
+        }
+        self.produced += self.held.len() as u64;
+        out.append(&mut self.held);
+        true
+    }
+
+    fn left(&self, rate: u32) -> Option<u64> {
+        let owed = self.produced + self.silence_owed;
+        self.duration
+            .map(|seconds| ((seconds * f64::from(rate)).round() as u64).saturating_sub(owed))
+    }
+
+    /// Owes silence for audio missing before `packet` and moves the expected
+    /// start past it. A demuxer that gives no packet duration leaves nothing to
+    /// compare against, so such a stream is never filled.
+    fn account(&mut self, packet: &Packet) {
+        let expected = self.next_ts.take();
+        let duration = i64::try_from(packet.dur.get()).unwrap_or(i64::MAX);
+        if duration > 0 {
+            self.next_ts = Some(packet.pts.get().saturating_add(duration));
+        }
+        let (Some(expected), Some(time_base), Some(rate)) = (expected, self.time_base, self.rate)
+        else {
+            return;
+        };
+        let gap = gap_samples(expected, packet.pts.get(), time_base, rate, self.left(rate));
+        if gap > 0 {
+            self.note_damage();
+            self.silence_owed += gap;
+        }
+    }
+
+    /// Owes silence for a packet that failed to decode, so later times keep
+    /// the file's clock.
+    fn lose(&mut self, packet: &Packet) {
+        self.note_damage();
+        let (Some(time_base), Some(rate)) = (self.time_base, self.rate) else {
+            return;
+        };
+        let duration = i64::try_from(packet.dur.get()).unwrap_or(i64::MAX);
+        let lost = ticks_to_samples(duration, time_base, rate);
+        self.silence_owed += self.left(rate).map_or(lost, |left| lost.min(left));
+    }
+
+    fn cut_short(&self) -> bool {
+        match (self.duration, self.rate) {
+            (Some(declared), Some(rate)) if rate > 0 => {
+                (self.produced as f64 / f64::from(rate)) < declared - SHORTFALL_SECONDS
+            }
+            _ => false,
+        }
+    }
+
     fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, DecodeError> {
+        if self.drain(out) {
+            return Ok(true);
+        }
         if self.ended {
             return Ok(false);
         }
@@ -325,10 +417,12 @@ impl SymphoniaSource {
                 Ok(Some(packet)) => packet,
                 Ok(None) => {
                     self.ended = true;
-                    return Ok(false);
+                    if self.cut_short() {
+                        self.note_damage();
+                    }
+                    return Ok(self.drain(out));
                 }
                 Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
-                    // A truncated tail ends the stream, and the transcript says so.
                     self.ended = true;
                     self.note_damage();
                     return Ok(false);
@@ -342,6 +436,7 @@ impl SymphoniaSource {
             if packet.track_id != self.track_id {
                 continue;
             }
+            self.account(&packet);
             match self.decoder.decode(&packet) {
                 Ok(buffer) => {
                     let rate = buffer.spec().rate();
@@ -361,25 +456,27 @@ impl SymphoniaSource {
                             .chunks_exact(channels)
                             .map(|frame| frame.iter().sum::<f32>() / divisor),
                     );
+                    if self.silence_owed > 0 {
+                        self.held = out.split_off(before);
+                        return Ok(self.drain(out));
+                    }
                     self.produced += (out.len() - before) as u64;
                     return Ok(true);
                 }
                 Err(SymphoniaError::DecodeError(_)) => {
-                    self.note_damage();
+                    self.lose(&packet);
                     continue;
                 }
                 Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
                     self.ended = true;
                     self.note_damage();
-                    return Ok(false);
+                    return Ok(self.drain(out));
                 }
                 Err(error) => return self.cut(error),
             }
         }
     }
 
-    /// A stream that fails before it gave any audio is unreadable; one that
-    /// fails later is cut there, with the damage counted.
     fn cut(&mut self, error: SymphoniaError) -> Result<bool, DecodeError> {
         self.ended = true;
         self.note_damage();
@@ -515,12 +612,16 @@ impl MediaFoundationSource {
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
             self.ended = true;
         }
+        if (flags & MF_SOURCE_READERF_STREAMTICK.0 as u32) != 0 {
+            // Media Foundation marks a gap in the stream this way.
+            self.note_damage();
+        }
         let Some(sample) = sample else {
-            return Ok(false);
+            return Ok(!self.ended);
         };
         let Some(bytes) = sample_bytes(&sample) else {
             self.note_damage();
-            return Ok(false);
+            return Ok(!self.ended);
         };
         let divisor = self.channels as f32;
         let before = out.len();
@@ -540,7 +641,6 @@ impl MediaFoundationSource {
     }
 }
 
-/// Copies a sample's float bytes into a vector, or `None` when it holds none.
 #[cfg(windows)]
 fn sample_bytes(sample: &windows::Win32::Media::MediaFoundation::IMFSample) -> Option<Vec<u8>> {
     // SAFETY: `sample` is a live sample, and the buffer it gives is owned here.
@@ -576,7 +676,6 @@ fn mf(error: windows::core::Error) -> Failure {
     Failure::Other(format!("Media Foundation: {error}"))
 }
 
-/// Starts Media Foundation once per process, after COM is up.
 #[cfg(windows)]
 fn startup() -> Result<(), Failure> {
     static READY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -589,7 +688,6 @@ fn startup() -> Result<(), Failure> {
     started.clone().map_err(Failure::Other)
 }
 
-/// Initializes COM for the reading thread and balances it on drop.
 #[cfg(windows)]
 struct ComGuard {
     owner: bool,
@@ -601,10 +699,14 @@ impl ComGuard {
         // SAFETY: COM is initialized once per thread here and uninitialized in
         // `Drop`; a second call on the same thread is allowed.
         let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if result.is_err() {
-            // S_FALSE and RPC_E_CHANGED_MODE leave COM usable for this thread.
+        if result == RPC_E_CHANGED_MODE {
+            // COM is already up on this thread in the other apartment, which
+            // Media Foundation accepts; that initialization is not ours to undo.
             return Ok(Self { owner: false });
         }
+        result
+            .ok()
+            .map_err(|error| Failure::Other(format!("COM: {error}")))?;
         Ok(Self { owner: true })
     }
 }
@@ -616,5 +718,60 @@ impl Drop for ComGuard {
             // SAFETY: balances the successful CoInitializeEx in `new`.
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples_of(rate: u32) -> TimeBase {
+        TimeBase::try_new(1, rate).unwrap_or_else(|| unreachable!())
+    }
+
+    #[test]
+    fn a_contiguous_packet_has_no_gap() {
+        assert_eq!(gap_samples(960, 960, samples_of(48_000), 48_000, None), 0);
+    }
+
+    #[test]
+    fn a_packet_that_starts_early_has_no_gap() {
+        assert_eq!(gap_samples(960, 0, samples_of(48_000), 48_000, None), 0);
+    }
+
+    #[test]
+    fn container_rounding_under_ten_ms_is_not_a_gap() {
+        assert_eq!(gap_samples(0, 128, samples_of(48_000), 48_000, None), 0);
+        let millis = TimeBase::try_new(1, 1000).unwrap_or_else(|| unreachable!());
+        assert_eq!(gap_samples(20, 21, millis, 48_000, None), 0);
+    }
+
+    #[test]
+    fn a_lost_stretch_becomes_its_length_in_samples_at_the_output_rate() {
+        assert_eq!(
+            gap_samples(1_000, 289_920 + 1_000, samples_of(48_000), 48_000, None),
+            289_920
+        );
+        let millis = TimeBase::try_new(1, 1000).unwrap_or_else(|| unreachable!());
+        assert_eq!(gap_samples(0, 6_040, millis, 16_000, None), 96_640);
+    }
+
+    #[test]
+    fn exactly_ten_ms_is_a_gap() {
+        assert_eq!(gap_samples(0, 480, samples_of(48_000), 48_000, None), 480);
+    }
+
+    #[test]
+    fn a_time_base_with_a_numerator_scales_the_gap() {
+        let pairs = TimeBase::try_new(2, 96_000).unwrap_or_else(|| unreachable!());
+        assert_eq!(gap_samples(0, 24_000, pairs, 48_000, None), 24_000);
+    }
+
+    #[test]
+    fn a_gap_never_exceeds_what_the_file_declares_is_left() {
+        assert_eq!(
+            gap_samples(0, i64::MAX, samples_of(48_000), 48_000, Some(4_800)),
+            4_800
+        );
     }
 }

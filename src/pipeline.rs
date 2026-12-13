@@ -1,6 +1,3 @@
-//! One streaming pass: decoded audio into the VAD, VAD regions into the ASR,
-//! and the window that keeps only what a later region can still need.
-
 use std::io;
 
 use crate::core::{Span, Utterance, Window, WindowError, sample_range, trim_target};
@@ -43,7 +40,6 @@ pub struct Transcript {
     pub last_span: Option<Span>,
     /// What the decoder had to skip.
     pub damage: Option<Damage>,
-    /// The largest the sample window ever grew.
     pub max_window_samples: u64,
 }
 
@@ -57,7 +53,7 @@ pub enum PipelineError {
     /// The audio track held no samples.
     EmptyAudio,
     /// The audio held no speech.
-    NoSpeech,
+    NoSpeech { damaged: bool },
     /// The window did not hold a range a region needed.
     Window(WindowError),
     /// The destination could not take an utterance.
@@ -148,12 +144,13 @@ pub fn run(
     transcript.seconds = pass.pushed as f64 / f64::from(rate);
     transcript.damage = source.damage();
     if transcript.count == 0 {
-        return Err(PipelineError::NoSpeech);
+        return Err(PipelineError::NoSpeech {
+            damaged: transcript.damage.is_some(),
+        });
     }
     Ok(transcript)
 }
 
-/// One run's live state: what has been heard, what is kept, what is written.
 struct Pass<'a> {
     detection: Detection<'a>,
     window: Window,
@@ -167,23 +164,20 @@ struct Pass<'a> {
 impl Pass<'_> {
     fn push(&mut self, chunk: &[f32]) -> Result<(), PipelineError> {
         self.window.push(chunk);
+        self.transcript.max_window_samples = self
+            .transcript
+            .max_window_samples
+            .max(self.window.len() as u64);
         self.detection.push(chunk)?;
         self.pushed += chunk.len() as u64;
         Ok(())
     }
 
-    /// Drops what no region can reach any more: the start of the region under
-    /// way, or a margin behind the pushed end.
     fn trim(&mut self) {
         let target = trim_target(self.detection.speaking_start(), self.pushed, self.rate);
         self.window.trim_before(target);
-        self.transcript.max_window_samples = self
-            .transcript
-            .max_window_samples
-            .max(self.window.len() as u64);
     }
 
-    /// Recognizes every region the VAD has given but the run has not emitted.
     fn emit(&mut self, sink: &mut dyn Sink) -> Result<(), PipelineError> {
         while self.next_region < self.detection.region_count() {
             let span = self.detection.region(self.next_region)?;
@@ -195,9 +189,6 @@ impl Pass<'_> {
             let samples = self.window.slice(range)?;
             let text = recognise(self.asr, samples, self.rate)?;
             if text.trim().is_empty() {
-                // The VAD heard something the ASR wrote nothing for. An empty
-                // line is not an utterance, and its span stays out of the data
-                // model.
                 continue;
             }
             let utterance = Utterance {
@@ -213,7 +204,6 @@ impl Pass<'_> {
     }
 }
 
-/// One ASR request on one slice, with no extra options.
 fn recognise(asr: &Model, samples: &[f32], rate: u32) -> Result<String, PipelineError> {
     let request = asr.request()?;
     request.set_audio(samples, rate)?;

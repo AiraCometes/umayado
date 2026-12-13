@@ -1,9 +1,3 @@
-//! Pure, OS-free parts of the transcript pipeline.
-//!
-//! Everything here is deterministic and free of I/O so that it runs under
-//! Kani on Linux and under Miri, and so that a VAD span maps to samples the
-//! same way on every run.
-
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -36,10 +30,6 @@ pub struct Utterance {
     pub text: String,
 }
 
-/// The sample index a time in seconds rounds to.
-///
-/// The cast saturates, so a NaN or a negative time gives 0 and a time past the
-/// end of `u64` gives its maximum.
 fn sample_at(seconds: f64, rate: u32) -> u64 {
     (seconds * f64::from(rate)).round() as u64
 }
@@ -86,10 +76,6 @@ pub enum WindowError {
 
 /// Mono samples of the audio around the region under way, addressed by
 /// absolute sample index.
-///
-/// `origin` is the absolute index of the first kept sample. The window grows
-/// only by `push` and shrinks only by `trim_before`, so its length is bounded
-/// by how far ahead of a trim the pipeline pushes.
 #[derive(Debug, Default)]
 pub struct Window {
     origin: u64,
@@ -115,13 +101,11 @@ impl Window {
         self.origin + self.samples.len() as u64
     }
 
-    /// The number of kept samples.
     #[must_use]
     pub fn len(&self) -> usize {
         self.samples.len()
     }
 
-    /// Whether the window holds no samples.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
@@ -190,8 +174,7 @@ mod tests {
     use proptest::prelude::*;
     use proptest::test_runner::Config;
 
-    /// Miri interprets every operation, so it runs fewer cases. Neither run
-    /// keeps proptest's on-disk failure file, which Miri's isolation refuses.
+    /// Miri's isolation refuses proptest's on-disk failure file.
     fn config() -> Config {
         Config {
             cases: if cfg!(miri) { 4 } else { 256 },
@@ -200,22 +183,16 @@ mod tests {
         }
     }
 
-    /// A chunk of mono samples of up to `most` samples natively. Miri
-    /// interprets every operation, so it gets at most 9.
     fn samples(most: usize) -> impl Strategy<Value = Vec<f32>> {
         let most = if cfg!(miri) { 9 } else { most };
         proptest::collection::vec(-1.0_f32..1.0, 0..most)
     }
 
-    /// A non-empty chunk of mono samples, capped as [`samples`] is.
     fn non_empty(most: usize) -> impl Strategy<Value = Vec<f32>> {
         let most = if cfg!(miri) { 9 } else { most };
         proptest::collection::vec(-1.0_f32..1.0, 1..most)
     }
 
-    /// Chunks for the window-bound property: natively always more than the
-    /// region plus the margin, so a broken trim cannot hide behind a short
-    /// input; under Miri a few short ones.
     fn long_chunks() -> BoxedStrategy<Vec<Vec<f32>>> {
         if cfg!(miri) {
             proptest::collection::vec(non_empty(9), 1..5).boxed()
@@ -225,8 +202,6 @@ mod tests {
         }
     }
 
-    /// How many chunks a property gets. Miri runs a few short ones, the native
-    /// run many long ones.
     fn chunk_count(long: bool) -> std::ops::Range<usize> {
         match (cfg!(miri), long) {
             (true, _) => 1..5_usize,
@@ -310,7 +285,6 @@ mod tests {
                 let at = (pushed.len() as f64 * fraction).floor() as u64;
                 window.trim_before(at);
                 prop_assert_eq!(window.origin(), at.max(before));
-                // Everything the window still holds is what was pushed.
                 let kept = window.origin();
                 let held = window.slice(kept..pushed.len() as u64).expect("kept range");
                 prop_assert_eq!(
@@ -322,8 +296,6 @@ mod tests {
 
         #[test]
         fn a_trim_rule_window_stays_bounded(chunks in long_chunks()) {
-            // A low rate keeps the test cheap while the window still overflows
-            // its bound if the trim rule stops working.
             let rate = 1_000_u32;
             let max_speech = 25.0_f64;
             let mut window = Window::new();
@@ -331,7 +303,6 @@ mod tests {
             for chunk in &chunks {
                 window.push(chunk);
                 pushed_end += chunk.len() as u64;
-                // A region that began at the oldest point the window may keep.
                 let speaking = Some(pushed_end as f64 / f64::from(rate) - max_speech);
                 let target = trim_target(speaking, pushed_end, rate);
                 window.trim_before(target);
@@ -340,8 +311,6 @@ mod tests {
                     + chunk.len() as u64;
                 prop_assert!(window.len() as u64 <= bound);
             }
-            // Natively the input is always past the bound, so a broken trim
-            // fails here rather than passing on a short input.
             let total: usize = chunks.iter().map(Vec::len).sum();
             if !cfg!(miri) {
                 prop_assert!(

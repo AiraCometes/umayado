@@ -1,6 +1,3 @@
-//! Every way this program refuses to make a transcript, and the Japanese it
-//! says so in.
-
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -21,9 +18,11 @@ pub enum Refusal {
     /// The audio track decodes to no samples.
     EmptyAudio { path: PathBuf },
     /// The audio plays but the VAD hears no speech in it.
-    NoSpeech { path: PathBuf },
+    NoSpeech { path: PathBuf, damaged: bool },
     /// The transcript path is taken, and a transcript is never overwritten.
     OutputExists { path: PathBuf },
+    /// The transcript's `.part` is already there, from another run or the input.
+    PartExists { path: PathBuf },
     /// The transcript could not be written or moved into place.
     OutputFailed { path: PathBuf, detail: String },
     /// The engine or a model could not be used.
@@ -33,7 +32,6 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The refusal for a decode failure on `path`.
     #[must_use]
     pub fn decode(path: &std::path::Path, error: DecodeError) -> Self {
         let path = path.to_path_buf();
@@ -45,7 +43,6 @@ impl Refusal {
         }
     }
 
-    /// The refusal for a pipeline failure on `input`.
     #[must_use]
     pub fn pipeline(
         input: &std::path::Path,
@@ -58,8 +55,9 @@ impl Refusal {
             PipelineError::EmptyAudio => Self::EmptyAudio {
                 path: input.to_path_buf(),
             },
-            PipelineError::NoSpeech => Self::NoSpeech {
+            PipelineError::NoSpeech { damaged } => Self::NoSpeech {
                 path: input.to_path_buf(),
+                damaged,
             },
             PipelineError::Window(error) => Self::Internal {
                 detail: format!("音声の切り出しに失敗しました: {error:?}"),
@@ -71,7 +69,6 @@ impl Refusal {
         }
     }
 
-    /// The refusal for an engine or model failure.
     #[must_use]
     pub fn engine(error: EngineError) -> Self {
         Self::Engine {
@@ -79,7 +76,6 @@ impl Refusal {
         }
     }
 
-    /// The refusal for a transcript that could not be written.
     #[must_use]
     pub fn output(path: &std::path::Path, error: io::Error) -> Self {
         Self::OutputFailed {
@@ -97,7 +93,8 @@ impl Refusal {
             | Self::NoAudioTrack { .. }
             | Self::EmptyAudio { .. }
             | Self::NoSpeech { .. }
-            | Self::OutputExists { .. } => 2,
+            | Self::OutputExists { .. }
+            | Self::PartExists { .. } => 2,
             Self::OutputFailed { .. } | Self::Engine { .. } | Self::Internal { .. } => 1,
         }
     }
@@ -126,14 +123,27 @@ impl fmt::Display for Refusal {
             Self::EmptyAudio { path } => {
                 write!(formatter, "音声が入っていません: {}", path.display())
             }
-            Self::NoSpeech { path } => write!(
-                formatter,
-                "発話を検出できませんでした（無音か、話し声がない音声です）: {}",
-                path.display()
-            ),
+            Self::NoSpeech { path, damaged } => {
+                write!(
+                    formatter,
+                    "発話を検出できませんでした（無音か、話し声がない音声です）: {}",
+                    path.display()
+                )?;
+                if *damaged {
+                    formatter.write_str(
+                        "\n  ファイルに読めない箇所がありました。壊れている可能性があります。",
+                    )?;
+                }
+                Ok(())
+            }
             Self::OutputExists { path } => write!(
                 formatter,
                 "出力先が既に存在します: {}\n  上書きしません。別の -o を指定してください。",
+                path.display()
+            ),
+            Self::PartExists { path } => write!(
+                formatter,
+                "作業ファイルが既に存在します: {}\n  同じ出力先で別の処理が動いているか、前回の残りです。消さずに残しています。",
                 path.display()
             ),
             Self::OutputFailed { path, detail } => write!(

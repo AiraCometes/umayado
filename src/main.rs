@@ -1,7 +1,3 @@
-//! `umayado <input> --model <asr.gguf> --vad <vad.gguf> [-o <out.txt>]`
-//!
-//! One recording in, one Japanese TXT transcript out.
-
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -107,7 +103,7 @@ fn run(job: &Job) -> ExitCode {
         Ok(summary) => {
             if let Some(damage) = summary.damage {
                 eprintln!(
-                    "警告: 読み飛ばしたデータが {} 件あります（最初の位置 {}）。末尾が切れている可能性があります。",
+                    "警告: 読めなかった箇所が {} 件あります（最初の位置 {}）。その部分の発話は書き起こしに含まれていません。",
                     damage.count,
                     clock(damage.first_at)
                 );
@@ -130,7 +126,6 @@ fn fail(refusal: &Refusal, progress: &mut Progress) -> ExitCode {
     ExitCode::from(refusal.exit_code())
 }
 
-/// Progress on stderr, one line rewritten in place, only on a terminal.
 struct Progress {
     interactive: bool,
     printed: bool,
@@ -169,7 +164,6 @@ impl Progress {
     }
 }
 
-/// The engine lives beside the executable, so an installed umayado carries it.
 fn dll_path() -> Result<PathBuf, Refusal> {
     let exe = std::env::current_exe().map_err(|error| Refusal::Engine {
         detail: format!("実行ファイルの場所を調べられません: {error}"),
@@ -180,7 +174,6 @@ fn dll_path() -> Result<PathBuf, Refusal> {
     Ok(directory.join("speech.dll"))
 }
 
-/// Seconds as `m:ss` or `h:mm:ss`.
 fn clock(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
     let (hours, minutes, secs) = (total / 3600, (total % 3600) / 60, total % 60);

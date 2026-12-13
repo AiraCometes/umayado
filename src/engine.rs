@@ -1,6 +1,4 @@
-//! The one module that talks to `speech.dll`.
-//!
-//! Every `unsafe` block in the program is here. The wrappers own the objects
+//! The wrappers own the objects
 //! libspeech returns and free them in the order the C API requires: a request
 //! or a detection before the model that made it, and the model before the
 //! library leaves.
@@ -54,6 +52,11 @@ impl Task {
     }
 }
 
+/// `speech_option` values from speech.h, C API 4.6.
+const OPT_MIN_SILENCE_DURATION_MS: i32 = 41;
+const OPT_SPEECH_PAD_MS: i32 = 42;
+const OPT_MAX_SPEECH_DURATION_S: i32 = 43;
+
 /// What libspeech or its use refused, in words a user can read.
 #[derive(Clone, Debug)]
 pub struct EngineError {
@@ -84,13 +87,12 @@ impl std::error::Error for EngineError {}
 
 type EngineStatus = i32;
 
-/// Declares the C signature of one function this program loads.
 macro_rules! ffi {
     ($($name:ident: ($($arg:ty),* $(,)?) -> $ret:ty;)*) => {
         $(
-            // SAFETY: a value of this type is a pointer into speech.dll. It is
-            // read after the API version check and called only inside an
-            // unsafe block whose arguments match the declaration in speech.h.
+            // SAFETY: a value of this type is a pointer into speech.dll, called
+            // only inside an unsafe block whose arguments match the declaration
+            // in speech.h.
             type $name = unsafe extern "C" fn($($arg),*) -> $ret;
         )*
     };
@@ -121,7 +123,6 @@ ffi! {
     FnDetectionSpeaking: (*const c_void, *mut f64, *mut c_int) -> c_int;
 }
 
-/// The exported functions this program calls.
 struct Fns {
     api_major: FnStatus,
     last_error: FnLastError,
@@ -154,7 +155,6 @@ struct Fns {
 /// The library, once it has proved it speaks this program's API version.
 pub struct Engine {
     fns: Fns,
-    // The functions above point into this library, so it is dropped last.
     _library: Library,
 }
 
@@ -164,7 +164,6 @@ impl fmt::Debug for Engine {
     }
 }
 
-/// Reads one symbol by its C name into a function pointer of the given type.
 fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, EngineError> {
     let terminated = format!("{name}\0");
     // SAFETY: the caller names a function this program was built against, the
@@ -250,7 +249,6 @@ impl Engine {
         }))
     }
 
-    /// The message libspeech left for the last failed call on this thread.
     fn last_error(&self) -> String {
         // SAFETY: the pointer is either NULL or a NUL-terminated UTF-8 string
         // that lives until the next call into the library on this thread, and
@@ -273,7 +271,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Checks the task a model file declares, before loading its weights.
     fn check_task(&self, path: &Path, task: Task) -> Result<(), EngineError> {
         let name = c_path(path)?;
         let mut info: *mut c_void = ptr::null_mut();
@@ -310,7 +307,6 @@ impl Engine {
     }
 }
 
-/// A NUL-terminated path, refused when it is not UTF-8 or holds a NUL.
 fn c_path(path: &Path) -> Result<CString, EngineError> {
     let text = path.to_str().ok_or_else(|| {
         EngineError::new(format!("パスが UTF-8 ではありません: {}", path.display()))
@@ -357,7 +353,6 @@ impl Model {
         if params.is_null() {
             return Err(EngineError::new("読み込み設定がありません"));
         }
-        // The settings object is owned here and freed on every path out.
         let mut guard = LoadParamsGuard {
             engine: engine.as_ref(),
             params,
@@ -373,7 +368,6 @@ impl Model {
         // SAFETY: `name` is NUL-terminated, `params` is a live settings object,
         // and the library writes one owned model pointer into `model`.
         let status = unsafe { (engine.fns.model_load)(name.as_ptr(), params, &mut model) };
-        // The settings object has done its work on every path after this point.
         guard.free();
         engine.check(status, "モデルの読み込み")?;
         if model.is_null() {
@@ -409,7 +403,6 @@ impl Model {
     }
 }
 
-/// Frees the load settings no matter which check after it fails.
 struct LoadParamsGuard<'a> {
     engine: &'a Engine,
     params: *mut c_void,
@@ -523,7 +516,6 @@ impl Request<'_> {
 /// A streamed detection against a VAD model.
 #[derive(Debug)]
 pub struct Detection<'m> {
-    // Frees the detection before the request and the model it borrows.
     request: Request<'m>,
     ptr: *mut c_void,
 }
@@ -546,9 +538,12 @@ impl<'m> Detection<'m> {
     pub fn start(vad: &'m Model, rate: u32, options: VadOptions) -> Result<Self, EngineError> {
         let request = vad.request()?;
         // Option numbers are libspeech's `speech_option` values.
-        request.set_int(41, i64::from(options.min_silence_ms))?;
-        request.set_int(42, i64::from(options.pad_ms))?;
-        request.set_float(43, options.max_speech_s)?;
+        request.set_int(
+            OPT_MIN_SILENCE_DURATION_MS,
+            i64::from(options.min_silence_ms),
+        )?;
+        request.set_int(OPT_SPEECH_PAD_MS, i64::from(options.pad_ms))?;
+        request.set_float(OPT_MAX_SPEECH_DURATION_S, options.max_speech_s)?;
         let rate = c_int::try_from(rate)
             .map_err(|_| EngineError::new(format!("標本化周波数が扱えません: {rate}")))?;
         let mut detection: *mut c_void = ptr::null_mut();

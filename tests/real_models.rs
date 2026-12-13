@@ -76,7 +76,6 @@ impl Fixtures {
     }
 }
 
-/// A refusal leaves neither the transcript nor its `.part` behind.
 fn assert_clean(output: &Path) {
     assert!(
         !output.exists(),
@@ -86,7 +85,6 @@ fn assert_clean(output: &Path) {
     assert_no_part(output);
 }
 
-/// A refusal leaves no `.part` next to the transcript.
 fn assert_no_part(output: &Path) {
     let mut part = output.as_os_str().to_os_string();
     part.push(".part");
@@ -332,4 +330,99 @@ fn one_hour_of_audio_stays_inside_the_window() {
         summary.count, summary.max_window_samples
     );
     fs::remove_file(&output).ok();
+}
+
+fn read_all(path: &Path) -> (f64, Option<umayado::decode::Damage>) {
+    let mut source = AudioSource::open(path).expect("audio");
+    let rate = f64::from(source.rate());
+    let (mut chunk, mut samples) = (Vec::new(), 0_usize);
+    loop {
+        chunk.clear();
+        if !source.read(&mut chunk).expect("read") {
+            break;
+        }
+        samples += chunk.len();
+    }
+    (samples as f64 / rate, source.damage())
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_damaged_stretch_is_reported_and_keeps_the_file_clock() {
+    let fixtures = Fixtures::from_env();
+    let mut bytes = fs::read(fixtures.media.join("a.ogg")).expect("a.ogg");
+    let third = bytes.len() / 3;
+    for at in (third..third + 20_000).step_by(7) {
+        bytes[at] ^= 0x5A;
+    }
+    let damaged = std::env::temp_dir().join("umayado-damaged.ogg");
+    fs::write(&damaged, &bytes).expect("write");
+    let (seconds, damage) = read_all(&damaged);
+    let damage = damage.expect("壊れた箇所が報告されません");
+    assert!((35.0..45.0).contains(&damage.first_at), "{damage:?}");
+    assert!(
+        (119.9..120.1).contains(&seconds),
+        "長さが変わりました: {seconds}"
+    );
+    fs::remove_file(&damaged).ok();
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_cut_tail_is_reported() {
+    let fixtures = Fixtures::from_env();
+    let bytes = fs::read(fixtures.media.join("a.mp3")).expect("a.mp3");
+    let cut = std::env::temp_dir().join("umayado-cut.mp3");
+    fs::write(&cut, &bytes[..300_000]).expect("write");
+    let (_, damage) = read_all(&cut);
+    assert!(damage.is_some(), "末尾が切れたことが報告されません");
+    fs::remove_file(&cut).ok();
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn intact_media_reports_no_damage() {
+    let fixtures = Fixtures::from_env();
+    for name in [
+        "a.flac", "a.m4a", "a.mkv", "a.mp3", "a.ogg", "a.opus", "a.webm", "a.wma",
+    ] {
+        let (_, damage) = read_all(&fixtures.media.join(name));
+        assert_eq!(damage, None, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_tail_cut_inside_the_last_half_second_is_reported() {
+    let fixtures = Fixtures::from_env();
+    let bytes = fs::read(fixtures.media.join("a.mp3")).expect("a.mp3");
+    let cut = std::env::temp_dir().join("umayado-cut-near-end.mp3");
+    fs::write(&cut, &bytes[..bytes.len() - 3_000]).expect("write");
+    let (_, damage) = read_all(&cut);
+    assert!(damage.is_some(), "末尾が切れたことが報告されません");
+    fs::remove_file(&cut).ok();
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn an_input_named_like_the_work_file_is_never_touched() {
+    let fixtures = Fixtures::from_env();
+    let dir = std::env::temp_dir().join("umayado-part-input");
+    fs::create_dir_all(&dir).expect("dir");
+    let input = dir.join("rec.txt.part");
+    let output = dir.join("rec.txt");
+    fs::remove_file(&output).ok();
+    fs::copy(fixtures.media.join("a.wav"), &input).expect("copy");
+    let before = fs::read(&input).expect("read");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("作業ファイルと同名の入力が通りました");
+    assert!(matches!(refusal, Refusal::PartExists { .. }), "{refusal}");
+    assert_eq!(
+        fs::read(&input).expect("read"),
+        before,
+        "入力が変わりました"
+    );
+    assert!(!output.exists());
+    fs::remove_dir_all(&dir).ok();
 }

@@ -1,11 +1,9 @@
-//! Opening the engine, the models and the audio, and writing the transcript.
-//!
 //! The transcript goes to `<output>.part` while it is being made, is renamed
 //! onto `<output>` only after the whole run succeeded, and is deleted from
 //! `<output>.part` on every failure, so a refused or damaged run never leaves
 //! a half transcript behind.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -22,11 +20,9 @@ pub struct Summary {
     pub count: usize,
     /// Seconds of audio read.
     pub seconds: f64,
-    /// Where the transcript is.
     pub output: PathBuf,
     /// What the decoder had to skip.
     pub damage: Option<Damage>,
-    /// The largest the sample window ever grew.
     pub max_window_samples: u64,
 }
 
@@ -63,13 +59,6 @@ pub fn transcribe(
         pipeline::run(&mut source, &asr, &vad, &mut writer, progress)
     };
     let run = outcome.map_err(|error| Refusal::pipeline(input, output, error))?;
-
-    // The check at the top was a moment ago; a transcript is never overwritten.
-    if output.exists() {
-        return Err(Refusal::OutputExists {
-            path: output.to_path_buf(),
-        });
-    }
     pending.commit(output)?;
 
     Ok(Summary {
@@ -81,14 +70,12 @@ pub fn transcribe(
     })
 }
 
-/// The file the transcript is written to until it is complete.
 fn part_path(output: &Path) -> PathBuf {
     let mut text = output.as_os_str().to_os_string();
     text.push(".part");
     PathBuf::from(text)
 }
 
-/// Writes one utterance per line, LF, and deletes itself unless committed.
 struct PendingOutput {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
@@ -98,7 +85,16 @@ struct PendingOutput {
 impl PendingOutput {
     fn create(output: &Path) -> Result<Self, Refusal> {
         let path = part_path(output);
-        let file = File::create(&path).map_err(|error| Refusal::output(output, error))?;
+        // Never truncate a file that is already there: it may be the input
+        // itself, or the `.part` of another run writing the same transcript.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::AlreadyExists => Refusal::PartExists { path: path.clone() },
+                _ => Refusal::output(output, error),
+            })?;
         Ok(Self {
             path,
             writer: Some(BufWriter::new(file)),
@@ -109,8 +105,6 @@ impl PendingOutput {
     fn write_line(&mut self, text: &str) -> io::Result<()> {
         let closed = || io::Error::other("出力ファイルは閉じています");
         let writer = self.writer.as_mut().ok_or_else(closed)?;
-        // One utterance per line, so a line break inside the text becomes a
-        // space. The text is otherwise written exactly as recognized.
         if text.contains(['\n', '\r']) {
             writer.write_all(text.replace(['\n', '\r'], " ").as_bytes())?;
         } else {
@@ -126,10 +120,33 @@ impl PendingOutput {
                 .map_err(|error| Refusal::output(output, error))?;
             drop(writer);
         }
-        fs::rename(&self.path, output).map_err(|error| Refusal::output(output, error))?;
+        place(&self.path, output).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => Refusal::OutputExists {
+                path: output.to_path_buf(),
+            },
+            _ => Refusal::output(output, error),
+        })?;
         self.committed = true;
         Ok(())
     }
+}
+
+/// Moves `from` onto `to`, failing rather than replacing a file at `to`.
+#[cfg(windows)]
+fn place(from: &Path, to: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows::core::HSTRING;
+    let (from, to) = (HSTRING::from(from), HSTRING::from(to));
+    // SAFETY: both are live wide strings for the call; without
+    // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
+    unsafe { MoveFileExW(&from, &to, MOVEFILE_WRITE_THROUGH) }.map_err(io::Error::from)
+}
+
+/// Moves `from` onto `to`, failing rather than replacing a file at `to`.
+#[cfg(not(windows))]
+fn place(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 impl Drop for PendingOutput {
@@ -141,7 +158,6 @@ impl Drop for PendingOutput {
     }
 }
 
-/// Sends each utterance to the transcript file.
 struct LineSink<'a> {
     out: &'a mut PendingOutput,
 }
