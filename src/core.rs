@@ -3,6 +3,10 @@ use std::collections::VecDeque;
 /// The one rate every stage after the decoder works at, in Hz.
 pub const RATE: u32 = 16_000;
 
+/// One past the last sample a [`SamplePos`] can index, which an `f64` holds
+/// exactly.
+const SAMPLES_LIMIT: f64 = 18_446_744_073_709_551_616.0;
+
 /// A place on the 16 kHz timeline: the index of a sample from the start of
 /// the file, on the file's own clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,12 +27,18 @@ impl SamplePos {
         self.0
     }
 
-    /// The sample nearest to `seconds`, or `None` for a time that is negative
-    /// or not a number.
+    /// The sample nearest to `seconds`, or `None` for a time that is negative,
+    /// not a number, or too far away to be a sample index.
     #[must_use]
     pub fn from_seconds(seconds: f64) -> Option<Self> {
-        let valid = seconds.is_finite() && seconds >= 0.0;
-        valid.then(|| Self((seconds * f64::from(RATE)).round() as u64))
+        let samples = (seconds * f64::from(RATE)).round();
+        // The cast from `f64` to `u64` saturates, so a time from 2^64 samples
+        // up would come out as the last sample instead of failing.
+        if (0.0..SAMPLES_LIMIT).contains(&samples) {
+            Some(Self(samples as u64))
+        } else {
+            None
+        }
     }
 
     /// The 16 kHz sample that `frames` frames at `rate` reach, to the
@@ -476,6 +486,20 @@ mod tests {
         assert_eq!(SamplePos::from_seconds(f64::NAN), None);
         assert_eq!(SamplePos::from_seconds(f64::INFINITY), None);
         assert_eq!(Span::from_seconds(0.0, f64::NAN), None);
+    }
+
+    #[test]
+    fn a_time_past_the_last_sample_is_refused() {
+        assert_eq!(SamplePos::from_seconds(f64::MAX), None);
+        assert_eq!(SamplePos::from_seconds(1.0e300), None);
+        // 2^64 samples is 1.15e15 seconds, and the times around it are the
+        // only ones the cast could not tell apart.
+        assert_eq!(SamplePos::from_seconds(1.2e15), None);
+        assert_eq!(
+            SamplePos::from_seconds(1.0e15),
+            Some(at(16_000_000_000_000_000_000))
+        );
+        assert_eq!(Span::from_seconds(0.0, f64::MAX), None);
     }
 
     #[test]
