@@ -63,3 +63,6 @@ jobs:
         uses: model-checking/kani-github-action@v1
         with:
           kani-version: "0.68.0"
+          # Three harnesses replace a conversion with `#[kani::stub]`, which
+          # Kani 0.68.0 refuses unless its unstable stubbing feature is on.
+          args: -Z stubbing
