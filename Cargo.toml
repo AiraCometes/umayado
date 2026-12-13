@@ -1,0 +1,22 @@
+[package]
+name = "umayado"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Offline Japanese transcription of long recordings on the CPU"
+license = "MIT"
+
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+all = "deny"
+correctness = "deny"
+suspicious = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
