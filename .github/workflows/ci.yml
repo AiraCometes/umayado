@@ -7,23 +7,29 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   CARGO_TERM_COLOR: always
-  KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
-  KACHE_OCI_USERNAME: ${{ github.actor }}
-  KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+      KACHE_OCI_USERNAME: ${{ github.actor }}
+      KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
           components: clippy, rustfmt
-      - uses: kunobi-ninja/kache-action@v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: "2.5.1"
       - run: cargo fmt --all -- --check
@@ -38,12 +44,22 @@ jobs:
 
   miri:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+      KACHE_OCI_USERNAME: ${{ github.actor }}
+      KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly
           components: miri
-      - uses: kunobi-ninja/kache-action@v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: "2.5.1"
       - name: Miri on the pure tests
@@ -51,14 +67,14 @@ jobs:
 
   quint:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '21'
@@ -66,26 +82,35 @@ jobs:
 
   lean:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     defaults:
       run:
         working-directory: verification/lean
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y elan
       - run: lean -DwarningAsError=true TickRounding.lean
 
   kani:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+      KACHE_OCI_USERNAME: ${{ github.actor }}
+      KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: kunobi-ninja/kache-action@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: "2.5.1"
       - name: Verify the 16 kHz clock and the sample range
-        uses: model-checking/kani-github-action@v1
+        uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
         with:
           kani-version: "0.68.0"
           # Three harnesses replace a conversion with `#[kani::stub]`, which
@@ -95,13 +120,107 @@ jobs:
   # The Media Foundation reader is Windows-only, and no other job builds it.
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+      KACHE_OCI_USERNAME: ${{ github.actor }}
+      KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
           components: clippy
-      - uses: kunobi-ninja/kache-action@v1
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: "2.5.1"
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --lib
+
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install actionlint 1.7.12
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+      - name: Lint every workflow
+        run: '"$RUNNER_TEMP/actionlint" -no-color'
+
+  pinact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install pinact 5.0.2
+        env:
+          PINACT_VERSION: 5.0.2
+          PINACT_SHA256: 7f003d8f51e984c2264d2009d430e3e0e87ae404a0e2dc2a9a277b0f731bf5b7
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/pinact_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" \
+            "https://github.com/suzuki-shunsuke/pinact/releases/download/v${PINACT_VERSION}/pinact_linux_amd64.tar.gz"
+          echo "${PINACT_SHA256}  ${archive}" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP" pinact
+      - name: Check that every action is pinned to a commit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: '"$RUNNER_TEMP/pinact" run --check --verify-comment'
+
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.24"
+      - name: Audit every workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uvx zizmor@1.33.1 --no-progress --persona=regular .
+
+  anneal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned Anneal 0.2.0-alpha.18 toolchain
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+          file="$RUNNER_TEMP/anneal-toolchain-linux-x86_64.tar.zst"
+          url="https://github.com/google/anneal/releases/download/anneal-toolchain-f0489d845663-6f5c841a7b2cddad/anneal-toolchain-linux-x86_64.tar.zst"
+          sha256="6f5c841a7b2cddada1d3663f88cf8001212da41b31d082b90ed6f9f8881e63b7"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$file" "$url"
+          echo "${sha256}  ${file}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/anneal"
+          tar --zstd -xf "$file" -C "$RUNNER_TEMP/anneal"
+          rm -f "$file"
+      - name: Capture MIR for SamplePos::new in src/core.rs
+        run: sh verification/anneal/capture.sh "$RUNNER_TEMP/anneal" "$RUNNER_TEMP/anneal-capture"
