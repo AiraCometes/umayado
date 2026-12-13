@@ -1,0 +1,771 @@
+//! End-to-end tests against the real `speech.dll` and GGUF models.
+//!
+//! Every test here is `#[ignore]` because it loads a 650 MB model. Run them
+//! with the three paths in the environment:
+//!
+//! ```text
+//! set UMAYADO_DLL=...\speech.dll
+//! set UMAYADO_ASR=...\Haas-616M-ja-dialogue-v1.0-Q8_0.gguf
+//! set UMAYADO_VAD=...\silero-vad-309K-v6.2-F32.gguf
+//! set UMAYADO_MEDIA=...\mf\in
+//! cargo test --release --test real_models -- --ignored --nocapture
+//! ```
+//!
+//! `UMAYADO_LONG` optionally names a one-hour recording for the memory test,
+//! which then also checks that the window never grew beyond one region.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "an integration test fails loudly, naming what refused"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+use umayado::app;
+use umayado::core::{SamplePos, Utterance};
+use umayado::decode::AudioSource;
+use umayado::engine::{Engine, Model, Task};
+use umayado::pipeline;
+use umayado::refuse::Refusal;
+
+struct Fixtures {
+    dll: PathBuf,
+    asr: PathBuf,
+    vad: PathBuf,
+    media: PathBuf,
+}
+
+impl Fixtures {
+    fn from_env() -> Self {
+        let var = |name: &str| {
+            let message = format!("環境変数 {name} を設定してください");
+            PathBuf::from(std::env::var_os(name).expect(&message))
+        };
+        Self {
+            dll: var("UMAYADO_DLL"),
+            asr: var("UMAYADO_ASR"),
+            vad: var("UMAYADO_VAD"),
+            media: var("UMAYADO_MEDIA"),
+        }
+    }
+
+    fn transcribe(&self, input: &Path, output: &Path) -> Result<app::Summary, Refusal> {
+        app::transcribe(
+            input,
+            &self.asr,
+            &self.vad,
+            output,
+            &self.dll,
+            &mut |_, _| {},
+        )
+    }
+
+    fn utterances(&self, input: &Path) -> Vec<Utterance> {
+        let engine = Engine::load_from(&self.dll).expect("speech.dll");
+        let threads = Engine::worker_threads();
+        let asr = Model::load(&engine, &self.asr, Task::Recognition, threads).expect("ASR");
+        let vad = Model::load(&engine, &self.vad, Task::Detection, threads).expect("VAD");
+        let mut source = AudioSource::open(input).expect("audio");
+        let mut heard = Vec::new();
+        pipeline::run(&mut source, &asr, &vad, &mut heard, &mut |_, _| {}).expect("transcript");
+        heard
+    }
+}
+
+fn temp() -> TempDir {
+    tempfile::tempdir().expect("一時ディレクトリを作れません")
+}
+
+fn assert_clean(output: &Path) {
+    assert!(
+        !output.exists(),
+        "出力ファイルが残っています: {}",
+        output.display()
+    );
+    assert_no_part(output);
+}
+
+fn assert_no_part(output: &Path) {
+    let mut part = output.as_os_str().to_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    assert!(
+        !part.exists(),
+        "作業ファイルが残っています: {}",
+        part.display()
+    );
+}
+
+fn write_wav(path: &Path, seconds: f64, rate: u32) {
+    let samples = (seconds * f64::from(rate)) as u32;
+    let data_bytes = samples.saturating_mul(2);
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    bytes.resize(44 + data_bytes as usize, 0);
+    fs::write(path, bytes).expect("WAV を書けません");
+}
+
+fn write_mp3(wav: &Path, output: &Path, xing: bool) -> Option<PathBuf> {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(wav);
+    if !xing {
+        command.args(["-write_xing", "0"]);
+    }
+    command
+        .args(["-c:a", "libmp3lame", "-b:a", "32k", "-ar", "24000"])
+        .arg(output);
+    command
+        .status()
+        .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn the_same_audio_gives_the_same_spans_and_text() {
+    let fixtures = Fixtures::from_env();
+    let input = fixtures.media.join("a.opus");
+    let first = fixtures.utterances(&input);
+    let second = fixtures.utterances(&input);
+
+    assert!(first.len() >= 5, "発話が少なすぎます: {}", first.len());
+    assert_eq!(first, second, "2 回の実行で発話が変わりました");
+    for (index, utterance) in first.iter().enumerate() {
+        assert_eq!(utterance.index, index);
+        assert!(utterance.span.start() < utterance.span.end());
+        assert!(!utterance.text.trim().is_empty());
+        if let Some(previous) = index.checked_sub(1).map(|previous| &first[previous]) {
+            assert!(
+                previous.span.end() <= utterance.span.start(),
+                "区間が重なっています: {:?} と {:?}",
+                previous.span,
+                utterance.span
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_transcript_is_one_utterance_per_lf_line() {
+    let fixtures = Fixtures::from_env();
+    let media = &fixtures.media;
+    let dir = temp();
+    for name in ["a.opus", "a.wma", "two.mp4"] {
+        let input = media.join(name);
+        if !input.is_file() {
+            continue;
+        }
+        let output = dir.path().join(format!("{name}.txt"));
+        let summary = fixtures
+            .transcribe(&input, &output)
+            .unwrap_or_else(|refusal| panic!("{name}: {refusal}"));
+        let text = fs::read_to_string(&output).expect("transcript");
+        assert_eq!(text.matches('\n').count(), summary.count, "{name}");
+        assert!(!text.contains('\r'), "{name}");
+        assert!(text.ends_with('\n'), "{name}");
+        assert!(summary.count > 0, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_file_it_cannot_read_is_refused() {
+    let fixtures = Fixtures::from_env();
+    let input = fixtures.media.join("junk.mp4");
+    let dir = temp();
+    let output = dir.path().join("junk.txt");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("junk.mp4 が通りました");
+    assert!(matches!(refusal, Refusal::Unreadable { .. }), "{refusal}");
+    assert_eq!(refusal.exit_code(), 2);
+    assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_file_with_no_audio_track_is_refused() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("video_only.mp4");
+    let made = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "color=black:s=64x64:d=1", "-an", "-c:v", "libx264"])
+        .arg(&input)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("ffmpeg がないため、音声トラックのないファイルを作れず、この検査を飛ばします");
+        return;
+    }
+    let output = dir.path().join("video_only.txt");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("音声トラックのないファイルが通りました");
+    assert!(matches!(refusal, Refusal::NoAudioTrack { .. }), "{refusal}");
+    assert_eq!(refusal.exit_code(), 2);
+    assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn silence_is_refused_as_having_no_speech() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("silent.wav");
+    write_wav(&input, 4.0, 16_000);
+    let output = dir.path().join("silent.txt");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("無音が通りました");
+    assert!(matches!(refusal, Refusal::NoSpeech { .. }), "{refusal}");
+    assert_eq!(refusal.exit_code(), 2);
+    assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn an_empty_audio_track_is_refused() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("empty.wav");
+    write_wav(&input, 0.0, 16_000);
+    let output = dir.path().join("empty.txt");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("空の音声が通りました");
+    assert!(matches!(refusal, Refusal::EmptyAudio { .. }), "{refusal}");
+    assert_eq!(refusal.exit_code(), 2);
+    assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_transcript_is_never_overwritten() {
+    let fixtures = Fixtures::from_env();
+    let input = fixtures.media.join("a.opus");
+    let dir = temp();
+    let output = dir.path().join("kept.txt");
+    fs::write(&output, "利用者が直した文\n").expect("既存の出力を置けません");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("既存の出力が上書きされました");
+    assert!(matches!(refusal, Refusal::OutputExists { .. }), "{refusal}");
+    assert_eq!(refusal.exit_code(), 2);
+    assert_eq!(
+        fs::read_to_string(&output).expect("既存の出力"),
+        "利用者が直した文\n"
+    );
+    assert_no_part(&output);
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_missing_input_is_refused() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = fixtures.media.join("no-such-recording.wav");
+    let output = dir.path().join("missing.txt");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("ない入力が通りました");
+    assert!(matches!(refusal, Refusal::InputMissing { .. }), "{refusal}");
+    assert_eq!(refusal.exit_code(), 2);
+    assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_model_of_the_wrong_task_is_refused() {
+    let fixtures = Fixtures::from_env();
+    let input = fixtures.media.join("a.opus");
+    let dir = temp();
+    let output = dir.path().join("wrong-task.txt");
+    let refusal = app::transcribe(
+        &input,
+        &fixtures.vad,
+        &fixtures.vad,
+        &output,
+        &fixtures.dll,
+        &mut |_, _| {},
+    )
+    .expect_err("VAD モデルが音声認識モデルとして通りました");
+    assert!(matches!(refusal, Refusal::Engine { .. }), "{refusal}");
+    assert_eq!(refusal.exit_code(), 1);
+    assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads the real models, takes about five minutes"]
+fn one_hour_of_audio_stays_inside_the_window() {
+    let Some(long) = std::env::var_os("UMAYADO_LONG").map(PathBuf::from) else {
+        eprintln!("UMAYADO_LONG が未設定のため、この検査を飛ばします");
+        return;
+    };
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let output = dir.path().join("long.txt");
+    let started = std::time::Instant::now();
+    let summary = fixtures
+        .transcribe(&long, &output)
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+    let elapsed = started.elapsed().as_secs_f64();
+
+    let rate = 16_000_u64;
+    let bound = ((pipeline::MAX_SPEECH_S + 3.0) * rate as f64) as u64;
+    assert!(
+        summary.max_window_samples <= bound,
+        "窓が {} サンプルまで育ちました（上限 {bound}）",
+        summary.max_window_samples
+    );
+    assert!(summary.count > 0);
+    assert!(
+        elapsed < summary.length.seconds() * 4.0,
+        "{elapsed:.0} 秒は実時間の 4 倍を超えています"
+    );
+    eprintln!(
+        "1 時間: {} 発話, 窓の最大 {} サンプル, {elapsed:.0} 秒",
+        summary.count, summary.max_window_samples
+    );
+}
+
+fn read_all(path: &Path) -> (f64, Option<umayado::decode::Damage>) {
+    let mut source = AudioSource::open(path).expect("audio");
+    let rate = f64::from(umayado::core::RATE);
+    let (mut chunk, mut samples) = (Vec::new(), 0_usize);
+    loop {
+        chunk.clear();
+        if !source.read(&mut chunk).expect("read") {
+            break;
+        }
+        samples += chunk.len();
+    }
+    (samples as f64 / rate, source.damage())
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_damaged_stretch_is_reported_and_keeps_the_file_clock() {
+    let fixtures = Fixtures::from_env();
+    let mut bytes = fs::read(fixtures.media.join("a.ogg")).expect("a.ogg");
+    let third = bytes.len() / 3;
+    for at in (third..third + 20_000).step_by(7) {
+        bytes[at] ^= 0x5A;
+    }
+    let dir = temp();
+    let damaged = dir.path().join("damaged.ogg");
+    fs::write(&damaged, &bytes).expect("write");
+    let (seconds, damage) = read_all(&damaged);
+    let damage = damage.expect("壊れた箇所が報告されません");
+    assert!(
+        (35.0..45.0).contains(&damage.first_at.seconds()),
+        "{damage:?}"
+    );
+    assert!(
+        (119.9..120.1).contains(&seconds),
+        "長さが変わりました: {seconds}"
+    );
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_cut_tail_is_reported() {
+    let fixtures = Fixtures::from_env();
+    let bytes = fs::read(fixtures.media.join("a.mp3")).expect("a.mp3");
+    let dir = temp();
+    let cut = dir.path().join("cut.mp3");
+    fs::write(&cut, &bytes[..300_000]).expect("write");
+    let (_, damage) = read_all(&cut);
+    assert!(damage.is_some(), "末尾が切れたことが報告されません");
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn intact_media_reports_no_damage() {
+    let fixtures = Fixtures::from_env();
+    for name in [
+        "a.flac", "a.m4a", "a.mkv", "a.mp3", "a.ogg", "a.opus", "a.webm", "a.wma",
+    ] {
+        let (_, damage) = read_all(&fixtures.media.join(name));
+        assert_eq!(damage, None, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_tail_cut_inside_the_last_half_second_is_reported() {
+    let fixtures = Fixtures::from_env();
+    let bytes = fs::read(fixtures.media.join("a.mp3")).expect("a.mp3");
+    let dir = temp();
+    let cut = dir.path().join("cut-near-end.mp3");
+    fs::write(&cut, &bytes[..bytes.len() - 3_000]).expect("write");
+    let (_, damage) = read_all(&cut);
+    assert!(damage.is_some(), "末尾が切れたことが報告されません");
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn an_intact_mp3_without_a_xing_header_reports_no_damage() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let path = dir.path().join("no-xing.mp3");
+    let Some(input) = write_mp3(&fixtures.media.join("a.wav"), &path, false) else {
+        eprintln!("ffmpeg がないため、この検査を飛ばします");
+        return;
+    };
+    // An ID3v1 tag sits in the last 128 bytes, where a reader that guesses the
+    // length from the file's size counts it as audio that never came.
+    let mut bytes = fs::read(&input).expect("no-xing.mp3");
+    bytes.extend_from_slice(b"TAG");
+    bytes.resize(bytes.len() + 125, 0);
+    fs::write(&input, &bytes).expect("write");
+
+    let (seconds, damage) = read_all(&input);
+    assert_eq!(
+        damage, None,
+        "Xing ヘッダのない無傷の MP3 が損傷と報告されました"
+    );
+    assert!(
+        (119.9..120.1).contains(&seconds),
+        "長さが変わりました: {seconds}"
+    );
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn an_mp3_with_a_xing_header_cut_short_reports_damage() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let path = dir.path().join("xing.mp3");
+    let Some(input) = write_mp3(&fixtures.media.join("a.wav"), &path, true) else {
+        eprintln!("ffmpeg がないため、この検査を飛ばします");
+        return;
+    };
+    let mut bytes = fs::read(&input).expect("xing.mp3");
+    assert!(bytes.len() > 3_000, "MP3 が短すぎます: {}", bytes.len());
+    bytes.truncate(bytes.len() - 3_000);
+    fs::write(&input, &bytes).expect("write");
+
+    let (_, damage) = read_all(&input);
+    assert!(
+        damage.is_some(),
+        "Xing ヘッダ付きで 3000 バイト切れた MP3 が報告されませんでした"
+    );
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn an_input_named_like_the_work_file_is_never_touched() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("rec.txt.part");
+    let output = dir.path().join("rec.txt");
+    fs::copy(fixtures.media.join("a.wav"), &input).expect("copy");
+    let before = fs::read(&input).expect("read");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("作業ファイルと同名の入力が通りました");
+    assert!(matches!(refusal, Refusal::PartExists { .. }), "{refusal}");
+    assert_eq!(
+        fs::read(&input).expect("read"),
+        before,
+        "入力が変わりました"
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_long_output_path_transcribes_in_place() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let mut nested = dir.path().to_path_buf();
+    for _ in 0..12 {
+        nested.push("0123456789abcdef0123456789abcdef");
+    }
+    fs::create_dir_all(&nested).expect("深いディレクトリを作れません");
+    let output = nested.join("録音.txt");
+    assert!(
+        output.as_os_str().to_string_lossy().len() > 260,
+        "出力先が 260 文字に届いていません: {}",
+        output.display()
+    );
+
+    let summary = fixtures
+        .transcribe(&fixtures.media.join("a.opus"), &output)
+        .unwrap_or_else(|refusal| panic!("長い出力先が通りません: {refusal}"));
+    assert!(summary.count > 0);
+    assert!(output.is_file(), "出力先にファイルがありません");
+    assert_no_part(&output);
+    let text = fs::read_to_string(&output).expect("transcript");
+    assert!(text.ends_with('\n'), "書き起こしが LF で終わっていません");
+}
+
+fn samples_of(path: &Path) -> Vec<f32> {
+    let mut source = AudioSource::open(path).expect("audio");
+    let mut all = Vec::new();
+    while source.read(&mut all).expect("read") {}
+    all
+}
+
+/// The shift that lines `other` up with `reference`, in samples: positive
+/// when `other` starts late, negative when it starts early.
+fn samples_late(reference: &[f32], other: &[f32]) -> i64 {
+    let (from, to) = (16_000 * 10, 16_000 * 20);
+    let score = |shift: i64| -> f64 {
+        (from..to)
+            .map(|index| {
+                let moved = usize::try_from(index as i64 + shift).expect("inside");
+                f64::from(reference[index]) * f64::from(other[moved])
+            })
+            .sum()
+    };
+    (-400_i64..=400)
+        .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+        .expect("a shift")
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn compressed_audio_starts_where_the_file_starts() {
+    let fixtures = Fixtures::from_env();
+    let reference = samples_of(&fixtures.media.join("a.wav"));
+    let mut misplaced = Vec::new();
+    for name in [
+        "a.flac", "a.m4a", "a.mkv", "a.mov", "a.mp3", "a.ogg", "a.opus", "a.webm", "a.wma",
+    ] {
+        let late = samples_late(&reference, &samples_of(&fixtures.media.join(name)));
+        eprintln!("{name}: {late}");
+        if late.abs() > 2 {
+            misplaced.push(format!("{name} {late}"));
+        }
+    }
+    assert!(
+        misplaced.is_empty(),
+        "ずれている形式があります: {misplaced:?}"
+    );
+}
+
+fn write_mp4_opus(wav: &Path, output: &Path) -> Option<PathBuf> {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(wav)
+        .args(["-c:a", "libopus", "-f", "mp4"])
+        .arg(output)
+        .status()
+        .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn opus_inside_mp4_starts_where_the_file_starts() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let wav = fixtures.media.join("a.wav");
+    let input = dir.path().join("a-opus.mp4");
+    let Some(input) = write_mp4_opus(&wav, &input) else {
+        eprintln!("ffmpeg がないため、Opus の MP4 を作れず、この検査を飛ばします");
+        return;
+    };
+    let reference = samples_of(&wav);
+    let samples = samples_of(&input);
+    let late = samples_late(&reference, &samples);
+    eprintln!(
+        "a-opus.mp4: {late} サンプル、{} サンプル（原本 {}）",
+        samples.len(),
+        reference.len()
+    );
+    assert!(
+        late.abs() <= 2,
+        "Opus の MP4 が {late} サンプルずれています"
+    );
+    let missing = reference.len().abs_diff(samples.len());
+    assert!(
+        missing <= 1_600,
+        "Opus の MP4 が原本より {missing} サンプル短い"
+    );
+}
+
+fn write_delayed_mp4(wav: &Path, output: &Path) -> Option<PathBuf> {
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-itsoffset",
+            "2",
+            "-i",
+        ])
+        .arg(wav)
+        .args(["-c:a", "aac", "-f", "mp4"])
+        .arg(output)
+        .status()
+        .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn an_edit_list_that_starts_late_keeps_its_silence() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("delayed.mp4");
+    let Some(input) = write_delayed_mp4(&fixtures.media.join("a.wav"), &input) else {
+        eprintln!("ffmpeg がないため、遅れて始まる MP4 を作れず、この検査を飛ばします");
+        return;
+    };
+    let samples = samples_of(&input);
+    let reference = samples_of(&fixtures.media.join("a.wav"));
+    let lead = |samples: &[f32]| {
+        samples
+            .iter()
+            .position(|sample| sample.abs() > 0.01)
+            .expect("音声がありません")
+    };
+    let delay = lead(&samples).saturating_sub(lead(&reference));
+    assert!(
+        (16_000 * 19 / 10..=16_000 * 2).contains(&delay),
+        "2 秒遅れて始まる音声が {delay} サンプル分しか遅れていません"
+    );
+    let tail = samples.len().abs_diff(reference.len() + delay);
+    assert!(tail <= 1_600, "末尾が {tail} サンプルずれています");
+    // The progress bar runs to the length the output has, and the silence the
+    // edit list plays is part of it.
+    let stated = AudioSource::open(&input)
+        .expect("audio")
+        .duration()
+        .expect("MP4 の長さが分かりません");
+    let read = SamplePos::new(samples.len() as u64);
+    let error = stated.seconds() - read.seconds();
+    assert!(
+        error.abs() < 0.1,
+        "進捗の長さが {:.3} 秒で、読めた長さ {:.3} 秒と {error:.3} 秒違います",
+        stated.seconds(),
+        read.seconds()
+    );
+}
+
+/// An AAC-in-MP4 of 1.92 s, which is 30 AAC frames at 16 kHz, so the decoder
+/// hands out exactly the audio the file declares and no padding. A late one
+/// starts half a second in, which an MP4 writes as an empty leading edit.
+fn write_aac_mp4(dir: &TempDir, name: &str, late: bool) -> Option<PathBuf> {
+    let path = dir.path().join(name);
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if late {
+        command.args(["-itsoffset", "0.5"]);
+    }
+    let made = command
+        .args(["-f", "lavfi", "-i"])
+        .arg("sine=frequency=440:sample_rate=16000:duration=1.92")
+        .args(["-c:a", "aac", "-b:a", "96k", "-ar", "16000"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|status| status.success());
+    made.then_some(path)
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn the_progress_length_is_the_audio_the_mp4_source_yields() {
+    // The file's own count includes its encoder priming, and the edit list
+    // either skips that priming or plays silence in front of the audio. The
+    // progress bar runs to the audio and the silence, which is what the source
+    // reads, so the priming comes off the count exactly once.
+    let dir = temp();
+    for (name, late) in [("plain.m4a", false), ("late.m4a", true)] {
+        let Some(path) = write_aac_mp4(&dir, name, late) else {
+            eprintln!("ffmpeg がないため、AAC の MP4 を作れず、この検査を飛ばします");
+            return;
+        };
+        let mut source = AudioSource::open(&path).expect("audio");
+        let stated = source.duration().expect("MP4 の長さが分かりません");
+        let mut chunk = Vec::new();
+        let mut samples = 0_u64;
+        loop {
+            chunk.clear();
+            if !source.read(&mut chunk).expect("read") {
+                break;
+            }
+            samples += chunk.len() as u64;
+        }
+        assert_eq!(
+            stated,
+            SamplePos::new(samples),
+            "{name} の進捗の長さが、読めた長さと違います"
+        );
+    }
+}
+
+fn write_short_audio_wmv(output: &Path) -> Option<PathBuf> {
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2",
+            "-c:v",
+            "wmv2",
+            "-c:a",
+            "wmav2",
+        ])
+        .arg(output)
+        .status()
+        .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
+}
+
+#[test]
+#[ignore = "writes a WMV that only Media Foundation reads"]
+fn audio_shorter_than_its_video_is_not_damage() {
+    let dir = temp();
+    let path = dir.path().join("short-audio.wmv");
+    let Some(path) = write_short_audio_wmv(&path) else {
+        eprintln!("ffmpeg がないため、映像より音声が短い WMV を作れず、この検査を飛ばします");
+        return;
+    };
+    let (seconds, damage) = read_all(&path);
+    assert!(seconds > 1.5, "音声が {seconds} 秒しか読めません");
+    assert_eq!(damage, None, "映像より短い音声が損傷と報告されました");
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_media_foundation_file_cut_short_reports_damage() {
+    let fixtures = Fixtures::from_env();
+    let bytes = fs::read(fixtures.media.join("a.wma")).expect("a.wma");
+    let dir = temp();
+    let cut = dir.path().join("cut.wma");
+    fs::write(&cut, &bytes[..bytes.len() * 3 / 5]).expect("write");
+    let (seconds, damage) = read_all(&cut);
+    assert!(seconds < 100.0, "切れた WMA が全部読めました: {seconds}");
+    assert!(damage.is_some(), "末尾が切れた WMA が報告されません");
+}

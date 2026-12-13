@@ -1,0 +1,107 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+  KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+  KACHE_OCI_USERNAME: ${{ github.actor }}
+  KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --all-targets
+      - name: Doc tests (when lib or workspace exists)
+        shell: bash
+        run: |
+          if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then
+            cargo test --doc
+          fi
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+      - name: Miri on the pure tests
+        run: cargo +nightly miri test --lib
+
+  quint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: sh verification/quint/verify.sh
+
+  lean:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: verification/lean
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y elan
+      - run: lean -DwarningAsError=true TickRounding.lean
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+      - name: Verify the 16 kHz clock and the sample range
+        uses: model-checking/kani-github-action@v1
+        with:
+          kani-version: "0.68.0"
+          # Three harnesses replace a conversion with `#[kani::stub]`, which
+          # Kani 0.68.0 refuses unless its unstable stubbing feature is on.
+          args: -Z stubbing
+
+  # The Media Foundation reader is Windows-only, and no other job builds it.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --lib

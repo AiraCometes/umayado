@@ -1,0 +1,6 @@
+/target
+*.gguf
+speech.dll
+*.part
+.ohmyrust/
+mutants.out*/

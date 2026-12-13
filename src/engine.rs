@@ -1,0 +1,625 @@
+//! The wrappers own the objects
+//! libspeech returns and free them in the order the C API requires: a request
+//! or a detection before the model that made it, and the model before the
+//! library leaves.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fmt;
+use std::path::Path;
+use std::ptr;
+use std::sync::Arc;
+
+use libloading::Library;
+
+use crate::core::{RATE, SamplePos, Span};
+
+/// The API major version this build speaks.
+pub const API_MAJOR: i32 = 4;
+
+/// VAD region options, in seconds and milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct VadOptions {
+    /// `min_silence_duration_ms`: how long silence must last to end a region.
+    pub min_silence_ms: i32,
+    /// `speech_pad_ms`: padding added before and after each region.
+    pub pad_ms: i32,
+    /// `max_speech_duration_s`: the longest a region may be.
+    pub max_speech_s: f64,
+}
+
+/// What a model must be able to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// Audio to text, through `speech_transcribe`.
+    Recognition,
+    /// Audio to the regions where someone speaks.
+    Detection,
+}
+
+impl Task {
+    fn code(self) -> i32 {
+        match self {
+            Self::Recognition => 1,
+            Self::Detection => 2,
+        }
+    }
+
+    fn japanese(self) -> &'static str {
+        match self {
+            Self::Recognition => "音声認識",
+            Self::Detection => "音声区間検出",
+        }
+    }
+}
+
+/// `speech_option` values from speech.h, C API 4.6.
+const OPT_MIN_SILENCE_DURATION_MS: i32 = 41;
+const OPT_SPEECH_PAD_MS: i32 = 42;
+const OPT_MAX_SPEECH_DURATION_S: i32 = 43;
+
+/// What libspeech or its use refused, in words a user can read.
+#[derive(Clone, Debug)]
+pub struct EngineError {
+    detail: String,
+}
+
+impl EngineError {
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+
+    /// The message without its prefix.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+type EngineStatus = i32;
+
+macro_rules! ffi {
+    ($($name:ident: ($($arg:ty),* $(,)?) -> $ret:ty;)*) => {
+        $(
+            // SAFETY: a value of this type is a pointer into speech.dll, called
+            // only inside an unsafe block whose arguments match the declaration
+            // in speech.h.
+            type $name = unsafe extern "C" fn($($arg),*) -> $ret;
+        )*
+    };
+}
+
+ffi! {
+    FnStatus: () -> i32;
+    FnStatusOn: (*mut c_void) -> i32;
+    FnLastError: () -> *const c_char;
+    FnLoadParamsNew: (*mut *mut c_void) -> i32;
+    FnPtr: (*mut c_void) -> ();
+    FnLoadParamsSetDevice: (*mut c_void, *const c_char) -> i32;
+    FnLoadParamsSetThreads: (*mut c_void, c_int) -> i32;
+    FnModelLoad: (*const c_char, *const c_void, *mut *mut c_void) -> i32;
+    FnModelInfoOpen: (*const c_char, *mut *mut c_void) -> i32;
+    FnModelInfoTask: (*const c_void) -> c_int;
+    FnRequestNew: (*mut c_void, *mut *mut c_void) -> i32;
+    FnRequestSetInt: (*mut c_void, c_int, i64) -> i32;
+    FnRequestSetFloat: (*mut c_void, c_int, f64) -> i32;
+    FnRequestSetAudio: (*mut c_void, *const f32, usize, c_int) -> i32;
+    FnRequestRun: (*mut c_void) -> i32;
+    FnRequestResult: (*const c_void) -> *const c_void;
+    FnResultText: (*const c_void) -> *const c_char;
+    FnDetectionStart: (*const c_void, c_int, *mut *mut c_void) -> i32;
+    FnDetectionPush: (*mut c_void, *const f32, usize) -> i32;
+    FnDetectionRegionCount: (*const c_void) -> usize;
+    FnDetectionRegion: (*const c_void, usize, *mut f64, *mut f64) -> i32;
+    FnDetectionSpeaking: (*const c_void, *mut f64, *mut c_int) -> c_int;
+}
+
+struct Fns {
+    api_major: FnStatus,
+    last_error: FnLastError,
+    load_params_new: FnLoadParamsNew,
+    load_params_free: FnPtr,
+    load_params_set_device: FnLoadParamsSetDevice,
+    load_params_set_threads: FnLoadParamsSetThreads,
+    model_load: FnModelLoad,
+    model_free: FnPtr,
+    model_info_free: FnPtr,
+    model_info_open: FnModelInfoOpen,
+    model_info_task: FnModelInfoTask,
+    request_new: FnRequestNew,
+    request_free: FnPtr,
+    request_set_int: FnRequestSetInt,
+    request_set_float: FnRequestSetFloat,
+    request_set_audio: FnRequestSetAudio,
+    transcribe: FnRequestRun,
+    request_result: FnRequestResult,
+    result_text: FnResultText,
+    detection_start: FnDetectionStart,
+    detection_free: FnPtr,
+    detection_push: FnDetectionPush,
+    detection_end: FnStatusOn,
+    detection_region_count: FnDetectionRegionCount,
+    detection_region: FnDetectionRegion,
+    detection_speaking: FnDetectionSpeaking,
+}
+
+/// The library, once it has proved it speaks this program's API version.
+pub struct Engine {
+    fns: Fns,
+    _library: Library,
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Engine").finish_non_exhaustive()
+    }
+}
+
+fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, EngineError> {
+    let terminated = format!("{name}\0");
+    // SAFETY: the caller names a function this program was built against, the
+    // type is that function's declaration, and the library stays alive in
+    // `Engine` for longer than any copied pointer is called.
+    let found = unsafe { library.get::<T>(terminated.as_bytes()) }
+        .map_err(|error| EngineError::new(format!("speech.dll に {name} がありません: {error}")))?;
+    Ok(*found)
+}
+
+impl Engine {
+    /// Loads the library at `path` and checks its API version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library cannot be loaded, lacks a symbol this
+    /// program calls, or reports another API major version.
+    pub fn load_from(path: &Path) -> Result<Arc<Self>, EngineError> {
+        if !path.is_file() {
+            return Err(EngineError::new(format!(
+                "speech.dll が見つかりません: {}",
+                path.display()
+            )));
+        }
+        // SAFETY: loading a DLL runs its initializers, which is the point of
+        // this call, and the handle is owned by `Engine` until it is dropped.
+        let library = unsafe { Library::new(path) }
+            .map_err(|error| EngineError::new(format!("speech.dll を読み込めません: {error}")))?;
+        let fns = Fns {
+            api_major: symbol(&library, "speech_api_version_major")?,
+            last_error: symbol(&library, "speech_last_error")?,
+            load_params_new: symbol(&library, "speech_load_params_new")?,
+            load_params_free: symbol(&library, "speech_load_params_free")?,
+            load_params_set_device: symbol(&library, "speech_load_params_set_device")?,
+            load_params_set_threads: symbol(&library, "speech_load_params_set_threads")?,
+            model_load: symbol(&library, "speech_model_load")?,
+            model_free: symbol(&library, "speech_model_free")?,
+            model_info_free: symbol(&library, "speech_model_info_free")?,
+            model_info_open: symbol(&library, "speech_model_info_open")?,
+            model_info_task: symbol(&library, "speech_model_info_task")?,
+            request_new: symbol(&library, "speech_request_new")?,
+            request_free: symbol(&library, "speech_request_free")?,
+            request_set_int: symbol(&library, "speech_request_set_int")?,
+            request_set_float: symbol(&library, "speech_request_set_float")?,
+            request_set_audio: symbol(&library, "speech_request_set_audio")?,
+            transcribe: symbol(&library, "speech_transcribe")?,
+            request_result: symbol(&library, "speech_request_result")?,
+            result_text: symbol(&library, "speech_result_text")?,
+            detection_start: symbol(&library, "speech_detection_start")?,
+            detection_free: symbol(&library, "speech_detection_free")?,
+            detection_push: symbol(&library, "speech_detection_push")?,
+            detection_end: symbol(&library, "speech_detection_end")?,
+            detection_region_count: symbol(&library, "speech_detection_region_count")?,
+            detection_region: symbol(&library, "speech_detection_region")?,
+            detection_speaking: symbol(&library, "speech_detection_speaking")?,
+        };
+        // SAFETY: the version function takes no arguments and returns an int.
+        let major = unsafe { (fns.api_major)() };
+        if major != API_MAJOR {
+            return Err(EngineError::new(format!(
+                "API のメジャーバージョンが一致しません（必要 {API_MAJOR}、実際 {major}）"
+            )));
+        }
+        Ok(Arc::new(Self {
+            fns,
+            _library: library,
+        }))
+    }
+
+    fn last_error(&self) -> String {
+        // SAFETY: the pointer is either NULL or a NUL-terminated UTF-8 string
+        // that lives until the next call into the library on this thread, and
+        // it is copied before this function returns.
+        let message = unsafe { (self.fns.last_error)() };
+        if message.is_null() {
+            return String::from("理由は報告されていません");
+        }
+        // SAFETY: as above, the pointer is non-NULL and NUL-terminated.
+        unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn check(&self, status: EngineStatus, what: &str) -> Result<(), EngineError> {
+        if status < 0 {
+            let reason = self.last_error();
+            return Err(EngineError::new(format!("{what}に失敗しました: {reason}")));
+        }
+        Ok(())
+    }
+
+    fn check_task(&self, path: &Path, task: Task) -> Result<(), EngineError> {
+        let name = c_path(path)?;
+        let mut info: *mut c_void = ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated for the whole call and `info`
+        // outlives it; the library writes one owned pointer into it.
+        let status = unsafe { (self.fns.model_info_open)(name.as_ptr(), &mut info) };
+        self.check(status, "モデルファイルの読み込み")?;
+        if info.is_null() {
+            return Err(EngineError::new(format!(
+                "モデルファイルの情報がありません: {}",
+                path.display()
+            )));
+        }
+        // SAFETY: `info` is the object `speech_model_info_open` returned.
+        let actual = unsafe { (self.fns.model_info_task)(info) };
+        // SAFETY: `info` is freed exactly once here and is not used after.
+        unsafe { (self.fns.model_info_free)(info) };
+        if actual != task.code() {
+            return Err(EngineError::new(format!(
+                "{}モデルが必要ですが、このファイルは別の種類です（{}）",
+                task.japanese(),
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Threads for a model: half the machine, at least one.
+    #[must_use]
+    pub fn worker_threads() -> i32 {
+        std::thread::available_parallelism()
+            .map_or(1, |count| count.get() / 2)
+            .max(1) as i32
+    }
+}
+
+fn c_path(path: &Path) -> Result<CString, EngineError> {
+    let text = path.to_str().ok_or_else(|| {
+        EngineError::new(format!("パスが UTF-8 ではありません: {}", path.display()))
+    })?;
+    CString::new(text)
+        .map_err(|_| EngineError::new(format!("パスに NUL 文字があります: {}", path.display())))
+}
+
+/// A loaded model. Every request and detection borrows it, so the library
+/// frees it only after they are gone.
+#[derive(Debug)]
+pub struct Model {
+    engine: Arc<Engine>,
+    ptr: *mut c_void,
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `speech_model_load` and is freed once; every
+        // request and detection borrows this model, so none is alive here.
+        unsafe { (self.engine.fns.model_free)(self.ptr) };
+    }
+}
+
+impl Model {
+    /// Loads `path` after checking it declares `task`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file is missing, declares another task, or
+    /// the library cannot load it.
+    pub fn load(
+        engine: &Arc<Engine>,
+        path: &Path,
+        task: Task,
+        threads: i32,
+    ) -> Result<Self, EngineError> {
+        engine.check_task(path, task)?;
+        let name = c_path(path)?;
+        let mut params: *mut c_void = ptr::null_mut();
+        // SAFETY: the library writes one owned pointer into `params`.
+        let status = unsafe { (engine.fns.load_params_new)(&mut params) };
+        engine.check(status, "読み込み設定の作成")?;
+        if params.is_null() {
+            return Err(EngineError::new("読み込み設定がありません"));
+        }
+        let mut guard = LoadParamsGuard {
+            engine: engine.as_ref(),
+            params,
+        };
+        // SAFETY: `params` is the object the constructor returned.
+        let status = unsafe { (engine.fns.load_params_set_device)(params, c"cpu".as_ptr()) };
+        engine.check(status, "実行デバイスの設定")?;
+        // SAFETY: `params` is the same live settings object, whose thread
+        // count the library copies.
+        let status = unsafe { (engine.fns.load_params_set_threads)(params, threads) };
+        engine.check(status, "スレッド数の設定")?;
+        let mut model: *mut c_void = ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated, `params` is a live settings object,
+        // and the library writes one owned model pointer into `model`.
+        let status = unsafe { (engine.fns.model_load)(name.as_ptr(), params, &mut model) };
+        guard.free();
+        engine.check(status, "モデルの読み込み")?;
+        if model.is_null() {
+            return Err(EngineError::new(format!(
+                "モデルがありません: {}",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            engine: Arc::clone(engine),
+            ptr: model,
+        })
+    }
+
+    /// A request with no input and no option set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library refuses to make one.
+    pub fn request(&self) -> Result<Request<'_>, EngineError> {
+        let mut request: *mut c_void = ptr::null_mut();
+        // SAFETY: the model outlives the request by the borrow, and the
+        // library writes one owned pointer into `request`.
+        let status = unsafe { (self.engine.fns.request_new)(self.ptr, &mut request) };
+        self.engine.check(status, "リクエストの作成")?;
+        if request.is_null() {
+            return Err(EngineError::new("リクエストがありません"));
+        }
+        Ok(Request {
+            model: self,
+            ptr: request,
+        })
+    }
+}
+
+struct LoadParamsGuard<'a> {
+    engine: &'a Engine,
+    params: *mut c_void,
+}
+
+impl LoadParamsGuard<'_> {
+    fn free(&mut self) {
+        if !self.params.is_null() {
+            // SAFETY: `params` came from `speech_load_params_new` and is freed
+            // once, after which the NULL check above keeps it from being freed
+            // again.
+            unsafe { (self.engine.fns.load_params_free)(self.params) };
+            self.params = ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for LoadParamsGuard<'_> {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+/// One recognition request against an ASR model.
+#[derive(Debug)]
+pub struct Request<'m> {
+    model: &'m Model,
+    ptr: *mut c_void,
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `speech_request_new` and is freed once,
+        // before the model it borrows.
+        unsafe { (self.model.engine.fns.request_free)(self.ptr) };
+    }
+}
+
+impl Request<'_> {
+    /// Sets an integer option.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model does not take the option or the value.
+    pub fn set_int(&self, option: i32, value: i64) -> Result<(), EngineError> {
+        // SAFETY: `ptr` is a live request and the library copies the value.
+        let status = unsafe { (self.model.engine.fns.request_set_int)(self.ptr, option, value) };
+        self.model.engine.check(status, "整数オプションの設定")
+    }
+
+    /// Sets a number option.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model does not take the option or the value.
+    pub fn set_float(&self, option: i32, value: f64) -> Result<(), EngineError> {
+        // SAFETY: `ptr` is a live request and the library copies the value.
+        let status = unsafe { (self.model.engine.fns.request_set_float)(self.ptr, option, value) };
+        self.model.engine.check(status, "数値オプションの設定")
+    }
+
+    /// Gives the request mono samples at [`RATE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sample count is refused.
+    pub fn set_audio(&self, samples: &[f32]) -> Result<(), EngineError> {
+        // SAFETY: `samples` is valid for `samples.len()` reads for the whole
+        // call, which is all the C API reads of it.
+        let status = unsafe {
+            (self.model.engine.fns.request_set_audio)(
+                self.ptr,
+                samples.as_ptr(),
+                samples.len(),
+                RATE as c_int,
+            )
+        };
+        self.model.engine.check(status, "音声の設定")
+    }
+
+    /// Runs the recognition and returns the text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library cannot transcribe or reports no result.
+    pub fn transcribe(&self) -> Result<String, EngineError> {
+        // SAFETY: `ptr` is a live request with audio set.
+        let status = unsafe { (self.model.engine.fns.transcribe)(self.ptr) };
+        self.model.engine.check(status, "音声認識")?;
+        // SAFETY: the result belongs to the request and is read before the
+        // request is dropped; the call takes it by const pointer.
+        let result = unsafe { (self.model.engine.fns.request_result)(self.ptr) };
+        if result.is_null() {
+            return Err(EngineError::new("認識結果がありません"));
+        }
+        // SAFETY: a non-NULL result owns a NUL-terminated UTF-8 text, which
+        // the next call copies before the result is freed.
+        let text = unsafe { (self.model.engine.fns.result_text)(result) };
+        if text.is_null() {
+            return Ok(String::new());
+        }
+        // SAFETY: as above, the pointer is NUL-terminated and still alive.
+        Ok(unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+
+/// A streamed detection against a VAD model.
+#[derive(Debug)]
+pub struct Detection<'m> {
+    request: Request<'m>,
+    ptr: *mut c_void,
+}
+
+impl Drop for Detection<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `speech_detection_start` and is freed once,
+        // before the request and model it was started on.
+        unsafe { (self.request.model.engine.fns.detection_free)(self.ptr) };
+    }
+}
+
+impl<'m> Detection<'m> {
+    /// Starts a detection of mono samples at [`RATE`] with `options` copied
+    /// into it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model is not a detection model or an option
+    /// does not apply.
+    pub fn start(vad: &'m Model, options: VadOptions) -> Result<Self, EngineError> {
+        let request = vad.request()?;
+        request.set_int(
+            OPT_MIN_SILENCE_DURATION_MS,
+            i64::from(options.min_silence_ms),
+        )?;
+        request.set_int(OPT_SPEECH_PAD_MS, i64::from(options.pad_ms))?;
+        request.set_float(OPT_MAX_SPEECH_DURATION_S, options.max_speech_s)?;
+        let mut detection: *mut c_void = ptr::null_mut();
+        // SAFETY: the request holds no audio and is alive for as long as the
+        // detection; the library copies its options and writes one owned
+        // pointer into `detection`.
+        let status = unsafe {
+            (request.model.engine.fns.detection_start)(request.ptr, RATE as c_int, &mut detection)
+        };
+        request.model.engine.check(status, "音声区間検出の開始")?;
+        if detection.is_null() {
+            return Err(EngineError::new("音声区間検出がありません"));
+        }
+        Ok(Self {
+            request,
+            ptr: detection,
+        })
+    }
+
+    /// Gives the detection the next mono samples at [`RATE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the detection has ended or its push failed.
+    pub fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        // SAFETY: `ptr` is a live detection and `samples` is valid for
+        // `samples.len()` reads for the whole call.
+        let status = unsafe {
+            (self.request.model.engine.fns.detection_push)(
+                self.ptr,
+                samples.as_ptr(),
+                samples.len(),
+            )
+        };
+        self.request.model.engine.check(status, "音声区間の検出")
+    }
+
+    /// Ends the audio and gives the regions left.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the detection already ended or failed.
+    pub fn end(&mut self) -> Result<(), EngineError> {
+        // SAFETY: `ptr` is a live detection that has not ended.
+        let status = unsafe { (self.request.model.engine.fns.detection_end)(self.ptr) };
+        self.request
+            .model
+            .engine
+            .check(status, "音声区間検出の終了")
+    }
+
+    /// The number of regions given so far.
+    #[must_use]
+    pub fn region_count(&self) -> usize {
+        // SAFETY: `ptr` is a live detection.
+        unsafe { (self.request.model.engine.fns.detection_region_count)(self.ptr) }
+    }
+
+    /// The region at `index`, with each edge on the 16 kHz sample nearest the
+    /// time the VAD gave.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library refuses the index or gives a time
+    /// that a real span cannot have.
+    pub fn region(&self, index: usize) -> Result<Span, EngineError> {
+        let mut start = 0.0_f64;
+        let mut end = 0.0_f64;
+        // SAFETY: `ptr` is a live detection and the two doubles outlive the
+        // call, which only writes them.
+        let status = unsafe {
+            (self.request.model.engine.fns.detection_region)(self.ptr, index, &mut start, &mut end)
+        };
+        self.request
+            .model
+            .engine
+            .check(status, "音声区間の取り出し")?;
+        Span::from_seconds(start, end)
+            .ok_or_else(|| EngineError::new(format!("区間の時刻が不正です: {start}..{end}")))
+    }
+
+    /// Where the region under way began, while it has not been given yet.
+    #[must_use]
+    pub fn speaking_start(&self) -> Option<SamplePos> {
+        let mut start = 0.0_f64;
+        // SAFETY: `ptr` is a live detection; the NULL `kept` is allowed and
+        // the double outlives the call.
+        let speaking = unsafe {
+            (self.request.model.engine.fns.detection_speaking)(
+                self.ptr,
+                &mut start,
+                ptr::null_mut(),
+            )
+        };
+        (speaking > 0)
+            .then_some(start)
+            .and_then(SamplePos::from_seconds)
+    }
+}

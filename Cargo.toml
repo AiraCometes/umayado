@@ -1,0 +1,40 @@
+[package]
+name = "umayado"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Offline Japanese transcription of long recordings on the CPU"
+license = "MIT"
+
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[dependencies]
+libloading = "0.8"
+rubato = "5.1.1"
+symphonia = { version = "0.6.1", features = ["all"] }
+symphonia-opus = "0.1.3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
