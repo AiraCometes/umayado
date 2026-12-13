@@ -1,25 +1,20 @@
 #!/bin/sh
-# Checks the timeline model on a clean machine: the types, the named traces,
-# every state reachable within QUINT_MAX_STEPS transitions, and a longer random
-# walk through the states the bound does not reach.
-#
 #   ./verification/quint/verify.sh
 #   QUINT_MAX_STEPS=10 ./verification/quint/verify.sh
 set -eu
 cd "$(dirname "$0")"
 
 : "${QUINT_MAX_STEPS:=8}"
-: "${QUINT_VERSION:=0.35.0}"
-: "${APALACHE_VERSION:=0.62.4}"
 
 command -v node >/dev/null || { echo "node is needed for quint" >&2; exit 1; }
 command -v java >/dev/null || { echo "a JRE 17 or newer is needed for Apalache" >&2; exit 1; }
 
+APALACHE_VERSION=${APALACHE_VERSION:-$(node -p "require('./package.json').apalacheVersion")}
 npm ci --no-audit --no-fund
 
 echo "node     $(node --version)"
 echo "java     $(java -version 2>&1 | head -n 1)"
-echo "quint    $(npx --no-install quint --version), pinned to $QUINT_VERSION"
+echo "quint    $(npx --no-install quint --version)"
 echo "apalache $APALACHE_VERSION, downloaded by quint into \$HOME/.quint"
 
 npx --no-install quint typecheck timeline.qnt

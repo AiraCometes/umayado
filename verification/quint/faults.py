@@ -2,71 +2,87 @@
 """Runs the timeline model against mutations that break what it claims.
 
 Each fault is a change to `timeline.qnt` that a regression in
-`src/timeline.rs` could make too. The model has to catch every one of them,
-with `quint test` or with `quint verify`, or the invariant that was supposed to
-check it has a hole.
+`src/timeline.rs` could make too, together with the invariant that has to
+report it. `quint verify` has to name that invariant in a counterexample, so
+a run that fails for any other reason does not count as a catch.
 
-    python3 faults.py [--max-steps N]
+    python verification/quint/faults.py [--max-steps N]
 
-Exit code 0 means every fault was caught. A fault that gets through is printed
-and makes the script fail.
+Exit code 0 means every fault was caught by the invariant it names, 1 means a
+fault got through the model, and 2 means a fault could not be checked at all.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 
 HERE = pathlib.Path(__file__).resolve().parent
+APALACHE_VERSION = os.getenv("APALACHE_VERSION") or json.loads(
+    (HERE / "package.json").read_text(encoding="utf-8")
+)["apalacheVersion"]
 SOURCE = (HERE / "timeline.qnt").read_text(encoding="utf-8")
-QUINT = ["npx", "--no-install", "quint"]
+QUINT = [shutil.which("npx") or "npx", "--no-install", "quint"]
 
-INVARIANTS = [
-    "clockAccounts",
-    "reportIsOneStretch",
-    "lostIsReported",
-    "silenceIsReported",
-    "reportIsInsideTheStream",
-    "noClockBeforeAudio",
-]
+# `quint verify` prefixes the name of every invariant a counterexample breaks
+# with this mark. A failing run that carries no mark failed in its own setup.
+BROKEN = "\u274c"
 
-# (what the fault breaks, text to replace, its replacement, how many times that
-# text must appear)
-FAULTS: list[tuple[str, str, str, int]] = [
-    (
+
+class Fault(NamedTuple):
+    """One change to the model, and the invariant that has to catch it."""
+
+    breaks: str
+    caught_by: str
+    old: str
+    new: str
+    # How many times `old` must appear, so the fault hits the intended sites.
+    occurrences: int = 1
+
+
+FAULTS: list[Fault] = [
+    Fault(
         "a stretch of losses is counted once",
+        "reportIsOneStretch",
         "count' = if (lost) count else count + 1",
         "count' = count + 1",
-        1,
     ),
-    (
+    Fault(
         "a packet ends the stretch it arrived during",
-        "      lost' = false,\n"
-        "      // The packet ends the stretch that was open, and the hole it pays is a\n",
-        "      lost' = true,\n"
-        "      // The packet ends the stretch that was open, and the hole it pays is a\n",
-        1,
+        "lostIsReported",
+        "      clock' = pts + len,\n"
+        "      base' = if (base == -1) (if (clock == -1 and lost) ORIGIN else pts) else base,\n"
+        "      lost' = false,\n",
+        "      clock' = pts + len,\n"
+        "      base' = if (base == -1) (if (clock == -1 and lost) ORIGIN else pts) else base,\n"
+        "      lost' = true,\n",
     ),
-    (
+    Fault(
         "a hole is paid exactly once",
+        "clockAccounts",
         "owed' = if (pays) owed + hole else owed,",
         "owed' = if (pays) owed + 2 * hole else owed,",
         2,
     ),
-    (
+    Fault(
         "a hole that is paid is reported as damage",
+        "silenceIsReported",
         "val reports = (pays or corrupt) and not(lost)",
         "val reports = corrupt and not(lost)",
         2,
     ),
-    (
+    Fault(
         "a lost first packet is measured from where the audio starts",
+        "clockAccounts",
         "if (clock == -1 and lost) ORIGIN else clock",
         "clock",
-        1,
     ),
 ]
 
@@ -78,48 +94,64 @@ def run(command: list[str]) -> tuple[int, str]:
     return done.returncode, f"{done.stdout or ''}{done.stderr or ''}".strip()
 
 
+def broken(output: str) -> set[str]:
+    """The invariants the counterexample in `output` breaks."""
+    return {
+        line.split(BROKEN, 1)[1].strip()
+        for line in output.splitlines()
+        if BROKEN in line
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--max-steps", default="4", help="steps for the verify fallback")
+    parser.add_argument("--max-steps", default="4", help="steps for `quint verify`")
     options = parser.parse_args()
 
+    # The run's output is UTF-8 and the console may not be: keep the lines
+    # readable there instead of dying on the first mark it cannot encode.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+
     missed = 0
-    for name, old, new, expected in FAULTS:
-        count = SOURCE.count(old)
-        if count != expected:
-            print(f"cannot inject: {name}: its anchor appears {count} times, not {expected}")
-            missed += 1
+    uninjectable = 0
+    for fault in FAULTS:
+        count = SOURCE.count(fault.old)
+        if count != fault.occurrences:
+            print(f"cannot inject: {fault.breaks}: its anchor appears {count} times, not {fault.occurrences}")
+            uninjectable += 1
             continue
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "timeline.qnt"
-            path.write_text(SOURCE.replace(old, new), encoding="utf-8")
+            path.write_text(SOURCE.replace(fault.old, fault.new), encoding="utf-8")
             code, output = run(
                 [
                     *QUINT,
                     "verify",
                     f"--max-steps={options.max_steps}",
-                    "--apalache-version=0.62.4",
+                    f"--apalache-version={APALACHE_VERSION}",
                     str(path),
                     "--invariants",
-                    *INVARIANTS,
+                    fault.caught_by,
                 ]
             )
-            if code != 0:
-                print(f"caught by an invariant:  {name}")
-                for line in output.splitlines():
-                    if "\u274c" in line:
-                        # The console may not be UTF-8: keep the name, drop the mark.
-                        name_only = line.strip().replace("\u274c", "").strip()
-                        print(f"                         {name_only}")
-                continue
-            code, _ = run([*QUINT, "test", str(path)])
-            if code != 0:
-                print(f"caught by a run:         {name}")
-                continue
-            print(f"MISSED:                  {name}")
+        if code != 0 and fault.caught_by in broken(output):
+            print(f"caught by {fault.caught_by}: {fault.breaks}")
+            continue
+        if code == 0:
+            print(f"MISSED: {fault.breaks}: {fault.caught_by} still holds")
             print(output)
             missed += 1
+            continue
+        # No counterexample and no clean model: this fault was not checked, and
+        # the next one would not be either.
+        print(f"NOT CHECKED: {fault.breaks}: quint verify exited {code} without reporting {fault.caught_by}")
+        print(output)
+        return 2
 
+    if uninjectable:
+        print(f"{uninjectable} fault(s) could not be injected")
+        return 2
     if missed:
         print(f"{missed} fault(s) got through the model")
         return 1
@@ -128,4 +160,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except OSError as error:
+        print(f"NOT CHECKED: {error}")
+        sys.exit(2)

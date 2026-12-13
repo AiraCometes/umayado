@@ -19,19 +19,14 @@
 /// Only ordered timestamps, a fixed rate, zero origin and Room::Guessed
 /// are modeled. Each drain represents all chunks of the same kind.
 module timeline {
-  /// The room the output gives a hole, in ticks. `longest_hole` is 60 000
-  /// samples at 1 kHz, and a longer hole is a corrupt timestamp that is
-  /// counted and paid by nothing.
   pure val WINDOW = 2
 
   /// The furthest any packet's timestamp reaches, in ticks, so that a hole can
-  /// be absent, paid, or longer than the window.
-  pure val HORIZON = 5
+  /// be absent, paid, or one tick longer than the window.
+  pure val HORIZON = WINDOW + LENGTH + 1
 
-  /// The frames a packet carries.
   pure val LENGTH = 2
 
-  /// The tick the track's first sample sits at, `Origin::at`.
   pure val ORIGIN = 0
 
   /// `Clock.next`: the tick the next packet is expected at, or -1 while no
@@ -57,13 +52,13 @@ module timeline {
   /// -1 while the stream has lost nothing.
   var firstAt: int
 
-  /// `Timeline.silence_owed`, in frames.
+  /// `Timeline.silence_owed`, in ticks.
   var owed: int
 
-  /// `Timeline.held.len()`, in frames.
+  /// `Timeline.held.len()`, in ticks.
   var held: int
 
-  /// `Timeline.produced`, in frames.
+  /// `Timeline.produced`, in ticks.
   var produced: int
 
   /// The ticks a corrupt timestamp jumped over. They are counted, paid by
@@ -102,22 +97,16 @@ module timeline {
   /// `lost`.
   action packet(pts, len) = all {
     not(ended),
-    // Packets arrive in file order. A packet behind the clock is the case
-    // `a_packet_that_starts_early_has_no_gap` covers in Rust.
     clock == -1 or pts >= clock,
     val anchored = anchor(lost, clock)
     val hole = jump(pts, anchored)
     val corrupt = hole > WINDOW
     val pays = hole > 0 and not(corrupt)
-    // `note_lost` reports only when no stretch is open, which is what keeps a
-    // stretch of losses to one report of damage.
     val reports = (pays or corrupt) and not(lost)
     all {
       clock' = pts + len,
       base' = if (base == -1) (if (clock == -1 and lost) ORIGIN else pts) else base,
       lost' = false,
-      // The packet ends the stretch that was open, and the hole it pays is a
-      // stretch the packet itself ends: audio follows both.
       closed' = if (lost or reports) closed + 1 else closed,
       count' = if (reports) count + 1 else count,
       firstAt' = if (reports and count == 0) produced else firstAt,
@@ -148,7 +137,7 @@ module timeline {
   }
 
   /// A reader that walks the clock with no audio, `Step::Resume`. It pays the
-  /// hole it leaves and clears `lost` like a packet, but carries no frames.
+  /// hole it leaves and clears `lost` like a packet, but carries no audio.
   action resume(pts) = all {
     not(ended),
     clock == -1 or pts >= clock,
@@ -240,12 +229,6 @@ module timeline {
     }
   }
 
-  // Traces that name a concrete event sequence and the state it must end in.
-  //
-  // `quint verify` explores every reachable state; these runs say which
-  // sequences the numbers in the README came from, so that the Rust side can
-  // replay each one as `Step` values and compare.
-
   /// Three packets lost in a row are one stretch, reported once, at frame 0.
   run aStretchOfLossesIsReportedOnceTest = init
     .then(loss)
@@ -299,8 +282,8 @@ module timeline {
     .expect(count == 2 and closed == 1 and skipped == 3 and clock == 5)
     .expect(firstAt == 2 and produced == 2 and lost)
 
-  /// Every tick the file clock advanced over is one output frame, one frame
-  /// still to be paid, one frame held, or one tick of a corrupt timestamp. A
+  /// Every tick the file clock advanced over is one tick produced, one tick
+  /// still to be paid, one tick held, or one tick of a corrupt timestamp. A
   /// hole paid twice, or paid without the clock moving, breaks this.
   val clockAccounts =
     clock == -1 or (clock == base + produced + owed + held + skipped and base != -1)

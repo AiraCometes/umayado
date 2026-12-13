@@ -492,8 +492,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "large audio buffers for the 60-second cutoff")]
     fn quint_loss_traces() {
-        // One model tick spans 30 seconds at the test reader's 1 kHz.
-        let packet = |pts: i64| audio(pts * 30_000, 60_000);
+        // The model counts in ticks of 30 seconds: `TICK` frames at the 1 kHz
+        // the file and the reader share, which is `TICK_SAMPLES` of the 16 kHz
+        // samples `SamplePos` counts. `LENGTH` is the model's own, in ticks.
+        const TICK: u64 = 30_000;
+        const TICK_SAMPLES: u64 = 480_000;
+        const LENGTH: u64 = 2;
+        let file_frame = |ticks: u64| i64::try_from(ticks * TICK).unwrap_or(i64::MAX);
+        let packet = |ticks: u64| audio(file_frame(ticks), LENGTH * TICK);
         let lost = || (Step::Lost, Vec::new());
         let cases = [
             (vec![lost(), lost(), lost()], 1, 0, 0),
@@ -501,7 +507,11 @@ mod tests {
             (vec![lost(), packet(2), lost(), packet(4)], 2, 0, 6),
             (vec![packet(0), packet(5), packet(7)], 1, 2, 6),
             (
-                vec![packet(0), (Step::Resume { pts: 150_000 }, vec![]), lost()],
+                vec![
+                    packet(0),
+                    (Step::Resume { pts: file_frame(5) }, vec![]),
+                    lost(),
+                ],
                 2,
                 2,
                 2,
@@ -510,12 +520,12 @@ mod tests {
         for (steps, count, first, length) in cases {
             let mut line = timeline(None);
             let out = run(&mut line, steps);
-            assert_eq!(out.len(), length * 30_000);
+            assert_eq!(out.len() as u64, length * TICK);
             assert_eq!(
                 line.damage(),
                 Some(Damage {
                     count,
-                    first_at: SamplePos::new(first * 480_000)
+                    first_at: SamplePos::new(first * TICK_SAMPLES)
                 })
             );
         }
@@ -1124,24 +1134,6 @@ mod tests {
 #[cfg(kani)]
 mod verification {
     //! What Kani proves about the clock, for every input it can reach.
-    //!
-    //! Every harness here stays on the integer path. Two conversions are
-    //! replaced with an arbitrary result of the kind they return, so a proof
-    //! never turns on `f64` and never asks the solver to model a division:
-    //!
-    //! - `ticks_to_samples` runs on `f64`. The two harnesses that reach it
-    //!   prove what the integer policy does with whatever a tick count
-    //!   converts to.
-    //! - `frames_to_ticks` divides a 128-bit product. A harness for it over
-    //!   lengths up to 2^20 frames sat in bounded model checking for over
-    //!   twenty minutes, so the backward-step harness takes the step for any
-    //!   non-negative tick count instead.
-    //!
-    //! Two tests above cover what these leave open.
-    //! `a_frame_length_is_rounded_to_the_nearest_tick` checks the frame-to-tick
-    //! conversion at every count up to two million frames and all twelve bases
-    //! a reader gives, and `a_hole_is_owed_back_as_exactly_its_frames` covers
-    //! the two conversions agreeing.
 
     use super::*;
 
