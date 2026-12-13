@@ -490,6 +490,38 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "large audio buffers for the 60-second cutoff")]
+    fn quint_loss_traces() {
+        // One model tick spans 30 seconds at the test reader's 1 kHz.
+        let packet = |pts: i64| audio(pts * 30_000, 60_000);
+        let lost = || (Step::Lost, Vec::new());
+        let cases = [
+            (vec![lost(), lost(), lost()], 1, 0, 0),
+            (vec![packet(0), lost(), (Step::Truncated, vec![])], 1, 2, 2),
+            (vec![lost(), packet(2), lost(), packet(4)], 2, 0, 6),
+            (vec![packet(0), packet(5), packet(7)], 1, 2, 6),
+            (
+                vec![packet(0), (Step::Resume { pts: 150_000 }, vec![]), lost()],
+                2,
+                2,
+                2,
+            ),
+        ];
+        for (steps, count, first, length) in cases {
+            let mut line = timeline(None);
+            let out = run(&mut line, steps);
+            assert_eq!(out.len(), length * 30_000);
+            assert_eq!(
+                line.damage(),
+                Some(Damage {
+                    count,
+                    first_at: SamplePos::new(first * 480_000)
+                })
+            );
+        }
+    }
+
+    #[test]
     fn a_timestamp_jump_is_owed_back_as_silence_and_counted() {
         let mut line = timeline(None);
         let out = run(&mut line, vec![audio(0, 100), audio(300, 100)]);

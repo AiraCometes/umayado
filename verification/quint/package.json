@@ -1,0 +1,8 @@
+{
+  "name": "umayado-quint",
+  "private": true,
+  "description": "State model of the timeline's lost and delayed audio handling",
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}
