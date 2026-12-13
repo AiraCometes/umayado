@@ -158,9 +158,12 @@ fn mdhd_timescale(mdhd: &[u8]) -> Option<u32> {
 /// The media time of the first edit that plays media, skipping empty edits.
 fn first_media_time(elst: &[u8]) -> Option<u64> {
     let wide = *elst.first()? != 0;
-    let count = be_u32(elst, 4)?;
     let entry = if wide { 20 } else { 12 };
-    (0..usize::try_from(count).ok()?).find_map(|index| {
+    // A corrupt box can claim more entries than it holds, and every one past
+    // its end reads nothing, so the count stops at the box.
+    let held = elst.len().saturating_sub(8) / entry;
+    let count = usize::try_from(be_u32(elst, 4)?).ok()?.min(held);
+    (0..count).find_map(|index| {
         let at = 8 + index * entry;
         let media_time = if wide {
             i64::try_from(be_u64(elst, at + 8)?).ok()
@@ -223,6 +226,34 @@ mod tests {
 
     fn base(rate: u32) -> Option<TimeBase> {
         TimeBase::try_new(1, rate)
+    }
+
+    /// A `trak` whose `elst` states `count` entries whatever it holds.
+    fn with_edit_count(mut trak: Vec<u8>, count: u32) -> Vec<u8> {
+        let at = trak
+            .windows(4)
+            .position(|word| word == b"elst")
+            .expect("elst");
+        trak[at + 8..at + 12].copy_from_slice(&count.to_be_bytes());
+        trak
+    }
+
+    #[test]
+    fn an_edit_count_past_the_end_of_its_box_stops_at_the_box() {
+        // A corrupt MP4 states 4 294 967 295 entries in a box holding one
+        // empty edit, so every index past the first reads nothing and the
+        // search must end with the box instead of walking all of them.
+        let moov = with_edit_count(trak(1, 48_000, &[-1]), u32::MAX);
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(mp4_edit_start(&moov, 1, 48_000));
+        });
+        let read = receive.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(
+            read.expect("編集リストの読み取りが返ってきません"),
+            None,
+            "空の編集しかないのに開始位置が出ました"
+        );
     }
 
     #[test]
