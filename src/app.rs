@@ -166,24 +166,21 @@ fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
         ));
     }
     let slash = u16::from(b'\\');
+    // Every verbatim path starts with `\\?\`.
+    let prefix = [slash, slash, u16::from(b'?'), slash];
     let mut wide = Vec::with_capacity(given.len() + 8);
-    if given.starts_with(&[slash, slash, u16::from(b'?'), slash]) {
+    if given.starts_with(&prefix) {
         // Already verbatim, so the call can take it as it is.
         wide.extend_from_slice(&given);
-    } else if given.starts_with(&[slash, slash]) {
-        // A share path spells its verbatim form through `UNC`.
-        for character in [slash, slash, u16::from(b'?'), slash] {
-            wide.push(character);
-        }
-        for character in b"UNC\\" {
-            wide.push(u16::from(*character));
-        }
-        wide.extend_from_slice(&given[2..]);
     } else {
-        for character in [slash, slash, u16::from(b'?'), slash] {
-            wide.push(character);
+        wide.extend_from_slice(&prefix);
+        if given.starts_with(&[slash, slash]) {
+            // A share path spells its verbatim form through `UNC`.
+            wide.extend(b"UNC\\".iter().map(|byte| u16::from(*byte)));
+            wide.extend_from_slice(&given[2..]);
+        } else {
+            wide.extend_from_slice(&given);
         }
-        wide.extend_from_slice(&given);
     }
     wide.push(0);
     Ok(wide)

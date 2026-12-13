@@ -31,7 +31,7 @@ use crate::timeline::{Declared, Exactness, Step, Timeline};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 #[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaBuffer, IMFMediaType, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
+    IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
     MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_STREAMTICK,
@@ -623,7 +623,7 @@ impl MediaFoundationReader {
         }
         let mut flags = 0_u32;
         let mut timestamp = 0_i64;
-        let mut sample: Option<windows::Win32::Media::MediaFoundation::IMFSample> = None;
+        let mut sample: Option<IMFSample> = None;
         // SAFETY: `reader` is a live source reader, and the out-parameters
         // point at locals that outlive the call.
         let read = unsafe {
@@ -692,7 +692,7 @@ fn declared_frames(reader: &IMFSourceReader, rate: u32) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn sample_bytes(sample: &windows::Win32::Media::MediaFoundation::IMFSample) -> Option<Vec<u8>> {
+fn sample_bytes(sample: &IMFSample) -> Option<Vec<u8>> {
     // SAFETY: `sample` is a live sample, and the buffer it gives is owned here.
     let buffer: IMFMediaBuffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
     let mut data: *mut u8 = std::ptr::null_mut();

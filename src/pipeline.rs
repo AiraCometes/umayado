@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::core::{SamplePos, Span, Utterance, Window, WindowError, trim_target};
+use crate::core::{SamplePos, Utterance, Window, WindowError, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
 use crate::engine::{Detection, EngineError, Model, VadOptions};
 
@@ -42,8 +42,6 @@ pub struct Transcript {
     pub count: usize,
     /// Where the audio ended on the 16 kHz timeline, which is its length.
     pub length: SamplePos,
-    /// The last span emitted.
-    pub last_span: Option<Span>,
     /// What the decoder had to skip.
     pub damage: Option<Damage>,
     pub max_window_samples: u64,
@@ -216,7 +214,6 @@ impl Pass<'_> {
             };
             sink.utterance(&utterance)?;
             self.transcript.count += 1;
-            self.transcript.last_span = Some(span);
         }
         Ok(())
     }

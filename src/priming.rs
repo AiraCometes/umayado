@@ -102,13 +102,13 @@ pub(crate) fn dops_pre_skip(header: &[u8]) -> Option<u64> {
 pub(crate) fn mp4_edit_start(moov: &[u8], track_id: u32, rate: u32) -> Option<u64> {
     for trak in boxes(moov).filter(|(kind, _)| kind == b"trak") {
         let body = trak.1;
-        let id = child(body, b"tkhd").and_then(tkhd_track_id);
+        let id = child(body, b"tkhd").and_then(after_timestamps);
         if id != Some(track_id) {
             continue;
         }
         let timescale = child(body, b"mdia")
             .and_then(|mdia| child(mdia, b"mdhd"))
-            .and_then(mdhd_timescale)?;
+            .and_then(after_timestamps)?;
         let media_time = child(body, b"edts")
             .and_then(|edts| child(edts, b"elst"))
             .and_then(first_media_time)?;
@@ -153,17 +153,12 @@ fn be_u64(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
-fn tkhd_track_id(tkhd: &[u8]) -> Option<u32> {
-    match tkhd.first()? {
-        0 => be_u32(tkhd, 12),
-        _ => be_u32(tkhd, 20),
-    }
-}
-
-fn mdhd_timescale(mdhd: &[u8]) -> Option<u32> {
-    match mdhd.first()? {
-        0 => be_u32(mdhd, 12),
-        _ => be_u32(mdhd, 20),
+/// The u32 a full box states after its creation and modification times: a
+/// `tkhd`'s track id or an `mdhd`'s timescale.
+fn after_timestamps(bytes: &[u8]) -> Option<u32> {
+    match bytes.first()? {
+        0 => be_u32(bytes, 12),
+        _ => be_u32(bytes, 20),
     }
 }
 

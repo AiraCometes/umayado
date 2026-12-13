@@ -89,7 +89,7 @@ fn run(job: &Job) -> ExitCode {
     let mut progress = Progress::new();
     let dll = match dll_path() {
         Ok(path) => path,
-        Err(refusal) => return fail(&refusal, &mut progress),
+        Err(refusal) => return fail(&refusal),
     };
     let outcome = app::transcribe(
         &job.input,
@@ -117,12 +117,11 @@ fn run(job: &Job) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Err(refusal) => fail(&refusal, &mut progress),
+        Err(refusal) => fail(&refusal),
     }
 }
 
-fn fail(refusal: &Refusal, progress: &mut Progress) -> ExitCode {
-    progress.finish();
+fn fail(refusal: &Refusal) -> ExitCode {
     eprintln!("エラー: {refusal}");
     ExitCode::from(refusal.exit_code())
 }

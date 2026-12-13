@@ -132,10 +132,9 @@ impl To16k {
             let need = stage.resampler.input_frames_next();
             stage.block.resize(need, 0.0);
             let before = out.len();
-            stage.process(Some(partial.unwrap_or(0)), out, target - self.given)?;
+            stage.process(partial.take(), out, target - self.given)?;
             self.given += (out.len() - before) as u64;
             stage.block.clear();
-            partial = None;
         }
         Ok(())
     }

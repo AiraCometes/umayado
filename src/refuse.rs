@@ -1,6 +1,6 @@
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::decode::DecodeError;
 use crate::engine::EngineError;
@@ -39,7 +39,7 @@ pub enum Refusal {
 
 impl Refusal {
     #[must_use]
-    pub fn decode(path: &std::path::Path, error: DecodeError) -> Self {
+    pub fn decode(path: &Path, error: DecodeError) -> Self {
         let path = path.to_path_buf();
         match error {
             DecodeError::Missing => Self::InputMissing { path },
@@ -50,11 +50,7 @@ impl Refusal {
     }
 
     #[must_use]
-    pub fn pipeline(
-        input: &std::path::Path,
-        output: &std::path::Path,
-        error: PipelineError,
-    ) -> Self {
+    pub fn pipeline(input: &Path, output: &Path, error: PipelineError) -> Self {
         match error {
             PipelineError::Decode(error) => Self::decode(input, error),
             PipelineError::Engine(error) => Self::engine(error),
@@ -87,7 +83,7 @@ impl Refusal {
     }
 
     #[must_use]
-    pub fn output(path: &std::path::Path, error: io::Error) -> Self {
+    pub fn output(path: &Path, error: io::Error) -> Self {
         Self::OutputFailed {
             path: path.to_path_buf(),
             detail: error.to_string(),

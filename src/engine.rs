@@ -175,22 +175,6 @@ fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, EngineError> {
 }
 
 impl Engine {
-    /// Loads `speech.dll` beside the running executable.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the DLL is not there or does not speak API 4.
-    pub fn load_beside_exe() -> Result<Arc<Self>, EngineError> {
-        let exe = std::env::current_exe().map_err(|error| {
-            EngineError::new(format!("実行ファイルの場所を調べられません: {error}"))
-        })?;
-        let directory = exe.parent().ok_or_else(|| {
-            EngineError::new(format!("実行ファイルの場所がありません: {}", exe.display()))
-        })?;
-        let dll = directory.join("speech.dll");
-        Self::load_from(&dll)
-    }
-
     /// Loads the library at `path` and checks its API version.
     ///
     /// # Errors

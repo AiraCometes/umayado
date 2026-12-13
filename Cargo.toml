@@ -12,8 +12,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [lints.clippy]
 all = "deny"
-correctness = "deny"
-suspicious = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
