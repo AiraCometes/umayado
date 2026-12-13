@@ -60,8 +60,13 @@ pub enum PipelineError {
     EmptyAudio { damaged: bool },
     /// The audio held no speech.
     NoSpeech { damaged: bool },
-    /// The window did not hold a range a region needed.
+    /// The window did not hold a span a region needed.
     Window(WindowError),
+    /// The VAD kept a region open until the window reached its limit.
+    RegionUnfinished {
+        /// Samples the window held.
+        limit: u64,
+    },
     /// The destination could not take an utterance.
     Output(io::Error),
 }
@@ -86,7 +91,10 @@ impl From<EngineError> for PipelineError {
 
 impl From<WindowError> for PipelineError {
     fn from(error: WindowError) -> Self {
-        Self::Window(error)
+        match error {
+            WindowError::Full { limit } => Self::RegionUnfinished { limit },
+            error => Self::Window(error),
+        }
     }
 }
 
@@ -95,7 +103,9 @@ impl From<WindowError> for PipelineError {
 /// Each decoded chunk goes to the window and to the VAD, every region the VAD
 /// then gives is recognized from the window, and the window is trimmed to what
 /// the next region can still need, so its length is bounded by
-/// [`MAX_SPEECH_S`] plus the VAD's own margins rather than by the file.
+/// [`MAX_SPEECH_S`] plus the VAD's own margins rather than by the file. A VAD
+/// that keeps a region open past the window's limit stops the run, since
+/// dropping samples to stay under it would lose a later region's audio.
 ///
 /// # Errors
 ///
@@ -169,7 +179,7 @@ struct Pass<'a> {
 
 impl Pass<'_> {
     fn push(&mut self, chunk: &[f32]) -> Result<(), PipelineError> {
-        self.window.push(chunk);
+        self.window.push(chunk)?;
         self.transcript.max_window_samples = self
             .transcript
             .max_window_samples

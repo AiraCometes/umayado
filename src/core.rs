@@ -144,9 +144,20 @@ pub fn trim_target(speaking_start: Option<SamplePos>, pushed_end: SamplePos) -> 
     }
 }
 
-/// Why a window could not give a span's samples.
+/// The most samples the window holds: 60 seconds.
+///
+/// libspeech cuts a region at `max_speech_duration_s`, 25 s here, so the
+/// window normally peaks near that plus the 2 s idle margin, the region whose
+/// end still waits on the silence after it, and one push: under 30 s. Twice
+/// that leaves room for any of those to run long, and costs 3.8 MB.
+pub const WINDOW_LIMIT: u64 = 60 * RATE as u64;
+
+/// Why a window could not take samples or give a span's samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
+    /// Taking the samples would grow the window past its limit, which only a
+    /// VAD that never finishes its region can cause.
+    Full { limit: u64 },
     /// The span starts before the first sample the window kept.
     BeforeOrigin { start: SamplePos, origin: SamplePos },
     /// The span ends past the last sample the window holds.
@@ -157,18 +168,37 @@ pub enum WindowError {
 }
 
 /// Mono samples of the audio around the region under way, addressed by their
-/// place on the 16 kHz timeline.
-#[derive(Debug, Default)]
+/// place on the 16 kHz timeline, never more than a fixed limit of them.
+#[derive(Debug)]
 pub struct Window {
     origin: SamplePos,
     samples: VecDeque<f32>,
+    limit: u64,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self::with_limit(WINDOW_LIMIT)
+    }
 }
 
 impl Window {
-    /// An empty window at the start of the file.
+    /// An empty window at the start of the file that holds at most
+    /// [`WINDOW_LIMIT`] samples.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty window at the start of the file that holds at most `limit`
+    /// samples.
+    #[must_use]
+    pub fn with_limit(limit: u64) -> Self {
+        Self {
+            origin: SamplePos::ZERO,
+            samples: VecDeque::new(),
+            limit,
+        }
     }
 
     /// The place of the first kept sample.
@@ -194,8 +224,18 @@ impl Window {
     }
 
     /// Appends mono samples at the end of the window.
-    pub fn push(&mut self, samples: &[f32]) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WindowError::Full`] and keeps the window as it was when the
+    /// samples would grow it past its limit. It never drops samples to make
+    /// room, since a region given later could need them.
+    pub fn push(&mut self, samples: &[f32]) -> Result<(), WindowError> {
+        if self.samples.len() as u64 + samples.len() as u64 > self.limit {
+            return Err(WindowError::Full { limit: self.limit });
+        }
         self.samples.extend(samples.iter().copied());
+        Ok(())
     }
 
     /// The samples of `span`, which must lie inside the window.
@@ -353,7 +393,7 @@ mod tests {
             let mut window = Window::new();
             let mut pushed = Vec::new();
             for chunk in &chunks {
-                window.push(chunk);
+                window.push(chunk).expect("room");
                 pushed.extend(chunk.iter().copied());
             }
             prop_assert_eq!(window.len(), pushed.len());
@@ -369,7 +409,7 @@ mod tests {
             let mut window = Window::new();
             let mut pushed: Vec<f32> = Vec::new();
             for (chunk, fraction) in chunks.iter().zip(trims.iter().cycle()) {
-                window.push(chunk);
+                window.push(chunk).expect("room");
                 pushed.extend(chunk.iter().copied());
                 let before = window.origin();
                 let target = at((pushed.len() as f64 * fraction).floor() as u64);
@@ -387,12 +427,30 @@ mod tests {
         }
 
         #[test]
+        fn a_full_window_refuses_samples_and_keeps_what_it_held(
+            chunks in proptest::collection::vec(non_empty(32), chunk_count()),
+            limit in 0_u64..64,
+        ) {
+            let mut window = Window::with_limit(limit);
+            let mut pushed: Vec<f32> = Vec::new();
+            for chunk in &chunks {
+                match window.push(chunk) {
+                    Ok(()) => pushed.extend(chunk.iter().copied()),
+                    Err(error) => prop_assert_eq!(error, WindowError::Full { limit }),
+                }
+                prop_assert!(window.len() as u64 <= limit);
+                let held = window.slice(span(0, pushed.len() as u64)).expect("held span");
+                prop_assert_eq!(held, pushed.as_slice());
+            }
+        }
+
+        #[test]
         fn a_trim_rule_window_stays_bounded(chunks in long_chunks()) {
             let max_speech = 25 * u64::from(RATE);
             let mut window = Window::new();
             let mut pushed_end = SamplePos::ZERO;
             for length in &chunks {
-                window.push(&vec![0.0; *length]);
+                window.push(&vec![0.0; *length]).expect("room");
                 pushed_end = pushed_end.after(*length as u64);
                 let speaking = Some(pushed_end.before(max_speech));
                 window.trim_before(trim_target(speaking, pushed_end));
@@ -439,7 +497,7 @@ mod tests {
     #[test]
     fn slice_refuses_a_span_before_the_origin() {
         let mut window = Window::new();
-        window.push(&[1.0, 2.0, 3.0]);
+        window.push(&[1.0, 2.0, 3.0]).expect("room");
         window.trim_before(at(2));
         assert_eq!(
             window.slice(span(1, 3)),
@@ -453,7 +511,7 @@ mod tests {
     #[test]
     fn slice_refuses_a_span_past_the_end() {
         let mut window = Window::new();
-        window.push(&[1.0, 2.0, 3.0]);
+        window.push(&[1.0, 2.0, 3.0]).expect("room");
         assert_eq!(
             window.slice(span(0, 4)),
             Err(WindowError::PastEnd {
@@ -464,17 +522,23 @@ mod tests {
     }
 
     #[test]
+    fn a_window_holds_a_whole_region_and_its_margins() {
+        let longest = 25 * u64::from(RATE) + IDLE_MARGIN + 2 * u64::from(RATE);
+        assert!(WINDOW_LIMIT >= 2 * longest);
+    }
+
+    #[test]
     fn a_window_with_a_sample_is_not_empty() {
         let mut window = Window::new();
         assert!(window.is_empty());
-        window.push(&[0.0]);
+        window.push(&[0.0]).expect("room");
         assert!(!window.is_empty());
     }
 
     #[test]
     fn trimming_past_the_end_empties_the_window() {
         let mut window = Window::new();
-        window.push(&[1.0, 2.0, 3.0]);
+        window.push(&[1.0, 2.0, 3.0]).expect("room");
         window.trim_before(at(10));
         assert!(window.is_empty());
         assert_eq!(window.origin(), at(3));
@@ -484,7 +548,7 @@ mod tests {
     #[test]
     fn trimming_backwards_changes_nothing() {
         let mut window = Window::new();
-        window.push(&[1.0, 2.0, 3.0]);
+        window.push(&[1.0, 2.0, 3.0]).expect("room");
         window.trim_before(at(2));
         window.trim_before(at(1));
         assert_eq!(window.origin(), at(2));

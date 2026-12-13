@@ -30,6 +30,9 @@ pub enum Refusal {
     OutputFailed { path: PathBuf, detail: String },
     /// The engine or a model could not be used.
     Engine { detail: String },
+    /// The speech detector kept one region open for longer than the window
+    /// holds.
+    RegionUnfinished { seconds: u64 },
     /// A defect of this program, such as a sample range outside the window.
     Internal { detail: String },
 }
@@ -66,6 +69,9 @@ impl Refusal {
             PipelineError::Window(error) => Self::Internal {
                 detail: format!("音声の切り出しに失敗しました: {error:?}"),
             },
+            PipelineError::RegionUnfinished { limit } => Self::RegionUnfinished {
+                seconds: limit / u64::from(crate::core::RATE),
+            },
             PipelineError::Output(error) => Self::OutputFailed {
                 path: output.to_path_buf(),
                 detail: error.to_string(),
@@ -99,7 +105,10 @@ impl Refusal {
             | Self::NoSpeech { .. }
             | Self::OutputExists { .. }
             | Self::PartExists { .. } => 2,
-            Self::OutputFailed { .. } | Self::Engine { .. } | Self::Internal { .. } => 1,
+            Self::OutputFailed { .. }
+            | Self::Engine { .. }
+            | Self::RegionUnfinished { .. }
+            | Self::Internal { .. } => 1,
         }
     }
 }
@@ -158,6 +167,10 @@ impl fmt::Display for Refusal {
                 path.display()
             ),
             Self::Engine { detail } => write!(formatter, "音声認識エンジンのエラー: {detail}"),
+            Self::RegionUnfinished { seconds } => write!(
+                formatter,
+                "音声区間検出が区間を終えませんでした: {seconds} 秒を超えて 1 つの区間が続いています\n  音声を捨てずに、ここで処理を止めました。"
+            ),
             Self::Internal { detail } => write!(formatter, "内部エラー: {detail}"),
         }
     }
@@ -182,6 +195,22 @@ mod tests {
         assert!(text.contains("音声が入っていません"), "{text}");
         assert!(text.contains("壊れている可能性があります"), "{text}");
         assert_eq!(empty(true).exit_code(), 2);
+    }
+
+    #[test]
+    fn a_region_the_detector_never_finished_stops_the_run() {
+        let refusal = Refusal::pipeline(
+            std::path::Path::new("音声.wav"),
+            std::path::Path::new("音声.txt"),
+            PipelineError::RegionUnfinished { limit: 960_000 },
+        );
+        let text = refusal.to_string();
+        assert!(
+            text.contains("音声区間検出が区間を終えませんでした"),
+            "{text}"
+        );
+        assert!(text.contains("60 秒"), "{text}");
+        assert_eq!(refusal.exit_code(), 1);
     }
 
     #[test]
