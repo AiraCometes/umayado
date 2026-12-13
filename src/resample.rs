@@ -9,7 +9,7 @@
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 
-use crate::core::RATE;
+use crate::core::{RATE, SamplePos};
 
 /// Input frames the resampler takes per block.
 const BLOCK: usize = 1024;
@@ -109,7 +109,7 @@ impl To16k {
     ///
     /// Returns the resampler's reason when it refuses a block.
     pub(crate) fn finish(&mut self, out: &mut Vec<f32>) -> Result<(), String> {
-        let target = length_at_16k(self.taken, self.rate);
+        let target = SamplePos::from_frames(self.taken, self.rate).index();
         let Stage::Fft(stage) = &mut self.stage else {
             return Ok(());
         };
@@ -159,13 +159,6 @@ impl FftStage {
     }
 }
 
-/// How many 16 kHz samples `frames` frames at `rate` last, to the nearest.
-pub(crate) fn length_at_16k(frames: u64, rate: u32) -> u64 {
-    let rate = u128::from(rate.max(1));
-    let samples = (u128::from(frames) * u128::from(RATE) + rate / 2) / rate;
-    u64::try_from(samples).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,15 +202,6 @@ mod tests {
     }
 
     #[test]
-    fn a_length_rounds_to_the_nearest_sample() {
-        assert_eq!(length_at_16k(48_000, 48_000), 16_000);
-        assert_eq!(length_at_16k(1, 48_000), 0);
-        assert_eq!(length_at_16k(2, 48_000), 1);
-        assert_eq!(length_at_16k(44_100, 44_100), 16_000);
-        assert_eq!(length_at_16k(1, 8_000), 2);
-    }
-
-    #[test]
     #[cfg_attr(miri, ignore = "an FFT per block is too slow under Miri")]
     fn a_click_stays_where_the_file_has_it() {
         // One impulse at one second in a 48 kHz file lands at 16 000 at
@@ -244,7 +228,7 @@ mod tests {
             piece in 1_usize..5_000,
         ) {
             let out = convert(rate, &tone(rate, frames), piece);
-            prop_assert_eq!(out.len() as u64, length_at_16k(frames as u64, rate));
+            prop_assert_eq!(out.len() as u64, SamplePos::from_frames(frames as u64, rate).index());
         }
 
         #[test]

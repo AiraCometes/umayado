@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::core::{RATE, Span, Utterance, Window, WindowError, sample_range, trim_target};
+use crate::core::{SamplePos, Span, Utterance, Window, WindowError, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
 use crate::engine::{Detection, EngineError, Model, VadOptions};
 
@@ -40,9 +40,9 @@ impl Sink for Vec<Utterance> {
 pub struct Transcript {
     /// How many utterances were emitted.
     pub count: usize,
-    /// Seconds of audio in the file.
-    pub seconds: f64,
-    /// The last span emitted, in VAD seconds.
+    /// Where the audio ended on the 16 kHz timeline, which is its length.
+    pub length: SamplePos,
+    /// The last span emitted.
     pub last_span: Option<Span>,
     /// What the decoder had to skip.
     pub damage: Option<Damage>,
@@ -106,7 +106,7 @@ pub fn run(
     asr: &Model,
     vad: &Model,
     sink: &mut dyn Sink,
-    progress: &mut dyn FnMut(f64, Option<f64>),
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Transcript, PipelineError> {
     let options = VadOptions {
         min_silence_ms: MIN_SILENCE_MS,
@@ -117,7 +117,7 @@ pub fn run(
         detection: Detection::start(vad, options)?,
         window: Window::new(),
         asr,
-        pushed: 0,
+        pushed: SamplePos::ZERO,
         next_region: 0,
         transcript: Transcript::default(),
     };
@@ -135,10 +135,10 @@ pub fn run(
         pass.push(&chunk)?;
         pass.emit(sink)?;
         pass.trim();
-        progress(pass.pushed as f64 / f64::from(RATE), source.duration());
+        progress(pass.pushed, source.duration());
     }
 
-    if pass.pushed == 0 {
+    if pass.pushed == SamplePos::ZERO {
         return Err(PipelineError::EmptyAudio {
             damaged: source.damage().is_some(),
         });
@@ -148,7 +148,7 @@ pub fn run(
     pass.emit(sink)?;
 
     let mut transcript = pass.transcript;
-    transcript.seconds = pass.pushed as f64 / f64::from(RATE);
+    transcript.length = pass.pushed;
     transcript.damage = source.damage();
     if transcript.count == 0 {
         return Err(PipelineError::NoSpeech {
@@ -162,7 +162,7 @@ struct Pass<'a> {
     detection: Detection<'a>,
     window: Window,
     asr: &'a Model,
-    pushed: u64,
+    pushed: SamplePos,
     next_region: usize,
     transcript: Transcript,
 }
@@ -175,7 +175,7 @@ impl Pass<'_> {
             .max_window_samples
             .max(self.window.len() as u64);
         self.detection.push(chunk)?;
-        self.pushed += chunk.len() as u64;
+        self.pushed = self.pushed.after(chunk.len() as u64);
         Ok(())
     }
 
@@ -186,13 +186,15 @@ impl Pass<'_> {
 
     fn emit(&mut self, sink: &mut dyn Sink) -> Result<(), PipelineError> {
         while self.next_region < self.detection.region_count() {
-            let span = self.detection.region(self.next_region)?;
+            let span = self
+                .detection
+                .region(self.next_region)?
+                .clamped(self.pushed);
             self.next_region += 1;
-            let range = sample_range(span, self.pushed);
-            if range.is_empty() {
+            if span.is_empty() {
                 continue;
             }
-            let samples = self.window.slice(range)?;
+            let samples = self.window.slice(span)?;
             let text = recognise(self.asr, samples)?;
             if text.trim().is_empty() {
                 continue;

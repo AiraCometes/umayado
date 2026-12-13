@@ -1,21 +1,117 @@
 use std::collections::VecDeque;
-use std::ops::Range;
 
-/// A VAD region in seconds, exactly as libspeech reports it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The one rate every stage after the decoder works at, in Hz.
+pub const RATE: u32 = 16_000;
+
+/// A place on the 16 kHz timeline: the index of a sample from the start of
+/// the file, on the file's own clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SamplePos(u64);
+
+impl SamplePos {
+    /// The first sample of the file.
+    pub const ZERO: Self = Self(0);
+
+    #[must_use]
+    pub const fn new(index: u64) -> Self {
+        Self(index)
+    }
+
+    /// The sample's index from the start of the file.
+    #[must_use]
+    pub const fn index(self) -> u64 {
+        self.0
+    }
+
+    /// The sample nearest to `seconds`, or `None` for a time that is negative
+    /// or not a number.
+    #[must_use]
+    pub fn from_seconds(seconds: f64) -> Option<Self> {
+        let valid = seconds.is_finite() && seconds >= 0.0;
+        valid.then(|| Self((seconds * f64::from(RATE)).round() as u64))
+    }
+
+    /// The 16 kHz sample that `frames` frames at `rate` reach, to the
+    /// nearest sample, which is also how many 16 kHz samples they last.
+    #[must_use]
+    pub fn from_frames(frames: u64, rate: u32) -> Self {
+        let rate = u128::from(rate.max(1));
+        let samples = (u128::from(frames) * u128::from(RATE) + rate / 2) / rate;
+        Self(u64::try_from(samples).unwrap_or(u64::MAX))
+    }
+
+    /// Seconds from the start of the file, for people to read.
+    #[must_use]
+    pub fn seconds(self) -> f64 {
+        self.0 as f64 / f64::from(RATE)
+    }
+
+    /// The place `samples` samples later.
+    #[must_use]
+    pub const fn after(self, samples: u64) -> Self {
+        Self(self.0.saturating_add(samples))
+    }
+
+    /// The place `samples` samples earlier, or the start of the file.
+    #[must_use]
+    pub const fn before(self, samples: u64) -> Self {
+        Self(self.0.saturating_sub(samples))
+    }
+
+    /// How many samples lie from `earlier` up to this place, or 0 when
+    /// `earlier` is not earlier.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+/// A VAD region on the 16 kHz timeline, from `start` up to `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
-    /// Seconds from the start of the audio.
-    pub start: f64,
-    /// Seconds from the start of the audio.
-    pub end: f64,
+    start: SamplePos,
+    end: SamplePos,
 }
 
 impl Span {
-    /// A span of finite, non-negative seconds with `start <= end`.
+    /// A span from `start` to `end`, or `None` when it ends before it starts.
     #[must_use]
-    pub fn new(start: f64, end: f64) -> Option<Self> {
-        let valid = start.is_finite() && end.is_finite() && start >= 0.0 && start <= end;
-        valid.then_some(Self { start, end })
+    pub fn new(start: SamplePos, end: SamplePos) -> Option<Self> {
+        (start <= end).then_some(Self { start, end })
+    }
+
+    /// The span libspeech reports in seconds, with each edge on its nearest
+    /// sample, or `None` when either time is not a real place in the file.
+    #[must_use]
+    pub fn from_seconds(start: f64, end: f64) -> Option<Self> {
+        Self::new(
+            SamplePos::from_seconds(start)?,
+            SamplePos::from_seconds(end)?,
+        )
+    }
+
+    #[must_use]
+    pub fn start(self) -> SamplePos {
+        self.start
+    }
+
+    #[must_use]
+    pub fn end(self) -> SamplePos {
+        self.end
+    }
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
+    /// The part of the span before `available_end`, which is empty at
+    /// `available_end` when the span starts after it.
+    #[must_use]
+    pub fn clamped(self, available_end: SamplePos) -> Self {
+        let start = self.start.min(available_end);
+        let end = self.end.min(available_end);
+        Self { start, end }
     }
 }
 
@@ -30,77 +126,61 @@ pub struct Utterance {
     pub text: String,
 }
 
-/// The one rate every stage after the decoder works at, in Hz.
-pub const RATE: u32 = 16_000;
+/// Samples kept behind the audio already pushed when no region is under way:
+/// two seconds.
+pub const IDLE_MARGIN: u64 = 2 * RATE as u64;
 
-fn sample_at(seconds: f64) -> u64 {
-    (seconds * f64::from(RATE)).round() as u64
-}
-
-/// The sample range of `span`, clamped to `available_end`.
-///
-/// Rounds each edge to the nearest sample and never returns a range that
-/// starts after it ends or reaches past the samples that exist.
-#[must_use]
-pub fn sample_range(span: Span, available_end: u64) -> Range<u64> {
-    let start = sample_at(span.start).min(available_end);
-    let end = sample_at(span.end).min(available_end);
-    start..end.max(start)
-}
-
-/// Seconds kept behind the audio already pushed when no region is under way.
-pub const IDLE_MARGIN_SECONDS: f64 = 2.0;
-
-/// The sample index before which the window may drop samples.
+/// The place before which the window may drop samples.
 ///
 /// A region under way owns the samples from its start, so the window keeps
 /// them. With no region under way, the window keeps a margin larger than
 /// `speech_pad_ms` plus one VAD chunk, which is all a region that starts later
 /// can need.
 #[must_use]
-pub fn trim_target(speaking_start: Option<f64>, pushed_end: u64) -> u64 {
+pub fn trim_target(speaking_start: Option<SamplePos>, pushed_end: SamplePos) -> SamplePos {
     match speaking_start {
-        Some(start) => sample_at(start).min(pushed_end),
-        None => pushed_end.saturating_sub(sample_at(IDLE_MARGIN_SECONDS)),
+        Some(start) => start.min(pushed_end),
+        None => pushed_end.before(IDLE_MARGIN),
     }
 }
 
-/// Why a window could not give a sample range.
+/// Why a window could not give a span's samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
-    /// The range starts before the first sample the window kept.
-    BeforeOrigin { start: u64, origin: u64 },
-    /// The range ends past the last sample the window holds.
-    PastEnd { end: u64, available_end: u64 },
-    /// The range ends before it starts.
-    Reversed { start: u64, end: u64 },
+    /// The span starts before the first sample the window kept.
+    BeforeOrigin { start: SamplePos, origin: SamplePos },
+    /// The span ends past the last sample the window holds.
+    PastEnd {
+        end: SamplePos,
+        available_end: SamplePos,
+    },
 }
 
-/// Mono samples of the audio around the region under way, addressed by
-/// absolute sample index.
+/// Mono samples of the audio around the region under way, addressed by their
+/// place on the 16 kHz timeline.
 #[derive(Debug, Default)]
 pub struct Window {
-    origin: u64,
+    origin: SamplePos,
     samples: VecDeque<f32>,
 }
 
 impl Window {
-    /// An empty window at absolute sample 0.
+    /// An empty window at the start of the file.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The absolute index of the first kept sample.
+    /// The place of the first kept sample.
     #[must_use]
-    pub fn origin(&self) -> u64 {
+    pub fn origin(&self) -> SamplePos {
         self.origin
     }
 
-    /// The absolute index one past the last kept sample.
+    /// The place one past the last kept sample.
     #[must_use]
-    pub fn end(&self) -> u64 {
-        self.origin + self.samples.len() as u64
+    pub fn end(&self) -> SamplePos {
+        self.origin.after(self.samples.len() as u64)
     }
 
     #[must_use]
@@ -118,7 +198,7 @@ impl Window {
         self.samples.extend(samples.iter().copied());
     }
 
-    /// The samples of `range`, which must lie inside the window.
+    /// The samples of `span`, which must lie inside the window.
     ///
     /// Takes `&mut self` because a `VecDeque` is made contiguous before it can
     /// be borrowed as a slice, which moves its contents at most once per trim.
@@ -126,47 +206,38 @@ impl Window {
     /// # Errors
     ///
     /// Returns a [`WindowError`] rather than panicking or clamping when the
-    /// range starts before the origin, ends past the window, or is reversed.
-    pub fn slice(&mut self, range: Range<u64>) -> Result<&[f32], WindowError> {
+    /// span starts before the origin or ends past the window.
+    pub fn slice(&mut self, span: Span) -> Result<&[f32], WindowError> {
         let origin = self.origin;
         let available_end = self.end();
-        if range.start < origin {
+        if span.start < origin {
             return Err(WindowError::BeforeOrigin {
-                start: range.start,
+                start: span.start,
                 origin,
             });
         }
-        if range.end > available_end {
+        if span.end > available_end {
             return Err(WindowError::PastEnd {
-                end: range.end,
+                end: span.end,
                 available_end,
             });
         }
-        if range.end < range.start {
-            return Err(WindowError::Reversed {
-                start: range.start,
-                end: range.end,
-            });
-        }
-        let start = usize::try_from(range.start - origin).unwrap_or(usize::MAX);
-        let end = usize::try_from(range.end - origin).unwrap_or(usize::MAX);
+        let start = usize::try_from(span.start.since(origin)).unwrap_or(usize::MAX);
+        let end = usize::try_from(span.end.since(origin)).unwrap_or(usize::MAX);
         let samples = self.samples.make_contiguous();
         Ok(&samples[start..end])
     }
 
-    /// Drops every sample before absolute index `at`.
+    /// Drops every sample before `at`.
     ///
-    /// A target at or before the origin changes nothing; one past the end
+    /// A place at or before the origin changes nothing; one past the end
     /// empties the window and leaves its origin at the end.
-    pub fn trim_before(&mut self, at: u64) {
-        if at <= self.origin {
-            return;
-        }
-        let drop = usize::try_from(at - self.origin)
+    pub fn trim_before(&mut self, at: SamplePos) {
+        let drop = usize::try_from(at.since(self.origin))
             .unwrap_or(usize::MAX)
             .min(self.samples.len());
         self.samples.drain(..drop);
-        self.origin += drop as u64;
+        self.origin = self.origin.after(drop as u64);
     }
 }
 
@@ -204,61 +275,80 @@ mod tests {
         }
     }
 
-    fn chunk_count(long: bool) -> std::ops::Range<usize> {
-        match (cfg!(miri), long) {
-            (true, _) => 1..5_usize,
-            (false, true) => 1..64_usize,
-            (false, false) => 1..12_usize,
-        }
+    fn chunk_count() -> std::ops::Range<usize> {
+        if cfg!(miri) { 1..5_usize } else { 1..12_usize }
+    }
+
+    fn at(index: u64) -> SamplePos {
+        SamplePos::new(index)
+    }
+
+    fn span(start: u64, end: u64) -> Span {
+        Span::new(at(start), at(end)).unwrap_or_else(|| unreachable!())
     }
 
     fn span_strategy() -> impl Strategy<Value = Span> {
-        (0.0_f64..1.0e6, 0.0_f64..1.0e6).prop_map(|(a, b)| {
-            let (start, end) = if a <= b { (a, b) } else { (b, a) };
-            Span { start, end }
-        })
+        (0_u64..1_000_000_000, 0_u64..1_000_000_000).prop_map(|(a, b)| span(a.min(b), a.max(b)))
     }
 
     proptest! {
         #![proptest_config(config())]
 
         #[test]
-        fn sample_range_is_ordered_and_inside_the_stream(
-            span in span_strategy(),
+        fn a_clamped_span_is_inside_the_stream(
+            given in span_strategy(),
             available in 0_u64..=1_000_000_000,
         ) {
-            let range = sample_range(span, available);
-            prop_assert!(range.start <= range.end);
-            prop_assert!(range.end <= available);
+            let clamped = given.clamped(at(available));
+            prop_assert!(clamped.start() <= clamped.end());
+            prop_assert!(clamped.end() <= at(available));
         }
 
         #[test]
-        fn sample_range_is_monotonic(
+        fn clamping_keeps_the_order_of_spans(
             first in span_strategy(),
             second in span_strategy(),
             available in 0_u64..=1_000_000_000,
         ) {
-            let a = sample_range(first, available);
-            let b = sample_range(second, available);
-            if first.start <= second.start {
-                prop_assert!(a.start <= b.start);
+            let a = first.clamped(at(available));
+            let b = second.clamped(at(available));
+            if first.start() <= second.start() {
+                prop_assert!(a.start() <= b.start());
             }
-            if first.end <= second.end {
-                prop_assert!(a.end <= b.end);
+            if first.end() <= second.end() {
+                prop_assert!(a.end() <= b.end());
             }
         }
 
         #[test]
-        fn sample_range_keeps_a_span_that_fits(start in 0.0_f64..1.0e5, length in 0.0_f64..30.0) {
-            let span = Span { start, end: start + length };
-            let range = sample_range(span, u64::MAX);
-            prop_assert_eq!(range.start, sample_at(span.start));
-            prop_assert_eq!(range.end, sample_at(span.end));
+        fn a_span_that_fits_is_kept_whole(given in span_strategy()) {
+            prop_assert_eq!(given.clamped(given.end()), given);
+        }
+
+        #[test]
+        fn a_sample_time_comes_back_as_its_own_sample(index in 0_u64..100_000_000) {
+            let seconds = index as f64 / f64::from(RATE);
+            prop_assert_eq!(SamplePos::from_seconds(seconds), Some(at(index)));
+        }
+
+        #[test]
+        fn a_time_lands_on_its_nearest_sample(seconds in 0.0_f64..100_000.0) {
+            let position = SamplePos::from_seconds(seconds).unwrap_or_else(|| unreachable!());
+            prop_assert!((position.seconds() - seconds).abs() <= 0.5 / f64::from(RATE) + 1e-9);
+        }
+
+        #[test]
+        fn later_times_are_never_earlier_samples(
+            a in 0.0_f64..100_000.0,
+            b in 0.0_f64..100_000.0,
+        ) {
+            let (early, late) = (a.min(b), a.max(b));
+            prop_assert!(SamplePos::from_seconds(early) <= SamplePos::from_seconds(late));
         }
 
         #[test]
         fn slicing_the_window_returns_the_pushed_samples(
-            chunks in proptest::collection::vec(samples(64), chunk_count(false)),
+            chunks in proptest::collection::vec(samples(64), chunk_count()),
         ) {
             let mut window = Window::new();
             let mut pushed = Vec::new();
@@ -267,14 +357,14 @@ mod tests {
                 pushed.extend(chunk.iter().copied());
             }
             prop_assert_eq!(window.len(), pushed.len());
-            let all = window.slice(0..pushed.len() as u64).expect("full range");
+            let all = window.slice(span(0, pushed.len() as u64)).expect("full span");
             prop_assert_eq!(all, pushed.as_slice());
         }
 
         #[test]
         fn trimming_never_drops_a_sample_a_later_slice_needs(
-            chunks in proptest::collection::vec(non_empty(32), chunk_count(false)),
-            trims in proptest::collection::vec(0.0_f64..1.0, chunk_count(false)),
+            chunks in proptest::collection::vec(non_empty(32), chunk_count()),
+            trims in proptest::collection::vec(0.0_f64..1.0, chunk_count()),
         ) {
             let mut window = Window::new();
             let mut pushed: Vec<f32> = Vec::new();
@@ -282,79 +372,94 @@ mod tests {
                 window.push(chunk);
                 pushed.extend(chunk.iter().copied());
                 let before = window.origin();
-                let at = (pushed.len() as f64 * fraction).floor() as u64;
-                window.trim_before(at);
-                prop_assert_eq!(window.origin(), at.max(before));
+                let target = at((pushed.len() as f64 * fraction).floor() as u64);
+                window.trim_before(target);
+                prop_assert_eq!(window.origin(), target.max(before));
                 let kept = window.origin();
-                let held = window.slice(kept..pushed.len() as u64).expect("kept range");
+                let held = window
+                    .slice(span(kept.index(), pushed.len() as u64))
+                    .expect("kept span");
                 prop_assert_eq!(
                     held,
-                    &pushed[usize::try_from(kept).expect("small index")..]
+                    &pushed[usize::try_from(kept.index()).expect("small index")..]
                 );
             }
         }
 
         #[test]
         fn a_trim_rule_window_stays_bounded(chunks in long_chunks()) {
-            let max_speech = 25.0_f64;
+            let max_speech = 25 * u64::from(RATE);
             let mut window = Window::new();
-            let mut pushed_end = 0_u64;
+            let mut pushed_end = SamplePos::ZERO;
             for length in &chunks {
                 window.push(&vec![0.0; *length]);
-                pushed_end += *length as u64;
-                let speaking = Some(pushed_end as f64 / f64::from(RATE) - max_speech);
-                let target = trim_target(speaking, pushed_end);
-                window.trim_before(target);
-                let bound = sample_at(max_speech)
-                    + sample_at(IDLE_MARGIN_SECONDS)
-                    + *length as u64;
+                pushed_end = pushed_end.after(*length as u64);
+                let speaking = Some(pushed_end.before(max_speech));
+                window.trim_before(trim_target(speaking, pushed_end));
+                let bound = max_speech + IDLE_MARGIN + *length as u64;
                 prop_assert!(window.len() as u64 <= bound);
             }
             let total: usize = chunks.iter().sum();
             if !cfg!(miri) {
-                prop_assert!(
-                    total > sample_at(max_speech + IDLE_MARGIN_SECONDS) as usize
-                );
+                prop_assert!(total as u64 > max_speech + IDLE_MARGIN);
             }
         }
     }
 
     #[test]
-    fn slice_refuses_a_range_before_the_origin() {
+    fn a_span_cannot_end_before_it_starts() {
+        assert_eq!(Span::new(at(2), at(1)), None);
+        assert_eq!(Span::from_seconds(2.0, 1.0), None);
+    }
+
+    #[test]
+    fn a_time_that_is_not_a_place_is_refused() {
+        assert_eq!(SamplePos::from_seconds(-0.001), None);
+        assert_eq!(SamplePos::from_seconds(f64::NAN), None);
+        assert_eq!(SamplePos::from_seconds(f64::INFINITY), None);
+        assert_eq!(Span::from_seconds(0.0, f64::NAN), None);
+    }
+
+    #[test]
+    fn libspeech_seconds_become_16_khz_samples() {
+        assert_eq!(Span::from_seconds(1.5, 2.25), Some(span(24_000, 36_000)));
+        // Half a sample rounds up, as `f64::round` does.
+        assert_eq!(SamplePos::from_seconds(1.5 / 16_000.0), Some(at(2)));
+    }
+
+    #[test]
+    fn frames_at_another_rate_land_on_their_nearest_sample() {
+        assert_eq!(SamplePos::from_frames(48_000, 48_000), at(16_000));
+        assert_eq!(SamplePos::from_frames(1, 48_000), at(0));
+        assert_eq!(SamplePos::from_frames(2, 48_000), at(1));
+        assert_eq!(SamplePos::from_frames(44_100, 44_100), at(16_000));
+        assert_eq!(SamplePos::from_frames(1, 8_000), at(2));
+    }
+
+    #[test]
+    fn slice_refuses_a_span_before_the_origin() {
         let mut window = Window::new();
         window.push(&[1.0, 2.0, 3.0]);
-        window.trim_before(2);
+        window.trim_before(at(2));
         assert_eq!(
-            window.slice(1..3),
+            window.slice(span(1, 3)),
             Err(WindowError::BeforeOrigin {
-                start: 1,
-                origin: 2
+                start: at(1),
+                origin: at(2)
             })
         );
     }
 
     #[test]
-    fn slice_refuses_a_range_past_the_end() {
+    fn slice_refuses_a_span_past_the_end() {
         let mut window = Window::new();
         window.push(&[1.0, 2.0, 3.0]);
         assert_eq!(
-            window.slice(0..4),
+            window.slice(span(0, 4)),
             Err(WindowError::PastEnd {
-                end: 4,
-                available_end: 3
+                end: at(4),
+                available_end: at(3)
             })
-        );
-    }
-
-    #[test]
-    fn slice_refuses_a_reversed_range() {
-        let mut window = Window::new();
-        window.push(&[1.0, 2.0, 3.0]);
-        let start = 2_u64;
-        let end = start - 1;
-        assert_eq!(
-            window.slice(start..end),
-            Err(WindowError::Reversed { start, end })
         );
     }
 
@@ -370,32 +475,32 @@ mod tests {
     fn trimming_past_the_end_empties_the_window() {
         let mut window = Window::new();
         window.push(&[1.0, 2.0, 3.0]);
-        window.trim_before(10);
+        window.trim_before(at(10));
         assert!(window.is_empty());
-        assert_eq!(window.origin(), 3);
-        assert_eq!(window.end(), 3);
+        assert_eq!(window.origin(), at(3));
+        assert_eq!(window.end(), at(3));
     }
 
     #[test]
     fn trimming_backwards_changes_nothing() {
         let mut window = Window::new();
         window.push(&[1.0, 2.0, 3.0]);
-        window.trim_before(2);
-        window.trim_before(1);
-        assert_eq!(window.origin(), 2);
+        window.trim_before(at(2));
+        window.trim_before(at(1));
+        assert_eq!(window.origin(), at(2));
         assert_eq!(window.len(), 1);
     }
 
     #[test]
     fn an_idle_trim_keeps_the_margin() {
-        assert_eq!(trim_target(None, 0), 0);
-        assert_eq!(trim_target(None, sample_at(10.0)), sample_at(8.0));
+        assert_eq!(trim_target(None, SamplePos::ZERO), SamplePos::ZERO);
+        assert_eq!(trim_target(None, at(160_000)), at(128_000));
     }
 
     #[test]
     fn a_speaking_region_holds_the_window_at_its_start() {
-        assert_eq!(trim_target(Some(4.25), sample_at(30.0)), sample_at(4.25));
-        assert_eq!(trim_target(Some(40.0), sample_at(30.0)), sample_at(30.0));
+        assert_eq!(trim_target(Some(at(68_000)), at(480_000)), at(68_000));
+        assert_eq!(trim_target(Some(at(640_000)), at(480_000)), at(480_000));
     }
 }
 
@@ -404,40 +509,36 @@ mod verification {
     use super::*;
 
     fn any_span() -> Span {
-        let start: f64 = kani::any();
-        let end: f64 = kani::any();
-        kani::assume(start.is_finite());
-        kani::assume(end.is_finite());
-        kani::assume(start >= 0.0);
-        kani::assume(start <= 1.0e5);
-        kani::assume(end >= start);
-        kani::assume(end <= 1.0e5);
-        Span { start, end }
+        let start: u64 = kani::any();
+        let end: u64 = kani::any();
+        kani::assume(start <= end);
+        Span {
+            start: SamplePos::new(start),
+            end: SamplePos::new(end),
+        }
     }
 
     #[kani::proof]
     fn sample_range_bounds() {
         let span = any_span();
-        let available: u64 = kani::any();
-        kani::assume(available <= 1_000_000_000);
-        let range = sample_range(span, available);
-        assert!(range.start <= range.end);
-        assert!(range.end <= available);
+        let available = SamplePos::new(kani::any());
+        let clamped = span.clamped(available);
+        assert!(clamped.start() <= clamped.end());
+        assert!(clamped.end() <= available);
     }
 
     #[kani::proof]
     fn sample_range_monotonic() {
         let first = any_span();
         let second = any_span();
-        let available: u64 = kani::any();
-        kani::assume(available <= 1_000_000_000);
-        let a = sample_range(first, available);
-        let b = sample_range(second, available);
-        if first.start <= second.start {
-            assert!(a.start <= b.start);
+        let available = SamplePos::new(kani::any());
+        let a = first.clamped(available);
+        let b = second.clamped(available);
+        if first.start() <= second.start() {
+            assert!(a.start() <= b.start());
         }
-        if first.end <= second.end {
-            assert!(a.end <= b.end);
+        if first.end() <= second.end() {
+            assert!(a.end() <= b.end());
         }
     }
 }

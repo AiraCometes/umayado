@@ -8,6 +8,8 @@
 
 use symphonia::core::units::TimeBase;
 
+use crate::core::SamplePos;
+
 /// What a reader got from the file next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -38,8 +40,8 @@ pub(crate) enum Step {
 pub struct Damage {
     /// How many separate stretches of audio were lost.
     pub count: u64,
-    /// Seconds of good audio before the first one.
-    pub first_at: f64,
+    /// Where on the 16 kHz timeline the first one starts.
+    pub first_at: SamplePos,
 }
 
 /// The length a file declares for its audio track, in its own frames.
@@ -188,7 +190,7 @@ impl Timeline {
         if !self.clock.mark_lost() {
             return;
         }
-        let at = self.produced as f64 / f64::from(self.rate.unwrap_or(1));
+        let at = SamplePos::from_frames(self.produced, self.rate.unwrap_or(1));
         match &mut self.damage {
             Some(damage) => damage.count += 1,
             None => {
@@ -392,7 +394,7 @@ mod tests {
             line.damage(),
             Some(Damage {
                 count: 1,
-                first_at: 0.1
+                first_at: SamplePos::new(1_600)
             })
         );
     }

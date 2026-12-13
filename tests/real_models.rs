@@ -153,11 +153,11 @@ fn the_same_audio_gives_the_same_spans_and_text() {
     assert_eq!(first, second, "2 回の実行で発話が変わりました");
     for (index, utterance) in first.iter().enumerate() {
         assert_eq!(utterance.index, index);
-        assert!(utterance.span.start < utterance.span.end);
+        assert!(utterance.span.start() < utterance.span.end());
         assert!(!utterance.text.trim().is_empty());
         if let Some(previous) = index.checked_sub(1).map(|previous| &first[previous]) {
             assert!(
-                previous.span.end <= utterance.span.start,
+                previous.span.end() <= utterance.span.start(),
                 "区間が重なっています: {:?} と {:?}",
                 previous.span,
                 utterance.span
@@ -341,7 +341,7 @@ fn one_hour_of_audio_stays_inside_the_window() {
     );
     assert!(summary.count > 0);
     assert!(
-        elapsed < summary.seconds * 4.0,
+        elapsed < summary.length.seconds() * 4.0,
         "{elapsed:.0} 秒は実時間の 4 倍を超えています"
     );
     eprintln!(
@@ -378,7 +378,10 @@ fn a_damaged_stretch_is_reported_and_keeps_the_file_clock() {
     fs::write(&damaged, &bytes).expect("write");
     let (seconds, damage) = read_all(&damaged);
     let damage = damage.expect("壊れた箇所が報告されません");
-    assert!((35.0..45.0).contains(&damage.first_at), "{damage:?}");
+    assert!(
+        (35.0..45.0).contains(&damage.first_at.seconds()),
+        "{damage:?}"
+    );
     assert!(
         (119.9..120.1).contains(&seconds),
         "長さが変わりました: {seconds}"

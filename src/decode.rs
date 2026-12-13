@@ -20,6 +20,7 @@ use symphonia::core::meta::MetadataOptions;
 #[cfg(windows)]
 use symphonia::core::units::TimeBase;
 
+use crate::core::SamplePos;
 use crate::resample::To16k;
 pub use crate::timeline::Damage;
 use crate::timeline::{Declared, Exactness, Step, Timeline};
@@ -75,7 +76,7 @@ pub struct AudioSource {
     /// What the timeline gave out last, at the file's rate.
     native: Vec<f32>,
     flushed: bool,
-    duration: Option<f64>,
+    duration: Option<SamplePos>,
     pending: Vec<f32>,
 }
 
@@ -127,9 +128,9 @@ impl AudioSource {
         Ok(source)
     }
 
-    /// The file's length in seconds, when its header says.
+    /// The file's length on the 16 kHz timeline, when its header says.
     #[must_use]
-    pub fn duration(&self) -> Option<f64> {
+    pub fn duration(&self) -> Option<SamplePos> {
         self.duration
     }
 
@@ -194,7 +195,7 @@ fn stage(to_16k: &mut Option<To16k>, rate: Option<u32>) -> Result<&mut To16k, De
     Ok(to_16k.insert(To16k::new(rate).map_err(DecodeError::Unreadable)?))
 }
 
-type Opened = (Reader, Timeline, Option<f64>);
+type Opened = (Reader, Timeline, Option<SamplePos>);
 
 #[cfg(windows)]
 fn fallback(path: &Path, symphonia: Failure) -> Result<Opened, DecodeError> {
@@ -339,7 +340,7 @@ impl SymphoniaReader {
         let audio = codec_params.audio().ok_or(Failure::NoAudioTrack)?.clone();
         let rate = audio.sample_rate.filter(|rate| *rate > 0);
         let duration =
-            num_frames.and_then(|frames| rate.map(|rate| frames as f64 / f64::from(rate)));
+            num_frames.and_then(|frames| rate.map(|rate| SamplePos::from_frames(frames, rate)));
         let short_name = format.format_info().short_name;
         let declared = num_frames.map(|frames| Declared {
             frames,

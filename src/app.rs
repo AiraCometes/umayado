@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::core::Utterance;
+use crate::core::{SamplePos, Utterance};
 use crate::decode::{AudioSource, Damage};
 use crate::engine::{Engine, Model, Task};
 use crate::pipeline::{self, Sink};
@@ -18,8 +18,8 @@ use crate::refuse::Refusal;
 pub struct Summary {
     /// How many utterances the transcript holds.
     pub count: usize,
-    /// Seconds of audio read.
-    pub seconds: f64,
+    /// Where the audio read ended on the 16 kHz timeline, which is its length.
+    pub length: SamplePos,
     pub output: PathBuf,
     /// What the decoder had to skip.
     pub damage: Option<Damage>,
@@ -38,7 +38,7 @@ pub fn transcribe(
     vad_model: &Path,
     output: &Path,
     dll: &Path,
-    progress: &mut dyn FnMut(f64, Option<f64>),
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Summary, Refusal> {
     if output.exists() {
         return Err(Refusal::OutputExists {
@@ -63,7 +63,7 @@ pub fn transcribe(
 
     Ok(Summary {
         count: run.count,
-        seconds: run.seconds,
+        length: run.length,
         output: output.to_path_buf(),
         damage: run.damage,
         max_window_samples: run.max_window_samples,

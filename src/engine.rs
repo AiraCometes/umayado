@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use libloading::Library;
 
-use crate::core::{RATE, Span};
+use crate::core::{RATE, SamplePos, Span};
 
 /// The API major version this build speaks.
 pub const API_MAJOR: i32 = 4;
@@ -599,12 +599,13 @@ impl<'m> Detection<'m> {
         unsafe { (self.request.model.engine.fns.detection_region_count)(self.ptr) }
     }
 
-    /// The region at `index`, as the VAD timed it.
+    /// The region at `index`, with each edge on the 16 kHz sample nearest the
+    /// time the VAD gave.
     ///
     /// # Errors
     ///
-    /// Returns an error when the library refuses the index or the time, which
-    /// a real span cannot be.
+    /// Returns an error when the library refuses the index or gives a time
+    /// that a real span cannot have.
     pub fn region(&self, index: usize) -> Result<Span, EngineError> {
         let mut start = 0.0_f64;
         let mut end = 0.0_f64;
@@ -617,13 +618,13 @@ impl<'m> Detection<'m> {
             .model
             .engine
             .check(status, "音声区間の取り出し")?;
-        Span::new(start, end)
+        Span::from_seconds(start, end)
             .ok_or_else(|| EngineError::new(format!("区間の時刻が不正です: {start}..{end}")))
     }
 
     /// Where the region under way began, while it has not been given yet.
     #[must_use]
-    pub fn speaking_start(&self) -> Option<f64> {
+    pub fn speaking_start(&self) -> Option<SamplePos> {
         let mut start = 0.0_f64;
         // SAFETY: `ptr` is a live detection; the NULL `kept` is allowed and
         // the double outlives the call.
@@ -634,6 +635,8 @@ impl<'m> Detection<'m> {
                 ptr::null_mut(),
             )
         };
-        (speaking > 0).then_some(start)
+        (speaking > 0)
+            .then_some(start)
+            .and_then(SamplePos::from_seconds)
     }
 }

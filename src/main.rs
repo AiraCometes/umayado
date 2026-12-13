@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use umayado::app;
+use umayado::core::SamplePos;
 use umayado::refuse::Refusal;
 
 const USAGE: &str = "\
@@ -96,7 +97,7 @@ fn run(job: &Job) -> ExitCode {
         &job.vad,
         &job.output,
         &dll,
-        &mut |seconds, duration| progress.update(seconds, duration),
+        &mut |at, duration| progress.update(at.seconds(), duration.map(SamplePos::seconds)),
     );
     progress.finish();
     match outcome {
@@ -105,13 +106,13 @@ fn run(job: &Job) -> ExitCode {
                 eprintln!(
                     "警告: 読めなかった箇所が {} 件あります（最初の位置 {}）。その部分の発話は書き起こしに含まれていません。",
                     damage.count,
-                    clock(damage.first_at)
+                    clock(damage.first_at.seconds())
                 );
             }
             eprintln!(
                 "完了: {} 発話 / {} の音声 → {}",
                 summary.count,
-                clock(summary.seconds),
+                clock(summary.length.seconds()),
                 summary.output.display()
             );
             ExitCode::SUCCESS
