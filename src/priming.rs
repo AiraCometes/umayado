@@ -85,6 +85,18 @@ pub(crate) fn opus_pre_skip(header: &[u8]) -> Option<u64> {
     Some(u64::from(u16::from_le_bytes([header[10], header[11]])))
 }
 
+/// The pre-skip an MP4 Opus configuration box states, in 48 kHz frames.
+///
+/// An MP4 track's extra data is the `dOps` box with the identification
+/// header's magic put in front of it, and the pre-skip in it is big-endian
+/// where a real identification header's is little-endian.
+pub(crate) fn dops_pre_skip(header: &[u8]) -> Option<u64> {
+    if header.len() < 12 || !header.starts_with(b"OpusHead") {
+        return None;
+    }
+    Some(u64::from(u16::from_be_bytes([header[10], header[11]])))
+}
+
 /// The frames at `rate` that the edit list of MP4 track `track_id` skips
 /// before the media plays, read from the bytes of the file's `moov` box.
 pub(crate) fn mp4_edit_start(moov: &[u8], track_id: u32, rate: u32) -> Option<u64> {
@@ -263,6 +275,16 @@ mod tests {
         assert_eq!(opus_pre_skip(&header), Some(312));
         assert_eq!(opus_pre_skip(b"OpusTags........"), None);
         assert_eq!(opus_pre_skip(b"OpusHead"), None);
+    }
+
+    #[test]
+    fn an_mp4_configuration_box_states_its_pre_skip_the_other_way_round() {
+        // The same 312 frames, in the byte order the box uses.
+        let mut header = b"OpusHead".to_vec();
+        header.extend_from_slice(&[0, 1, 0x01, 0x38, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+        assert_eq!(dops_pre_skip(&header), Some(312));
+        assert_eq!(dops_pre_skip(b"OpusTags........"), None);
+        assert_eq!(dops_pre_skip(b"OpusHead"), None);
     }
 
     #[test]

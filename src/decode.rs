@@ -23,7 +23,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::TimeBase;
 
 use crate::core::SamplePos;
-use crate::priming::{Priming, mp4_edit_start, opus_pre_skip};
+use crate::priming::{Priming, dops_pre_skip, mp4_edit_start, opus_pre_skip};
 use crate::resample::To16k;
 pub use crate::timeline::Damage;
 use crate::timeline::{Declared, Exactness, Step, Timeline};
@@ -350,6 +350,7 @@ impl SymphoniaReader {
         let track_id = track.id;
         let num_frames = track.num_frames;
         let time_base = track.time_base;
+        let delay = track.delay;
         let codec_params = track
             .codec_params
             .clone()
@@ -357,7 +358,7 @@ impl SymphoniaReader {
         let audio = codec_params.audio().ok_or(Failure::NoAudioTrack)?.clone();
         let rate = audio.sample_rate.filter(|rate| *rate > 0);
         let short_name = format.format_info().short_name;
-        let priming = priming(&audio, short_name, path, track_id);
+        let priming = priming(&audio, short_name, path, track_id, delay);
         // A count that includes the priming, as an MP4 track's or an Ogg Opus
         // stream's does, is longer than the audio that plays.
         let num_frames = num_frames.map(|frames| frames.saturating_sub(priming.left()));
@@ -427,25 +428,47 @@ impl SymphoniaReader {
 }
 
 /// Where a track's priming is told, for a decoder that does not drop it.
-fn priming(audio: &AudioCodecParameters, short_name: &str, path: &Path, track_id: u32) -> Priming {
+fn priming(
+    audio: &AudioCodecParameters,
+    short_name: &str,
+    path: &Path,
+    track_id: u32,
+    delay: Option<u32>,
+) -> Priming {
     let codec = audio.codec;
     if [CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS].contains(&codec) {
         return Priming::ByDecoder;
     }
     let rate = audio.sample_rate.unwrap_or(0);
     let left = if codec == CODEC_ID_OPUS {
-        // The pre-skip counts 48 kHz frames whatever rate the decoder gives.
-        audio
-            .extra_data
-            .as_deref()
-            .and_then(opus_pre_skip)
-            .map_or(0, |frames| frames * u64::from(rate) / 48_000)
-    } else if short_name == "isomp4" {
-        moov(path).map_or(0, |moov| mp4_edit_start(&moov, track_id, rate).unwrap_or(0))
+        // An identification header states the pre-skip little-endian and an
+        // MP4 track's copy of one big-endian, so the container says which box
+        // the extra data came from. Either way it counts 48 kHz frames,
+        // whatever rate the decoder gives.
+        let header = audio.extra_data.as_deref();
+        let pre_skip = delay.map(u64::from).or_else(|| {
+            header.and_then(|header| match short_name {
+                "isomp4" => dops_pre_skip(header),
+                _ => opus_pre_skip(header),
+            })
+        });
+        pre_skip.map_or_else(
+            || edit_start(short_name, path, track_id, rate),
+            |frames| frames * u64::from(rate) / 48_000,
+        )
     } else {
-        0
+        edit_start(short_name, path, track_id, rate)
     };
     Priming::Here { left }
+}
+
+/// The frames at `rate` an MP4 file's edit list skips before it plays, and 0
+/// for a file of any other format.
+fn edit_start(short_name: &str, path: &Path, track_id: u32, rate: u32) -> u64 {
+    if short_name != "isomp4" {
+        return 0;
+    }
+    moov(path).map_or(0, |moov| mp4_edit_start(&moov, track_id, rate).unwrap_or(0))
 }
 
 /// The body of an MP4 file's `moov` box, which holds its edit lists.

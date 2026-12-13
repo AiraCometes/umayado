@@ -564,6 +564,53 @@ fn compressed_audio_starts_where_the_file_starts() {
     assert!(late.is_empty(), "ずれている形式があります: {late:?}");
 }
 
+/// Writes the reference WAV to `output` as Opus inside MP4. Returns false
+/// when ffmpeg is not there.
+fn write_mp4_opus(wav: &Path, output: &Path) -> bool {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(wav)
+        .args(["-c:a", "libopus", "-f", "mp4"])
+        .arg(output)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn opus_inside_mp4_starts_where_the_file_starts() {
+    // An MP4 track keeps the Opus pre-skip in its own box, in the opposite
+    // byte order to an Ogg stream's, so reading it as an Ogg header used to
+    // drop 0.28 s of audio and move everything after it.
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let wav = fixtures.media.join("a.wav");
+    let input = dir.path().join("a-opus.mp4");
+    if !write_mp4_opus(&wav, &input) {
+        eprintln!("ffmpeg がないため、Opus の MP4 を作れず、この検査を飛ばします");
+        return;
+    }
+    let reference = samples_of(&wav);
+    let samples = samples_of(&input);
+    let shift = lag(&reference, &samples);
+    eprintln!(
+        "a-opus.mp4: {shift} サンプル、{} サンプル（原本 {}）",
+        samples.len(),
+        reference.len()
+    );
+    assert!(
+        shift.abs() <= 2,
+        "Opus の MP4 が {shift} サンプルずれています"
+    );
+    // One packet of encoder padding at the end is fine; a quarter second of
+    // the file going missing is what reading the pre-skip backwards did.
+    let missing = reference.len().abs_diff(samples.len());
+    assert!(
+        missing <= 1_600,
+        "Opus の MP4 が原本より {missing} サンプル短い"
+    );
+}
+
 #[test]
 #[ignore = "reads the test media"]
 fn a_media_foundation_file_cut_short_reports_damage() {
