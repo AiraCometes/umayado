@@ -24,10 +24,10 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::TimeBase;
 
 use crate::core::SamplePos;
-use crate::priming::{Priming, dops_pre_skip, mp4_edit_start, opus_pre_skip};
+use crate::priming::{Edits, Priming, dops_pre_skip, mp4_edits, opus_pre_skip};
 use crate::resample::To16k;
 pub use crate::timeline::Damage;
-use crate::timeline::{Declared, Exactness, Step, Timeline};
+use crate::timeline::{Declared, Exactness, Origin, Step, Timeline, frames_to_ticks};
 #[cfg(windows)]
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 #[cfg(windows)]
@@ -260,10 +260,11 @@ const MEDIA_FOUNDATION_SLACK_MS: u32 = 100;
 /// Xing/Info or VBRI tag with one. Without a tag its reader estimates the
 /// count from the file's size, which an intact file can fall short of.
 fn declares_exactly(short_name: &str, declared: u64, tagged: Option<u64>) -> bool {
-    match short_name {
-        "mp1" | "mp2" | "mp3" => tagged == Some(declared),
-        _ => true,
-    }
+    !is_mpeg_audio(short_name) || tagged == Some(declared)
+}
+
+fn is_mpeg_audio(short_name: &str) -> bool {
+    matches!(short_name, "mp1" | "mp2" | "mp3")
 }
 
 /// The frame count an MPEG audio file states in its first frame's Xing/Info or
@@ -273,7 +274,7 @@ fn declares_exactly(short_name: &str, declared: u64, tagged: Option<u64>) -> boo
 /// size, and estimates only from a source that can seek. Told the source
 /// cannot, it reports a count only when a tag carried one.
 fn tagged_frames(short_name: &str, path: &Path) -> Option<u64> {
-    if !matches!(short_name, "mp1" | "mp2" | "mp3") {
+    if !is_mpeg_audio(short_name) {
         return None;
     }
     let file = File::open(path).ok()?;
@@ -321,6 +322,9 @@ struct SymphoniaReader {
     track_id: u32,
     interleaved: Vec<f32>,
     time_base: Option<TimeBase>,
+    /// The rate the track's codec parameters give, which a packet that fails
+    /// to decode only has as a stated length.
+    rate: Option<u32>,
     priming: Priming,
 }
 
@@ -347,6 +351,7 @@ impl SymphoniaReader {
         let track_id = track.id;
         let num_frames = track.num_frames;
         let time_base = track.time_base;
+        let start_ts = track.start_ts.get();
         let delay = track.delay;
         let codec_params = track
             .codec_params
@@ -355,15 +360,24 @@ impl SymphoniaReader {
         let audio = codec_params.audio().ok_or(Failure::NoAudioTrack)?.clone();
         let rate = audio.sample_rate.filter(|rate| *rate > 0);
         let short_name = format.format_info().short_name;
-        let priming = priming(&audio, short_name, path, track_id, delay);
+        let edits = edit_list(short_name, path, track_id, rate.unwrap_or(0));
+        let priming = priming(&audio, short_name, delay, edits);
+        // Where the audio's first sample sits: the track's start plus the
+        // priming that plays before it. A packet that fails to decode before
+        // any audio plays is paid back from here.
+        let origin = Origin {
+            at: origin_at(start_ts, priming.left(), time_base, rate),
+            silence: edits.silence,
+        };
         // A count that includes the priming, as an MP4 track's or an Ogg Opus
         // stream's does, is longer than the audio that plays.
         let num_frames = num_frames.map(|frames| frames.saturating_sub(priming.left()));
-        let duration =
-            num_frames.and_then(|frames| rate.map(|rate| SamplePos::from_frames(frames, rate)));
+        let duration = num_frames
+            .and_then(|frames| rate.map(|rate| output_length(frames, edits.silence, rate)));
+        let tagged = tagged_frames(short_name, path);
         let declared = num_frames.map(|frames| Declared {
             frames,
-            exact: if declares_exactly(short_name, frames, tagged_frames(short_name, path)) {
+            exact: if declares_exactly(short_name, frames, tagged) {
                 Exactness::Exact {
                     slack_ms: SYMPHONIA_SLACK_MS,
                 }
@@ -381,9 +395,10 @@ impl SymphoniaReader {
             track_id,
             interleaved: Vec::new(),
             time_base,
+            rate,
             priming,
         };
-        let timeline = Timeline::new(time_base, rate, declared);
+        let timeline = Timeline::new(time_base, rate, declared, origin);
         Ok((Reader::Symphonia(reader), timeline, duration))
     }
 
@@ -398,7 +413,13 @@ impl SymphoniaReader {
         }
         let buffer = match self.decoder.decode(&packet) {
             Ok(buffer) => buffer,
-            Err(error) => return failed_step(error),
+            Err(error) => {
+                // The priming that packet would have dropped went with it, so
+                // the packet after it must not drop those samples again.
+                self.priming
+                    .loses(packet.dur.get(), self.time_base, self.rate);
+                return failed_step(error);
+            }
         };
         let channels = buffer.spec().channels().count();
         if channels == 0 {
@@ -430,12 +451,35 @@ impl SymphoniaReader {
     }
 }
 
+/// The length the output runs to, from the frames of the file that hold
+/// audio: those frames and the silence an edit list plays in front of them,
+/// which the output holds and the file's own count does not.
+///
+/// The priming is already off the count the caller passes.
+fn output_length(frames: u64, silence: u64, rate: u32) -> SamplePos {
+    SamplePos::from_frames(frames.saturating_add(silence), rate)
+}
+
+/// Where the audio's first sample sits: the track's start plus the priming
+/// that plays before it, and never before the start of the file.
+///
+/// The priming is not audio, so a track that starts at zero still starts its
+/// audio after the priming. A track whose first packet is timed before zero by
+/// the priming itself starts at zero, which is why the two are added on their
+/// own signs and only the sum is floored.
+fn origin_at(start_ts: i64, priming: u64, time_base: Option<TimeBase>, rate: Option<u32>) -> i64 {
+    let ticks = match (time_base, rate.and_then(NonZeroU32::new)) {
+        (Some(time_base), Some(rate)) => frames_to_ticks(priming, time_base, rate),
+        _ => 0,
+    };
+    start_ts.saturating_add(ticks).max(0)
+}
+
 fn priming(
     audio: &AudioCodecParameters,
     short_name: &str,
-    path: &Path,
-    track_id: u32,
     delay: Option<u32>,
+    edits: Edits,
 ) -> Priming {
     let codec = audio.codec;
     if [CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_VORBIS].contains(&codec) {
@@ -450,21 +494,21 @@ fn priming(
                 _ => opus_pre_skip(header),
             })
         });
-        pre_skip.map_or_else(
-            || edit_start(short_name, path, track_id, rate),
-            |frames| frames * u64::from(rate) / 48_000,
-        )
+        pre_skip.map_or(edits.priming, |frames| frames * u64::from(rate) / 48_000)
     } else {
-        edit_start(short_name, path, track_id, rate)
+        edits.priming
     };
     Priming::Here { left }
 }
 
-fn edit_start(short_name: &str, path: &Path, track_id: u32, rate: u32) -> u64 {
+/// The edit list of the track named here, which only an MP4 has.
+fn edit_list(short_name: &str, path: &Path, track_id: u32, rate: u32) -> Edits {
     if short_name != "isomp4" {
-        return 0;
+        return Edits::default();
     }
-    moov(path).map_or(0, |moov| mp4_edit_start(&moov, track_id, rate).unwrap_or(0))
+    moov(path)
+        .and_then(|moov| mp4_edits(&moov, track_id, rate))
+        .unwrap_or_default()
 }
 
 fn moov(path: &Path) -> Option<Vec<u8>> {
@@ -536,17 +580,17 @@ impl MediaFoundationReader {
             .map_err(|error| Failure::Other(format!("Media Foundation: {error}")))?;
 
         let mut audio_tracks = 0_u32;
-        let mut stream = 0_u32;
-        while stream < 256 {
+        let mut streams = 0_u32;
+        while streams < 256 {
             // SAFETY: `reader` is a live source reader and index 0 asks for
             // the stream's first native media type.
-            let Ok(media_type) = (unsafe { reader.GetNativeMediaType(stream, 0) }) else {
+            let Ok(media_type) = (unsafe { reader.GetNativeMediaType(streams, 0) }) else {
                 break;
             };
             if is_audio(&media_type) {
                 audio_tracks += 1;
             }
-            stream += 1;
+            streams += 1;
         }
         if audio_tracks == 0 {
             return Err(Failure::NoAudioTrack);
@@ -598,14 +642,15 @@ impl MediaFoundationReader {
             ended: false,
             _com: com,
         };
-        let declared = declared_frames(&reader.reader, rate).map(|frames| Declared {
-            frames,
-            exact: Exactness::Exact {
-                slack_ms: MEDIA_FOUNDATION_SLACK_MS,
-            },
-        });
+        let declared =
+            declared_frames(&reader.reader, rate, streams, audio_tracks).map(|frames| Declared {
+                frames,
+                exact: Exactness::Exact {
+                    slack_ms: MEDIA_FOUNDATION_SLACK_MS,
+                },
+            });
         let duration = declared.map(|declared| SamplePos::from_frames(declared.frames, rate));
-        let timeline = Timeline::new(Some(time_base), Some(rate), declared);
+        let timeline = Timeline::new(Some(time_base), Some(rate), declared, Origin::default());
         Ok((Reader::MediaFoundation(reader), timeline, duration))
     }
 
@@ -668,17 +713,49 @@ impl MediaFoundationReader {
     }
 }
 
+/// The audio's length in frames, from the presentation's length when that
+/// length is the audio's own.
+///
+/// `MF_PD_DURATION` is how long the whole presentation runs, video included.
+/// It measures the audio only when the file holds one stream and that stream
+/// is the audio; any other file's length says nothing about where its audio
+/// ends, so the length stays unknown rather than reporting a cut tail.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(
+        dead_code,
+        reason = "only Media Foundation states a presentation length"
+    )
+)]
+fn audio_frames(
+    streams: u32,
+    audio_streams: u32,
+    presentation: Option<u64>,
+    rate: u32,
+) -> Option<u64> {
+    if streams != 1 || audio_streams != 1 {
+        return None;
+    }
+    let units = presentation?;
+    let frames = (u128::from(units) * u128::from(rate) + 5_000_000) / 10_000_000;
+    u64::try_from(frames).ok().filter(|frames| *frames > 0)
+}
+
 #[cfg(windows)]
-fn declared_frames(reader: &IMFSourceReader, rate: u32) -> Option<u64> {
+fn declared_frames(
+    reader: &IMFSourceReader,
+    rate: u32,
+    streams: u32,
+    audio_streams: u32,
+) -> Option<u64> {
     // SAFETY: `reader` is a live source reader, and the attribute is read
     // from its media source into a value this code owns.
     let value = unsafe {
         reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
     }
-    .ok()?;
-    let units = u64::try_from(&value).ok()?;
-    let frames = (u128::from(units) * u128::from(rate) + 5_000_000) / 10_000_000;
-    u64::try_from(frames).ok().filter(|frames| *frames > 0)
+    .ok();
+    let units = value.and_then(|value| u64::try_from(&value).ok());
+    audio_frames(streams, audio_streams, units, rate)
 }
 
 #[cfg(windows)]
@@ -764,6 +841,56 @@ impl Drop for ComGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The time base a reader gives for the track it reads.
+    fn base(numer: u32, denom: u32) -> Option<TimeBase> {
+        TimeBase::try_new(numer, denom)
+    }
+
+    #[test]
+    fn a_track_that_starts_at_its_priming_starts_its_audio_at_zero() {
+        // An Opus stream whose first packet is timed before zero by its own
+        // pre-skip. The audio starts at zero, not at the priming again.
+        assert_eq!(origin_at(-312, 312, base(1, 48_000), Some(48_000)), 0);
+        // A track that starts at zero starts its audio after the priming,
+        // which an MP4 edit list or an Ogg Opus header states.
+        assert_eq!(origin_at(0, 312, base(1, 48_000), Some(48_000)), 312);
+        // A first packet timed further before zero than the priming is still
+        // no earlier than the file.
+        assert_eq!(origin_at(-5_000, 312, base(1, 48_000), Some(48_000)), 0);
+        // A stream that gives no time base has no priming to place.
+        assert_eq!(origin_at(0, 312, None, Some(48_000)), 0);
+        assert_eq!(origin_at(0, 312, base(1, 48_000), None), 0);
+    }
+
+    #[test]
+    fn the_output_length_includes_the_silence_before_the_audio() {
+        // A two-second track at 16 kHz that an edit list starts after a second
+        // of silence: the output runs for three seconds.
+        assert_eq!(
+            output_length(32_000, 16_000, 16_000),
+            SamplePos::new(48_000)
+        );
+        // The priming is already off the frames the caller passes, and it must
+        // come off once: the length carries the frames and the silence only.
+        assert_eq!(
+            output_length(30_400, 16_000, 16_000),
+            SamplePos::new(46_400)
+        );
+    }
+
+    #[test]
+    fn a_presentation_length_is_the_audio_length_only_when_audio_is_all_there_is() {
+        // A tenth of a second, in the hundred-nanosecond units Media
+        // Foundation counts in, is 4410 frames at 44.1 kHz.
+        assert_eq!(audio_frames(1, 1, Some(1_000_000), 44_100), Some(4_410));
+        // Audio beside a video stream: the presentation runs longer than the
+        // audio does, so its length is not the audio's.
+        assert_eq!(audio_frames(2, 1, Some(10_000_000), 44_100), None);
+        assert_eq!(audio_frames(3, 2, Some(10_000_000), 44_100), None);
+        assert_eq!(audio_frames(1, 1, None, 44_100), None);
+        assert_eq!(audio_frames(1, 1, Some(0), 44_100), None);
+    }
 
     #[test]
     fn only_a_tagged_mp3_length_is_exact() {

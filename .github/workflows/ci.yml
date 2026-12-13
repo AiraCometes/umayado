@@ -66,3 +66,17 @@ jobs:
           # Three harnesses replace a conversion with `#[kani::stub]`, which
           # Kani 0.68.0 refuses unless its unstable stubbing feature is on.
           args: -Z stubbing
+
+  # The Media Foundation reader is Windows-only, and no other job builds it.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --lib

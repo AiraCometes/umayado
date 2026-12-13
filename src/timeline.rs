@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use symphonia::core::units::TimeBase;
 
-use crate::core::SamplePos;
+use crate::core::{RATE, SamplePos, WINDOW_LIMIT};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -48,11 +48,24 @@ pub(crate) enum Exactness {
     Estimated,
 }
 
+/// Where the file says its audio content begins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Origin {
+    /// The container tick the track's first sample sits at, which is where a
+    /// lost first packet owes its time from.
+    pub(crate) at: i64,
+    /// Frames of silence the file declares before that sample, which an MP4
+    /// edit list's empty edits play. The output pays them first, and they are
+    /// not damage.
+    pub(crate) silence: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct Timeline {
     time_base: Option<TimeBase>,
     rate: Option<NonZeroU32>,
     declared: Option<Declared>,
+    origin: Origin,
     clock: Clock,
     damage: Option<Damage>,
     produced: u64,
@@ -66,15 +79,17 @@ impl Timeline {
         time_base: Option<TimeBase>,
         rate: Option<u32>,
         declared: Option<Declared>,
+        origin: Origin,
     ) -> Self {
         Self {
             time_base,
             rate: rate.and_then(NonZeroU32::new),
             declared,
+            origin,
             clock: Clock::default(),
             damage: None,
             produced: 0,
-            silence_owed: 0,
+            silence_owed: origin.silence,
             held: Vec::new(),
             ended: false,
         }
@@ -154,10 +169,16 @@ impl Timeline {
     }
 
     fn arrive(&mut self, pts: i64, dur: Option<NonZeroU64>, frames: &[f32]) {
-        let gap = self.gap(pts);
-        if gap > 0 {
+        // The first packet that arrives starts the clock. When packets before
+        // it failed to decode, the only place their audio can begin is where
+        // the file says its audio starts.
+        if self.clock.next.is_none() && self.clock.lost {
+            self.clock.next = Some(self.origin.at);
+        }
+        let hole = self.gap(pts);
+        if hole.silence > 0 || hole.corrupt {
             self.note_lost();
-            self.silence_owed += gap;
+            self.silence_owed += hole.silence;
         }
         self.clock
             .decoded(pts, dur, frames.len() as u64, self.time_base, self.rate);
@@ -180,16 +201,32 @@ impl Timeline {
         }
     }
 
+    /// How many of the frames the file declares are still to come. The
+    /// declared silence sits on the output's clock but not on the file's, so
+    /// it is not counted against the declared length.
     fn left(&self) -> Option<u64> {
-        let owed = self.produced + self.silence_owed + self.held.len() as u64;
+        let given = (self.produced + self.silence_owed + self.held.len() as u64)
+            .saturating_sub(self.origin.silence);
         self.declared
-            .map(|declared| declared.frames.saturating_sub(owed))
+            .map(|declared| declared.frames.saturating_sub(given))
     }
 
-    fn gap(&self, pts: i64) -> u64 {
+    /// The room the file gives a hole: what an exact length has left of it,
+    /// and a guess for a file that states no exact length.
+    fn room(&self) -> Room {
+        match self.declared {
+            Some(Declared {
+                exact: Exactness::Exact { .. },
+                ..
+            }) => Room::Exact(self.left().unwrap_or(0)),
+            _ => Room::Guessed,
+        }
+    }
+
+    fn gap(&self, pts: i64) -> Hole {
         match (self.time_base, self.rate) {
-            (Some(time_base), Some(rate)) => self.clock.gap(pts, time_base, rate, self.left()),
-            _ => 0,
+            (Some(time_base), Some(rate)) => self.clock.gap(pts, time_base, rate, self.room()),
+            _ => Hole::default(),
         }
     }
 
@@ -202,7 +239,8 @@ impl Timeline {
                 }),
                 Some(rate),
             ) => {
-                let given = self.produced + self.silence_owed + self.held.len() as u64;
+                let given = (self.produced + self.silence_owed + self.held.len() as u64)
+                    .saturating_sub(self.origin.silence);
                 let slack = u64::from(slack_ms) * u64::from(rate.get()) / MILLIS_PER_SECOND;
                 given < frames.saturating_sub(slack)
             }
@@ -218,10 +256,15 @@ struct Clock {
 }
 
 impl Clock {
-    fn gap(&self, pts: i64, time_base: TimeBase, rate: NonZeroU32, cap: Option<u64>) -> u64 {
+    fn gap(&self, pts: i64, time_base: TimeBase, rate: NonZeroU32, room: Room) -> Hole {
+        let loss = if self.lost {
+            Loss::Known
+        } else {
+            Loss::Unknown
+        };
         match self.next {
-            Some(expected) => gap_samples(expected, pts, time_base, rate, cap),
-            None => 0,
+            Some(expected) => gap_samples(expected, pts, time_base, rate, room, loss),
+            None => Hole::default(),
         }
     }
 
@@ -287,22 +330,88 @@ fn is_container_rounding(samples: u64, rate: u32) -> bool {
     samples.saturating_mul(MILLIS_PER_SECOND) < u64::from(rate) * ROUNDING_MS
 }
 
+/// Whether a packet at a hole failed to decode, which tells audio the file
+/// holds and lost from a jump the container rounded its timestamps into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loss {
+    Known,
+    Unknown,
+}
+
+/// The silence a hole of `samples` is owed, and whether the hole is too long
+/// to be anything but a corrupt timestamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Hole {
+    /// The samples of silence to pay.
+    silence: u64,
+    /// The hole is longer than the output can hold, so the clock starts again
+    /// at the packet and nothing is paid.
+    corrupt: bool,
+}
+
+/// What the file says is left of it, which caps the silence a hole is paid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    /// The file states its length exactly, so no hole runs past what is left
+    /// of it.
+    Exact(u64),
+    /// The file states no length, or only a guess it may fall short of, so no
+    /// hole can be measured against it.
+    Guessed,
+}
+
+/// The longest hole the output's window can hold, in samples at `rate`.
+fn longest_hole(rate: u32) -> u64 {
+    WINDOW_LIMIT.saturating_mul(u64::from(rate)) / u64::from(RATE)
+}
+
+/// The silence a hole of `samples` is owed: all of it when the packet there
+/// failed to decode, none of a jump the container is only rounding, and never
+/// more than its room holds.
+///
+/// Only an exact length is room enough to cap a hole with. A guessed one may
+/// be short, and an estimate of nothing would otherwise erase a loss the
+/// decoder reported; so a guessed file pays the hole up to the window, and a
+/// hole longer than the window is a corrupt timestamp that pays nothing.
+fn owed_silence(samples: u64, rate: u32, loss: Loss, room: Room) -> Hole {
+    let rounded = loss == Loss::Unknown && is_container_rounding(samples, rate);
+    match room {
+        Room::Exact(left) => Hole {
+            silence: if rounded { 0 } else { samples.min(left) },
+            corrupt: false,
+        },
+        Room::Guessed if rounded => Hole::default(),
+        Room::Guessed => {
+            let longest = longest_hole(rate);
+            if samples > longest {
+                Hole {
+                    silence: 0,
+                    corrupt: true,
+                }
+            } else {
+                Hole {
+                    silence: samples,
+                    corrupt: false,
+                }
+            }
+        }
+    }
+}
+
 fn gap_samples(
     expected: i64,
     pts: i64,
     time_base: TimeBase,
     rate: NonZeroU32,
-    cap: Option<u64>,
-) -> u64 {
+    room: Room,
+    loss: Loss,
+) -> Hole {
     let ahead = pts.saturating_sub(expected);
     if ahead <= 0 {
-        return 0;
+        return Hole::default();
     }
     let samples = ticks_to_samples(ahead, time_base, rate.get());
-    if is_container_rounding(samples, rate.get()) {
-        return 0;
-    }
-    cap.map_or(samples, |cap| samples.min(cap))
+    owed_silence(samples, rate.get(), loss, room)
 }
 
 #[cfg(test)]
@@ -330,7 +439,12 @@ mod tests {
     }
 
     fn timeline(declared: Option<Declared>) -> Timeline {
-        Timeline::new(Some(samples_of(1_000)), Some(1_000), declared)
+        Timeline::new(
+            Some(samples_of(1_000)),
+            Some(1_000),
+            declared,
+            Origin::default(),
+        )
     }
 
     const READER_BASES: [(u32, u32, u32); 12] = [
@@ -370,6 +484,11 @@ mod tests {
         out
     }
 
+    /// The silence a hole is owed in a file that states no exact length.
+    fn owed(expected: i64, pts: i64, time_base: TimeBase, rate: NonZeroU32, loss: Loss) -> u64 {
+        gap_samples(expected, pts, time_base, rate, Room::Guessed, loss).silence
+    }
+
     #[test]
     fn a_timestamp_jump_is_owed_back_as_silence_and_counted() {
         let mut line = timeline(None);
@@ -402,6 +521,122 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_first_packet_is_paid_back_from_where_the_track_starts() {
+        let mut line = timeline(None);
+        let out = run(&mut line, vec![(Step::Lost, Vec::new()), audio(640, 100)]);
+        assert_eq!(out.len(), 640 + 100);
+        assert_eq!(line.damage().map(|damage| damage.count), Some(1));
+    }
+
+    #[test]
+    fn a_declared_silence_is_paid_before_the_audio_and_is_not_damage() {
+        let mut line = Timeline::new(
+            Some(samples_of(1_000)),
+            Some(1_000),
+            None,
+            Origin {
+                at: 0,
+                silence: 500,
+            },
+        );
+        let out = run(&mut line, vec![audio(0, 100)]);
+        assert_eq!(out.len(), 500 + 100);
+        assert!(out[..500].iter().all(|sample| *sample == 0.0));
+        assert_eq!(line.damage(), None);
+    }
+
+    #[test]
+    fn a_declared_silence_is_not_part_of_the_audio_the_file_declares() {
+        let declared = Declared {
+            frames: 1_000,
+            exact: Exactness::Exact { slack_ms: 20 },
+        };
+        let mut line = Timeline::new(
+            Some(samples_of(1_000)),
+            Some(1_000),
+            Some(declared),
+            Origin {
+                at: 0,
+                silence: 2_000,
+            },
+        );
+        let out = run(&mut line, vec![audio(0, 500), (Step::End, Vec::new())]);
+        assert_eq!(out.len(), 2_000 + 500);
+        assert!(line.damage().is_some());
+    }
+
+    #[test]
+    fn a_declared_silence_is_not_silence_owed_for_a_hole() {
+        let declared = Declared {
+            frames: 1_000,
+            // Exact, so the length is what caps the hole: a guessed one is
+            // answerable for nothing.
+            exact: Exactness::Exact { slack_ms: 20 },
+        };
+        let mut line = Timeline::new(
+            Some(samples_of(1_000)),
+            Some(1_000),
+            Some(declared),
+            Origin {
+                at: 0,
+                silence: 100,
+            },
+        );
+        let out = run(&mut line, vec![audio(0, 100), audio(10_000, 100)]);
+        // Nine hundred frames of the declared thousand are left to cap the
+        // hole with; the hundred of silence are not part of that thousand.
+        assert_eq!(out.len(), 100 + 100 + 900 + 100);
+    }
+
+    #[test]
+    fn a_lost_first_packet_is_paid_from_the_tick_the_audio_starts_at() {
+        let mut line = Timeline::new(
+            Some(samples_of(1_000)),
+            Some(1_000),
+            None,
+            Origin {
+                at: 300,
+                silence: 0,
+            },
+        );
+        let out = run(&mut line, vec![(Step::Lost, Vec::new()), audio(600, 100)]);
+        assert_eq!(out.len(), 300 + 100);
+        assert_eq!(
+            line.damage().map(|damage| damage.first_at),
+            Some(SamplePos::new(0))
+        );
+    }
+
+    #[test]
+    fn a_first_packet_that_starts_late_is_where_the_audio_starts() {
+        // Audio that begins a second into a file owes nothing before it; no
+        // packet of it went missing.
+        let mut line = timeline(None);
+        let out = run(&mut line, vec![audio(1_000, 100)]);
+        assert_eq!(out.len(), 100);
+        assert_eq!(line.damage(), None);
+    }
+
+    #[test]
+    fn a_lost_packet_under_ten_ms_is_still_paid_back() {
+        let mut line = timeline(None);
+        let out = run(
+            &mut line,
+            vec![audio(0, 100), (Step::Lost, Vec::new()), audio(108, 100)],
+        );
+        assert_eq!(out.len(), 100 + 8 + 100);
+        assert_eq!(line.damage().map(|damage| damage.count), Some(1));
+    }
+
+    #[test]
+    fn a_jump_with_no_loss_under_ten_ms_is_still_rounded_away() {
+        let mut line = timeline(None);
+        let out = run(&mut line, vec![audio(0, 100), audio(108, 100)]);
+        assert_eq!(out.len(), 100 + 100);
+        assert_eq!(line.damage(), None);
+    }
+
+    #[test]
     fn owed_silence_is_given_out_in_pieces_and_never_dropped() {
         let mut line = timeline(None);
         line.take(audio(0, 10).0, &audio(0, 10).1)
@@ -429,6 +664,76 @@ mod tests {
         let mut line = timeline(Some(declared));
         let out = run(&mut line, vec![audio(0, 100), audio(1_000_000, 100)]);
         assert_eq!(out.len(), 100 + 400 + 100);
+    }
+
+    #[test]
+    fn a_known_loss_is_paid_even_when_the_length_left_is_an_estimate_of_zero() {
+        // A file that only estimates its own length says nothing about whether
+        // a packet went missing, so an estimate of nothing left must not erase
+        // the eight milliseconds the decoder reported.
+        let declared = Declared {
+            frames: 0,
+            exact: Exactness::Estimated,
+        };
+        let mut line = timeline(Some(declared));
+        let out = run(
+            &mut line,
+            vec![audio(0, 100), (Step::Lost, Vec::new()), audio(108, 100)],
+        );
+        assert_eq!(out.len(), 100 + 8 + 100);
+        assert_eq!(line.damage().map(|damage| damage.count), Some(1));
+    }
+
+    #[test]
+    fn a_hole_is_paid_up_to_the_window_and_no_further() {
+        // The output's window holds 60 s of 16 kHz audio, which is 60 000
+        // samples at this test's 1 kHz rate.
+        let mut line = timeline(None);
+        let out = run(&mut line, vec![audio(0, 100), audio(60_100, 100)]);
+        assert_eq!(out.len(), 100 + 60_000 + 100);
+        assert_eq!(line.damage().map(|damage| damage.count), Some(1));
+
+        // A jump longer than that is a corrupt timestamp: it is counted, it
+        // pays nothing, and the packet after it keeps its own time.
+        let mut line = timeline(None);
+        let out = run(&mut line, vec![audio(0, 100), audio(60_101, 100)]);
+        assert_eq!(out.len(), 100 + 100);
+        assert_eq!(line.damage().map(|damage| damage.count), Some(1));
+        let out = run(&mut line, vec![audio(60_201, 100)]);
+        assert_eq!(out.len(), 100);
+    }
+
+    #[test]
+    fn a_corrupt_timestamp_resyncs_onto_the_packets_after_it() {
+        // A length the file only guesses, so no hole is capped by it and a hole
+        // longer than the window is a corrupt timestamp.
+        let declared = Declared {
+            frames: 10_000,
+            exact: Exactness::Estimated,
+        };
+        let mut line = timeline(Some(declared));
+        let mut steps = vec![audio(0, 100)];
+        // 60.1 s is past the 60 s the window holds, so it is counted, it pays
+        // no silence, and the clock starts again on the packet that carries it.
+        let mut at = 60_101;
+        steps.push(audio(at, 100));
+        for _ in 0..4 {
+            at += 100;
+            steps.push(audio(at, 100));
+        }
+        let out = run(&mut line, steps);
+        // The six packets' own audio and nothing else: the jump paid no
+        // silence, and every packet after it followed the one before with no
+        // gap of its own.
+        assert_eq!(out.len(), 6 * 100);
+        assert!(out[100..].iter().all(|sample| *sample == 0.5));
+        assert_eq!(
+            line.damage(),
+            Some(Damage {
+                count: 1,
+                first_at: SamplePos::new(1_600),
+            })
+        );
     }
 
     #[test]
@@ -515,8 +820,11 @@ mod tests {
         let base = samples_of(48_000);
         let mut clock = Clock::default();
         clock.decoded(0, NonZeroU64::new(480), 999, Some(base), Some(rate(48_000)));
-        assert_eq!(clock.gap(480, base, rate(48_000), None), 0);
-        assert_eq!(clock.gap(960, base, rate(48_000), None), 480);
+        assert_eq!(clock.gap(480, base, rate(48_000), Room::Guessed).silence, 0);
+        assert_eq!(
+            clock.gap(960, base, rate(48_000), Room::Guessed).silence,
+            480
+        );
     }
 
     #[test]
@@ -524,8 +832,11 @@ mod tests {
         let base = samples_of(48_000);
         let mut clock = Clock::default();
         clock.decoded(0, None, 480, Some(base), Some(rate(48_000)));
-        assert_eq!(clock.gap(480, base, rate(48_000), None), 0);
-        assert_eq!(clock.gap(960, base, rate(48_000), None), 480);
+        assert_eq!(clock.gap(480, base, rate(48_000), Room::Guessed).silence, 0);
+        assert_eq!(
+            clock.gap(960, base, rate(48_000), Room::Guessed).silence,
+            480
+        );
     }
 
     #[test]
@@ -552,8 +863,18 @@ mod tests {
         assert_eq!(frames_to_ticks(1, base, rate(44_100)), 227);
         let mut clock = Clock::default();
         clock.decoded(0, None, 480, Some(base), Some(rate(48_000)));
-        assert_eq!(clock.gap(100_000, base, rate(48_000), None), 0);
-        assert_eq!(clock.gap(200_000, base, rate(48_000), None), 480);
+        assert_eq!(
+            clock
+                .gap(100_000, base, rate(48_000), Room::Guessed)
+                .silence,
+            0
+        );
+        assert_eq!(
+            clock
+                .gap(200_000, base, rate(48_000), Room::Guessed)
+                .silence,
+            480
+        );
     }
 
     proptest! {
@@ -636,7 +957,7 @@ mod tests {
     #[test]
     fn a_contiguous_packet_has_no_gap() {
         assert_eq!(
-            gap_samples(960, 960, samples_of(48_000), rate(48_000), None),
+            owed(960, 960, samples_of(48_000), rate(48_000), Loss::Unknown),
             0
         );
     }
@@ -644,7 +965,7 @@ mod tests {
     #[test]
     fn a_packet_that_starts_early_has_no_gap() {
         assert_eq!(
-            gap_samples(960, 0, samples_of(48_000), rate(48_000), None),
+            owed(960, 0, samples_of(48_000), rate(48_000), Loss::Unknown),
             0
         );
     }
@@ -652,27 +973,27 @@ mod tests {
     #[test]
     fn container_rounding_under_ten_ms_is_not_a_gap() {
         assert_eq!(
-            gap_samples(0, 128, samples_of(48_000), rate(48_000), None),
+            owed(0, 128, samples_of(48_000), rate(48_000), Loss::Unknown),
             0
         );
         let millis = TimeBase::try_new(1, 1000).unwrap_or_else(|| unreachable!());
-        assert_eq!(gap_samples(20, 21, millis, rate(48_000), None), 0);
+        assert_eq!(owed(20, 21, millis, rate(48_000), Loss::Unknown), 0);
     }
 
     #[test]
     fn a_lost_stretch_becomes_its_length_in_samples_at_the_output_rate() {
         assert_eq!(
-            gap_samples(
+            owed(
                 1_000,
                 289_920 + 1_000,
                 samples_of(48_000),
                 rate(48_000),
-                None
+                Loss::Unknown
             ),
             289_920
         );
         let millis = TimeBase::try_new(1, 1000).unwrap_or_else(|| unreachable!());
-        assert_eq!(gap_samples(0, 6_040, millis, rate(16_000), None), 96_640);
+        assert_eq!(owed(0, 6_040, millis, rate(16_000), Loss::Unknown), 96_640);
     }
 
     #[test]
@@ -697,7 +1018,7 @@ mod tests {
     #[test]
     fn exactly_ten_ms_is_a_gap() {
         assert_eq!(
-            gap_samples(0, 480, samples_of(48_000), rate(48_000), None),
+            owed(0, 480, samples_of(48_000), rate(48_000), Loss::Unknown),
             480
         );
     }
@@ -705,7 +1026,7 @@ mod tests {
     #[test]
     fn a_time_base_with_a_numerator_scales_the_gap() {
         let pairs = TimeBase::try_new(2, 96_000).unwrap_or_else(|| unreachable!());
-        assert_eq!(gap_samples(0, 24_000, pairs, rate(48_000), None), 24_000);
+        assert_eq!(owed(0, 24_000, pairs, rate(48_000), Loss::Unknown), 24_000);
     }
 
     #[test]
@@ -717,11 +1038,18 @@ mod tests {
                 u64::try_from(frames_to_ticks(frames, base, rate(hz))).unwrap_or(u64::MAX)
             };
             let length = ticks(480);
+            // A length the file states exactly, and long enough that no hole
+            // runs past it, so this test measures the conversion alone.
+            let declared = Declared {
+                frames: 1 << 40,
+                exact: Exactness::Exact { slack_ms: 20 },
+            };
             for missing in (0_u64..2_000)
                 .chain((2_000..40_000).step_by(97))
                 .chain([1_000_000])
             {
-                let mut line = Timeline::new(Some(base), Some(hz), None);
+                let mut line =
+                    Timeline::new(Some(base), Some(hz), Some(declared), Origin::default());
                 let mut out = Vec::new();
                 let first = Step::Audio {
                     pts: 0,
@@ -738,14 +1066,14 @@ mod tests {
                         .unwrap_or_else(|_| unreachable!());
                     while line.drain(&mut out) {}
                 }
-                let owed = if is_container_rounding(missing, hz) {
+                let expected = if is_container_rounding(missing, hz) {
                     0
                 } else {
                     missing
                 };
                 assert_eq!(
                     out.len() as u64,
-                    480 + owed + 480,
+                    480 + expected + 480,
                     "{numer}/{denom} at {hz} Hz, {missing} frames missing"
                 );
             }
@@ -865,12 +1193,52 @@ mod verification {
 
     #[kani::proof]
     #[kani::stub(ticks_to_samples, any_samples)]
-    fn silence_never_exceeds_what_the_file_declares_is_left() {
+    fn silence_never_exceeds_the_room_the_file_gives_it() {
         let expected: i64 = kani::any();
         let pts: i64 = kani::any();
         let cap: u64 = kani::any();
-        let owed = gap_samples(expected, pts, base(1, 48_000), rate(48_000), Some(cap));
-        assert!(owed <= cap);
+        // An exact length is the only one that caps a hole, and it caps every
+        // hole: the one a packet loss left and the one a jump did.
+        let known = gap_samples(
+            expected,
+            pts,
+            base(1, 48_000),
+            rate(48_000),
+            Room::Exact(cap),
+            Loss::Known,
+        );
+        let unknown = gap_samples(
+            expected,
+            pts,
+            base(1, 48_000),
+            rate(48_000),
+            Room::Exact(cap),
+            Loss::Unknown,
+        );
+        assert!(known.silence <= cap && unknown.silence <= cap);
+        assert!(!known.corrupt && !unknown.corrupt);
+        // A file that states no exact length is answerable for no hole at all,
+        // so a hole is paid whole up to the 60 s the window holds, and a
+        // longer one is a corrupt timestamp that pays nothing and is counted.
+        let guessed = gap_samples(
+            expected,
+            pts,
+            base(1, 48_000),
+            rate(48_000),
+            Room::Guessed,
+            Loss::Known,
+        );
+        assert!(guessed.silence <= longest_hole(48_000));
+        assert!(!guessed.corrupt || guessed.silence == 0);
+        let jumped = gap_samples(
+            expected,
+            pts,
+            base(1, 48_000),
+            rate(48_000),
+            Room::Guessed,
+            Loss::Unknown,
+        );
+        assert!(jumped.silence <= longest_hole(48_000));
     }
 
     #[kani::proof]
@@ -878,11 +1246,37 @@ mod verification {
     fn a_jump_the_container_rounded_away_owes_no_silence() {
         let expected: i64 = kani::any();
         let pts: i64 = kani::any();
-        let owed = gap_samples(expected, pts, base(1, 48_000), rate(48_000), None);
+        let owed = gap_samples(
+            expected,
+            pts,
+            base(1, 48_000),
+            rate(48_000),
+            Room::Guessed,
+            Loss::Unknown,
+        )
+        .silence;
         // Either nothing, or at least ten milliseconds of it: silence for a
         // few ticks of container rounding would slow the file down packet by
         // packet, and every timestamp after it would come late.
         assert!(owed == 0 || owed.saturating_mul(MILLIS_PER_SECOND) >= 48_000 * ROUNDING_MS);
+    }
+
+    #[kani::proof]
+    fn a_known_lost_stretch_is_paid_in_full() {
+        // The conversion into samples is `f64` and stubbed out of the two
+        // harnesses above; this one proves what the policy does with every
+        // sample count it can return.
+        let samples: u64 = kani::any();
+        // An exact length caps the loss at what is left of it.
+        let cap: u64 = kani::any();
+        let exact = owed_silence(samples, 48_000, Loss::Known, Room::Exact(cap));
+        assert!(exact.silence == samples.min(cap) && !exact.corrupt);
+        // A guessed one pays it whole, up to the window, and a loss longer
+        // than the window is a corrupt timestamp.
+        let longest = longest_hole(48_000);
+        let guessed = owed_silence(samples, 48_000, Loss::Known, Room::Guessed);
+        assert!(guessed.silence == if samples <= longest { samples } else { 0 });
+        assert!(guessed.corrupt == (samples > longest));
     }
 
     #[kani::proof]

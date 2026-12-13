@@ -27,7 +27,7 @@ use std::process::Command;
 
 use tempfile::TempDir;
 use umayado::app;
-use umayado::core::Utterance;
+use umayado::core::{SamplePos, Utterance};
 use umayado::decode::AudioSource;
 use umayado::engine::{Engine, Model, Task};
 use umayado::pipeline;
@@ -603,6 +603,158 @@ fn opus_inside_mp4_starts_where_the_file_starts() {
         missing <= 1_600,
         "Opus の MP4 が原本より {missing} サンプル短い"
     );
+}
+
+fn write_delayed_mp4(wav: &Path, output: &Path) -> Option<PathBuf> {
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-itsoffset",
+            "2",
+            "-i",
+        ])
+        .arg(wav)
+        .args(["-c:a", "aac", "-f", "mp4"])
+        .arg(output)
+        .status()
+        .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
+}
+
+#[test]
+#[ignore = "reads the test media"]
+fn an_edit_list_that_starts_late_keeps_its_silence() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("delayed.mp4");
+    let Some(input) = write_delayed_mp4(&fixtures.media.join("a.wav"), &input) else {
+        eprintln!("ffmpeg がないため、遅れて始まる MP4 を作れず、この検査を飛ばします");
+        return;
+    };
+    let samples = samples_of(&input);
+    let reference = samples_of(&fixtures.media.join("a.wav"));
+    let lead = |samples: &[f32]| {
+        samples
+            .iter()
+            .position(|sample| sample.abs() > 0.01)
+            .expect("音声がありません")
+    };
+    let delay = lead(&samples).saturating_sub(lead(&reference));
+    assert!(
+        (16_000 * 19 / 10..=16_000 * 2).contains(&delay),
+        "2 秒遅れて始まる音声が {delay} サンプル分しか遅れていません"
+    );
+    let tail = samples.len().abs_diff(reference.len() + delay);
+    assert!(tail <= 1_600, "末尾が {tail} サンプルずれています");
+    // The progress bar runs to the length the output has, and the silence the
+    // edit list plays is part of it.
+    let stated = AudioSource::open(&input)
+        .expect("audio")
+        .duration()
+        .expect("MP4 の長さが分かりません");
+    let read = SamplePos::new(samples.len() as u64);
+    let error = stated.seconds() - read.seconds();
+    assert!(
+        error.abs() < 0.1,
+        "進捗の長さが {:.3} 秒で、読めた長さ {:.3} 秒と {error:.3} 秒違います",
+        stated.seconds(),
+        read.seconds()
+    );
+}
+
+/// An AAC-in-MP4 of 1.92 s, which is 30 AAC frames at 16 kHz, so the decoder
+/// hands out exactly the audio the file declares and no padding. A late one
+/// starts half a second in, which an MP4 writes as an empty leading edit.
+fn write_aac_mp4(dir: &TempDir, name: &str, late: bool) -> Option<PathBuf> {
+    let path = dir.path().join(name);
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if late {
+        command.args(["-itsoffset", "0.5"]);
+    }
+    let made = command
+        .args(["-f", "lavfi", "-i"])
+        .arg("sine=frequency=440:sample_rate=16000:duration=1.92")
+        .args(["-c:a", "aac", "-b:a", "96k", "-ar", "16000"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|status| status.success());
+    made.then_some(path)
+}
+
+#[test]
+#[ignore = "runs ffmpeg"]
+fn the_progress_length_is_the_audio_the_mp4_source_yields() {
+    // The file's own count includes its encoder priming, and the edit list
+    // either skips that priming or plays silence in front of the audio. The
+    // progress bar runs to the audio and the silence, which is what the source
+    // reads, so the priming comes off the count exactly once.
+    let dir = temp();
+    for (name, late) in [("plain.m4a", false), ("late.m4a", true)] {
+        let Some(path) = write_aac_mp4(&dir, name, late) else {
+            eprintln!("ffmpeg がないため、AAC の MP4 を作れず、この検査を飛ばします");
+            return;
+        };
+        let mut source = AudioSource::open(&path).expect("audio");
+        let stated = source.duration().expect("MP4 の長さが分かりません");
+        let mut chunk = Vec::new();
+        let mut samples = 0_u64;
+        loop {
+            chunk.clear();
+            if !source.read(&mut chunk).expect("read") {
+                break;
+            }
+            samples += chunk.len() as u64;
+        }
+        assert_eq!(
+            stated,
+            SamplePos::new(samples),
+            "{name} の進捗の長さが、読めた長さと違います"
+        );
+    }
+}
+
+fn write_short_audio_wmv(output: &Path) -> Option<PathBuf> {
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2",
+            "-c:v",
+            "wmv2",
+            "-c:a",
+            "wmav2",
+        ])
+        .arg(output)
+        .status()
+        .is_ok_and(|status| status.success())
+        .then(|| output.to_path_buf())
+}
+
+#[test]
+#[ignore = "writes a WMV that only Media Foundation reads"]
+fn audio_shorter_than_its_video_is_not_damage() {
+    let dir = temp();
+    let path = dir.path().join("short-audio.wmv");
+    let Some(path) = write_short_audio_wmv(&path) else {
+        eprintln!("ffmpeg がないため、映像より音声が短い WMV を作れず、この検査を飛ばします");
+        return;
+    };
+    let (seconds, damage) = read_all(&path);
+    assert!(seconds > 1.5, "音声が {seconds} 秒しか読めません");
+    assert_eq!(damage, None, "映像より短い音声が損傷と報告されました");
 }
 
 #[test]
