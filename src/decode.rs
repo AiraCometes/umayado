@@ -1,4 +1,4 @@
-//! Audio input, as one stream of mono samples at the file's own rate.
+//! Audio input, as one stream of 16 kHz mono samples on the file's own clock.
 //!
 //! Symphonia reads the common formats first. On Windows, Media Foundation
 //! takes whatever it leaves, which includes WMA. Every path downmixes to mono
@@ -20,6 +20,7 @@ use symphonia::core::meta::MetadataOptions;
 #[cfg(windows)]
 use symphonia::core::units::TimeBase;
 
+use crate::resample::To16k;
 pub use crate::timeline::Damage;
 use crate::timeline::{Declared, Exactness, Step, Timeline};
 #[cfg(windows)]
@@ -64,12 +65,16 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// A readable stream of mono samples at `rate`.
+/// A readable stream of mono samples at 16 kHz, whatever the file's rate.
 pub struct AudioSource {
     reader: Reader,
     timeline: Timeline,
+    to_16k: Option<To16k>,
+    /// What the reader decoded last, at the file's rate.
     frames: Vec<f32>,
-    rate: u32,
+    /// What the timeline gave out last, at the file's rate.
+    native: Vec<f32>,
+    flushed: bool,
     duration: Option<f64>,
     pending: Vec<f32>,
 }
@@ -81,7 +86,7 @@ enum Reader {
 }
 
 impl AudioSource {
-    /// Opens `path` and reads far enough to know its rate.
+    /// Opens `path` and reads until it gives its first sample.
     ///
     /// # Errors
     ///
@@ -105,29 +110,21 @@ impl AudioSource {
         let mut source = Self {
             reader,
             timeline,
+            to_16k: None,
             frames: Vec::new(),
-            rate: 0,
+            native: Vec::new(),
+            flushed: false,
             duration,
             pending: Vec::new(),
         };
         let mut pending = Vec::new();
-        let produced = source.read(&mut pending)?;
-        let damaged = source.damage().is_some();
-        source.rate = source.timeline.rate().ok_or({
-            if produced {
-                DecodeError::Unreadable(String::from("音声の標本化周波数が分かりません"))
-            } else {
-                DecodeError::Empty { damaged }
-            }
-        })?;
+        if !source.read(&mut pending)? {
+            return Err(DecodeError::Empty {
+                damaged: source.damage().is_some(),
+            });
+        }
         source.pending = pending;
         Ok(source)
-    }
-
-    /// The file's sample rate in Hz.
-    #[must_use]
-    pub fn rate(&self) -> u32 {
-        self.rate
     }
 
     /// The file's length in seconds, when its header says.
@@ -142,7 +139,7 @@ impl AudioSource {
         self.timeline.damage()
     }
 
-    /// Appends the next mono samples to `out` at [`Self::rate`].
+    /// Appends the next 16 kHz mono samples to `out`.
     ///
     /// Returns `false` at the end of the stream, after appending everything it
     /// owed. A packet that fails to decode is skipped and counted; a truncated
@@ -156,12 +153,27 @@ impl AudioSource {
             out.append(&mut self.pending);
             return Ok(true);
         }
+        let before = out.len();
         loop {
-            if self.timeline.drain(out) {
-                return Ok(true);
+            self.native.clear();
+            if self.timeline.drain(&mut self.native) {
+                let stage = stage(&mut self.to_16k, self.timeline.rate())?;
+                stage
+                    .push(&self.native, out)
+                    .map_err(DecodeError::Unreadable)?;
+                if out.len() > before {
+                    return Ok(true);
+                }
+                continue;
             }
             if self.timeline.ended() {
-                return Ok(false);
+                if !self.flushed {
+                    self.flushed = true;
+                    if let Some(stage) = &mut self.to_16k {
+                        stage.finish(out).map_err(DecodeError::Unreadable)?;
+                    }
+                }
+                return Ok(out.len() > before);
             }
             self.frames.clear();
             let step = self.reader.next(&mut self.frames);
@@ -170,6 +182,16 @@ impl AudioSource {
                 .map_err(DecodeError::Unreadable)?;
         }
     }
+}
+
+/// The 16 kHz stage, made at the file's `rate` once the first audio gave it.
+fn stage(to_16k: &mut Option<To16k>, rate: Option<u32>) -> Result<&mut To16k, DecodeError> {
+    if let Some(stage) = to_16k {
+        return Ok(stage);
+    }
+    let rate = rate
+        .ok_or_else(|| DecodeError::Unreadable(String::from("音声の標本化周波数が分かりません")))?;
+    Ok(to_16k.insert(To16k::new(rate).map_err(DecodeError::Unreadable)?))
 }
 
 type Opened = (Reader, Timeline, Option<f64>);

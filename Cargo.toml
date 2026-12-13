@@ -2,7 +2,7 @@
 name = "umayado"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 description = "Offline Japanese transcription of long recordings on the CPU"
 license = "MIT"
 
@@ -23,6 +23,7 @@ dbg_macro = "deny"
 
 [dependencies]
 libloading = "0.8"
+rubato = "5.1.1"
 symphonia = { version = "0.6.1", features = ["all"] }
 symphonia-opus = "0.1.3"
 

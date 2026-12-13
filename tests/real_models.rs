@@ -352,7 +352,7 @@ fn one_hour_of_audio_stays_inside_the_window() {
 
 fn read_all(path: &Path) -> (f64, Option<umayado::decode::Damage>) {
     let mut source = AudioSource::open(path).expect("audio");
-    let rate = f64::from(source.rate());
+    let rate = f64::from(umayado::core::RATE);
     let (mut chunk, mut samples) = (Vec::new(), 0_usize);
     loop {
         chunk.clear();

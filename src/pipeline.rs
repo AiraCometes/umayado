@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::core::{Span, Utterance, Window, WindowError, sample_range, trim_target};
+use crate::core::{RATE, Span, Utterance, Window, WindowError, sample_range, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
 use crate::engine::{Detection, EngineError, Model, VadOptions};
 
@@ -10,6 +10,12 @@ pub const MIN_SILENCE_MS: i32 = 600;
 pub const SPEECH_PAD_MS: i32 = 200;
 /// The longest a region may be, which bounds the window.
 pub const MAX_SPEECH_S: f64 = 25.0;
+/// Samples gathered before each push to the VAD: half a second.
+///
+/// Every push makes libspeech run the model on its threads, so pushing each
+/// decoded packet of a few hundred samples pays that handoff dozens of times
+/// a second.
+const PUSH_SAMPLES: usize = 8_000;
 
 /// Where a finished utterance goes, in the order the VAD gave it.
 pub trait Sink {
@@ -102,27 +108,26 @@ pub fn run(
     sink: &mut dyn Sink,
     progress: &mut dyn FnMut(f64, Option<f64>),
 ) -> Result<Transcript, PipelineError> {
-    let rate = source.rate();
     let options = VadOptions {
         min_silence_ms: MIN_SILENCE_MS,
         pad_ms: SPEECH_PAD_MS,
         max_speech_s: MAX_SPEECH_S,
     };
     let mut pass = Pass {
-        detection: Detection::start(vad, rate, options)?,
+        detection: Detection::start(vad, options)?,
         window: Window::new(),
         asr,
-        rate,
         pushed: 0,
         next_region: 0,
         transcript: Transcript::default(),
     };
     let mut chunk = Vec::new();
 
-    loop {
+    let mut more = true;
+    while more {
         chunk.clear();
-        if !source.read(&mut chunk)? {
-            break;
+        while more && chunk.len() < PUSH_SAMPLES {
+            more = source.read(&mut chunk)?;
         }
         if chunk.is_empty() {
             continue;
@@ -130,7 +135,7 @@ pub fn run(
         pass.push(&chunk)?;
         pass.emit(sink)?;
         pass.trim();
-        progress(pass.pushed as f64 / f64::from(rate), source.duration());
+        progress(pass.pushed as f64 / f64::from(RATE), source.duration());
     }
 
     if pass.pushed == 0 {
@@ -143,7 +148,7 @@ pub fn run(
     pass.emit(sink)?;
 
     let mut transcript = pass.transcript;
-    transcript.seconds = pass.pushed as f64 / f64::from(rate);
+    transcript.seconds = pass.pushed as f64 / f64::from(RATE);
     transcript.damage = source.damage();
     if transcript.count == 0 {
         return Err(PipelineError::NoSpeech {
@@ -157,7 +162,6 @@ struct Pass<'a> {
     detection: Detection<'a>,
     window: Window,
     asr: &'a Model,
-    rate: u32,
     pushed: u64,
     next_region: usize,
     transcript: Transcript,
@@ -176,7 +180,7 @@ impl Pass<'_> {
     }
 
     fn trim(&mut self) {
-        let target = trim_target(self.detection.speaking_start(), self.pushed, self.rate);
+        let target = trim_target(self.detection.speaking_start(), self.pushed);
         self.window.trim_before(target);
     }
 
@@ -184,12 +188,12 @@ impl Pass<'_> {
         while self.next_region < self.detection.region_count() {
             let span = self.detection.region(self.next_region)?;
             self.next_region += 1;
-            let range = sample_range(span, self.rate, self.pushed);
+            let range = sample_range(span, self.pushed);
             if range.is_empty() {
                 continue;
             }
             let samples = self.window.slice(range)?;
-            let text = recognise(self.asr, samples, self.rate)?;
+            let text = recognise(self.asr, samples)?;
             if text.trim().is_empty() {
                 continue;
             }
@@ -206,8 +210,8 @@ impl Pass<'_> {
     }
 }
 
-fn recognise(asr: &Model, samples: &[f32], rate: u32) -> Result<String, PipelineError> {
+fn recognise(asr: &Model, samples: &[f32]) -> Result<String, PipelineError> {
     let request = asr.request()?;
-    request.set_audio(samples, rate)?;
+    request.set_audio(samples)?;
     Ok(request.transcribe()?)
 }

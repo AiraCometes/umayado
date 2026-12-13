@@ -30,19 +30,21 @@ pub struct Utterance {
     pub text: String,
 }
 
-fn sample_at(seconds: f64, rate: u32) -> u64 {
-    (seconds * f64::from(rate)).round() as u64
+/// The one rate every stage after the decoder works at, in Hz.
+pub const RATE: u32 = 16_000;
+
+fn sample_at(seconds: f64) -> u64 {
+    (seconds * f64::from(RATE)).round() as u64
 }
 
-/// The sample range of `span` at `rate`, clamped to `available_end`.
+/// The sample range of `span`, clamped to `available_end`.
 ///
-/// Rounds each edge to the nearest sample, so that a 10 ms VAD time on a 48 kHz
-/// stream lands on a whole sample, and never returns a range that starts after
-/// it ends or reaches past the samples that exist.
+/// Rounds each edge to the nearest sample and never returns a range that
+/// starts after it ends or reaches past the samples that exist.
 #[must_use]
-pub fn sample_range(span: Span, rate: u32, available_end: u64) -> Range<u64> {
-    let start = sample_at(span.start, rate).min(available_end);
-    let end = sample_at(span.end, rate).min(available_end);
+pub fn sample_range(span: Span, available_end: u64) -> Range<u64> {
+    let start = sample_at(span.start).min(available_end);
+    let end = sample_at(span.end).min(available_end);
     start..end.max(start)
 }
 
@@ -56,10 +58,10 @@ pub const IDLE_MARGIN_SECONDS: f64 = 2.0;
 /// `speech_pad_ms` plus one VAD chunk, which is all a region that starts later
 /// can need.
 #[must_use]
-pub fn trim_target(speaking_start: Option<f64>, pushed_end: u64, rate: u32) -> u64 {
+pub fn trim_target(speaking_start: Option<f64>, pushed_end: u64) -> u64 {
     match speaking_start {
-        Some(start) => sample_at(start, rate).min(pushed_end),
-        None => pushed_end.saturating_sub(sample_at(IDLE_MARGIN_SECONDS, rate)),
+        Some(start) => sample_at(start).min(pushed_end),
+        None => pushed_end.saturating_sub(sample_at(IDLE_MARGIN_SECONDS)),
     }
 }
 
@@ -193,12 +195,12 @@ mod tests {
         proptest::collection::vec(-1.0_f32..1.0, 1..most)
     }
 
-    fn long_chunks() -> BoxedStrategy<Vec<Vec<f32>>> {
+    /// Chunk lengths that add up to more than a region and its margin.
+    fn long_chunks() -> BoxedStrategy<Vec<usize>> {
         if cfg!(miri) {
-            proptest::collection::vec(non_empty(9), 1..5).boxed()
+            proptest::collection::vec(1_usize..9, 1..5).boxed()
         } else {
-            proptest::collection::vec(proptest::collection::vec(-1.0_f32..1.0, 500..600), 60..64)
-                .boxed()
+            proptest::collection::vec(8_000_usize..9_000, 60..64).boxed()
         }
     }
 
@@ -223,10 +225,9 @@ mod tests {
         #[test]
         fn sample_range_is_ordered_and_inside_the_stream(
             span in span_strategy(),
-            rate in 1_u32..=192_000,
             available in 0_u64..=1_000_000_000,
         ) {
-            let range = sample_range(span, rate, available);
+            let range = sample_range(span, available);
             prop_assert!(range.start <= range.end);
             prop_assert!(range.end <= available);
         }
@@ -235,11 +236,10 @@ mod tests {
         fn sample_range_is_monotonic(
             first in span_strategy(),
             second in span_strategy(),
-            rate in 1_u32..=192_000,
             available in 0_u64..=1_000_000_000,
         ) {
-            let a = sample_range(first, rate, available);
-            let b = sample_range(second, rate, available);
+            let a = sample_range(first, available);
+            let b = sample_range(second, available);
             if first.start <= second.start {
                 prop_assert!(a.start <= b.start);
             }
@@ -249,11 +249,11 @@ mod tests {
         }
 
         #[test]
-        fn sample_range_keeps_a_span_that_fits(rate in 1_u32..=192_000) {
-            let span = Span { start: 1.5, end: 2.5 };
-            let range = sample_range(span, rate, u64::MAX);
-            prop_assert_eq!(range.start, sample_at(1.5, rate));
-            prop_assert_eq!(range.end, sample_at(2.5, rate));
+        fn sample_range_keeps_a_span_that_fits(start in 0.0_f64..1.0e5, length in 0.0_f64..30.0) {
+            let span = Span { start, end: start + length };
+            let range = sample_range(span, u64::MAX);
+            prop_assert_eq!(range.start, sample_at(span.start));
+            prop_assert_eq!(range.end, sample_at(span.end));
         }
 
         #[test]
@@ -296,25 +296,24 @@ mod tests {
 
         #[test]
         fn a_trim_rule_window_stays_bounded(chunks in long_chunks()) {
-            let rate = 1_000_u32;
             let max_speech = 25.0_f64;
             let mut window = Window::new();
             let mut pushed_end = 0_u64;
-            for chunk in &chunks {
-                window.push(chunk);
-                pushed_end += chunk.len() as u64;
-                let speaking = Some(pushed_end as f64 / f64::from(rate) - max_speech);
-                let target = trim_target(speaking, pushed_end, rate);
+            for length in &chunks {
+                window.push(&vec![0.0; *length]);
+                pushed_end += *length as u64;
+                let speaking = Some(pushed_end as f64 / f64::from(RATE) - max_speech);
+                let target = trim_target(speaking, pushed_end);
                 window.trim_before(target);
-                let bound = sample_at(max_speech, rate)
-                    + sample_at(IDLE_MARGIN_SECONDS, rate)
-                    + chunk.len() as u64;
+                let bound = sample_at(max_speech)
+                    + sample_at(IDLE_MARGIN_SECONDS)
+                    + *length as u64;
                 prop_assert!(window.len() as u64 <= bound);
             }
-            let total: usize = chunks.iter().map(Vec::len).sum();
+            let total: usize = chunks.iter().sum();
             if !cfg!(miri) {
                 prop_assert!(
-                    total > sample_at(max_speech + IDLE_MARGIN_SECONDS, rate) as usize
+                    total > sample_at(max_speech + IDLE_MARGIN_SECONDS) as usize
                 );
             }
         }
@@ -389,25 +388,14 @@ mod tests {
 
     #[test]
     fn an_idle_trim_keeps_the_margin() {
-        let rate = 48_000_u32;
-        assert_eq!(trim_target(None, 0, rate), 0);
-        assert_eq!(
-            trim_target(None, sample_at(10.0, rate), rate),
-            sample_at(8.0, rate)
-        );
+        assert_eq!(trim_target(None, 0), 0);
+        assert_eq!(trim_target(None, sample_at(10.0)), sample_at(8.0));
     }
 
     #[test]
     fn a_speaking_region_holds_the_window_at_its_start() {
-        let rate = 16_000_u32;
-        assert_eq!(
-            trim_target(Some(4.25), sample_at(30.0, rate), rate),
-            sample_at(4.25, rate)
-        );
-        assert_eq!(
-            trim_target(Some(40.0), sample_at(30.0, rate), rate),
-            sample_at(30.0, rate)
-        );
+        assert_eq!(trim_target(Some(4.25), sample_at(30.0)), sample_at(4.25));
+        assert_eq!(trim_target(Some(40.0), sample_at(30.0)), sample_at(30.0));
     }
 }
 
@@ -427,20 +415,12 @@ mod verification {
         Span { start, end }
     }
 
-    fn any_rate() -> u32 {
-        let rate: u32 = kani::any();
-        kani::assume(rate >= 1);
-        kani::assume(rate <= 192_000);
-        rate
-    }
-
     #[kani::proof]
     fn sample_range_bounds() {
         let span = any_span();
-        let rate = any_rate();
         let available: u64 = kani::any();
         kani::assume(available <= 1_000_000_000);
-        let range = sample_range(span, rate, available);
+        let range = sample_range(span, available);
         assert!(range.start <= range.end);
         assert!(range.end <= available);
     }
@@ -449,11 +429,10 @@ mod verification {
     fn sample_range_monotonic() {
         let first = any_span();
         let second = any_span();
-        let rate = any_rate();
         let available: u64 = kani::any();
         kani::assume(available <= 1_000_000_000);
-        let a = sample_range(first, rate, available);
-        let b = sample_range(second, rate, available);
+        let a = sample_range(first, available);
+        let b = sample_range(second, available);
         if first.start <= second.start {
             assert!(a.start <= b.start);
         }

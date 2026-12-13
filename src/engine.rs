@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use libloading::Library;
 
-use crate::core::Span;
+use crate::core::{RATE, Span};
 
 /// The API major version this build speaks.
 pub const API_MAJOR: i32 = 4;
@@ -464,14 +464,12 @@ impl Request<'_> {
         self.model.engine.check(status, "数値オプションの設定")
     }
 
-    /// Gives the request mono samples at `rate`, which the library resamples.
+    /// Gives the request mono samples at [`RATE`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the rate or the sample count is refused.
-    pub fn set_audio(&self, samples: &[f32], rate: u32) -> Result<(), EngineError> {
-        let rate = c_int::try_from(rate)
-            .map_err(|_| EngineError::new(format!("標本化周波数が扱えません: {rate}")))?;
+    /// Returns an error when the sample count is refused.
+    pub fn set_audio(&self, samples: &[f32]) -> Result<(), EngineError> {
         // SAFETY: `samples` is valid for `samples.len()` reads for the whole
         // call, which is all the C API reads of it.
         let status = unsafe {
@@ -479,7 +477,7 @@ impl Request<'_> {
                 self.ptr,
                 samples.as_ptr(),
                 samples.len(),
-                rate,
+                RATE as c_int,
             )
         };
         self.model.engine.check(status, "音声の設定")
@@ -529,13 +527,14 @@ impl Drop for Detection<'_> {
 }
 
 impl<'m> Detection<'m> {
-    /// Starts a detection at `rate` with `options` copied into it.
+    /// Starts a detection of mono samples at [`RATE`] with `options` copied
+    /// into it.
     ///
     /// # Errors
     ///
-    /// Returns an error when the model is not a detection model, the rate is
-    /// refused, or an option does not apply.
-    pub fn start(vad: &'m Model, rate: u32, options: VadOptions) -> Result<Self, EngineError> {
+    /// Returns an error when the model is not a detection model or an option
+    /// does not apply.
+    pub fn start(vad: &'m Model, options: VadOptions) -> Result<Self, EngineError> {
         let request = vad.request()?;
         // Option numbers are libspeech's `speech_option` values.
         request.set_int(
@@ -544,14 +543,12 @@ impl<'m> Detection<'m> {
         )?;
         request.set_int(OPT_SPEECH_PAD_MS, i64::from(options.pad_ms))?;
         request.set_float(OPT_MAX_SPEECH_DURATION_S, options.max_speech_s)?;
-        let rate = c_int::try_from(rate)
-            .map_err(|_| EngineError::new(format!("標本化周波数が扱えません: {rate}")))?;
         let mut detection: *mut c_void = ptr::null_mut();
         // SAFETY: the request holds no audio and is alive for as long as the
         // detection; the library copies its options and writes one owned
         // pointer into `detection`.
         let status = unsafe {
-            (request.model.engine.fns.detection_start)(request.ptr, rate, &mut detection)
+            (request.model.engine.fns.detection_start)(request.ptr, RATE as c_int, &mut detection)
         };
         request.model.engine.check(status, "音声区間検出の開始")?;
         if detection.is_null() {
@@ -563,7 +560,7 @@ impl<'m> Detection<'m> {
         })
     }
 
-    /// Gives the detection the next mono samples at the rate it started with.
+    /// Gives the detection the next mono samples at [`RATE`].
     ///
     /// # Errors
     ///
