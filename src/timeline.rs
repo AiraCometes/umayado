@@ -301,7 +301,7 @@ fn next_start(
             _ => 0,
         },
     };
-    pts.saturating_add(length)
+    pts + length
 }
 
 pub(crate) fn frames_to_ticks(frames: u64, time_base: TimeBase, rate: NonZeroU32) -> i64 {
