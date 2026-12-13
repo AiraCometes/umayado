@@ -5,8 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  packages: write
+
 env:
   CARGO_TERM_COLOR: always
+  KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+  KACHE_OCI_USERNAME: ${{ github.actor }}
+  KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
   check:
@@ -16,7 +23,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+          github-cache: "false"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-targets
@@ -34,7 +44,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - uses: Swatinem/rust-cache@v2
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+          github-cache: "false"
       - name: Miri on the pure tests
         run: cargo +nightly miri test --lib
 
@@ -42,6 +55,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          version: "2.5.1"
+          github-cache: "false"
       - name: Verify the sample range stays inside the stream
         uses: model-checking/kani-github-action@v1
         with:

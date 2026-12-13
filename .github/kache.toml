@@ -1,0 +1,3 @@
+[cache.remote]
+type = "oci"
+repository = "ghcr.io/airacometes/umayado-kache"
