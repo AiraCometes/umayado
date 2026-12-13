@@ -54,13 +54,12 @@ pub(crate) struct Declared {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Exactness {
-    Exact,
+    /// The container states the count, and a stream more than `slack_ms`
+    /// short of it was cut.
+    Exact { slack_ms: u32 },
+    /// The count is guessed, so a short stream says nothing.
     Estimated,
 }
-
-/// Seconds a stream may fall short of its declared length before it counts as
-/// cut, which covers encoder padding and priming.
-const SHORTFALL_SECONDS: f64 = 0.02;
 
 /// One stream's clock, owed silence and damage.
 #[derive(Debug)]
@@ -225,12 +224,13 @@ impl Timeline {
             (
                 Some(Declared {
                     frames,
-                    exact: Exactness::Exact,
+                    exact: Exactness::Exact { slack_ms },
                 }),
                 Some(rate),
             ) => {
                 let given = self.produced + self.silence_owed + self.held.len() as u64;
-                (given as f64) < frames as f64 - SHORTFALL_SECONDS * f64::from(rate)
+                let slack = u64::from(slack_ms) * u64::from(rate) / 1_000;
+                given < frames.saturating_sub(slack)
             }
             _ => false,
         }
@@ -438,7 +438,7 @@ mod tests {
     fn a_gap_never_exceeds_what_the_file_declares_is_left() {
         let declared = Declared {
             frames: 500,
-            exact: Exactness::Exact,
+            exact: Exactness::Exact { slack_ms: 20 },
         };
         let mut line = timeline(Some(declared));
         let out = run(&mut line, vec![audio(0, 100), audio(1_000_000, 100)]);
@@ -449,7 +449,7 @@ mod tests {
     fn a_stream_short_of_an_exact_length_is_cut() {
         let declared = Declared {
             frames: 1_000,
-            exact: Exactness::Exact,
+            exact: Exactness::Exact { slack_ms: 20 },
         };
         let mut line = timeline(Some(declared));
         run(&mut line, vec![audio(0, 500), (Step::End, Vec::new())]);
@@ -471,7 +471,7 @@ mod tests {
     fn a_stream_inside_the_shortfall_is_not_cut() {
         let declared = Declared {
             frames: 1_000,
-            exact: Exactness::Exact,
+            exact: Exactness::Exact { slack_ms: 20 },
         };
         let mut line = timeline(Some(declared));
         run(&mut line, vec![audio(0, 990), (Step::End, Vec::new())]);

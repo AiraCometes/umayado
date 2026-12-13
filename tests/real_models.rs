@@ -563,3 +563,16 @@ fn compressed_audio_starts_where_the_file_starts() {
     }
     assert!(late.is_empty(), "ずれている形式があります: {late:?}");
 }
+
+#[test]
+#[ignore = "reads the test media"]
+fn a_media_foundation_file_cut_short_reports_damage() {
+    let fixtures = Fixtures::from_env();
+    let bytes = fs::read(fixtures.media.join("a.wma")).expect("a.wma");
+    let dir = temp();
+    let cut = dir.path().join("cut.wma");
+    fs::write(&cut, &bytes[..bytes.len() * 3 / 5]).expect("write");
+    let (seconds, damage) = read_all(&cut);
+    assert!(seconds < 100.0, "切れた WMA が全部読めました: {seconds}");
+    assert!(damage.is_some(), "末尾が切れた WMA が報告されません");
+}

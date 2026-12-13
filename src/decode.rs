@@ -32,10 +32,11 @@ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 #[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaBuffer, IMFMediaType, IMFSourceReader, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MFAudioFormat_Float, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFSTARTUP_FULL, MFStartup,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_STREAMTICK,
+    MF_VERSION, MFAudioFormat_Float, MFCreateMediaType, MFCreateSourceReaderFromURL,
+    MFMediaType_Audio, MFSTARTUP_FULL, MFStartup,
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -245,6 +246,17 @@ impl Reader {
     }
 }
 
+/// Milliseconds a Symphonia stream may fall short of its exact declared length
+/// before it counts as cut, which covers encoder padding.
+const SYMPHONIA_SLACK_MS: u32 = 20;
+
+/// Milliseconds a Media Foundation stream may fall short of the length its
+/// source declares before it counts as cut. Its decoders keep back the last
+/// block, as an intact WMA ends 45 ms early, and the slack covers a block of
+/// 4096 frames at 44.1 kHz.
+#[cfg(windows)]
+const MEDIA_FOUNDATION_SLACK_MS: u32 = 100;
+
 /// Whether a container's declared frame count is exact.
 ///
 /// An MPEG audio stream has an exact count only when its first frame carries a
@@ -354,7 +366,9 @@ impl SymphoniaReader {
         let declared = num_frames.map(|frames| Declared {
             frames,
             exact: if declares_exactly(short_name, frames, tagged_frames(short_name, path)) {
-                Exactness::Exact
+                Exactness::Exact {
+                    slack_ms: SYMPHONIA_SLACK_MS,
+                }
             } else {
                 Exactness::Estimated
             },
@@ -569,8 +583,15 @@ impl MediaFoundationReader {
             ended: false,
             _com: com,
         };
-        let timeline = Timeline::new(Some(time_base), Some(rate), None);
-        Ok((Reader::MediaFoundation(reader), timeline, None))
+        let declared = declared_frames(&reader.reader, rate).map(|frames| Declared {
+            frames,
+            exact: Exactness::Exact {
+                slack_ms: MEDIA_FOUNDATION_SLACK_MS,
+            },
+        });
+        let duration = declared.map(|declared| SamplePos::from_frames(declared.frames, rate));
+        let timeline = Timeline::new(Some(time_base), Some(rate), declared);
+        Ok((Reader::MediaFoundation(reader), timeline, duration))
     }
 
     fn next(&mut self, frames: &mut Vec<f32>) -> Step {
@@ -630,6 +651,21 @@ impl MediaFoundationReader {
             rate: self.rate,
         }
     }
+}
+
+/// The frames at `rate` the media source says it plays, from its duration in
+/// hundred-nanosecond units, when it says.
+#[cfg(windows)]
+fn declared_frames(reader: &IMFSourceReader, rate: u32) -> Option<u64> {
+    // SAFETY: `reader` is a live source reader, and the attribute is read
+    // from its media source into a value this code owns.
+    let value = unsafe {
+        reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+    }
+    .ok()?;
+    let units = u64::try_from(&value).ok()?;
+    let frames = (u128::from(units) * u128::from(rate) + 5_000_000) / 10_000_000;
+    u64::try_from(frames).ok().filter(|frames| *frames > 0)
 }
 
 #[cfg(windows)]
