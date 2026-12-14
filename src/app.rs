@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use crate::core::SamplePos;
 use crate::decode::{AudioSource, Damage};
 use crate::engine::{Engine, Model, Task};
-use crate::pipeline;
+use crate::pipeline::{self, PipelineError};
 use crate::refuse::Refusal;
-use crate::resume::{self, Journal, Resume};
+use crate::resume::{self, Ending, Journal, Resume, StateError};
 
 /// What a finished run wrote.
 #[derive(Debug)]
@@ -20,6 +20,9 @@ pub struct Summary {
     /// What the decoder had to skip.
     pub damage: Option<Damage>,
     pub max_window_samples: u64,
+    /// How many utterances took their text from an earlier run of the same
+    /// command instead of the ASR.
+    pub recalled: usize,
 }
 
 /// Transcribes `input` into `output`.
@@ -36,7 +39,16 @@ pub fn transcribe(
     dll: &Path,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Summary, Refusal> {
-    check_output(output)?;
+    let checkpoint = resume::journal_path(output);
+    let output_taken = path_taken(output).map_err(|error| Refusal::output(output, error))?;
+    let has_state = path_taken(&checkpoint).map_err(|error| Refusal::output(output, error))?;
+    // A finished transcript with no state beside it is the normal refusal, and
+    // is decided before the input or any model is touched.
+    if output_taken && !has_state {
+        return Err(Refusal::OutputExists {
+            path: output.to_path_buf(),
+        });
+    }
 
     let mut source = AudioSource::open(input).map_err(|error| Refusal::decode(input, error))?;
     let legacy = sidecar(output, ".part");
@@ -66,44 +78,92 @@ pub fn transcribe(
         threads,
     )
     .map_err(|error| Refusal::output(output, error))?;
+
+    if output_taken {
+        return settle(&checkpoint, identity, output);
+    }
+
     let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
     let asr =
         Model::load(&engine, asr_model, Task::Recognition, threads).map_err(Refusal::engine)?;
     let vad = Model::load(&engine, vad_model, Task::Detection, threads).map_err(Refusal::engine)?;
 
-    let checkpoint = sidecar(output, ".rsm");
-    let mut journal = Journal::open(checkpoint.clone(), identity).map_err(|error| {
-        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-            && error.raw_os_error().is_some()
-        {
-            Refusal::PartExists { path: checkpoint }
-        } else {
-            Refusal::output(output, error)
-        }
-    })?;
+    let mut journal = Journal::open(checkpoint.clone(), identity)
+        .map_err(|error| Refusal::state(&checkpoint, error))?;
     check_output(output)?;
 
-    let mut target = Resume {
-        journal: &mut journal,
-        recognise: |samples: &[f32]| pipeline::recognise(&asr, samples),
+    let run = {
+        let mut target = Resume {
+            journal: &mut journal,
+            recognise: |samples: &[f32]| pipeline::recognise(&asr, samples),
+        };
+        pipeline::run_with(&mut source, &vad, &mut target, progress)
     };
-    let run = pipeline::run_with(&mut source, &vad, &mut target, progress)
-        .map_err(|error| Refusal::pipeline(input, output, error))?;
+    let run = match run {
+        Ok(run) => run,
+        Err(error) => {
+            if matches!(
+                error,
+                PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
+            ) {
+                // Nothing in the audio is worth resuming: a later run would
+                // find the same, so this run's state goes with it.
+                journal.discard();
+            }
+            return Err(Refusal::pipeline(input, output, error));
+        }
+    };
+    let ending = Ending {
+        count: u64::try_from(run.count).unwrap_or(u64::MAX),
+        length: run.length,
+        max_window_samples: run.max_window_samples,
+        damage: run.damage,
+    };
     journal
-        .publish(output)
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::AlreadyExists => Refusal::OutputExists {
+        .end(ending)
+        .map_err(|error| Refusal::journal(&checkpoint, error))?;
+    let recalled = journal.replayed();
+    journal.publish(output).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            Refusal::OutputExists {
                 path: output.to_path_buf(),
-            },
-            _ => Refusal::output(output, error),
-        })?;
+            }
+        } else {
+            Refusal::journal(&checkpoint, error)
+        }
+    })?;
     Ok(Summary {
         count: run.count,
         length: run.length,
         output: output.to_path_buf(),
         damage: run.damage,
         max_window_samples: run.max_window_samples,
+        recalled,
     })
+}
+
+/// Completes a run that was cut after its transcript became visible and before
+/// its state was removed.
+fn settle(checkpoint: &Path, identity: [u8; 32], output: &Path) -> Result<Summary, Refusal> {
+    match resume::settle(checkpoint, identity, output) {
+        Ok(Some((ending, count))) => Ok(Summary {
+            count,
+            length: ending.length,
+            output: output.to_path_buf(),
+            damage: ending.damage,
+            max_window_samples: ending.max_window_samples,
+            recalled: 0,
+        }),
+        // The state does not describe this exact transcript, or is foreign,
+        // damaged, or from another run. Both files stay as they are.
+        Ok(None) | Err(StateError::Unusable(_)) => Err(Refusal::OutputExists {
+            path: output.to_path_buf(),
+        }),
+        Err(StateError::Busy) => Err(Refusal::StateBusy {
+            path: checkpoint.to_path_buf(),
+        }),
+        Err(StateError::Io(error)) => Err(Refusal::output(output, error)),
+    }
 }
 
 fn path_taken(path: &Path) -> io::Result<bool> {
@@ -127,6 +187,15 @@ fn sidecar(output: &Path, suffix: &str) -> PathBuf {
     let mut name = output.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Where a run keeps its resumable state: `output` with `.rsm` appended.
+///
+/// A later invocation with the same arguments goes on from that file instead
+/// of recognizing the same audio twice.
+#[must_use]
+pub fn state_path(output: &Path) -> PathBuf {
+    resume::journal_path(output)
 }
 
 #[cfg(windows)]
@@ -251,5 +320,57 @@ mod tests {
     #[test]
     fn another_failure_keeps_its_system_code() {
         assert_eq!(failure(5).kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    const ID: [u8; 32] = [7; 32];
+
+    fn finished(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let output = dir.path().join("audio.txt");
+        let state = state_path(&output);
+        let mut journal = Journal::open(state.clone(), ID).unwrap();
+        journal
+            .end(Ending {
+                count: 0,
+                length: SamplePos::ZERO,
+                max_window_samples: 9,
+                damage: None,
+            })
+            .unwrap();
+        (state, output)
+    }
+
+    #[test]
+    fn a_finished_publication_settles_to_its_own_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, output) = finished(&dir);
+        fs::write(&output, b"").unwrap();
+
+        let summary = settle(&state, ID, &output).unwrap();
+        assert_eq!(summary.count, 0);
+        assert_eq!(summary.max_window_samples, 9);
+        assert_eq!(summary.output, output);
+        assert_eq!(summary.recalled, 0);
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn a_transcript_that_differs_is_not_settled_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, output) = finished(&dir);
+        fs::write(&output, b"edited\n").unwrap();
+
+        let refusal = settle(&state, ID, &output).expect_err("mismatched output settled");
+        assert!(
+            matches!(refusal, Refusal::OutputExists { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.exit_code(), 2);
+        assert_eq!(fs::read(&output).unwrap(), b"edited\n");
+        assert!(state.exists());
     }
 }

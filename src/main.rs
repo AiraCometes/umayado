@@ -109,6 +109,12 @@ fn run(job: &Job) -> ExitCode {
                     clock(damage.first_at.seconds())
                 );
             }
+            if summary.recalled > 0 {
+                eprintln!(
+                    "前回の続きから再開しました（{} 区間の認識結果を使いました）。",
+                    summary.recalled
+                );
+            }
             eprintln!(
                 "完了: {} 発話 / {} の音声 → {}",
                 summary.count,
