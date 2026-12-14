@@ -125,10 +125,13 @@ fn is_regular(path: &Path) -> Result<bool, StateError> {
 
 fn create_journal(path: &Path, identity: Hash) -> Result<(), StateError> {
     let mut initial = tempfile::NamedTempFile::new_in(directory(path))?;
-    let mut nonce = [0; 16];
-    getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+    let mut storage = [std::mem::MaybeUninit::uninit(); 16];
+    let nonce: &mut [u8; 16] = getrandom::fill_uninit(&mut storage)
+        .map_err(io::Error::other)?
+        .try_into()
+        .map_err(io::Error::other)?;
     initial
-        .write_all(&header(identity, &nonce))
+        .write_all(&header(identity, nonce))
         .map_err(StateError::Io)?;
     initial.as_file().sync_all().map_err(StateError::Io)?;
     match move_without_replacing(initial.path(), path) {
@@ -286,14 +289,13 @@ impl Boundary {
         bytes.extend_from_slice(&self.audio);
     }
 
-    fn decode(bytes: [u8; RECORD_FIELDS]) -> io::Result<Self> {
+    fn decode(bytes: [u8; RECORD_FIELDS]) -> Option<Self> {
         let [ordinal, start, end, pushed] =
             std::array::from_fn(|i| u64::from_le_bytes(std::array::from_fn(|j| bytes[8 * i + j])));
         let pushed = SamplePos::new(pushed);
         let span = Span::new(SamplePos::new(start), SamplePos::new(end))
-            .filter(|span| !span.is_empty() && span.end() <= pushed)
-            .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
-        Ok(Self {
+            .filter(|span| !span.is_empty() && span.end() <= pushed)?;
+        Some(Self {
             ordinal,
             span,
             pushed,
@@ -401,7 +403,8 @@ impl Journal {
             if self.checksum(body) != checksum {
                 return Err(mismatch("復旧ファイルのレコードが破損しています"));
             }
-            let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))?;
+            let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))
+                .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
             let text = std::str::from_utf8(&body[RECORD_FIELDS..])
                 .map_err(|_| mismatch("復旧ファイルの文字列が不正です"))?
                 .to_owned();
@@ -724,6 +727,42 @@ where
     fn finish(&mut self) -> io::Result<()> {
         self.journal.finish()
     }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(65)]
+fn decoded_region_is_nonempty_and_already_read() {
+    let bytes: [u8; RECORD_FIELDS] = kani::any();
+    let field = |offset: usize| u64::from_le_bytes(std::array::from_fn(|i| bytes[offset + i]));
+    let (start, end, pushed) = (field(8), field(16), field(24));
+    let decoded = Boundary::decode(bytes);
+    assert_eq!(decoded.is_some(), start < end && end <= pushed);
+    if let Some(region) = decoded {
+        assert_eq!(region.ordinal, field(0));
+        assert_eq!(region.span.start().index(), start);
+        assert_eq!(region.span.end().index(), end);
+        assert_eq!(region.pushed.index(), pushed);
+        assert!(region.audio == bytes[32..]);
+    }
+}
+
+#[test]
+fn saved_boundary_preserves_sample_positions_and_rejects_unread_audio() -> Result<(), &'static str>
+{
+    let boundary = Boundary {
+        ordinal: 3,
+        span: Span::new(SamplePos::new(16_000), SamplePos::new(24_000)).ok_or("invalid span")?,
+        pushed: SamplePos::new(24_000),
+        audio: [42; 32],
+    };
+    let mut bytes = Vec::new();
+    boundary.encode(&mut bytes);
+    let mut encoded: [u8; RECORD_FIELDS] = bytes.try_into().map_err(|_| "wrong frame size")?;
+    assert_eq!(Boundary::decode(encoded), Some(boundary));
+    encoded[24..32].copy_from_slice(&23_999_u64.to_le_bytes());
+    assert!(Boundary::decode(encoded).is_none());
+    Ok(())
 }
 
 #[cfg(all(test, not(miri)))]

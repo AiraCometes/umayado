@@ -315,31 +315,29 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 mod state_tests {
     use super::*;
 
     const ID: [u8; 32] = [7; 32];
 
-    fn finished(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+    fn finished(dir: &tempfile::TempDir) -> Result<(PathBuf, PathBuf), resume::StateError> {
         let output = dir.path().join("audio.txt");
         let state = state_path(&output);
-        let mut journal = Journal::open(state.clone(), ID).unwrap();
-        journal
-            .end(Ending {
-                count: 0,
-                length: SamplePos::ZERO,
-                max_window_samples: 9,
-                damage: None,
-            })
-            .unwrap();
-        (state, output)
+        let mut journal = Journal::open(state.clone(), ID)?;
+        journal.end(Ending {
+            count: 0,
+            length: SamplePos::ZERO,
+            max_window_samples: 9,
+            damage: None,
+        })?;
+        Ok((state, output))
     }
 
     #[test]
     fn a_finished_publication_settles_to_its_own_summary() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, output) = finished(&dir);
+        let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"").unwrap();
 
         let summary = settle(&state, ID, &output).unwrap();
@@ -353,7 +351,7 @@ mod state_tests {
     #[test]
     fn a_transcript_that_differs_is_not_settled_or_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let (state, output) = finished(&dir);
+        let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"edited\n").unwrap();
 
         let refusal = settle(&state, ID, &output).expect_err("mismatched output settled");
