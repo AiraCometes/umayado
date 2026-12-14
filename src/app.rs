@@ -1,12 +1,13 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::core::{SamplePos, Utterance};
+use crate::core::SamplePos;
 use crate::decode::{AudioSource, Damage};
 use crate::engine::{Engine, Model, Task};
-use crate::pipeline::{self, Sink};
+use crate::pipeline;
 use crate::refuse::Refusal;
+use crate::resume::{self, Journal, Resume};
 
 /// What a finished run wrote.
 #[derive(Debug)]
@@ -25,8 +26,8 @@ pub struct Summary {
 ///
 /// # Errors
 ///
-/// Returns a [`Refusal`] for every reason the run can be refused, and leaves no
-/// output file behind when it does.
+/// Returns a [`Refusal`] when transcription or publication fails. Saved
+/// recognition can be reused on the next run with the same input and settings.
 pub fn transcribe(
     input: &Path,
     asr_model: &Path,
@@ -35,27 +36,67 @@ pub fn transcribe(
     dll: &Path,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Summary, Refusal> {
-    if output.exists() {
-        return Err(Refusal::OutputExists {
-            path: output.to_path_buf(),
-        });
-    }
+    check_output(output)?;
 
     let mut source = AudioSource::open(input).map_err(|error| Refusal::decode(input, error))?;
-    let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
+    let legacy = sidecar(output, ".part");
+    if path_taken(&legacy).map_err(|error| Refusal::output(output, error))? {
+        return Err(Refusal::PartExists { path: legacy });
+    }
+
     let threads = Engine::worker_threads();
+    let executable = std::env::current_exe().map_err(|error| Refusal::output(output, error))?;
+    let hash_asset = |path: &Path| {
+        resume::file_hash(path).map_err(|error| Refusal::Engine {
+            detail: format!("{}: {error}", path.display()),
+        })
+    };
+    let identity = resume::identity(
+        output,
+        [
+            resume::file_hash(input).map_err(|error| Refusal::Unreadable {
+                path: input.to_path_buf(),
+                detail: error.to_string(),
+            })?,
+            hash_asset(asr_model)?,
+            hash_asset(vad_model)?,
+            hash_asset(dll)?,
+            resume::file_hash(&executable).map_err(|error| Refusal::output(output, error))?,
+        ],
+        threads,
+    )
+    .map_err(|error| Refusal::output(output, error))?;
+    let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
     let asr =
         Model::load(&engine, asr_model, Task::Recognition, threads).map_err(Refusal::engine)?;
     let vad = Model::load(&engine, vad_model, Task::Detection, threads).map_err(Refusal::engine)?;
 
-    let mut pending = PendingOutput::create(output)?;
-    let outcome = {
-        let mut writer = LineSink { out: &mut pending };
-        pipeline::run(&mut source, &asr, &vad, &mut writer, progress)
-    };
-    let run = outcome.map_err(|error| Refusal::pipeline(input, output, error))?;
-    pending.commit(output)?;
+    let checkpoint = sidecar(output, ".rsm");
+    let mut journal = Journal::open(checkpoint.clone(), identity).map_err(|error| {
+        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+            && error.raw_os_error().is_some()
+        {
+            Refusal::PartExists { path: checkpoint }
+        } else {
+            Refusal::output(output, error)
+        }
+    })?;
+    check_output(output)?;
 
+    let mut target = Resume {
+        journal: &mut journal,
+        recognise: |samples: &[f32]| pipeline::recognise(&asr, samples),
+    };
+    let run = pipeline::run_with(&mut source, &vad, &mut target, progress)
+        .map_err(|error| Refusal::pipeline(input, output, error))?;
+    journal
+        .publish(output)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => Refusal::OutputExists {
+                path: output.to_path_buf(),
+            },
+            _ => Refusal::output(output, error),
+        })?;
     Ok(Summary {
         count: run.count,
         length: run.length,
@@ -65,67 +106,31 @@ pub fn transcribe(
     })
 }
 
-fn part_path(output: &Path) -> PathBuf {
-    let mut text = output.as_os_str().to_os_string();
-    text.push(".part");
-    PathBuf::from(text)
+fn path_taken(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
-struct PendingOutput {
-    path: PathBuf,
-    writer: Option<BufWriter<File>>,
-    committed: bool,
+fn check_output(output: &Path) -> Result<(), Refusal> {
+    if path_taken(output).map_err(|error| Refusal::output(output, error))? {
+        return Err(Refusal::OutputExists {
+            path: output.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
-impl PendingOutput {
-    fn create(output: &Path) -> Result<Self, Refusal> {
-        let path = part_path(output);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::AlreadyExists => Refusal::PartExists { path: path.clone() },
-                _ => Refusal::output(output, error),
-            })?;
-        Ok(Self {
-            path,
-            writer: Some(BufWriter::new(file)),
-            committed: false,
-        })
-    }
-
-    fn write_line(&mut self, text: &str) -> io::Result<()> {
-        let closed = || io::Error::other("出力ファイルは閉じています");
-        let writer = self.writer.as_mut().ok_or_else(closed)?;
-        if text.contains(['\n', '\r']) {
-            writer.write_all(text.replace(['\n', '\r'], " ").as_bytes())?;
-        } else {
-            writer.write_all(text.as_bytes())?;
-        }
-        writer.write_all(b"\n")
-    }
-
-    fn commit(mut self, output: &Path) -> Result<(), Refusal> {
-        if let Some(mut writer) = self.writer.take() {
-            writer
-                .flush()
-                .map_err(|error| Refusal::output(output, error))?;
-            drop(writer);
-        }
-        move_without_replacing(&self.path, output).map_err(|error| match error.kind() {
-            io::ErrorKind::AlreadyExists => Refusal::OutputExists {
-                path: output.to_path_buf(),
-            },
-            _ => Refusal::output(output, error),
-        })?;
-        self.committed = true;
-        Ok(())
-    }
+fn sidecar(output: &Path, suffix: &str) -> PathBuf {
+    let mut name = output.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 #[cfg(windows)]
-fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     use windows::core::PCWSTR;
     let from = verbatim(from)?;
@@ -187,29 +192,10 @@ fn win32_error(error: windows::core::Error) -> io::Error {
 }
 
 #[cfg(not(windows))]
-fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     fs::hard_link(from, to)?;
     fs::remove_file(from).ok();
     Ok(())
-}
-
-impl Drop for PendingOutput {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.writer.take();
-            fs::remove_file(&self.path).ok();
-        }
-    }
-}
-
-struct LineSink<'a> {
-    out: &'a mut PendingOutput,
-}
-
-impl Sink for LineSink<'_> {
-    fn utterance(&mut self, utterance: &Utterance) -> io::Result<()> {
-        self.out.write_line(&utterance.text)
-    }
 }
 
 // Miri's isolation refuses the Windows path API these tests call.

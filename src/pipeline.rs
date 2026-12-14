@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::core::{SamplePos, Utterance, Window, WindowError, trim_target};
+use crate::core::{SamplePos, Span, Utterance, Window, WindowError, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
 use crate::engine::{Detection, EngineError, Model, VadOptions};
 
@@ -116,15 +116,99 @@ pub fn run(
     sink: &mut dyn Sink,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Transcript, PipelineError> {
+    run_with(source, vad, &mut Plain { asr, sink }, progress)
+}
+
+pub(crate) struct Region<'a> {
+    pub index: usize,
+    pub ordinal: usize,
+    pub span: Span,
+    pub pushed: SamplePos,
+    pub at_end: bool,
+    pub samples: &'a [f32],
+}
+
+pub(crate) trait Regions {
+    fn pushed(&mut self, _samples: &[f32]) {}
+    fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError>;
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Plain<'a> {
+    asr: &'a Model,
+    sink: &'a mut dyn Sink,
+}
+
+impl Regions for Plain<'_> {
+    fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
+        let text = recognise(self.asr, region.samples)?;
+        if text.trim().is_empty() {
+            return Ok(false);
+        }
+        self.sink.utterance(&Utterance {
+            index: region.index,
+            span: region.span,
+            text,
+        })?;
+        Ok(true)
+    }
+}
+
+pub(crate) fn run_with(
+    source: &mut AudioSource,
+    vad: &Model,
+    regions: &mut dyn Regions,
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
+) -> Result<Transcript, PipelineError> {
     let options = VadOptions {
         min_silence_ms: MIN_SILENCE_MS,
         pad_ms: SPEECH_PAD_MS,
         max_speech_s: MAX_SPEECH_S,
     };
+    run_detected(source, Detection::start(vad, options)?, regions, progress)
+}
+
+pub(crate) trait Detector {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError>;
+    fn end(&mut self) -> Result<(), EngineError>;
+    fn region_count(&self) -> usize;
+    fn region(&self, index: usize) -> Result<Span, EngineError>;
+    fn speaking_start(&self) -> Option<SamplePos>;
+}
+
+impl Detector for Detection<'_> {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        Detection::push(self, samples)
+    }
+
+    fn end(&mut self) -> Result<(), EngineError> {
+        Detection::end(self)
+    }
+
+    fn region_count(&self) -> usize {
+        Detection::region_count(self)
+    }
+
+    fn region(&self, index: usize) -> Result<Span, EngineError> {
+        Detection::region(self, index)
+    }
+
+    fn speaking_start(&self) -> Option<SamplePos> {
+        Detection::speaking_start(self)
+    }
+}
+
+pub(crate) fn run_detected(
+    source: &mut AudioSource,
+    detection: impl Detector,
+    regions: &mut dyn Regions,
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
+) -> Result<Transcript, PipelineError> {
     let mut pass = Pass {
-        detection: Detection::start(vad, options)?,
+        detection,
         window: Window::new(),
-        asr,
         pushed: SamplePos::ZERO,
         next_region: 0,
         transcript: Transcript::default(),
@@ -141,7 +225,8 @@ pub fn run(
             continue;
         }
         pass.push(&chunk)?;
-        pass.emit(sink)?;
+        regions.pushed(&chunk);
+        pass.emit(regions, false)?;
         pass.trim();
         progress(pass.pushed, source.duration());
     }
@@ -153,7 +238,8 @@ pub fn run(
     }
     pass.detection.end()?;
     // The end releases the last region, whose audio is still in the window.
-    pass.emit(sink)?;
+    pass.emit(regions, true)?;
+    regions.finish()?;
 
     let mut transcript = pass.transcript;
     transcript.length = pass.pushed;
@@ -166,16 +252,15 @@ pub fn run(
     Ok(transcript)
 }
 
-struct Pass<'a> {
-    detection: Detection<'a>,
+struct Pass<D> {
+    detection: D,
     window: Window,
-    asr: &'a Model,
     pushed: SamplePos,
     next_region: usize,
     transcript: Transcript,
 }
 
-impl Pass<'_> {
+impl<D: Detector> Pass<D> {
     fn push(&mut self, chunk: &[f32]) -> Result<(), PipelineError> {
         self.window.push(chunk)?;
         self.transcript.max_window_samples = self
@@ -192,7 +277,7 @@ impl Pass<'_> {
         self.window.trim_before(target);
     }
 
-    fn emit(&mut self, sink: &mut dyn Sink) -> Result<(), PipelineError> {
+    fn emit(&mut self, regions: &mut dyn Regions, at_end: bool) -> Result<(), PipelineError> {
         while self.next_region < self.detection.region_count() {
             let span = self
                 .detection
@@ -203,23 +288,22 @@ impl Pass<'_> {
                 continue;
             }
             let samples = self.window.slice(span)?;
-            let text = recognise(self.asr, samples)?;
-            if text.trim().is_empty() {
-                continue;
-            }
-            let utterance = Utterance {
+            if regions.region(Region {
                 index: self.transcript.count,
+                ordinal: self.next_region - 1,
                 span,
-                text,
-            };
-            sink.utterance(&utterance)?;
-            self.transcript.count += 1;
+                pushed: self.pushed,
+                at_end,
+                samples,
+            })? {
+                self.transcript.count += 1;
+            }
         }
         Ok(())
     }
 }
 
-fn recognise(asr: &Model, samples: &[f32]) -> Result<String, PipelineError> {
+pub(crate) fn recognise(asr: &Model, samples: &[f32]) -> Result<String, PipelineError> {
     let request = asr.request()?;
     request.set_audio(samples)?;
     Ok(request.transcribe()?)
