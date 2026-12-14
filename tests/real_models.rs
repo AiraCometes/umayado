@@ -164,8 +164,6 @@ fn the_same_audio_gives_the_same_spans_and_text() {
     }
 }
 
-/// The command killed while it recognizes, then run again with the same
-/// arguments, writes what an uninterrupted run writes.
 #[test]
 #[ignore = "loads the real models and runs the command line twice"]
 fn the_command_killed_midway_resumes_to_the_same_transcript() {
@@ -177,7 +175,6 @@ fn the_command_killed_midway_resumes_to_the_same_transcript() {
     fixtures.transcribe(&input, &reference).expect("reference");
     let uninterrupted = started.elapsed().as_secs_f64();
 
-    // The command loads speech.dll from beside itself.
     let bin = dir.path().join("bin");
     fs::create_dir(&bin).expect("bin");
     let built = Path::new(env!("CARGO_BIN_EXE_umayado"));

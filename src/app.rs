@@ -42,8 +42,6 @@ pub fn transcribe(
     let checkpoint = resume::journal_path(output);
     let output_taken = path_taken(output).map_err(|error| Refusal::output(output, error))?;
     let has_state = path_taken(&checkpoint).map_err(|error| Refusal::output(output, error))?;
-    // A finished transcript with no state beside it is the normal refusal, and
-    // is decided before the input or any model is touched.
     if output_taken && !has_state {
         return Err(Refusal::OutputExists {
             path: output.to_path_buf(),
@@ -106,8 +104,6 @@ pub fn transcribe(
                 error,
                 PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
             ) {
-                // Nothing in the audio is worth resuming: a later run would
-                // find the same, so this run's state goes with it.
                 journal.discard();
             }
             return Err(Refusal::pipeline(input, output, error));
@@ -142,8 +138,6 @@ pub fn transcribe(
     })
 }
 
-/// Completes a run that was cut after its transcript became visible and before
-/// its state was removed.
 fn settle(checkpoint: &Path, identity: [u8; 32], output: &Path) -> Result<Summary, Refusal> {
     match resume::settle(checkpoint, identity, output) {
         Ok(Some((ending, count))) => Ok(Summary {
@@ -154,8 +148,6 @@ fn settle(checkpoint: &Path, identity: [u8; 32], output: &Path) -> Result<Summar
             max_window_samples: ending.max_window_samples,
             recalled: 0,
         }),
-        // The state does not describe this exact transcript, or is foreign,
-        // damaged, or from another run. Both files stay as they are.
         Ok(None) | Err(StateError::Unusable(_)) => Err(Refusal::OutputExists {
             path: output.to_path_buf(),
         }),

@@ -96,7 +96,6 @@ impl Refusal {
         }
     }
 
-    /// A state file that cannot be used, or that could not be reached at all.
     #[must_use]
     pub(crate) fn state(path: &Path, error: StateError) -> Self {
         match error {
@@ -114,7 +113,6 @@ impl Refusal {
         }
     }
 
-    /// A failure while reading, writing, or discarding the state file.
     #[must_use]
     pub(crate) fn journal(path: &Path, error: io::Error) -> Self {
         match resume::state_reason(&error) {

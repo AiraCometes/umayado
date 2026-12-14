@@ -15,15 +15,9 @@ const MAGIC: &[u8; 8] = b"UMAYADO1";
 const HEADER_LEN: u64 = 88;
 const RECORD_FIELDS: usize = 64;
 const MAX_TEXT: usize = 16 * 1024 * 1024;
-/// The terminal frame starts with a length and check no record can carry, so
-/// an older reader refuses it instead of reading it as a record.
 const ENDING_MARK: [u8; 8] = [0xff; 8];
-/// count, length, window peak, damaged, damage count, first damage position.
-const ENDING_FIELDS: usize = 8 + 8 + 8 + 1 + 8 + 8;
+const ENDING_FIELDS: usize = size_of::<[u64; 5]>() + size_of::<u8>();
 
-/// Where the resumable state for `output` lives: the output path with `.rsm`
-/// appended. A state file is only ever read, moved aside, or removed by the run
-/// that owns it, and is never written as part of a transcript.
 #[must_use]
 pub fn journal_path(output: &Path) -> PathBuf {
     let mut name = output.as_os_str().to_os_string();
@@ -70,20 +64,10 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn invalid(reason: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, reason)
-}
-
-/// Why a state file cannot be used, told apart from a filesystem failure so
-/// that the command can point at the file instead of reporting a write error.
 #[derive(Debug)]
 pub(crate) enum StateError {
-    /// Another run holds the state file's lock.
     Busy,
-    /// The file is foreign, damaged, or was made by a different run, and is
-    /// left exactly as it is.
     Unusable(String),
-    /// The file itself could not be read or written.
     Io(io::Error),
 }
 
@@ -93,9 +77,6 @@ impl From<io::Error> for StateError {
     }
 }
 
-/// A journal that cannot be replayed against this run. It reaches the caller
-/// through the pipeline's `io::Error` channel so that the pipeline API stays
-/// unchanged.
 #[derive(Debug)]
 struct StateFault(String);
 
@@ -111,7 +92,6 @@ pub(crate) fn mismatch(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, StateFault(reason.to_owned()))
 }
 
-/// The reason a journal refused this run, when `error` came from one.
 pub(crate) fn state_reason(error: &io::Error) -> Option<&str> {
     error
         .get_ref()
@@ -119,8 +99,6 @@ pub(crate) fn state_reason(error: &io::Error) -> Option<&str> {
         .map(|fault| fault.0.as_str())
 }
 
-/// A read that fails because the journal's own bytes are wrong, not because
-/// the filesystem failed.
 fn state_read(error: io::Error) -> StateError {
     if error.kind() == io::ErrorKind::InvalidData {
         StateError::Unusable(error.to_string())
@@ -205,8 +183,6 @@ fn read_header(file: &mut File, identity: Hash) -> Result<[u8; 16], StateError> 
             }
             _ => StateError::Io(error),
         })?;
-    // The checksum covers the magic, so a file that fails it was not written
-    // by this program, whatever else it holds.
     if &prior[..8] != MAGIC || Sha256::digest(&prior[..56]).as_slice() != &prior[56..] {
         return Err(StateError::Unusable(String::from(
             "復旧ファイルの形式が壊れているか、このプログラムの再開用ファイルではありません",
@@ -222,12 +198,7 @@ fn read_header(file: &mut File, identity: Hash) -> Result<[u8; 16], StateError> 
     Ok(nonce)
 }
 
-/// The end of the last nonzero byte in the file, and never before the header.
-///
-/// A filesystem can report a file longer than the bytes a crash let reach it,
-/// filling the gap with zeros. Those zeros are unread space, not frames, but
-/// zeros in front of further frames are corruption and stay inside the data.
-fn written_end(file: &mut File) -> io::Result<u64> {
+fn end_without_zero_padding(file: &mut File) -> io::Result<u64> {
     let len = file.seek(SeekFrom::End(0))?;
     if len <= HEADER_LEN {
         return Ok(len);
@@ -283,7 +254,7 @@ impl Ending {
                 count: number(25),
                 first_at: SamplePos::new(number(33)),
             }),
-            _ => return Err(invalid("復旧ファイルの終了情報が不正です")),
+            _ => return Err(mismatch("復旧ファイルの終了情報が不正です")),
         };
         Ok(Self {
             count: number(0),
@@ -321,7 +292,7 @@ impl Boundary {
         let pushed = SamplePos::new(pushed);
         let span = Span::new(SamplePos::new(start), SamplePos::new(end))
             .filter(|span| !span.is_empty() && span.end() <= pushed)
-            .ok_or_else(|| invalid("復旧ファイルの区間が不正です"))?;
+            .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
         Ok(Self {
             ordinal,
             span,
@@ -352,10 +323,7 @@ pub(crate) struct Journal {
     replaying: bool,
     replayed: usize,
     ending: Option<Ending>,
-    /// The end of the last written byte. A crash can leave the file's length
-    /// past the bytes that reached the disk, with zeros in between; those
-    /// zeros are not data.
-    data_end: u64,
+    known_written_end: u64,
 }
 
 impl Journal {
@@ -369,8 +337,6 @@ impl Journal {
         Self::new(file, path, nonce).map_err(StateError::Io)
     }
 
-    /// Opens an existing state file without creating, truncating, or syncing
-    /// it, so that a run that only reads it leaves it exactly as it found it.
     pub(crate) fn probe(path: &Path, identity: Hash) -> Result<Option<Self>, StateError> {
         if !is_regular(path)? {
             return Ok(None);
@@ -388,7 +354,7 @@ impl Journal {
     }
 
     fn new(mut file: File, path: PathBuf, nonce: [u8; 16]) -> io::Result<Self> {
-        let data_end = written_end(&mut file)?;
+        let known_written_end = end_without_zero_padding(&mut file)?;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
         Ok(Self {
             file,
@@ -398,11 +364,10 @@ impl Journal {
             replaying: true,
             replayed: 0,
             ending: None,
-            data_end,
+            known_written_end,
         })
     }
 
-    /// How many regions took their text from an earlier run.
     pub(crate) fn replayed(&self) -> usize {
         self.replayed
     }
@@ -416,58 +381,52 @@ impl Journal {
     }
 
     fn read_frame(&mut self) -> io::Result<Frame> {
-        if self.file.stream_position()? >= self.data_end {
+        if self.file.stream_position()? >= self.known_written_end {
             return Ok(Frame::Eof);
         }
         let read = (|| {
             let mut size = [0; 8];
-            self.read_within(&mut size)?;
+            self.file.read_exact(&mut size)?;
             if size == ENDING_MARK {
                 return self.read_ending();
             }
             let len = u32::from_le_bytes(std::array::from_fn(|i| size[i]));
             let check = u32::from_le_bytes(std::array::from_fn(|i| size[4 + i]));
             if check != !len || len as usize > MAX_TEXT {
-                return Err(invalid("復旧ファイルのレコード長が不正です"));
+                return Err(mismatch("復旧ファイルのレコード長が不正です"));
             }
             let mut bytes = vec![0; RECORD_FIELDS + len as usize + 32];
-            self.read_within(&mut bytes)?;
+            self.file.read_exact(&mut bytes)?;
             let (body, checksum) = bytes.split_at(RECORD_FIELDS + len as usize);
             if self.checksum(body) != checksum {
-                return Err(invalid("復旧ファイルのレコードが破損しています"));
+                return Err(mismatch("復旧ファイルのレコードが破損しています"));
             }
             let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))?;
             let text = std::str::from_utf8(&body[RECORD_FIELDS..])
-                .map_err(|_| invalid("復旧ファイルの文字列が不正です"))?
+                .map_err(|_| mismatch("復旧ファイルの文字列が不正です"))?
                 .to_owned();
             Ok(Frame::Record(Record { boundary, text }))
         })();
         match read {
-            // The frame reaches the zero fill a crash left behind, so it was
-            // never written whole.
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Frame::Torn),
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidData
+                    && self.file.stream_position()? > self.known_written_end =>
+            {
+                Ok(Frame::Torn)
+            }
             result => result,
         }
     }
 
-    /// Reads only up to the last written byte, so that the zeros a crash can
-    /// leave past it read as a frame that stops short, never as data.
-    fn read_within(&mut self, buffer: &mut [u8]) -> io::Result<()> {
-        let start = self.file.stream_position()?;
-        if start.saturating_add(buffer.len() as u64) > self.data_end {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-        }
-        self.file.read_exact(buffer)
-    }
-
     fn read_ending(&mut self) -> io::Result<Frame> {
         let mut bytes = [0_u8; ENDING_FIELDS + 32];
-        self.read_within(&mut bytes)?;
+        self.file.read_exact(&mut bytes)?;
         let (body, checksum) = bytes.split_at(ENDING_FIELDS);
         let mut authenticated = ENDING_MARK.to_vec();
         authenticated.extend_from_slice(body);
         if self.checksum(&authenticated) != checksum {
-            return Err(invalid("復旧ファイルの終了情報が破損しています"));
+            return Err(mismatch("復旧ファイルの終了情報が破損しています"));
         }
         Ok(Frame::Ending(Ending::decode(body)?))
     }
@@ -479,7 +438,7 @@ impl Journal {
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         if text.len() > MAX_TEXT {
-            return Err(invalid("認識結果が復旧ファイルの上限を超えています"));
+            return Err(mismatch("認識結果が復旧ファイルの上限を超えています"));
         }
         let len = text.len() as u32;
         let mut bytes = Vec::with_capacity(8 + RECORD_FIELDS + text.len() + 32);
@@ -489,7 +448,7 @@ impl Journal {
         bytes.extend_from_slice(text.as_bytes());
         bytes.extend_from_slice(&self.checksum(&bytes[8..]));
         self.file.write_all(&bytes)?;
-        self.data_end = self.file.stream_position()?;
+        self.known_written_end = self.file.stream_position()?;
         sync(&self.file)
     }
 
@@ -502,7 +461,7 @@ impl Journal {
         let mut bytes = body.clone();
         bytes.extend_from_slice(&self.checksum(&body));
         self.file.write_all(&bytes)?;
-        self.data_end = self.file.stream_position()?;
+        self.known_written_end = self.file.stream_position()?;
         sync(&self.file)
     }
 
@@ -520,7 +479,7 @@ impl Journal {
     fn cut(&mut self, offset: u64) -> io::Result<()> {
         self.file.set_len(offset)?;
         self.file.seek(SeekFrom::Start(offset))?;
-        self.data_end = offset;
+        self.known_written_end = offset;
         self.file.sync_all()
     }
 
@@ -578,7 +537,6 @@ impl Journal {
             Frame::Ending(ending) => {
                 self.ending = Some(ending);
                 match self.read_frame()? {
-                    // Bytes after the terminal frame can only be a zero fill.
                     Frame::Eof | Frame::Torn => Ok(()),
                     _ => Err(mismatch(
                         "復旧ファイルの終了情報の後ろに余分なデータがあります",
@@ -590,9 +548,6 @@ impl Journal {
         }
     }
 
-    /// Records the run's summary in an authenticated terminal frame. A frame
-    /// already there from an earlier run is checked against this run instead
-    /// of being written a second time.
     pub(crate) fn end(&mut self, ending: Ending) -> io::Result<()> {
         if let Some(stored) = self.ending {
             return if stored == ending {
@@ -606,7 +561,6 @@ impl Journal {
         Ok(())
     }
 
-    /// Walks the records in order, giving each non-blank line to `write`.
     fn transcript_lines(
         &mut self,
         mut write: impl FnMut(&str) -> io::Result<()>,
@@ -645,7 +599,6 @@ impl Journal {
 
     fn render_stage(&mut self, output: &Path) -> io::Result<PathBuf> {
         let stage = self.stage_path(output);
-        // Only the matching, locked journal can name this staging file.
         match fs::remove_file(&stage) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -677,32 +630,16 @@ impl Journal {
         let stage = self.render_stage(output)?;
         move_without_replacing(&stage, output)?;
         sync_directory(output)?;
-        // From here a rerun sees the finished output, even if cleanup is
-        // interrupted; the next run settles it from the terminal frame.
-        let Self { file, path, .. } = self;
-        drop(file);
-        let _ = fs::remove_file(&path);
-        let _ = sync_directory(&path);
+        self.discard();
         Ok(())
     }
 
-    /// Removes this run's state, which an empty or speechless input leaves
-    /// nothing worth resuming.
     pub(crate) fn discard(self) {
-        let Self { file, path, .. } = self;
-        drop(file);
-        let _ = fs::remove_file(&path);
-        let _ = sync_directory(&path);
+        let _ = fs::remove_file(&self.path);
+        let _ = sync_directory(&self.path);
     }
 }
 
-/// Finishes a run that was cut after its transcript became visible and before
-/// its state file was removed.
-///
-/// The output must be byte for byte what the authenticated, complete journal
-/// says, under the identity this run just computed. Anything else leaves both
-/// files exactly as they are, so a transcript the user edited is never
-/// mistaken for this run's.
 pub(crate) fn settle(
     path: &Path,
     identity: Hash,
@@ -725,7 +662,6 @@ pub(crate) fn settle(
     if rendered != visible {
         return Ok(None);
     }
-    // The staging copy is named by this journal's nonce and is ours to remove.
     let _ = fs::remove_file(journal.stage_path(output));
     match fs::remove_file(&journal.path) {
         Ok(()) => {}
@@ -743,11 +679,11 @@ impl Journal {
         loop {
             match self.read_frame()? {
                 Frame::Record(_) if found.is_some() => {
-                    return Err(invalid("復旧ファイルの終了情報の後ろにデータがあります"));
+                    return Err(mismatch("復旧ファイルの終了情報の後ろにデータがあります"));
                 }
                 Frame::Record(_) => {}
                 Frame::Ending(_) if found.is_some() => {
-                    return Err(invalid("復旧ファイルの終了情報が複数あります"));
+                    return Err(mismatch("復旧ファイルの終了情報が複数あります"));
                 }
                 Frame::Ending(ending) => found = Some(ending),
                 Frame::Eof => break,

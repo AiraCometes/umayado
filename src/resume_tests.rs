@@ -301,6 +301,31 @@ fn every_incomplete_frame_can_be_replaced_but_corruption_is_refused() {
 }
 
 #[test]
+fn a_valid_checksum_can_end_in_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let mut body = Vec::new();
+    boundary().encode(&mut body);
+    let text = (0..100_000)
+        .map(|i| i.to_string())
+        .find(|text| {
+            body.truncate(RECORD_FIELDS);
+            body.extend_from_slice(text.as_bytes());
+            journal.checksum(&body).last() == Some(&0)
+        })
+        .unwrap();
+    journal.text(first_region(), |_| Ok(text)).unwrap();
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap().last(), Some(&0));
+    let mut journal = Journal::open(path, ID).unwrap();
+    journal
+        .text(first_region(), |_| panic!("committed ASR was repeated"))
+        .unwrap();
+    assert_eq!(journal.replayed(), 1);
+}
+
+#[test]
 fn a_zeroed_tail_is_cut_while_interior_zeros_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audio.rsm");
@@ -326,8 +351,6 @@ fn a_zeroed_tail_is_cut_while_interior_zeros_are_refused() {
         }
     };
 
-    // A size updated before its bytes reached the disk leaves the last record
-    // as zeros, which is a torn write and is recognized again.
     let mut zeroed = complete.clone();
     zeroed[offsets[2] as usize..].fill(0);
     fs::write(&path, &zeroed).unwrap();
@@ -337,7 +360,6 @@ fn a_zeroed_tail_is_cut_while_interior_zeros_are_refused() {
     drop(journal);
     assert_eq!(fs::read(&path).unwrap(), complete);
 
-    // The same zero fill can start after a frame's length field.
     let mut zeroed_body = complete.clone();
     zeroed_body[offsets[2] as usize + 8..].fill(0);
     fs::write(&path, &zeroed_body).unwrap();
@@ -347,7 +369,6 @@ fn a_zeroed_tail_is_cut_while_interior_zeros_are_refused() {
     drop(journal);
     assert_eq!(fs::read(&path).unwrap(), complete);
 
-    // Even a few zero bytes at the very end are a write that did not finish.
     let mut partial = complete.clone();
     let cut = complete.len() - 20;
     partial[cut..].fill(0);
@@ -358,7 +379,6 @@ fn a_zeroed_tail_is_cut_while_interior_zeros_are_refused() {
     drop(journal);
     assert_eq!(fs::read(&path).unwrap(), complete);
 
-    // Zeros with a later record behind them are corruption, not a torn write.
     let mut interior = complete.clone();
     interior[offsets[1] as usize..offsets[2] as usize].fill(0);
     fs::write(&path, &interior).unwrap();
@@ -462,8 +482,6 @@ fn a_finished_journal_settles_a_crash_after_publish() {
     journal.end(ending).unwrap();
     let stage = journal.render_stage(&output).unwrap();
     fs::copy(&stage, &output).unwrap();
-    // The stage copy is left behind, as a crash between the link and the
-    // unlink of the move on Unix would leave it.
     drop(journal);
 
     let (stored, count) = settle(&path, ID, &output).unwrap().unwrap();
@@ -502,7 +520,6 @@ fn settling_leaves_a_transcript_that_does_not_match() {
     assert!(path.exists(), "a mismatched journal was removed");
     assert_eq!(fs::read(&output).unwrap(), b"user edited\n");
 
-    // A journal with no terminal frame is not complete enough to settle.
     let incomplete = dir.path().join("incomplete.rsm");
     let mut journal = Journal::open(incomplete.clone(), ID).unwrap();
     assert!(
@@ -640,7 +657,6 @@ fn discarding_state_removes_only_the_journal() {
     assert!(!path.exists());
     assert_eq!(fs::read(&beside).unwrap(), b"kept");
 
-    // The next run starts a fresh journal.
     let journal = Journal::open(path.clone(), ID).unwrap();
     drop(journal);
     assert!(path.exists());
@@ -753,7 +769,6 @@ fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
     let baseline_output = dir.path().join("control.txt");
     journal.publish(&baseline_output).unwrap();
 
-    // Recreate the exact prefix that would remain after the first sync.
     let mut journal = Journal::open(state.clone(), ID).unwrap();
     journal
         .append(&expected[0].boundary, &expected[0].text, File::sync_all)
