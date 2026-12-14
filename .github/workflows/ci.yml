@@ -91,6 +91,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y elan
       - run: lean -DwarningAsError=true TickRounding.lean
+      - run: lean -DwarningAsError=true Recovery.lean
 
   kani:
     runs-on: ubuntu-latest
