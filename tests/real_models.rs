@@ -169,10 +169,31 @@ fn the_same_audio_gives_the_same_spans_and_text() {
 fn the_command_killed_midway_resumes_to_the_same_transcript() {
     let fixtures = Fixtures::from_env();
     let input = fixtures.media.join("a.opus");
+    check_cli_recovery(&fixtures, &input);
+}
+
+#[test]
+#[ignore = "requires ffmpeg and real models, replays an hour of audio"]
+fn the_command_resumes_after_58_minutes_of_silence() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("late.wav");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(fixtures.media.join("a.wav"))
+        .args(["-af", "adelay=3480000:all=1", "-ar", "16000", "-ac", "1"])
+        .arg(&input)
+        .status()
+        .expect("ffmpeg");
+    assert!(status.success());
+    check_cli_recovery(&fixtures, &input);
+}
+
+fn check_cli_recovery(fixtures: &Fixtures, input: &Path) {
     let dir = temp();
     let reference = dir.path().join("reference.txt");
     let started = Instant::now();
-    fixtures.transcribe(&input, &reference).expect("reference");
+    fixtures.transcribe(input, &reference).expect("reference");
     let uninterrupted = started.elapsed().as_secs_f64();
 
     let bin = dir.path().join("bin");
@@ -186,7 +207,7 @@ fn the_command_killed_midway_resumes_to_the_same_transcript() {
     let command = || {
         let mut command = Command::new(&exe);
         command
-            .arg(&input)
+            .arg(input)
             .arg("--model")
             .arg(&fixtures.asr)
             .arg("--vad")
