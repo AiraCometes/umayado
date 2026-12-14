@@ -24,7 +24,12 @@ the re-detected region's boundary and does not increment the ASR call counter.
 non-blank lines.
 
 `Inv` is preserved by every `Step`, so `reachable_inv` holds for any finite
-number of crashes and restarts. The audited theorems are:
+number of crashes and restarts. `Reachable` fixes its start at `initialState`,
+so `Chain` names a finite chain of transitions with both ends explicit and
+`reachable_iff_chain` shows it agrees with `Reachable` at `initialState`.
+`Stalls s t` holds when a step stops the process with the output untouched,
+which is what both crashes do (`crashComplete_stalls`, `crashTorn_stalls`), and
+`LiveStep` is a `Step` that does not stall. The audited theorems are:
 
 | Theorem | Property |
 | --- | --- |
@@ -35,7 +40,10 @@ number of crashes and restarts. The audited theorems are:
 | `completed_records_are_continuous` | A completed live run's records equal the uninterrupted records, blanks included. |
 | `ending_counts_lines` | The ending stores the reference transcript's line count, not the record count. |
 | `completed_transcript_matches_continuous` | The published transcript equals the uninterrupted run's transcript. |
-| `recovery_completes` | From any reachable state there is a continuation that publishes the uninterrupted transcript; `progressMeasure` decreases on each commit, replay and recognition in the completion proof. |
+| `reachable_iff_chain` | `Reachable regions t` iff `Chain (Step regions) initialState t`, so a path from a named state states the same reachability with its start made explicit. |
+| `recovery_completes` | From any reachable state `s` a finite `Chain (LiveStep regions) s t` of steps leads to a state that publishes the uninterrupted transcript; every step on that path keeps the process running or publishes, so the run needs no second crash. `progressMeasure` decreases on each commit, replay and recognition in the proof. |
+| `chain_liveStep_is_step` | A `LiveStep` chain is a chain of `Step`s. |
+| `crash_not_liveStep` | Neither `crashComplete` nor `crashTorn` ends a `LiveStep`, because both stall (`crashComplete_stalls`, `crashTorn_stalls`), so a `LiveStep` chain contains no crash. |
 | `whitespace_is_recorded_but_not_rendered` | A concrete whitespace-only region is kept as a record, omitted from the transcript, and CR/LF in a text result become spaces. |
 
 `referenceLines` is written separately from `renderRecords`, so a regression in
@@ -93,6 +101,6 @@ Use a disposable copy for the first three checks. Run each original command succ
 
 1. In `next_start`, replace `pts.saturating_add(length)` with `pts + length`. Kani should report addition overflow in `the_clock_never_moves_backwards`.
 2. In `nearestTick`, replace `(n + p / 2) / p` with `n / p`. Lean should reject `roundedTicks_error`.
-3. In `lean/Recovery.lean`'s `renderRecords`, replace `if trimBlank r.text then renderRecords rs` with `if false then renderRecords rs`. Lean should reject `renderRecords_continuousRecords`, because `referenceLines` still omits the blank record. Restore it; then add `asr := s.asr + 1` to `Step.replay`'s result and Lean should reject `step_preserves_inv`'s `asr_eq`. Restore it.
+3. In `lean/Recovery.lean`'s `renderRecords`, replace `if trimBlank r.text then renderRecords rs` with `if false then renderRecords rs`. Lean should reject `renderRecords_continuousRecords`, because `referenceLines` still omits the blank record. Restore it; then add `asr := s.asr + 1` to `Step.replay`'s result and Lean should reject `step_preserves_inv`'s `asr_eq`. Restore it. Then replace the chain's start `s` with `initialState` in `live_completion_aux`'s conclusion: Lean should reject the proof, which builds the chain from `s`. Restore it.
 4. After the Quint job, run `python verification/quint/faults.py`. Each of the five mutations must violate its expected invariant within four transitions.
 5. Run `python verification/quint/journal_faults.py`. Each of the eight journal mutations must be caught by the invariant it names within its step bound.

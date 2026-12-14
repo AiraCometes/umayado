@@ -185,9 +185,90 @@ inductive Step (regions : List Region) : State → State → Prop where
       Step regions s
         { s with live := false, output := some (renderRecords s.records) }
 
+/-- `crashComplete` and `crashTorn` leave the process stopped with the output
+untouched. `publish` also clears `live`, but it writes the output first, and
+`reopen` starts the process again, so neither of those stalls. -/
+def Stalls (s t : State) : Prop :=
+  t.live = false ∧ t.output = s.output
+
+/-- A transition that keeps a recovered run going: a `Step` that is not a crash. -/
+def LiveStep (regions : List Region) (s t : State) : Prop :=
+  Step regions s t ∧ ¬ Stalls s t
+
+theorem LiveStep.of_live {regions : List Region} {s t : State}
+    (h : Step regions s t) (hlive : t.live = true) : LiveStep regions s t := by
+  refine ⟨h, ?_⟩
+  simp [Stalls, hlive]
+
+/-- The result of `crashComplete` is a step that stalls. -/
+theorem crashComplete_stalls (s : State) :
+    Stalls s { s with live := false, torn := false, synced := s.records.length } :=
+  ⟨rfl, rfl⟩
+
+/-- The result of `crashTorn` is a step that stalls. -/
+theorem crashTorn_stalls (s : State) :
+    Stalls s { s with live := false, torn := true, records := s.records.take s.synced } :=
+  ⟨rfl, rfl⟩
+
+/-- Neither crash ends a `LiveStep`, so a `LiveStep` chain contains no crash. -/
+theorem crash_not_liveStep {regions : List Region} (s : State) :
+    ¬ LiveStep regions s { s with live := false, torn := false, synced := s.records.length } ∧
+      ¬ LiveStep regions s
+        { s with live := false, torn := true, records := s.records.take s.synced } :=
+  ⟨fun h => h.2 (crashComplete_stalls s), fun h => h.2 (crashTorn_stalls s)⟩
+
 inductive Reachable (regions : List Region) : State → Prop where
   | initial : Reachable regions initialState
   | step {s t : State} : Reachable regions s → Step regions s t → Reachable regions t
+
+/-- A finite chain of transitions. `Reachable` fixes the start at `initialState`,
+so it cannot say that a particular state leads to another; `Chain` names both
+ends, which is what a completion claim needs. -/
+inductive Chain (r : State → State → Prop) : State → State → Prop where
+  | refl (s : State) : Chain r s s
+  | step {s t u : State} : r s t → Chain r t u → Chain r s u
+
+namespace Chain
+
+theorem single {r : State → State → Prop} {s t : State} (h : r s t) : Chain r s t :=
+  .step h (.refl t)
+
+theorem append {r : State → State → Prop} {s t u : State} :
+    Chain r s t → Chain r t u → Chain r s u
+  | .refl _, h => h
+  | .step h rest, h' => .step h (append rest h')
+
+theorem mono {r q : State → State → Prop}
+    (hsub : ∀ {s t : State}, r s t → q s t) {s t : State} (h : Chain r s t) :
+    Chain q s t := by
+  induction h with
+  | refl s => exact .refl s
+  | step hstep _ ih => exact .step (hsub hstep) ih
+
+end Chain
+
+/-- Reachability is a chain from the initial state. -/
+theorem chain_of_reachable {regions : List Region} {s : State}
+    (h : Reachable regions s) : Chain (Step regions) initialState s := by
+  induction h with
+  | initial => exact .refl _
+  | step _ hstep ih => exact Chain.append ih (Chain.single hstep)
+
+theorem reachable_of_chain {regions : List Region} {s : State} (hs : Reachable regions s) :
+    ∀ {t : State}, Chain (Step regions) s t → Reachable regions t
+  | _, .refl _ => hs
+  | _, .step hstep rest => reachable_of_chain (Reachable.step hs hstep) rest
+
+/-- `Reachable` is `Chain` from `initialState`, so a path claim from a named
+state is neither more nor less than the old reachability. -/
+theorem reachable_iff_chain {regions : List Region} {t : State} :
+    Reachable regions t ↔ Chain (Step regions) initialState t :=
+  ⟨chain_of_reachable, reachable_of_chain .initial⟩
+
+/-- The stall-free continuation is a path of `Step`s. -/
+theorem chain_liveStep_is_step {regions : List Region} {s t : State}
+    (h : Chain (LiveStep regions) s t) : Chain (Step regions) s t :=
+  Chain.mono (fun hst => hst.1) h
 
 structure Inv (regions : List Region) (s : State) : Prop where
   /-- The journal on disk is a prefix of the continuous run's records, blanks
@@ -649,13 +730,17 @@ def pendingWrites (s : State) : Nat :=
 def progressMeasure (regions : List Region) (s : State) : Nat :=
   (regions.length - s.cursor) * 2 + pendingWrites s
 
+/-- From a live, unpublished state the run can commit, replay, recognise,
+finish and publish without crashing; `progressMeasure` decreases on every
+commit, replay and recognition. -/
 theorem live_completion_aux (regions : List Region) :
     ∀ (k : Nat) (s : State),
       Reachable regions s →
       s.live = true →
       s.output = none →
       progressMeasure regions s ≤ k →
-      ∃ t, Reachable regions t ∧ t.output = some (continuousLines regions) := by
+      ∃ t, Chain (LiveStep regions) s t ∧
+        t.output = some (continuousLines regions) := by
   intro k
   induction k using Nat.strongRecOn with
   | ind n ih =>
@@ -669,8 +754,9 @@ theorem live_completion_aux (regions : List Region) :
         have houtT : t.output = none := hout
         have hdec : progressMeasure regions t < progressMeasure regions s := by
           simp [progressMeasure, pendingWrites, hpending, t]
-        exact ih (progressMeasure regions t) (Nat.lt_of_lt_of_le hdec hk)
-          t hreach hliveT houtT (Nat.le_refl _)
+        obtain ⟨u, hchain, houtu⟩ := ih (progressMeasure regions t)
+          (Nat.lt_of_lt_of_le hdec hk) t hreach hliveT houtT (Nat.le_refl _)
+        exact ⟨u, Chain.step (LiveStep.of_live hstep hliveT) hchain, houtu⟩
       · have hsynced_eq : s.synced = s.records.length := by
           have h1 := hinv.synced_le_records
           omega
@@ -703,8 +789,9 @@ theorem live_completion_aux (regions : List Region) :
             have hdec : progressMeasure regions t < progressMeasure regions s := by
               simp [progressMeasure, pendingWrites, hpending, t]
               omega
-            exact ih (progressMeasure regions t) (Nat.lt_of_lt_of_le hdec hk)
-              t hreach hliveT houtT (Nat.le_refl _)
+            obtain ⟨u, hchain, houtu⟩ := ih (progressMeasure regions t)
+              (Nat.lt_of_lt_of_le hdec hk) t hreach hliveT houtT (Nat.le_refl _)
+            exact ⟨u, Chain.step (LiveStep.of_live hstep hliveT) hchain, houtu⟩
           · have hopened_le : s.opened ≤ s.cursor := by omega
             have hrep_eq : s.replayed = s.opened := by
               rw [hinv.replayed_eq]
@@ -749,8 +836,9 @@ theorem live_completion_aux (regions : List Region) :
                   exact absurd hp hnot
               rw [hmS, hmT]
               omega
-            exact ih (progressMeasure regions t) (Nat.lt_of_lt_of_le hdec hk)
-              t hreach hliveT houtT (Nat.le_refl _)
+            obtain ⟨u, hchain, houtu⟩ := ih (progressMeasure regions t)
+              (Nat.lt_of_lt_of_le hdec hk) t hreach hliveT houtT (Nat.le_refl _)
+            exact ⟨u, Chain.step (LiveStep.of_live hstep hliveT) hchain, houtu⟩
         · have hcomplete : s.cursor = regions.length := by
             have hle := hinv.cursor_le_regions
             omega
@@ -765,7 +853,6 @@ theorem live_completion_aux (regions : List Region) :
           let t1 : State := { s with ending := some (countLines s.records) }
           have hstep1 : Step regions s t1 :=
             Step.finish s hlive hcomplete hsynced_eq hending
-          have hreach1 : Reachable regions t1 := Reachable.step hs hstep1
           have hlive1 : t1.live = true := hlive
           have hout1 : t1.output = none := hout
           have hending1 : ∃ k, t1.ending = some k ∧ k = countLines t1.records := by
@@ -780,25 +867,33 @@ theorem live_completion_aux (regions : List Region) :
             { t1 with live := false, output := some (renderRecords t1.records) }
           have hstep2 : Step regions t1 t2 :=
             Step.publish t1 hlive1 hcomplete hending1 hout1
-          have hreach2 : Reachable regions t2 := Reachable.step hreach1 hstep2
-          refine ⟨t2, hreach2, ?_⟩
+          have hpublish : LiveStep regions t1 t2 :=
+            ⟨hstep2, by simp [Stalls, t2, hout1]⟩
+          refine
+            ⟨t2, Chain.step (LiveStep.of_live hstep1 hlive1)
+              (Chain.step hpublish (Chain.refl t2)), ?_⟩
           change some (renderRecords t1.records) = some (continuousLines regions)
           rw [hlines]
 
+/-- From any reachable state a finite path of steps publishes the uninterrupted
+transcript, and no step on that path is a crash: a recovered run never needs a
+second crash to finish. -/
 theorem recovery_completes (regions : List Region) (s : State)
     (hs : Reachable regions s) :
-    ∃ t, Reachable regions t ∧ t.output = some (continuousLines regions) := by
+    ∃ t, Chain (LiveStep regions) s t ∧ Reachable regions t ∧
+      t.output = some (continuousLines regions) := by
   by_cases houtsome : ∃ out, s.output = some out
   · obtain ⟨out, hout⟩ := houtsome
     have hmatch := completed_transcript_matches_continuous hs hout
-    exact ⟨s, hs, by rw [hout, hmatch]⟩
+    exact ⟨s, Chain.refl s, hs, by rw [hout, hmatch]⟩
   · have houtput_none : s.output = none := by
       cases h : s.output with
       | none => rfl
       | some out => exact absurd ⟨out, h⟩ houtsome
     by_cases hlive : s.live = true
-    · exact live_completion_aux regions (progressMeasure regions s) s hs hlive
-        houtput_none (Nat.le_refl _)
+    · obtain ⟨t, hchain, houtt⟩ := live_completion_aux regions
+        (progressMeasure regions s) s hs hlive houtput_none (Nat.le_refl _)
+      exact ⟨t, hchain, reachable_of_chain hs (chain_liveStep_is_step hchain), houtt⟩
     · have hnotlive : s.live = false := by
         cases h : s.live <;> simp_all
       let t : State :=
@@ -811,11 +906,15 @@ theorem recovery_completes (regions : List Region) (s : State)
             replayed := 0
             asr := 0 }
       have hstep : Step regions s t := Step.reopen s hnotlive houtput_none
+      have hreopen : LiveStep regions s t := ⟨hstep, by simp [Stalls, t]⟩
       have hreach : Reachable regions t := Reachable.step hs hstep
       have hliveT : t.live = true := rfl
       have houtT : t.output = none := houtput_none
-      exact live_completion_aux regions (progressMeasure regions t) t hreach hliveT
-        houtT (Nat.le_refl _)
+      obtain ⟨u, hchain, houtu⟩ :=
+        live_completion_aux regions (progressMeasure regions t) t hreach hliveT
+          houtT (Nat.le_refl _)
+      have hpath : Chain (LiveStep regions) s u := Chain.step hreopen hchain
+      exact ⟨u, hpath, reachable_of_chain hs (chain_liveStep_is_step hpath), houtu⟩
 
 private def sampleBoundary (ordinal : Nat) : Boundary :=
   { ordinal := ordinal
@@ -844,6 +943,8 @@ run_cmd do
       ``asr_calls_only_for_uncommitted, ``completion_replay_count,
       ``completed_records_are_continuous, ``ending_counts_lines,
       ``completed_transcript_matches_continuous,
+      ``reachable_iff_chain, ``chain_liveStep_is_step, ``crashComplete_stalls,
+      ``crashTorn_stalls, ``crash_not_liveStep,
       ``recovery_completes, ``whitespace_is_recorded_but_not_rendered] do
     for ax in ← Lean.collectAxioms theoremName do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
