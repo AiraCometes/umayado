@@ -1,0 +1,1203 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::cell::Cell;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::decode::AudioSource;
+use crate::engine::EngineError;
+use crate::pipeline::{Detector, Transcript, run_detected};
+use crate::refuse::Refusal;
+
+const ID: Hash = [42; 32];
+
+fn wav(path: &Path, seconds: u32) {
+    wav_with(path, seconds, &[8000, 0, 8000, -4000]);
+}
+
+fn wav_with(path: &Path, seconds: u32, levels_per_second: &[i16]) {
+    let rate = 44_100_u32;
+    let len = (seconds * rate + rate / 4) * 2;
+    let mut out = BufWriter::new(File::create(path).unwrap());
+    out.write_all(b"RIFF").unwrap();
+    out.write_all(&(36 + len).to_le_bytes()).unwrap();
+    out.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0").unwrap();
+    out.write_all(&rate.to_le_bytes()).unwrap();
+    out.write_all(&(rate * 2).to_le_bytes()).unwrap();
+    out.write_all(b"\x02\0\x10\0data").unwrap();
+    out.write_all(&len.to_le_bytes()).unwrap();
+    for i in 0..=seconds as usize {
+        let frames = if i == seconds as usize {
+            rate / 4
+        } else {
+            rate
+        };
+        out.write_all(
+            &levels_per_second[i % levels_per_second.len()]
+                .to_le_bytes()
+                .repeat(frames as usize),
+        )
+        .unwrap();
+    }
+    out.flush().unwrap();
+}
+
+fn wav_answers(path: &Path, answers: [&str; REGIONS]) {
+    wav_with(
+        path,
+        2,
+        &answers.map(|answer| if answer == WHITESPACE_TEXT { 0 } else { 8000 }),
+    );
+}
+
+const SECOND: u64 = 16_000;
+const REGIONS: usize = 3;
+
+const SPEECH_TEXT: &str = "同じ\r\n発話";
+const OTHER_TEXT: &str = "別の発話";
+const WHITESPACE_TEXT: &str = "\u{3000}\u{00a0}\u{000b}\n";
+
+#[derive(Default)]
+struct Periodic {
+    pushed: u64,
+    ended: bool,
+}
+
+impl Detector for Periodic {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        self.pushed += samples.len() as u64;
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), EngineError> {
+        self.ended = true;
+        Ok(())
+    }
+
+    fn region_count(&self) -> usize {
+        (self.pushed / SECOND) as usize + usize::from(self.ended)
+    }
+
+    fn region(&self, index: usize) -> Result<Span, EngineError> {
+        let offset = index as u64 * SECOND;
+        Ok(Span::new(SamplePos::new(offset + 1000), SamplePos::new(offset + 3000)).unwrap())
+    }
+
+    fn speaking_start(&self) -> Option<SamplePos> {
+        None
+    }
+}
+
+struct Spans {
+    pushed: u64,
+    ended: bool,
+    spans: Vec<Span>,
+}
+
+impl Spans {
+    fn new(spans: Vec<Span>) -> Self {
+        Self {
+            pushed: 0,
+            ended: false,
+            spans,
+        }
+    }
+}
+
+impl Detector for Spans {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        self.pushed += samples.len() as u64;
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), EngineError> {
+        self.ended = true;
+        Ok(())
+    }
+
+    fn region_count(&self) -> usize {
+        ((self.pushed / SECOND) as usize + usize::from(self.ended)).min(self.spans.len())
+    }
+
+    fn region(&self, index: usize) -> Result<Span, EngineError> {
+        Ok(self.spans[index])
+    }
+
+    fn speaking_start(&self) -> Option<SamplePos> {
+        None
+    }
+}
+
+fn drive(
+    input: &Path,
+    journal: &mut Journal,
+    calls: &Cell<usize>,
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
+) -> Result<Transcript, PipelineError> {
+    drive_with(input, journal, calls, Periodic::default(), progress)
+}
+
+fn drive_with(
+    input: &Path,
+    journal: &mut Journal,
+    calls: &Cell<usize>,
+    detector: impl Detector,
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
+) -> Result<Transcript, PipelineError> {
+    let mut source = AudioSource::open(input).unwrap();
+    let mut resume = Resume {
+        journal,
+        recognise: |samples: &[f32]| {
+            calls.set(calls.get() + 1);
+            let sample = samples.get(samples.len() / 2).copied().unwrap_or(0.0);
+            let text = if sample.abs() < 0.01 {
+                WHITESPACE_TEXT
+            } else if sample > 0.0 {
+                SPEECH_TEXT
+            } else {
+                OTHER_TEXT
+            };
+            Ok(text.to_owned())
+        },
+    };
+    run_detected(&mut source, detector, &mut resume, progress)
+}
+
+fn ending_of(run: &Transcript) -> Ending {
+    Ending {
+        count: run.count as u64,
+        length: run.length,
+        max_window_samples: run.max_window_samples,
+        damage: run.damage,
+    }
+}
+
+fn records(journal: &mut Journal) -> Vec<Record> {
+    journal.file.seek(SeekFrom::Start(HEADER_LEN)).unwrap();
+    let mut records = Vec::new();
+    loop {
+        match journal.read_frame().unwrap() {
+            Frame::Record(record) => records.push(record),
+            Frame::Ending(_) | Frame::Eof => break,
+            Frame::Torn => panic!("復旧ファイルの末尾が途中です"),
+        }
+    }
+    records
+}
+
+#[test]
+fn worker_for_process_kill() {
+    let Some(dir) = std::env::var_os("UMAYADO_RECOVERY_TEST_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let at = std::env::var("UMAYADO_RECOVERY_TEST_AT").unwrap();
+    let stop = at.parse::<u64>().ok();
+    let calls = Cell::new(0);
+    let mut journal = Journal::open(dir.join("interrupted.rsm"), ID).unwrap();
+    let ready = || {
+        fs::write(dir.join("ready"), calls.get().to_string()).unwrap();
+        loop {
+            std::thread::park();
+        }
+    };
+    drive(
+        &dir.join("audio.wav"),
+        &mut journal,
+        &calls,
+        &mut |pushed, _| {
+            if stop.is_some_and(|stop| pushed.index() >= stop * SECOND) {
+                ready();
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(at, "stage", "worker reached EOF before the requested stop");
+    journal.render_stage(&dir.join("interrupted.txt")).unwrap();
+    ready();
+}
+
+fn kill_at(dir: &Path, at: &str, calls: usize) {
+    let ready = dir.join("ready");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "resume::tests::worker_for_process_kill"])
+        .env("UMAYADO_RECOVERY_TEST_DIR", dir)
+        .env("UMAYADO_RECOVERY_TEST_AT", at)
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    let observed = loop {
+        if let Some(text) = fs::read_to_string(&ready)
+            .ok()
+            .filter(|text| !text.is_empty())
+        {
+            break Some(text);
+        }
+        assert!(child.try_wait().unwrap().is_none(), "worker exited");
+        if Instant::now() > until {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let competing = Journal::open(dir.join("interrupted.rsm"), ID);
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(competing.is_err(), "a second writer acquired the journal");
+    // Windows can signal process exit before releasing byte-range locks.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Journal::open(dir.join("interrupted.rsm"), ID) {
+            Ok(_) => break,
+            Err(StateError::Busy) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("journal stayed unavailable after process exit: {error:?}"),
+        }
+    }
+    assert_eq!(observed.as_deref(), Some(calls.to_string().as_str()));
+    fs::remove_file(ready).unwrap();
+}
+
+#[test]
+fn kill_and_kill_during_replay_preserve_spans_results_and_final_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav(&input, 6);
+    let output = dir.path().join("interrupted.txt");
+    let state = dir.path().join("interrupted.rsm");
+    let mut control = Journal::open(dir.path().join("control.rsm"), ID).unwrap();
+    let calls = Cell::new(0);
+    let baseline = drive(&input, &mut control, &calls, &mut |_, _| {}).unwrap();
+    let expected = records(&mut control);
+    assert_eq!(calls.get(), 7);
+    assert_eq!(expected[0].text, expected[2].text);
+    assert_eq!(expected[1].text, WHITESPACE_TEXT);
+    assert_eq!(expected[6].boundary.span.start().index(), 97_000);
+    let control_output = dir.path().join("control.txt");
+    control.publish(&control_output).unwrap();
+
+    kill_at(dir.path(), "3", 3);
+    let prefix = fs::read(&state).unwrap();
+    kill_at(dir.path(), "2", 0);
+    assert_eq!(fs::read(&state).unwrap(), prefix);
+    kill_at(dir.path(), "5", 2);
+    kill_at(dir.path(), "stage", 2);
+    assert!(!output.exists());
+
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    calls.set(0);
+    let resumed = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        (resumed.count, resumed.length),
+        (baseline.count, baseline.length)
+    );
+    assert_eq!(records(&mut journal), expected);
+    journal.publish(&output).unwrap();
+    assert_eq!(
+        fs::read(&output).unwrap(),
+        fs::read(control_output).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        "同じ  発話\n同じ  発話\n別の発話\n同じ  発話\n同じ  発話\n"
+    );
+    assert!(!state.exists());
+}
+
+#[derive(Clone, Copy)]
+enum Interruption {
+    None,
+    Unsynced,
+    Torn,
+    DuringReplay,
+}
+
+struct RecoveryTrace {
+    name: &'static str,
+    answers: [&'static str; REGIONS],
+    saved: usize,
+    interruption: Interruption,
+    asr: usize,
+    replayed: usize,
+}
+
+#[test]
+fn quint_journal_recovery_traces() {
+    let traces = [
+        RecoveryTrace {
+            name: "aTornRecordIsRewrittenTest",
+            answers: [SPEECH_TEXT, WHITESPACE_TEXT, SPEECH_TEXT],
+            saved: 2,
+            interruption: Interruption::Torn,
+            asr: 1,
+            replayed: 2,
+        },
+        RecoveryTrace {
+            name: "aCompleteUnsyncedRecordIsReusedTest",
+            answers: [SPEECH_TEXT, WHITESPACE_TEXT, SPEECH_TEXT],
+            saved: 1,
+            interruption: Interruption::Unsynced,
+            asr: 2,
+            replayed: 1,
+        },
+        RecoveryTrace {
+            name: "aBlankRecordSurvivesACrashTest",
+            answers: [WHITESPACE_TEXT, SPEECH_TEXT, SPEECH_TEXT],
+            saved: 2,
+            interruption: Interruption::None,
+            asr: 1,
+            replayed: 2,
+        },
+        RecoveryTrace {
+            name: "aCrashDuringReplayRecoversTest",
+            answers: [SPEECH_TEXT, WHITESPACE_TEXT, SPEECH_TEXT],
+            saved: 2,
+            interruption: Interruption::DuringReplay,
+            asr: 1,
+            replayed: 2,
+        },
+    ];
+    for trace in traces {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("audio.wav");
+        wav_answers(&input, trace.answers);
+        let state = dir.path().join("audio.rsm");
+        let calls = Cell::new(0);
+
+        let mut control = Journal::open(dir.path().join("control.rsm"), ID).unwrap();
+        drive(&input, &mut control, &calls, &mut |_, _| {}).unwrap();
+        let expected = records(&mut control);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|record| record.text.as_str())
+                .collect::<Vec<_>>(),
+            trace.answers,
+            "{}",
+            trace.name
+        );
+        drop(control);
+
+        let mut journal = Journal::open(state.clone(), ID).unwrap();
+        let synced = match trace.interruption {
+            Interruption::Unsynced => trace.saved - 1,
+            _ => trace.saved,
+        };
+        for record in &expected[..synced] {
+            journal
+                .append(&record.boundary, &record.text, File::sync_all)
+                .unwrap();
+        }
+        match trace.interruption {
+            Interruption::Unsynced => {
+                let record = &expected[synced];
+                let error = journal
+                    .append(&record.boundary, &record.text, |_| {
+                        Err(io::Error::other("sync failed"))
+                    })
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "sync failed", "{}", trace.name);
+            }
+            Interruption::Torn => {
+                let record = &expected[trace.saved];
+                journal
+                    .append(&record.boundary, &record.text, File::sync_all)
+                    .unwrap();
+                let end = journal.file.stream_position().unwrap();
+                journal.file.set_len(end - 1).unwrap();
+            }
+            Interruption::None | Interruption::DuringReplay => {}
+        }
+        drop(journal);
+        let mut journal = Journal::open(state.clone(), ID).unwrap();
+        if matches!(trace.interruption, Interruption::DuringReplay) {
+            calls.set(0);
+            let result = drive_with(
+                &input,
+                &mut journal,
+                &calls,
+                Spans::new(vec![expected[0].boundary.span]),
+                &mut |_, _| {},
+            );
+            assert!(result.is_err(), "{}", trace.name);
+            assert_eq!(journal.replayed(), 1, "{}", trace.name);
+            assert_eq!(calls.get(), 0, "{}", trace.name);
+            drop(journal);
+            journal = Journal::open(state.clone(), ID).unwrap();
+        }
+
+        calls.set(0);
+        let run = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+        assert_eq!(calls.get(), trace.asr, "{}", trace.name);
+        assert_eq!(journal.replayed(), trace.replayed, "{}", trace.name);
+        assert_eq!(records(&mut journal), expected, "{}", trace.name);
+        let ending = ending_of(&run);
+        assert_eq!(ending.count, 2, "{}", trace.name);
+        journal.end(ending).unwrap();
+        let output = dir.path().join("audio.txt");
+        journal.publish(&output).unwrap();
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "同じ  発話\n同じ  発話\n",
+            "{}",
+            trace.name
+        );
+        assert!(!state.exists(), "{}", trace.name);
+    }
+}
+
+#[test]
+fn an_all_blank_run_is_no_speech_and_leaves_nothing_to_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav_answers(&input, [WHITESPACE_TEXT; REGIONS]);
+    let state = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    let calls = Cell::new(0);
+    let run = drive(&input, &mut journal, &calls, &mut |_, _| {});
+    assert_eq!(calls.get(), REGIONS);
+    let stored: Vec<String> = records(&mut journal)
+        .into_iter()
+        .map(|record| record.text)
+        .collect();
+    assert_eq!(stored, [WHITESPACE_TEXT; REGIONS]);
+    let Err(refusal) = crate::app::finish_pipeline(journal, &input, &output, run) else {
+        panic!("an all-blank run published a transcript");
+    };
+    assert!(
+        matches!(refusal, Refusal::NoSpeech { damaged: false, .. }),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.exit_code(), 2);
+    assert!(!state.exists());
+    assert!(!output.exists());
+}
+
+#[test]
+fn a_processing_error_after_a_saved_utterance_keeps_the_journal_reusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav_answers(&input, [SPEECH_TEXT, WHITESPACE_TEXT, SPEECH_TEXT]);
+    let state = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    let calls = Cell::new(0);
+    let first = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+    let stored = records(&mut journal);
+    assert_eq!(stored.len(), REGIONS);
+    journal.file.seek(SeekFrom::Start(0)).unwrap();
+    let mut bytes = Vec::new();
+    journal.file.read_to_end(&mut bytes).unwrap();
+
+    let Err(refusal) = crate::app::finish_pipeline(
+        journal,
+        &input,
+        &output,
+        Err(PipelineError::RegionUnfinished { limit: 960_000 }),
+    ) else {
+        panic!("a processing error published a transcript");
+    };
+    assert!(
+        matches!(refusal, Refusal::RegionUnfinished { seconds: 60 }),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.exit_code(), 1);
+    assert_eq!(fs::read(&state).unwrap(), bytes);
+    assert!(!output.exists());
+
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    calls.set(0);
+    let reused = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+    assert_eq!(calls.get(), 0, "a retained journal ran the ASR again");
+    assert_eq!(records(&mut journal), stored);
+    assert_eq!(reused.count, first.count);
+    assert_eq!(reused.length, first.length);
+    journal.end(ending_of(&reused)).unwrap();
+    journal.publish(&output).unwrap();
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        "同じ  発話\n同じ  発話\n"
+    );
+    assert!(!state.exists());
+}
+
+#[test]
+fn zero_length_spans_are_skipped_without_asr_or_records_and_no_speech() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav_answers(&input, [SPEECH_TEXT; REGIONS]);
+    let state = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(state, ID).unwrap();
+    let calls = Cell::new(0);
+    let spans = [1_000_u64, 17_000, 33_000]
+        .map(|at| Span::new(SamplePos::new(at), SamplePos::new(at)).unwrap())
+        .to_vec();
+    let result = drive_with(
+        &input,
+        &mut journal,
+        &calls,
+        Spans::new(spans),
+        &mut |_, _| {},
+    );
+    let error = result.expect_err("zero-length spans published a transcript");
+    assert!(
+        matches!(error, PipelineError::NoSpeech { damaged: false }),
+        "{error:?}"
+    );
+    assert_eq!(calls.get(), 0);
+    assert!(records(&mut journal).is_empty());
+}
+
+#[test]
+fn zero_length_spans_mixed_with_a_blank_region_give_no_speech() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav_answers(&input, [SPEECH_TEXT, WHITESPACE_TEXT, SPEECH_TEXT]);
+    let state = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(state, ID).unwrap();
+    let calls = Cell::new(0);
+    let spans = vec![
+        Span::new(SamplePos::new(1_000), SamplePos::new(1_000)).unwrap(),
+        Span::new(SamplePos::new(17_000), SamplePos::new(19_000)).unwrap(),
+        Span::new(SamplePos::new(33_000), SamplePos::new(33_000)).unwrap(),
+    ];
+    let result = drive_with(
+        &input,
+        &mut journal,
+        &calls,
+        Spans::new(spans),
+        &mut |_, _| {},
+    );
+    let error = result.expect_err("zero-length and blank regions published a transcript");
+    assert!(
+        matches!(error, PipelineError::NoSpeech { damaged: false }),
+        "{error:?}"
+    );
+    assert_eq!(calls.get(), 1);
+    let stored = records(&mut journal);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].text, WHITESPACE_TEXT);
+    assert_eq!(stored[0].boundary.ordinal, 1);
+    assert_eq!(stored[0].boundary.span.start().index(), 17_000);
+    assert_eq!(stored[0].boundary.span.end().index(), 19_000);
+}
+
+#[test]
+fn a_whitespace_only_result_adds_no_line_but_text_beside_it_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(dir.path().join("audio.rsm"), ID).unwrap();
+    assert!(
+        !journal
+            .text(region_at(0), |_| Ok(WHITESPACE_TEXT.into()))
+            .unwrap()
+    );
+    assert!(
+        journal
+            .text(region_at(1), |_| Ok("\u{3000}発話\u{00a0}".into()))
+            .unwrap()
+    );
+    assert!(
+        journal
+            .text(region_at(2), |_| Ok("\u{200B}".into()))
+            .unwrap()
+    );
+    journal
+        .end(Ending {
+            count: 2,
+            length: SamplePos::new(100),
+            max_window_samples: 0,
+            damage: None,
+        })
+        .unwrap();
+    journal.publish(&output).unwrap();
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        "\u{3000}発話\u{00a0}\n\u{200B}\n"
+    );
+}
+
+fn boundary() -> Boundary {
+    Boundary {
+        ordinal: 0,
+        span: Span::new(SamplePos::ZERO, SamplePos::new(1)).unwrap(),
+        pushed: SamplePos::new(1),
+        audio: Sha256::digest([0]).into(),
+    }
+}
+
+fn first_region() -> Region<'static> {
+    Region {
+        index: 0,
+        ordinal: 0,
+        span: boundary().span,
+        pushed: SamplePos::new(1),
+        at_end: false,
+        samples: &[0.0],
+    }
+}
+
+fn region_at(ordinal: u64) -> Region<'static> {
+    let start = ordinal * 10 + 1;
+    Region {
+        index: ordinal as usize,
+        ordinal: ordinal as usize,
+        span: Span::new(SamplePos::new(start), SamplePos::new(start + 2)).unwrap(),
+        pushed: SamplePos::new(ordinal * 10 + 100),
+        at_end: false,
+        samples: &[0.0],
+    }
+}
+
+#[test]
+fn every_incomplete_frame_can_be_replaced_but_corruption_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(journal.text(first_region(), |_| Ok("前".into())).unwrap());
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+
+    for end in HEADER_LEN as usize..complete.len() {
+        fs::write(&path, &complete[..end]).unwrap();
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        assert!(journal.text(first_region(), |_| Ok("前".into())).unwrap());
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), complete, "cut at {end}");
+    }
+    let mut corrupt = complete;
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&path, &corrupt).unwrap();
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(
+        journal
+            .text(first_region(), |_| panic!("damaged state ran ASR"))
+            .is_err()
+    );
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+}
+
+#[test]
+fn a_valid_checksum_can_end_in_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let mut body = Vec::new();
+    boundary().encode(&mut body);
+    let text = (0..100_000)
+        .map(|i| i.to_string())
+        .find(|text| {
+            body.truncate(RECORD_FIELDS);
+            body.extend_from_slice(text.as_bytes());
+            journal.checksum(&body).last() == Some(&0)
+        })
+        .unwrap();
+    journal.text(first_region(), |_| Ok(text)).unwrap();
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap().last(), Some(&0));
+    let mut journal = Journal::open(path, ID).unwrap();
+    journal
+        .text(first_region(), |_| panic!("committed ASR was repeated"))
+        .unwrap();
+    assert_eq!(journal.replayed(), 1);
+}
+
+#[test]
+fn a_zeroed_tail_is_cut_while_interior_zeros_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let mut offsets = Vec::new();
+    for ordinal in 0..3 {
+        offsets.push(journal.file.stream_position().unwrap());
+        assert!(
+            journal
+                .text(region_at(ordinal), |_| Ok("同じ結果".into()))
+                .unwrap()
+        );
+    }
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+    let replay = |journal: &mut Journal| {
+        for ordinal in 0..3 {
+            assert!(
+                journal
+                    .text(region_at(ordinal), |_| Ok("同じ結果".into()))
+                    .unwrap()
+            );
+        }
+    };
+
+    let mut zeroed = complete.clone();
+    zeroed[offsets[2] as usize..].fill(0);
+    fs::write(&path, &zeroed).unwrap();
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    replay(&mut journal);
+    journal.finish().unwrap();
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), complete);
+
+    let mut zeroed_body = complete.clone();
+    zeroed_body[offsets[2] as usize + 8..].fill(0);
+    fs::write(&path, &zeroed_body).unwrap();
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    replay(&mut journal);
+    journal.finish().unwrap();
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), complete);
+
+    let mut partial = complete.clone();
+    let cut = complete.len() - 20;
+    partial[cut..].fill(0);
+    fs::write(&path, &partial).unwrap();
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    replay(&mut journal);
+    journal.finish().unwrap();
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), complete);
+
+    let mut interior = complete.clone();
+    interior[offsets[1] as usize..offsets[2] as usize].fill(0);
+    fs::write(&path, &interior).unwrap();
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(
+        journal
+            .text(region_at(0), |_| Ok("同じ結果".into()))
+            .unwrap()
+    );
+    assert!(
+        journal
+            .text(region_at(1), |_| panic!("zeroed interior ran ASR"))
+            .is_err()
+    );
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), interior);
+}
+
+#[test]
+fn a_terminal_frame_is_reused_without_running_the_asr_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav(&input, 2);
+    let state = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    let calls = Cell::new(0);
+    let first = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+    let stored = records(&mut journal).len();
+    journal.file.seek(SeekFrom::End(0)).unwrap();
+    let ending = ending_of(&first);
+    journal.end(ending).unwrap();
+    drop(journal);
+    let complete = fs::read(&state).unwrap();
+
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    calls.set(0);
+    let again = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+    assert_eq!(calls.get(), 0, "a finished run ran the ASR again");
+    assert_eq!(
+        (again.count, again.length),
+        (first.count, first.length),
+        "the finished run gave another transcript"
+    );
+    assert_eq!(journal.replayed(), stored);
+    journal.end(ending).unwrap();
+    assert_eq!(
+        journal.file.metadata().unwrap().len() as usize,
+        complete.len(),
+        "end() wrote a second terminal frame"
+    );
+    let output = dir.path().join("audio.txt");
+    journal.publish(&output).unwrap();
+    assert!(output.is_file());
+    assert!(!state.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_new_journal_has_no_temporary_attribute() {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(dir.path().join("audio.rsm"), ID).unwrap();
+    let attributes = journal.file.metadata().unwrap().file_attributes();
+    assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY.0, 0);
+}
+
+#[test]
+fn a_zeroed_terminal_frame_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(journal.text(first_region(), |_| Ok("結果".into())).unwrap());
+    let ending = Ending {
+        count: 1,
+        length: SamplePos::new(1),
+        max_window_samples: 3,
+        damage: None,
+    };
+    let ending_at = usize::try_from(journal.file.stream_position().unwrap()).unwrap();
+    journal.end(ending).unwrap();
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+    assert!(ending_at < complete.len());
+
+    let check_recovery = |damaged: &[u8]| {
+        fs::write(&path, damaged).unwrap();
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        assert!(
+            journal
+                .text(first_region(), |_| panic!("unexpected ASR"))
+                .unwrap()
+        );
+        journal.finish().unwrap();
+        journal.end(ending).unwrap();
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), complete);
+    };
+    let mut zeroed = complete.clone();
+    zeroed[ending_at..].fill(0);
+    check_recovery(&zeroed);
+    for cut in ending_at..complete.len() {
+        check_recovery(&complete[..cut]);
+    }
+}
+
+#[test]
+fn a_finished_journal_settles_a_crash_after_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(journal.text(first_region(), |_| Ok("復旧".into())).unwrap());
+    let ending = Ending {
+        count: 1,
+        length: SamplePos::new(40),
+        max_window_samples: 12,
+        damage: Some(Damage {
+            count: 2,
+            first_at: SamplePos::new(8),
+        }),
+    };
+    journal.end(ending).unwrap();
+    let stage = journal.render_stage(&output).unwrap();
+    fs::copy(&stage, &output).unwrap();
+    drop(journal);
+    let journal_bytes = fs::read(&path).unwrap();
+    let output_bytes = fs::read(&output).unwrap();
+    assert!(matches!(
+        settle(&path, [0; 32], &output),
+        Err(StateError::Unusable(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), journal_bytes);
+    assert_eq!(fs::read(&output).unwrap(), output_bytes);
+
+    let (stored, count) = settle(&path, ID, &output).unwrap().unwrap();
+    assert_eq!(stored, ending);
+    assert_eq!(count, 1);
+    assert!(!path.exists());
+    assert!(!stage.exists(), "staging file stayed behind");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "復旧\n");
+}
+
+#[test]
+fn settling_leaves_a_transcript_that_does_not_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(
+        journal
+            .text(first_region(), |_| Ok("元の文".into()))
+            .unwrap()
+    );
+    journal
+        .end(Ending {
+            count: 1,
+            length: SamplePos::new(1),
+            max_window_samples: 0,
+            damage: None,
+        })
+        .unwrap();
+    let stage = journal.render_stage(&output).unwrap();
+    fs::copy(&stage, &output).unwrap();
+    drop(journal);
+    fs::write(&output, b"user edited\n").unwrap();
+
+    assert!(settle(&path, ID, &output).unwrap().is_none());
+    assert!(path.exists(), "a mismatched journal was removed");
+    assert_eq!(fs::read(&output).unwrap(), b"user edited\n");
+
+    let incomplete = dir.path().join("incomplete.rsm");
+    let mut journal = Journal::open(incomplete.clone(), ID).unwrap();
+    assert!(
+        journal
+            .text(first_region(), |_| Ok("元の文".into()))
+            .unwrap()
+    );
+    let stage = journal.render_stage(&output).unwrap();
+    fs::copy(&stage, &output).unwrap();
+    drop(journal);
+    assert!(settle(&incomplete, ID, &output).unwrap().is_none());
+    assert!(incomplete.exists());
+}
+
+#[test]
+fn a_terminal_frame_that_contradicts_the_run_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(journal.text(first_region(), |_| Ok("結果".into())).unwrap());
+    let ending = Ending {
+        count: 1,
+        length: SamplePos::new(1),
+        max_window_samples: 0,
+        damage: None,
+    };
+    journal.end(ending).unwrap();
+    drop(journal);
+    let before = fs::read(&path).unwrap();
+
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(journal.text(first_region(), |_| Ok("結果".into())).unwrap());
+    journal.finish().unwrap();
+    let mut other = ending;
+    other.count = 2;
+    assert!(journal.end(other).is_err());
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn mismatched_or_missing_replay_is_refused_without_touching_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    fs::write(&path, b"foreign").unwrap();
+    assert!(Journal::open(path.clone(), ID).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"foreign");
+    fs::remove_file(&path).unwrap();
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    journal.text(first_region(), |_| Ok(String::new())).unwrap();
+    drop(journal);
+    let expected = fs::read(&path).unwrap();
+
+    assert!(Journal::open(path.clone(), [0; 32]).is_err());
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(journal.finish().is_err(), "missing region was accepted");
+    drop(journal);
+    for mutation in 0..3 {
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let mut region = first_region();
+        match mutation {
+            0 => region.span = Span::new(SamplePos::new(1), SamplePos::new(2)).unwrap(),
+            1 => region.pushed = SamplePos::new(2),
+            _ => journal.pushed(&[0.1]),
+        }
+        assert!(
+            journal
+                .text(region, |_| panic!("mismatch ran ASR"))
+                .is_err()
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), expected);
+}
+
+#[test]
+fn an_occupied_output_survives_and_retry_rebuilds_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    journal.text(first_region(), |_| Ok("復旧".into())).unwrap();
+    fs::write(&output, b"existing").unwrap();
+    assert_eq!(
+        journal.publish(&output).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"existing");
+    fs::remove_file(&output).unwrap();
+
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    assert!(
+        journal
+            .text(first_region(), |_| panic!("publish retry ran ASR"))
+            .unwrap()
+    );
+    journal.finish().unwrap();
+    journal.publish(&output).unwrap();
+    assert_eq!(fs::read_to_string(output).unwrap(), "復旧\n");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_complete_frame_left_by_failed_sync_is_synced_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let error = journal
+        .append(&boundary(), "残った結果", |_| {
+            Err(io::Error::other("flush failed"))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "flush failed");
+    drop(journal);
+
+    let mut journal = Journal::open(path, ID).unwrap();
+    assert!(
+        journal
+            .text(first_region(), |_| panic!("complete frame ran ASR"))
+            .unwrap()
+    );
+    journal.finish().unwrap();
+    let output = dir.path().join("audio.txt");
+    journal.publish(&output).unwrap();
+    assert_eq!(fs::read_to_string(output).unwrap(), "残った結果\n");
+}
+
+#[test]
+fn discarding_state_removes_only_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let beside = dir.path().join("audio.txt.part");
+    fs::write(&beside, b"kept").unwrap();
+    let journal = Journal::open(path.clone(), ID).unwrap();
+    journal.discard();
+    assert!(!path.exists());
+    assert_eq!(fs::read(&beside).unwrap(), b"kept");
+
+    let journal = Journal::open(path.clone(), ID).unwrap();
+    drop(journal);
+    assert!(path.exists());
+}
+
+#[test]
+#[ignore = "measures local storage and decoder replay"]
+fn measure_recovery_and_sync() {
+    for (seconds, saved) in [(12, 3), (12, 9), (90, 30), (90, 75)] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("audio.wav");
+        wav(&input, seconds);
+        let state = dir.path().join("audio.rsm");
+        let mut journal = Journal::open(state.clone(), ID).unwrap();
+        let calls = Cell::new(0);
+        let full_started = Instant::now();
+        let full = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+        let full_elapsed = full_started.elapsed();
+        assert_eq!(calls.get(), seconds as usize + 1);
+        let expected = records(&mut journal);
+
+        journal.file.seek(SeekFrom::Start(HEADER_LEN)).unwrap();
+        for _ in 0..saved {
+            assert!(matches!(journal.read_frame().unwrap(), Frame::Record(_)));
+        }
+        let saved_bytes = journal.file.stream_position().unwrap();
+        journal.file.set_len(saved_bytes).unwrap();
+        drop(journal);
+
+        let start = Instant::now();
+        let mut journal = Journal::open(state, ID).unwrap();
+        let mut replay = None;
+        calls.set(0);
+        let recovered = drive(&input, &mut journal, &calls, &mut |pushed, _| {
+            if pushed.index() >= saved * SECOND && replay.is_none() {
+                replay = Some(start.elapsed());
+                assert_eq!(calls.get(), 0);
+            }
+        })
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(calls.get(), seconds as usize + 1 - saved as usize);
+        assert_eq!(records(&mut journal), expected);
+        assert_eq!(full.count, recovered.count);
+        eprintln!(
+            "audio={seconds}s saved={saved} bytes={saved_bytes} replay={:?} full={full_elapsed:?} recovered={elapsed:?} rerun_ASR={}",
+            replay.unwrap(),
+            calls.get()
+        );
+    }
+
+    for count in [10, 100, 500] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path().join("sync.rsm"), ID).unwrap();
+        let mut sync_time = Duration::ZERO;
+        let started = Instant::now();
+        for ordinal in 0..count {
+            let mut record = boundary();
+            record.ordinal = ordinal;
+            journal
+                .append(&record, "同期の測定", |file| {
+                    let time = Instant::now();
+                    let result = file.sync_all();
+                    sync_time += time.elapsed();
+                    result
+                })
+                .unwrap();
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(records(&mut journal).len(), count as usize);
+        eprintln!(
+            "records={count} bytes={} sync={sync_time:?} append={elapsed:?}",
+            journal.file.metadata().unwrap().len()
+        );
+    }
+}
+
+#[test]
+#[ignore = "uses UMAYADO_DLL, UMAYADO_ASR, UMAYADO_VAD and UMAYADO_MEDIA"]
+fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
+    use crate::engine::{Engine, Model, Task};
+    use crate::pipeline::{recognise, run_with};
+
+    let asset = |name| PathBuf::from(std::env::var_os(name).expect(name));
+    let engine = Engine::load_from(&asset("UMAYADO_DLL")).unwrap();
+    let threads = Engine::worker_threads();
+    let asr = Model::load(&engine, &asset("UMAYADO_ASR"), Task::Recognition, threads).unwrap();
+    let vad = Model::load(&engine, &asset("UMAYADO_VAD"), Task::Detection, threads).unwrap();
+    let media = asset("UMAYADO_MEDIA").join("a.opus");
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("audio.rsm");
+    let calls = Cell::new(0);
+    let pass = |journal: &mut Journal| {
+        let mut source = AudioSource::open(&media).unwrap();
+        let mut resume = Resume {
+            journal,
+            recognise: |samples: &[f32]| {
+                calls.set(calls.get() + 1);
+                recognise(&asr, samples)
+            },
+        };
+        run_with(&mut source, &vad, &mut resume, &mut |_, _| {}).unwrap()
+    };
+
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    let baseline = pass(&mut journal);
+    let expected = records(&mut journal);
+    assert!(expected.len() > 1);
+    assert_eq!(calls.get(), expected.len());
+    let baseline_output = dir.path().join("control.txt");
+    journal.publish(&baseline_output).unwrap();
+
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    journal
+        .append(&expected[0].boundary, &expected[0].text, File::sync_all)
+        .unwrap();
+    drop(journal);
+    calls.set(0);
+    let mut journal = Journal::open(state, ID).unwrap();
+    let recovered = pass(&mut journal);
+    assert_eq!(calls.get(), expected.len() - 1);
+    assert_eq!(records(&mut journal), expected);
+    assert_eq!(recovered.count, baseline.count);
+    assert_eq!(recovered.length, baseline.length);
+    assert_eq!(recovered.damage, baseline.damage);
+    let output = dir.path().join("audio.txt");
+    journal.publish(&output).unwrap();
+    assert_eq!(
+        fs::read(output).unwrap(),
+        fs::read(baseline_output).unwrap()
+    );
+}

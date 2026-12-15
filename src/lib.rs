@@ -8,4 +8,5 @@ pub mod pipeline;
 mod priming;
 pub mod refuse;
 mod resample;
+mod resume;
 mod timeline;

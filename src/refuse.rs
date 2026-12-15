@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::decode::DecodeError;
 use crate::engine::EngineError;
 use crate::pipeline::PipelineError;
+use crate::resume::{self, StateError};
 
 const DAMAGED: &str = "\n  ファイルに読めない箇所がありました。壊れている可能性があります。";
 
@@ -25,6 +26,11 @@ pub enum Refusal {
     OutputExists { path: PathBuf },
     /// The transcript's `.part` is already there, from another run or the input.
     PartExists { path: PathBuf },
+    /// Another run holds the state file beside the transcript.
+    StateBusy { path: PathBuf },
+    /// The state file beside the transcript cannot be used for this run, and
+    /// is left where it is.
+    StateUnusable { path: PathBuf, reason: String },
     /// The transcript could not be written or moved into place.
     OutputFailed { path: PathBuf, detail: String },
     /// The engine or a model could not be used.
@@ -67,10 +73,19 @@ impl Refusal {
             PipelineError::RegionUnfinished { limit } => Self::RegionUnfinished {
                 seconds: limit / u64::from(crate::core::RATE),
             },
-            PipelineError::Output(error) => Self::OutputFailed {
-                path: output.to_path_buf(),
-                detail: error.to_string(),
-            },
+            PipelineError::Output(error) => {
+                if let Some(reason) = resume::state_reason(&error) {
+                    Self::StateUnusable {
+                        path: resume::journal_path(output),
+                        reason: reason.to_owned(),
+                    }
+                } else {
+                    Self::OutputFailed {
+                        path: output.to_path_buf(),
+                        detail: error.to_string(),
+                    }
+                }
+            }
         }
     }
 
@@ -78,6 +93,37 @@ impl Refusal {
     pub fn engine(error: EngineError) -> Self {
         Self::Engine {
             detail: error.detail().to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn state(path: &Path, error: StateError) -> Self {
+        match error {
+            StateError::Busy => Self::StateBusy {
+                path: path.to_path_buf(),
+            },
+            StateError::Unusable(reason) => Self::StateUnusable {
+                path: path.to_path_buf(),
+                reason,
+            },
+            StateError::Io(error) => Self::OutputFailed {
+                path: path.to_path_buf(),
+                detail: error.to_string(),
+            },
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn journal(path: &Path, error: io::Error) -> Self {
+        match resume::state_reason(&error) {
+            Some(reason) => Self::StateUnusable {
+                path: path.to_path_buf(),
+                reason: reason.to_owned(),
+            },
+            None => Self::OutputFailed {
+                path: path.to_path_buf(),
+                detail: error.to_string(),
+            },
         }
     }
 
@@ -99,7 +145,9 @@ impl Refusal {
             | Self::EmptyAudio { .. }
             | Self::NoSpeech { .. }
             | Self::OutputExists { .. }
-            | Self::PartExists { .. } => 2,
+            | Self::PartExists { .. }
+            | Self::StateBusy { .. }
+            | Self::StateUnusable { .. } => 2,
             Self::OutputFailed { .. }
             | Self::Engine { .. }
             | Self::RegionUnfinished { .. }
@@ -154,6 +202,16 @@ impl fmt::Display for Refusal {
             Self::PartExists { path } => write!(
                 formatter,
                 "作業ファイルが既に存在します: {}\n  同じ出力先で別の処理が動いているか、前回の残りです。消さずに残しています。",
+                path.display()
+            ),
+            Self::StateBusy { path } => write!(
+                formatter,
+                "再開用のファイルが使用中です: {}\n  同じ出力先で別の umayado が動いています。それが終わってから、もう一度実行してください。",
+                path.display()
+            ),
+            Self::StateUnusable { path, reason } => write!(
+                formatter,
+                "再開用のファイルを使えません: {}\n  理由: {reason}\n  このファイルは変更せずに残しています。最初から書き起こすときは、このファイルを別の名前に変えて（移動して）から、もう一度実行してください。",
                 path.display()
             ),
             Self::OutputFailed { path, detail } => write!(
@@ -213,5 +271,59 @@ mod tests {
         let text = empty(false).to_string();
         assert!(text.contains("音声が入っていません"), "{text}");
         assert!(!text.contains("壊れている"), "{text}");
+    }
+
+    #[test]
+    fn an_unusable_state_file_names_itself_and_how_to_move_it_aside() {
+        let refusal = Refusal::StateUnusable {
+            path: PathBuf::from("録音.txt.rsm"),
+            reason: String::from("前回の実行と入力ファイル・モデル・実行条件のどれかが違います"),
+        };
+        let text = refusal.to_string();
+        assert!(text.contains("録音.txt.rsm"), "{text}");
+        assert!(text.contains("移動"), "{text}");
+        assert!(text.contains("前回の実行と入力ファイル"), "{text}");
+        assert_eq!(refusal.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_replay_mismatch_points_at_the_state_file_and_exits_two() {
+        let refusal = Refusal::pipeline(
+            Path::new("音声.wav"),
+            Path::new("音声.txt"),
+            PipelineError::Output(resume::mismatch(
+                "復旧ファイルと再検出した音声区間が一致しません",
+            )),
+        );
+        assert!(
+            matches!(refusal, Refusal::StateUnusable { .. }),
+            "{refusal:?}"
+        );
+        if let Refusal::StateUnusable { path, reason } = &refusal {
+            assert_eq!(path, &PathBuf::from("音声.txt.rsm"));
+            assert!(reason.contains("一致しません"), "{reason}");
+        }
+        assert_eq!(refusal.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_locked_state_file_says_to_wait() {
+        let refusal = Refusal::StateBusy {
+            path: PathBuf::from("録音.txt.rsm"),
+        };
+        let text = refusal.to_string();
+        assert!(text.contains("使用中"), "{text}");
+        assert!(text.contains("録音.txt.rsm"), "{text}");
+        assert_eq!(refusal.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_real_io_failure_on_the_state_file_keeps_exit_one() {
+        let refusal = Refusal::journal(Path::new("録音.txt.rsm"), io::Error::other("disk full"));
+        assert!(
+            matches!(refusal, Refusal::OutputFailed { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(refusal.exit_code(), 1);
     }
 }

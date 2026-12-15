@@ -23,7 +23,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use umayado::app;
@@ -164,6 +165,101 @@ fn the_same_audio_gives_the_same_spans_and_text() {
 }
 
 #[test]
+#[ignore = "loads the real models and runs the command line twice"]
+fn the_command_killed_midway_resumes_to_the_same_transcript() {
+    let fixtures = Fixtures::from_env();
+    let input = fixtures.media.join("a.opus");
+    check_cli_recovery(&fixtures, &input);
+}
+
+#[test]
+#[ignore = "requires ffmpeg and real models, replays an hour of audio"]
+fn the_command_resumes_after_58_minutes_of_silence() {
+    let fixtures = Fixtures::from_env();
+    let dir = temp();
+    let input = dir.path().join("late.wav");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(fixtures.media.join("a.wav"))
+        .args(["-af", "adelay=3480000:all=1", "-ar", "16000", "-ac", "1"])
+        .arg(&input)
+        .status()
+        .expect("ffmpeg");
+    assert!(status.success());
+    check_cli_recovery(&fixtures, &input);
+}
+
+fn check_cli_recovery(fixtures: &Fixtures, input: &Path) {
+    let dir = temp();
+    let reference = dir.path().join("reference.txt");
+    let started = Instant::now();
+    fixtures.transcribe(input, &reference).expect("reference");
+    let uninterrupted = started.elapsed().as_secs_f64();
+
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let built = Path::new(env!("CARGO_BIN_EXE_umayado"));
+    let exe = bin.join(built.file_name().expect("name"));
+    fs::copy(built, &exe).expect("copy");
+    fs::copy(&fixtures.dll, bin.join("speech.dll")).expect("copy");
+    let output = dir.path().join("resumed.txt");
+    let state = app::state_path(&output);
+    let command = || {
+        let mut command = Command::new(&exe);
+        command
+            .arg(input)
+            .arg("--model")
+            .arg(&fixtures.asr)
+            .arg("--vad")
+            .arg(&fixtures.vad)
+            .arg("-o")
+            .arg(&output)
+            .stdout(Stdio::null());
+        command
+    };
+
+    let mut child = command().stderr(Stdio::null()).spawn().expect("command");
+    let started = Instant::now();
+    while fs::metadata(&state).map_or(0, |metadata| metadata.len()) < 500 {
+        assert!(
+            child.try_wait().expect("wait").is_none(),
+            "記録が溜まる前に終わりました"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(600),
+            "記録が溜まりません"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+    let kept = fs::metadata(&state).expect("state").len();
+
+    let started = Instant::now();
+    let stderr = loop {
+        let run = command().output().expect("command");
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        if run.status.success() {
+            break stderr;
+        }
+        // Windows can report process exit before its locks are released.
+        if stderr.contains("使用中") && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        panic!("再開した実行が失敗しました: {stderr}");
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    assert!(stderr.contains("前回の続きから再開しました"), "{stderr}");
+    assert_eq!(
+        fs::read(&output).expect("resumed"),
+        fs::read(&reference).expect("reference")
+    );
+    assert!(!state.exists(), "再開用ファイルが残っています");
+    eprintln!("通し {uninterrupted:.1} 秒、記録 {kept} B から再開 {elapsed:.1} 秒");
+}
+
+#[test]
 #[ignore = "loads the real models"]
 fn a_transcript_is_one_utterance_per_lf_line() {
     let fixtures = Fixtures::from_env();
@@ -239,6 +335,10 @@ fn silence_is_refused_as_having_no_speech() {
     assert!(matches!(refusal, Refusal::NoSpeech { .. }), "{refusal}");
     assert_eq!(refusal.exit_code(), 2);
     assert_clean(&output);
+    assert!(
+        !app::state_path(&output).exists(),
+        "発話のない入力の再開用ファイルが残っています"
+    );
 }
 
 #[test]
@@ -290,6 +390,30 @@ fn a_missing_input_is_refused() {
     assert!(matches!(refusal, Refusal::InputMissing { .. }), "{refusal}");
     assert_eq!(refusal.exit_code(), 2);
     assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads the real models"]
+fn a_foreign_state_file_is_refused_and_left_untouched() {
+    let fixtures = Fixtures::from_env();
+    let input = fixtures.media.join("a.opus");
+    let dir = temp();
+    let output = dir.path().join("foreign.txt");
+    let state = app::state_path(&output);
+    fs::write(&state, b"not a journal").expect("state");
+    let refusal = fixtures
+        .transcribe(&input, &output)
+        .expect_err("壊れた再開用ファイルが通りました");
+    assert!(
+        matches!(refusal, Refusal::StateUnusable { .. }),
+        "{refusal}"
+    );
+    assert_eq!(refusal.exit_code(), 2);
+    let message = refusal.to_string();
+    assert!(message.contains("foreign.txt.rsm"), "{message}");
+    assert!(message.contains("移動"), "{message}");
+    assert!(!output.exists());
+    assert_eq!(fs::read(&state).expect("state"), b"not a journal");
 }
 
 #[test]
