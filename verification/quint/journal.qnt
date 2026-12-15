@@ -13,17 +13,22 @@
 ///   order against the regions the detector finds again. A replayed record's
 ///   text is reused without the ASR (`Journal::text`, `Journal::replayed`).
 ///   A record whose boundary is not the re-detected region's is refused.
-/// - `Journal::end`: the ending carries the run's line count, is written after
-///   every record, and a stored ending that is not this run's is refused.
+/// - `Journal::end`: the ending carries the line count the run accumulated
+///   while it recognised and replayed, is written after every record, and a
+///   stored ending that is not this run's is refused.
 /// - `Journal::render_stage` and `Journal::publish`: the transcript is the
 ///   non-blank records in order, the stored count must equal its line count,
 ///   and the stage is moved into place only when the output is absent.
-/// - `resume::settle`: a finished journal settles an output only when the
-///   count matches and the output's bytes are the rendered records; otherwise
-///   the caller reports the output as taken and the journal stays.
-/// - `app::transcribe`: an output that cannot be settled is refused, a journal
-///   whose header names another input is refused, and nothing this run does
-///   rewrites a file it did not write.
+/// - `resume::settle`: a run that finds the output already there only probes
+///   the journal. It settles when the count and the bytes match and otherwise
+///   reports the output as taken; it never recognises a region or writes a
+///   record.
+/// - `pipeline::run_detected`: a run that heard no text is refused as
+///   `NoSpeech` and `app::transcribe` discards its journal, so no empty
+///   transcript is ever written.
+/// - `app::transcribe`: a journal whose header names another input is refused
+///   before it is read, a journal that is not this run's is never accepted,
+///   and nothing this run does rewrites a file it did not write.
 ///
 /// # What is not modelled
 ///
@@ -53,10 +58,11 @@
 ///
 /// `REGIONS` is 3 and each region is blank or text, so `truth` ranges over the
 /// eight possible answers and `file` over their prefixes plus one torn tail.
-/// `quint verify` checks every state reachable within `--max-steps`; the
-/// README gives the step bound the CI entry uses. The answers are fixed for
-/// the whole run because the journal's identity hash pins the input, the two
-/// models, the DLL and the thread count, so the same audio gets the same text.
+/// `quint verify` checks every state reachable within `--max-steps` from the
+/// two starting sets below; the README gives the step bounds the CI entry
+/// uses. The answers are fixed for the whole run because the journal's
+/// identity hash pins the input, the two models, the DLL and the thread count,
+/// so the same audio gets the same text.
 module journal {
   /// A region whose ASR result trims to nothing: it is recorded so that the
   /// replay does not recognise it again, and it adds no line.
@@ -83,64 +89,72 @@ module journal {
   /// The bound on the regions a run may recognise.
   pure val REGIONS = 3
 
-  /// The ASR's answers for this input, one bit per region, fixed at `init`.
-  /// `record` reads it where the run calls the ASR, and the invariants compare
-  /// against it.
-  var mask: int
+  /// No run holds the journal: it is closed, or the output was published and
+  /// the journal is waiting for the next run to settle it.
+  pure val IDLE = 0
 
-  /// How many regions this run has taken, replayed or recognised.
-  var cursor: int
+  /// A run opened the journal to replay records, recognise regions and write
+  /// the ending and the transcript.
+  pure val RUNNING = 1
 
-  /// How many records the journal held when this run opened it, which is where
-  /// its replay stops and its own recognition starts.
-  var opened: int
+  /// The output was already there when the run started, so the run probes the
+  /// journal and either settles it or reports the output as taken.
+  pure val SETTLING = 2
 
-  /// The record frames on disk, in order, plus at most one torn tail.
-  var file: List[int]
+  /// The output path: `Absent` while no file is there, which is not the same
+  /// as `Present(List())`, an empty transcript.
+  type Out = Absent | Present(List[int])
 
-  /// How many of those frames are known synced. `synced < file.length()` while
-  /// a write awaits its sync.
-  var synced: int
+  type State = {
+    // The ASR's answers for this input, one bit per region, fixed at `init`.
+    // `recognise` reads it where the run calls the ASR, and the invariants
+    // compare against it.
+    mask: int,
+    // One of `IDLE`, `RUNNING` and `SETTLING`.
+    phase: int,
+    // The answers this run has taken, in region order: the ASR's answer for a
+    // region it recognised, or the text of the record it replayed. The run's
+    // own count of regions is its length.
+    taken: List[int],
+    // How many records the journal held when this run opened it, which is
+    // where its replay stops and its own recognition starts.
+    opened: int,
+    // The record frames on disk, in order, plus at most one torn tail.
+    file: List[int],
+    // How many of those frames are known synced. `synced < file.length()`
+    // while a write awaits its sync.
+    synced: int,
+    // The largest number of records ever synced in this journal. Ghost state:
+    // a crash must not lose a frame below it. Cleared when the journal goes.
+    durable: int,
+    // The count in the stored ending frame, or -1 while there is none.
+    ending: int,
+    // The lines at the output path, or `Absent`.
+    out: Out,
+    // Whether the file at the output path is one this program never wrote.
+    foreign: bool,
+    // Whether the transcript at the output path was accepted this run as a
+    // verified run's own, and its reader has not edited it since.
+    published: bool,
+    // How many records this run replayed instead of recognising.
+    replayed: int,
+    // How many times this run called the ASR.
+    asr: int,
+    // Whether the journal's header is this run's. The header hashes the input,
+    // both models, the DLL and the thread count, so another input's journal
+    // fails it even when some of its records happen to match.
+    identityOk: bool,
+    // Whether the journal on disk is not the one this run wrote: a record from
+    // other audio, or a count that does not fit the records. Ghost state for
+    // the starting sets and the tampering below. The code's job in these
+    // states is to refuse, and `aDamagedJournalIsRefused` and the refusal
+    // traces check it.
+    damaged: bool,
+  }
 
-  /// The largest number of records ever synced in this journal. Ghost state: a
-  /// crash must not lose a frame below it. Cleared when `settle` removes the
-  /// journal.
-  var durable: int
+  var s: State
 
-  /// The count in the stored ending frame, or -1 while there is none.
-  var ending: int
-
-  /// The lines at the output path, `List()` while it is absent.
-  var out: List[int]
-
-  /// Whether the file at the output path is one this program never wrote.
-  var foreign: bool
-
-  /// Whether the lines at the output path were published from a verified
-  /// journal, which is what `settle` and `publish` establish.
-  var published: bool
-
-  /// Whether a process is running. A crash, a refusal and the end of a run
-  /// clear it; `reopen` starts the next run.
-  var live: bool
-
-  /// How many records this run replayed instead of recognising.
-  var replayed: int
-
-  /// How many times this run called the ASR.
-  var asr: int
-
-  /// Whether the journal's header is this run's. The header hashes the input,
-  /// both models, the DLL and the thread count.
-  var identityOk: bool
-
-  /// Whether the journal on disk is not the one this run wrote: a record from
-  /// other audio, or a count that does not fit the records. Ghost state for the
-  /// tampering below. The code's job in these states is to refuse, and the
-  /// refusal traces and the published-transcript invariant check it.
-  var damaged: bool
-
-  /// The text of region `i` for the answer mask `m`.
+  /// The ASR's answer for region `i` for the answer mask `m`.
   pure def truthAt(m: int, i: int): int =
     if ((m / ipow(2, i)) % 2 == 0) BLANK else TEXT
 
@@ -148,8 +162,19 @@ module journal {
   pure def texts(m: int): List[int] =
     range(0, REGIONS).foldl(List(), (acc, i) => acc.append(truthAt(m, i)))
 
+  /// The lines `m`'s answers produce, written out with `select` instead of
+  /// reusing `render` so that a broken `render` cannot move both sides of a
+  /// comparison at once.
+  pure def linesOf(m: int): List[int] = texts(m).select(region => region != BLANK)
+
   /// The ASR's answers for this input.
-  val truth = texts(mask)
+  val truth = texts(s.mask)
+
+  /// The transcript the ASR's answers must produce.
+  val referenceLines = linesOf(s.mask)
+
+  /// How many regions this run has taken, replayed or recognised.
+  val cursor = s.taken.length()
 
   /// The mask `initWith` takes for three regions, so the traces read as the
   /// texts they set.
@@ -168,470 +193,297 @@ module journal {
     l.select(record => record != BLANK)
 
   /// The lines the transcript path can hold without a torn frame.
-  val lines = render(whole(file))
+  val lines = render(whole(s.file))
 
-  /// The transcript the ASR's answers must produce, written out instead of
-  /// reusing `render` so that a broken `render` cannot move both sides of the
-  /// comparison at once.
-  val referenceLines = truth.select(region => region != BLANK)
+  /// The frames a crash leaves: the newest is half written when its sync had
+  /// not completed.
+  pure def afterCrash(l: List[int], synced: int): List[int] =
+    if (synced < l.length()) l.replaceAt(l.length() - 1, TORN) else l
 
-  /// `resume::settle`'s check: the output is there, the count matches the
-  /// lines, and the output holds exactly those lines.
-  val settleReady =
-    out != List() and
-      ending != -1 and
-      ending == lines.length() and
-      out == lines
+  /// The larger of two counts, for the durability high-water mark.
+  pure def atLeast(counted: int, later: int): int = if (counted < later) later else counted
 
-  action init = {
+  /// The lines this run has counted while it took its regions: `run.count`,
+  /// which `pipeline::run_detected` returns with the transcript.
+  val count = render(s.taken).length()
+
+  /// Whether the run heard any text. `pipeline::run_detected` refuses a run
+  /// whose count is still zero as `NoSpeech`, before an ending is written.
+  val heard = count > 0
+
+  /// `resume::settle`'s check: the output holds exactly the lines the journal
+  /// renders, the journal has no torn tail, and its ending names that count.
+  val settleReady = all {
+    s.out == Present(lines),
+    s.file == whole(s.file),
+    s.ending != -1,
+    s.ending == lines.length(),
+  }
+
+  action init = all {
     nondet m = 0.to(ipow(2, REGIONS) - 1).oneOf()
     initWith(m)
   }
 
   /// The initial state with the ASR's answers fixed, which is what the traces
-  /// start from.
-  action initWith(m) = all {
-    mask' = m,
-    cursor' = 0,
-    opened' = 0,
-    file' = List(),
-    synced' = 0,
-    durable' = 0,
-    ending' = -1,
-    out' = List(),
-    foreign' = false,
-    published' = false,
-    live' = true,
-    replayed' = 0,
-    asr' = 0,
-    identityOk' = true,
-    damaged' = false,
+  /// start from: a fresh run with no output.
+  action initWith(m) = s' = {
+    mask: m,
+    phase: RUNNING,
+    taken: List(),
+    opened: 0,
+    file: List(),
+    synced: 0,
+    durable: 0,
+    ending: -1,
+    out: Absent,
+    foreign: false,
+    published: false,
+    replayed: 0,
+    asr: 0,
+    identityOk: true,
+    damaged: false,
   }
 
   /// `Journal::append` with its `sync_all`: the region at `cursor` is
   /// recognised, its record is written and made durable in one step. No crash
   /// lands inside this step; `write` models the ones that do.
   action record = all {
-    live,
-    identityOk,
-    ending == -1,
+    s.phase == RUNNING,
+    s.ending == -1,
     cursor < REGIONS,
-    cursor == whole(file).length(),
-    file == whole(file),
-    file' = file.append(truth.nth(cursor)),
-    synced' = file.length() + 1,
-    durable' = if (durable < file.length() + 1) file.length() + 1 else durable,
-    cursor' = cursor + 1,
-    asr' = asr + 1,
-    replayed' = replayed,
-    opened' = opened,
-    mask' = mask,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    cursor == whole(s.file).length(),
+    s.file == whole(s.file),
+    s' = s
+      .with("taken", s.taken.append(truth.nth(cursor)))
+      .with("file", s.file.append(truth.nth(cursor)))
+      .with("synced", s.file.length() + 1)
+      .with("durable", atLeast(s.durable, s.file.length() + 1))
+      .with("asr", s.asr + 1),
   }
 
   /// The same append with the crash window open: the record is written but not
   /// yet synced.
   action write = all {
-    live,
-    identityOk,
-    ending == -1,
+    s.phase == RUNNING,
+    s.ending == -1,
     cursor < REGIONS,
-    cursor == whole(file).length(),
-    file == whole(file),
-    file' = file.append(truth.nth(cursor)),
-    synced' = synced,
-    durable' = durable,
-    cursor' = cursor + 1,
-    asr' = asr + 1,
-    replayed' = replayed,
-    opened' = opened,
-    mask' = mask,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    cursor == whole(s.file).length(),
+    s.file == whole(s.file),
+    s' = s
+      .with("taken", s.taken.append(truth.nth(cursor)))
+      .with("file", s.file.append(truth.nth(cursor)))
+      .with("asr", s.asr + 1),
   }
 
   /// `Journal::text` during replay: the record matches the region the run
   /// found again, so its text is reused and the ASR is not called.
   action replay = all {
-    live,
-    identityOk,
-    cursor < whole(file).length(),
-    file.nth(cursor) == truth.nth(cursor),
-    cursor' = cursor + 1,
-    replayed' = replayed + 1,
-    asr' = asr,
-    opened' = opened,
-    mask' = mask,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == RUNNING,
+    cursor < whole(s.file).length(),
+    s.file.nth(cursor) == truth.nth(cursor),
+    s' = s
+      .with("taken", s.taken.append(s.file.nth(cursor)))
+      .with("replayed", s.replayed + 1),
   }
 
   /// `Journal::text` refusing a record whose boundary is not the region it
   /// re-detected. The run stops with the journal and the output untouched.
   action refuseReplay = all {
-    live,
-    identityOk,
-    cursor < whole(file).length(),
-    file.nth(cursor) != truth.nth(cursor),
-    live' = false,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == RUNNING,
+    cursor < whole(s.file).length(),
+    s.file.nth(cursor) != truth.nth(cursor),
+    s' = s.with("phase", IDLE),
   }
 
   /// `Journal::end` writing the ending: the run's own count, the number of
   /// regions whose result carried text, in the same step as the sync that
   /// `append_ending` does.
   action end = all {
-    live,
-    identityOk,
-    ending == -1,
+    s.phase == RUNNING,
+    s.ending == -1,
     cursor == REGIONS,
-    ending' = render(truth).length(),
-    synced' = file.length(),
-    durable' = if (durable < file.length()) file.length() else durable,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    heard,
+    s' = s
+      .with("ending", count)
+      .with("synced", s.file.length())
+      .with("durable", atLeast(s.durable, s.file.length())),
   }
 
   /// `Journal::end` refusing a stored ending that is not this run's.
   action refuseEnd = all {
-    live,
-    identityOk,
-    ending != -1,
+    s.phase == RUNNING,
+    s.ending != -1,
     cursor == REGIONS,
-    ending != render(truth).length(),
-    live' = false,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    heard,
+    s.ending != count,
+    s' = s.with("phase", IDLE),
+  }
+
+  /// `pipeline::run_detected` hearing no text: the refusal reaches
+  /// `app::transcribe`, which discards the journal. No ending is written and
+  /// nothing is published, so the output stays absent and the run leaves
+  /// nothing behind for the next one to reopen.
+  action noSpeech = all {
+    s.phase == RUNNING,
+    cursor == REGIONS,
+    not(heard),
+    s' = s
+      .with("phase", IDLE)
+      .with("taken", List())
+      .with("file", List())
+      .with("synced", 0)
+      .with("durable", 0)
+      .with("opened", 0)
+      .with("ending", -1)
+      .with("replayed", 0)
+      .with("asr", 0),
   }
 
   /// `Journal::render_stage` and `Journal::publish`. The stage holds the
   /// rendered lines, its count is checked against the ending, and the move
   /// into place only happens while the output is absent.
   action publish = all {
-    live,
-    identityOk,
-    ending != -1,
+    s.phase == RUNNING,
+    s.ending != -1,
     cursor == REGIONS,
-    ending == lines.length(),
-    out == List(),
-    out' = lines,
-    published' = true,
-    live' = false,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    foreign' = foreign,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.ending == lines.length(),
+    s.out == Absent,
+    heard,
+    s' = s
+      .with("out", Present(lines))
+      .with("published", true)
+      .with("phase", IDLE),
+  }
+
+  /// A run that finds the output already there: `app::transcribe` calls
+  /// `resume::settle`, which probes the journal. It recognises no region, so
+  /// the next step is `settle` or `refuseOutput`.
+  action probe = all {
+    s.phase == IDLE,
+    s.identityOk,
+    s.out != Absent,
+    s' = s
+      .with("phase", SETTLING)
+      .with("taken", List())
+      .with("opened", whole(s.file).length())
+      .with("replayed", 0)
+      .with("asr", 0),
   }
 
   /// `resume::settle`: the journal finished and the output holds exactly the
   /// lines and count it recorded, so it is removed.
   action settle = all {
-    live,
+    s.phase == SETTLING,
     settleReady,
-    cursor == 0,
-    out' = out,
-    published' = true,
-    file' = List(),
-    synced' = 0,
-    durable' = 0,
-    opened' = 0,
-    ending' = -1,
-    live' = false,
-    mask' = mask,
-    cursor' = cursor,
-    foreign' = foreign,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s' = s
+      .with("phase", IDLE)
+      .with("file", List())
+      .with("synced", 0)
+      .with("durable", 0)
+      .with("opened", 0)
+      .with("ending", -1)
+      .with("published", true),
   }
 
   /// The output exists and cannot be settled, so `app` reports it as taken.
-  /// This covers the start of a run, an edited transcript, a journal without
-  /// an ending and an output that appeared while the run was going. Nothing
-  /// changes, which is what keeps the file intact.
+  /// This covers an edited transcript, a journal without an ending, a torn
+  /// tail and an output that appeared while the run was going. The journal and
+  /// the file stay, which is what keeps the file intact.
   action refuseOutput = all {
-    live,
-    out != List(),
+    s.phase != IDLE,
+    s.out != Absent,
     not(settleReady),
-    live' = false,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s' = s.with("phase", IDLE),
   }
 
-  /// A file the user put at the output path, before or during a run.
+  /// A file the user put at the output path while the run was going.
   action foreignFile = all {
-    live,
-    out == List(),
-    out' = List(FOREIGN),
-    foreign' = true,
-    published' = false,
-    live' = live,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == RUNNING,
+    s.out == Absent,
+    s' = s
+      .with("out", Present(List(FOREIGN)))
+      .with("foreign", true)
+      .with("published", false),
   }
 
-  /// The reader edits the transcript this run published, after a crash and
-  /// before the journal is settled.
+  /// The reader edits the transcript this run published, after the run stopped
+  /// and before the journal is settled.
   action editOutput = all {
-    live,
-    not(foreign),
-    out == lines,
-    out' = List(EDITED),
-    published' = false,
-    foreign' = foreign,
-    live' = live,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == IDLE,
+    not(s.foreign),
+    s.out == Present(lines),
+    s' = s.with("out", Present(List(EDITED))).with("published", false),
   }
 
   /// The power drops after the frame reached the disk: the next open finds it
   /// whole, syncs it and replays it. The process stops.
   action crashComplete = all {
-    live,
-    synced' = file.length(),
-    durable' = if (durable < file.length()) file.length() else durable,
-    live' = false,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == RUNNING,
+    s' = s
+      .with("phase", IDLE)
+      .with("synced", s.file.length())
+      .with("durable", atLeast(s.durable, s.file.length())),
   }
 
   /// The power drops mid-write: the last frame is cut off half written.
   /// `reopen` cuts the tail.
   action crashTorn = all {
-    live,
-    file' = if (synced < file.length())
-      file.replaceAt(file.length() - 1, TORN)
-    else
-      file,
-    ending' = ending,
-    live' = false,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    synced' = synced,
-    durable' = durable,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == RUNNING,
+    s' = s
+      .with("file", afterCrash(s.file, s.synced))
+      .with("phase", IDLE),
   }
 
   /// The next run opens the journal: it cuts a torn tail, syncs what is left,
   /// and starts replaying from the first region.
   action reopen = all {
-    not(live),
-    identityOk,
-    file' = whole(file),
-    synced' = whole(file).length(),
-    durable' = if (durable < whole(file).length()) whole(file).length() else durable,
-    opened' = whole(file).length(),
-    cursor' = 0,
-    replayed' = 0,
-    asr' = 0,
-    live' = true,
-    mask' = mask,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == IDLE,
+    s.identityOk,
+    s.out == Absent,
+    s' = s
+      .with("file", whole(s.file))
+      .with("synced", whole(s.file).length())
+      .with("durable", atLeast(s.durable, whole(s.file).length()))
+      .with("opened", whole(s.file).length())
+      .with("taken", List())
+      .with("replayed", 0)
+      .with("asr", 0)
+      .with("phase", RUNNING),
   }
 
   /// A journal written for another input, model, DLL or thread count: the
   /// header check fails before a record is read.
   action changeIdentity = all {
-    not(live),
-    identityOk,
-    file != List(),
-    identityOk' = false,
-    damaged' = damaged,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    replayed' = replayed,
-    asr' = asr,
+    s.phase == IDLE,
+    s.identityOk,
+    s.file != List(),
+    s' = s.with("identityOk", false).with("damaged", true),
   }
 
-  /// `Journal::open` refusing that header. The run stops before it reads,
-  /// cuts or writes anything.
+  /// `Journal::open` or `Journal::probe` refusing that header. The run stops
+  /// before it reads, cuts or writes anything.
   action refuseIdentity = all {
-    not(live),
-    not(identityOk),
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
-    damaged' = damaged,
+    s.phase == IDLE,
+    not(s.identityOk),
+    s' = s,
   }
 
   /// A record whose text came from other audio, as if the journal had been
   /// written for a file that changed on disk between two runs.
   action tamperStale(k) = all {
-    not(live),
-    k < whole(file).length(),
-    file' = file.replaceAt(k, STALE),
-    damaged' = true,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    synced' = synced,
-    durable' = durable,
-    ending' = ending,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
+    s.phase == IDLE,
+    k < whole(s.file).length(),
+    s' = s.with("file", s.file.replaceAt(k, STALE)).with("damaged", true),
   }
 
   /// An ending frame that names a different count than the records it follows,
   /// as a journal written by an older run would.
   action tamperEnding(n) = all {
-    not(live),
-    ending != -1,
-    n != ending,
-    ending' = n,
-    damaged' = true,
-    mask' = mask,
-    cursor' = cursor,
-    opened' = opened,
-    file' = file,
-    synced' = synced,
-    durable' = durable,
-    out' = out,
-    foreign' = foreign,
-    published' = published,
-    live' = live,
-    replayed' = replayed,
-    asr' = asr,
-    identityOk' = identityOk,
+    s.phase == IDLE,
+    s.ending != -1,
+    n != s.ending,
+    s' = s.with("ending", n).with("damaged", true),
   }
 
   action step = any {
@@ -641,7 +493,9 @@ module journal {
       refuseReplay,
       end,
       refuseEnd,
+      noSpeech,
       publish,
+      probe,
       settle,
       refuseOutput,
       foreignFile,
@@ -651,18 +505,221 @@ module journal {
       reopen,
     }
 
+  /// A journal holding a record made from other audio, written by another
+  /// version of the program: the run must stop at that record, never take its
+  /// text and never accept the journal.
+  action staleStart = all {
+    nondet m = 1.to(ipow(2, REGIONS) - 1).oneOf()
+    nondet k = 0.to(REGIONS - 1).oneOf()
+    s' = {
+      mask: m,
+      phase: IDLE,
+      taken: List(),
+      opened: 0,
+      file: texts(m).replaceAt(k, STALE),
+      synced: REGIONS,
+      durable: REGIONS,
+      ending: -1,
+      out: Absent,
+      foreign: false,
+      published: false,
+      replayed: 0,
+      asr: 0,
+      identityOk: true,
+      damaged: true,
+    }
+  }
+
+  /// A journal whose stored ending contradicts its records, written by another
+  /// version of the program, with the output absent: the run replays the
+  /// records and must refuse the ending instead of publishing.
+  action endingStart = all {
+    nondet m = 1.to(ipow(2, REGIONS) - 1).oneOf()
+    s' = {
+      mask: m,
+      phase: IDLE,
+      taken: List(),
+      opened: 0,
+      file: texts(m),
+      synced: REGIONS,
+      durable: REGIONS,
+      ending: linesOf(m).length() + 1,
+      out: Absent,
+      foreign: false,
+      published: false,
+      replayed: 0,
+      asr: 0,
+      identityOk: true,
+      damaged: true,
+    }
+  }
+
+  /// The same journal after the output was published: the next run must refuse
+  /// to settle it because the ending contradicts the lines it would check.
+  action settleStart = all {
+    nondet m = 1.to(ipow(2, REGIONS) - 1).oneOf()
+    s' = {
+      mask: m,
+      phase: IDLE,
+      taken: List(),
+      opened: 0,
+      file: texts(m),
+      synced: REGIONS,
+      durable: REGIONS,
+      ending: linesOf(m).length() + 1,
+      out: Present(linesOf(m)),
+      foreign: false,
+      published: false,
+      replayed: 0,
+      asr: 0,
+      identityOk: true,
+      damaged: true,
+    }
+  }
+
+  /// A journal whose header names another input, holding that input's
+  /// records: the run must refuse the header before it opens the journal.
+  action foreignStart = all {
+    nondet m = 1.to(ipow(2, REGIONS) - 1).oneOf()
+    s' = {
+      mask: m,
+      phase: IDLE,
+      taken: List(),
+      opened: 0,
+      file: texts(ipow(2, REGIONS) - 1 - m),
+      synced: REGIONS,
+      durable: REGIONS,
+      ending: -1,
+      out: Absent,
+      foreign: false,
+      published: false,
+      replayed: 0,
+      asr: 0,
+      identityOk: false,
+      damaged: true,
+    }
+  }
+
+  /// The states a journal written by another version of the program can leave,
+  /// from which `quint verify --init=damagedInit` checks that the code's own
+  /// actions never accept it.
+  action damagedInit = any {
+    staleStart,
+    endingStart,
+    settleStart,
+    foreignStart,
+  }
+
+  /// Every record is the region at its position: the durable journal is an
+  /// ordered prefix of what the run detected, blanks included. A record that
+  /// moved, vanished, doubled or skipped a blank breaks this. Only a journal
+  /// the model damaged for a mismatch test (`damaged`) may hold anything else.
+  val recordsAreTheDetectedPrefix = all {
+    whole(s.file).length() <= REGIONS,
+    not(s.damaged) implies whole(s.file) == truth.slice(0, whole(s.file).length()),
+    s.phase == RUNNING implies s.file == whole(s.file),
+  }
+
+  /// Replay stops at the records the journal held when the run opened it, and
+  /// a run never replays its own writes.
+  val replayIsTheCommittedPrefix = all {
+    s.opened <= whole(s.file).length(),
+    s.replayed == if (cursor < s.opened) cursor else s.opened,
+  }
+
+  /// Every region this run took is the reference's answer for that region, in
+  /// order: a record replayed from a mismatch would put other audio's text
+  /// here, and a record appended over one that was not replayed would move it.
+  val takenIsTheReferencePrefix = all {
+    cursor <= REGIONS,
+    s.taken == truth.slice(0, cursor),
+  }
+
+  /// Every region taken is either a replayed record or one ASR call: a
+  /// committed record is never recognised again, and a new region always is.
+  val theAsrRunsOncePerRegion = s.asr == cursor - s.replayed
+
+  /// A crash never loses a record that was synced before it.
+  val durableRecordsAreNeverLost = s.durable <= whole(s.file).length()
+
+  /// The stored count is the transcript's line count, not its record count: a
+  /// blank record adds no line and must not be counted. A damaged journal can
+  /// hold any count, so `render_stage` and `settle` refuse it instead of
+  /// trusting it; the refusal traces above and `aDamagedJournalIsRefused`
+  /// show that.
+  val theEndingCountsTheLines =
+    s.damaged or s.ending == -1 or s.ending == referenceLines.length()
+
+  /// A transcript at the output path was published or settled from a verified
+  /// journal, so it is the run's own lines in order, with at least one: a run
+  /// that heard no text is refused as `NoSpeech` and publishes nothing.
+  val theTranscriptIsTheRunsOwn = all {
+    s.published implies s.out == Present(referenceLines),
+    s.published implies referenceLines != List(),
+  }
+
+  /// A file this program did not write is still what it was.
+  val anExistingFileSurvives = s.foreign implies s.out == Present(List(FOREIGN))
+
+  /// `app::transcribe` settles or refuses an output that exists before it
+  /// opens the journal for a run, so a run only ever opens the journal while
+  /// the output is absent. A file that appears while it runs is `foreign`, and
+  /// the run refuses it instead of treating it as its own.
+  val aRunStartsWithoutAnOutput = s.phase != RUNNING or s.out == Absent or s.foreign
+
+  /// A journal that is not this run's is never accepted: no record is
+  /// published and no transcript is settled from it. Its only outcomes are a
+  /// refusal, a rewrite of the torn tail and a rewrite of the ending.
+  val aDamagedJournalIsRefused = s.damaged implies not(s.published)
+
+  /// A journal whose header is not this run's is never read: the run stops
+  /// before it opens the journal, so it takes no region and publishes nothing.
+  val aForeignHeaderIsNeverRead =
+    s.identityOk or all {
+      s.phase != RUNNING,
+      s.opened == 0,
+      s.taken == List(),
+      s.replayed == 0,
+      s.asr == 0,
+      not(s.published),
+    }
+
+  /// What a run that starts from `init` must never break, up to the step
+  /// bound `verify.sh` picks.
+  val inv = all {
+    recordsAreTheDetectedPrefix,
+    replayIsTheCommittedPrefix,
+    theAsrRunsOncePerRegion,
+    durableRecordsAreNeverLost,
+    theEndingCountsTheLines,
+    theTranscriptIsTheRunsOwn,
+    anExistingFileSurvives,
+    aRunStartsWithoutAnOutput,
+  }
+
+  /// What the code's own actions must also never break when the journal on
+  /// disk is not this run's: `quint verify --init=damagedInit` checks it. No
+  /// stale record is taken, no journal from another input is read, and
+  /// nothing is published or settled from a journal the run must refuse.
+  val damagedInv = all {
+    inv,
+    takenIsTheReferencePrefix,
+    aDamagedJournalIsRefused,
+    aForeignHeaderIsNeverRead,
+  }
+
   /// A finished run publishes the lines its records made: the blank record
   /// costs a record but no line, so the ending counts two lines for three
-  /// records.
+  /// records, and the count is the one the run accumulated.
   run aFinishedRunPublishesItsLinesTest = initWith(maskOf(TEXT, BLANK, TEXT))
     .then(record)
     .then(record)
     .then(record)
     .then(end)
     .then(publish)
-    .expect(file == List(TEXT, BLANK, TEXT) and ending == 2)
-    .expect(out == List(TEXT, TEXT) and published and asr == 3 and replayed == 0)
-    .expect(not(live))
+    .expect(s.file == List(TEXT, BLANK, TEXT) and s.ending == 2 and count == 2)
+    .expect(s.out == Present(List(TEXT, TEXT)) and s.published and s.asr == 3 and s.replayed == 0)
+    .expect(s.phase == IDLE)
 
   /// A torn record is cut at open and recognised again. The records before it
   /// are replayed without the ASR, and the bytes end up those of a run that
@@ -675,12 +732,13 @@ module journal {
     .then(reopen)
     .then(replay)
     .then(replay)
-    .expect(file == List(TEXT, BLANK) and durable == 2 and asr == 0 and replayed == 2)
+    .expect(s.file == List(TEXT, BLANK) and s.durable == 2 and s.asr == 0 and s.replayed == 2)
+    .expect(count == 1)
     .then(record)
     .then(end)
     .then(publish)
-    .expect(file == List(TEXT, BLANK, TEXT) and durable == 3 and asr == 1)
-    .expect(out == List(TEXT, TEXT) and ending == 2 and published)
+    .expect(s.file == List(TEXT, BLANK, TEXT) and s.durable == 3 and s.asr == 1)
+    .expect(s.out == Present(List(TEXT, TEXT)) and s.ending == 2 and s.published)
 
   /// A complete record left by a failed sync is reused at open, so the region
   /// the first run recognised is not recognised a second time.
@@ -689,13 +747,13 @@ module journal {
     .then(crashComplete)
     .then(reopen)
     .then(replay)
-    .expect(replayed == 1 and asr == 0 and durable == 1)
+    .expect(s.replayed == 1 and s.asr == 0 and s.durable == 1 and count == 1)
     .then(record)
     .then(record)
     .then(end)
     .then(publish)
-    .expect(file == List(TEXT, BLANK, TEXT) and asr == 2 and durable == 3)
-    .expect(out == List(TEXT, TEXT) and ending == 2)
+    .expect(s.file == List(TEXT, BLANK, TEXT) and s.asr == 2 and s.durable == 3)
+    .expect(s.out == Present(List(TEXT, TEXT)) and s.ending == 2)
 
   /// A blank record survives a crash, is replayed without the ASR, and adds no
   /// line to the transcript.
@@ -706,12 +764,12 @@ module journal {
     .then(reopen)
     .then(replay)
     .then(replay)
-    .expect(file == List(BLANK, TEXT) and replayed == 2 and asr == 0)
+    .expect(s.file == List(BLANK, TEXT) and s.replayed == 2 and s.asr == 0 and count == 1)
     .then(record)
     .then(end)
     .then(publish)
-    .expect(file == List(BLANK, TEXT, TEXT) and out == List(TEXT, TEXT))
-    .expect(ending == 2 and asr == 1 and published)
+    .expect(s.file == List(BLANK, TEXT, TEXT) and s.out == Present(List(TEXT, TEXT)))
+    .expect(s.ending == 2 and s.asr == 1 and s.published)
 
   /// A crash during the replay itself loses nothing: the next open replays the
   /// same prefix again and the run still recognises only what is missing.
@@ -725,14 +783,79 @@ module journal {
     .then(reopen)
     .then(replay)
     .then(replay)
-    .expect(replayed == 2 and asr == 0 and file == List(TEXT, BLANK))
+    .expect(s.replayed == 2 and s.asr == 0 and s.file == List(TEXT, BLANK) and count == 1)
     .then(record)
     .then(end)
     .then(publish)
-    .expect(asr == 1 and out == List(TEXT, TEXT) and ending == 2)
+    .expect(s.asr == 1 and s.out == Present(List(TEXT, TEXT)) and s.ending == 2)
+
+  /// A run that heard no text is refused as NoSpeech: the journal is
+  /// discarded, no ending is written and the output stays absent.
+  run anAllBlankRunIsDiscardedTest = initWith(maskOf(BLANK, BLANK, BLANK))
+    .then(record)
+    .then(record)
+    .then(record)
+    .expect(s.file == List(BLANK, BLANK, BLANK) and s.asr == 3)
+    .expect(s.taken == List(BLANK, BLANK, BLANK) and count == 0 and not(heard))
+    .then(noSpeech)
+    .expect(s.file == List() and s.ending == -1 and s.out == Absent and not(s.published))
+    .expect(s.phase == IDLE and s.taken == List() and s.asr == 0 and s.opened == 0)
+
+  /// A published transcript settles on the next run: the journal goes, the
+  /// transcript stays, and the count is the line count. The next run probes
+  /// the journal because the output is already there.
+  run aFinishedPublicationSettlesTest = initWith(maskOf(TEXT, BLANK, TEXT))
+    .then(record)
+    .then(record)
+    .then(record)
+    .then(end)
+    .then(publish)
+    .expect(s.out == Present(List(TEXT, TEXT)) and s.published and s.phase == IDLE)
+    .then(probe)
+    .expect(s.phase == SETTLING and s.taken == List() and settleReady)
+    .then(settle)
+    .expect(s.file == List() and s.ending == -1 and s.durable == 0 and s.opened == 0)
+    .expect(s.out == Present(List(TEXT, TEXT)) and s.published and s.phase == IDLE)
+
+  /// A transcript its reader edited is not settled. The journal and the edited
+  /// file both stay, and no region is recognised on the way.
+  run anEditedTranscriptIsNotSettledTest = initWith(maskOf(TEXT, BLANK, TEXT))
+    .then(record)
+    .then(record)
+    .then(record)
+    .then(end)
+    .then(publish)
+    .expect(s.asr == 3)
+    .then(editOutput)
+    .expect(s.out == Present(List(EDITED)) and not(s.published) and not(s.foreign))
+    .then(probe)
+    .then(refuseOutput)
+    .expect(s.file == List(TEXT, BLANK, TEXT) and s.ending == 2 and s.phase == IDLE)
+    .expect(s.asr == 0 and s.replayed == 0 and s.taken == List())
+
+  /// A file at the output path that this program did not write is refused and
+  /// left as it was when the run starts.
+  run aForeignFileBeforeTheRunIsKeptTest = initWith(maskOf(TEXT, BLANK, TEXT))
+    .then(foreignFile)
+    .then(refuseOutput)
+    .expect(s.out == Present(List(FOREIGN)) and s.foreign and not(s.published) and s.phase == IDLE)
+    .expect(s.file == List() and s.ending == -1)
+
+  /// The same refusal when the file appears while the run is going: the run
+  /// finishes its records but publishes nothing.
+  run aForeignFileDuringTheRunIsKeptTest = initWith(maskOf(TEXT, BLANK, TEXT))
+    .then(record)
+    .then(record)
+    .then(record)
+    .then(end)
+    .then(foreignFile)
+    .then(refuseOutput)
+    .expect(s.out == Present(List(FOREIGN)) and s.foreign and not(s.published) and s.phase == IDLE)
+    .expect(s.file == List(TEXT, BLANK, TEXT) and s.ending == 2)
 
   /// A journal from another input is refused by its header before a record is
-  /// read, cut or written.
+  /// read, cut or written. The next run would probe rather than open it, so
+  /// this journal is refused at its own open.
   run aJournalFromAnotherInputIsRefusedTest = initWith(maskOf(TEXT, TEXT, BLANK))
     .then(record)
     .then(record)
@@ -741,8 +864,8 @@ module journal {
     .then(crashComplete)
     .then(changeIdentity)
     .then(refuseIdentity)
-    .expect(not(live) and not(identityOk) and file == List(TEXT, TEXT, BLANK))
-    .expect(ending == 2 and out == List() and not(published))
+    .expect(s.phase == IDLE and not(s.identityOk) and s.file == List(TEXT, TEXT, BLANK))
+    .expect(s.ending == 2 and s.out == Absent and not(s.published))
 
   /// A record made from other audio is refused where it sits. The run stops
   /// with the journal, the ending and the output untouched.
@@ -754,8 +877,8 @@ module journal {
     .then(reopen)
     .then(replay)
     .then(refuseReplay)
-    .expect(file == List(TEXT, STALE) and asr == 0 and replayed == 1)
-    .expect(out == List() and not(published) and not(live))
+    .expect(s.file == List(TEXT, STALE) and s.asr == 0 and s.replayed == 1)
+    .expect(s.out == Absent and not(s.published) and s.phase == IDLE and s.damaged)
 
   /// An ending that contradicts the records is refused when the run reaches
   /// it. The replay is complete and no ASR is spent.
@@ -771,113 +894,21 @@ module journal {
     .then(replay)
     .then(replay)
     .then(refuseEnd)
-    .expect(ending == 3 and asr == 0 and replayed == 3 and cursor == 3)
-    .expect(file == List(TEXT, BLANK, TEXT) and out == List() and not(live))
+    .expect(s.ending == 3 and s.asr == 0 and s.replayed == 3 and cursor == 3)
+    .expect(s.file == List(TEXT, BLANK, TEXT) and s.out == Absent and s.phase == IDLE)
 
-  /// A transcript its reader edited is not settled. The journal and the edited
-  /// file both stay.
-  run anEditedTranscriptIsNotSettledTest = initWith(maskOf(TEXT, BLANK, TEXT))
+  /// An ending that contradicts the records is refused on the settle path too:
+  /// the output is already there, so the run only probes the journal and
+  /// leaves both the journal and the output.
+  run anEndingThatContradictsASettleIsRefusedTest = initWith(maskOf(TEXT, BLANK, TEXT))
     .then(record)
     .then(record)
     .then(record)
     .then(end)
     .then(publish)
-    .then(reopen)
-    .then(editOutput)
+    .then(tamperEnding(3))
+    .then(probe)
     .then(refuseOutput)
-    .expect(out == List(EDITED) and not(published) and not(foreign))
-    .expect(file == List(TEXT, BLANK, TEXT) and ending == 2 and not(live))
-
-  /// A finished publication settles on the next run: the journal goes, the
-  /// transcript stays, and the count is the line count.
-  run aFinishedPublicationSettlesTest = initWith(maskOf(TEXT, BLANK, TEXT))
-    .then(record)
-    .then(record)
-    .then(record)
-    .then(end)
-    .then(publish)
-    .then(reopen)
-    .then(settle)
-    .expect(file == List() and ending == -1 and durable == 0 and opened == 0)
-    .expect(out == List(TEXT, TEXT) and published and not(live))
-
-  /// A file at the output path that this program did not write is refused and
-  /// left as it was when the run starts.
-  run aForeignFileBeforeTheRunIsKeptTest = initWith(maskOf(TEXT, BLANK, TEXT))
-    .then(foreignFile)
-    .then(refuseOutput)
-    .expect(out == List(FOREIGN) and foreign and not(published) and not(live))
-    .expect(file == List() and ending == -1)
-
-  /// The same refusal when the file appears while the run is going: the run
-  /// finishes its records but publishes nothing.
-  run aForeignFileDuringTheRunIsKeptTest = initWith(maskOf(TEXT, BLANK, TEXT))
-    .then(record)
-    .then(record)
-    .then(record)
-    .then(end)
-    .then(foreignFile)
-    .then(refuseOutput)
-    .expect(out == List(FOREIGN) and foreign and not(published) and not(live))
-    .expect(file == List(TEXT, BLANK, TEXT) and ending == 2)
-
-  /// A run that heard no text must not publish an empty transcript. It has no
-  /// text to write, so `app::transcribe` refuses it as NoSpeech and discards
-  /// the journal instead of moving an empty stage into place.
-  run anAllBlankRunIsNotPublishedTest = initWith(maskOf(BLANK, BLANK, BLANK))
-    .then(record)
-    .then(record)
-    .then(record)
-    .then(end)
-    .then(publish)
-    .expect(not(published))
-
-  /// Every record is the region at its position: the durable journal is an
-  /// ordered prefix of what the run detected, blanks included. A record that
-  /// moved, vanished, doubled or skipped a blank breaks this. Only a journal
-  /// the model damaged for a mismatch test (`damaged`) may hold anything else.
-  val recordsAreTheDetectedPrefix = all {
-    whole(file).length() <= REGIONS,
-    not(damaged) implies whole(file) == truth.slice(0, whole(file).length()),
-    live implies file == whole(file),
-  }
-
-  /// Replay stops at the records the journal held when the run opened it, and
-  /// a run never replays its own writes.
-  val replayIsTheCommittedPrefix = all {
-    opened <= whole(file).length(),
-    replayed == if (cursor < opened) cursor else opened,
-  }
-
-  /// Every region taken is either a replayed record or one ASR call: a
-  /// committed record is never recognised again, and a new region always is.
-  val theAsrRunsOncePerRegion = asr == cursor - replayed
-
-  /// A crash never loses a record that was synced before it.
-  val durableRecordsAreNeverLost = durable <= whole(file).length()
-
-  /// The stored count is the transcript's line count, not its record count:
-  /// a blank record adds no line and must not be counted. A damaged journal can
-  /// hold any count, so `render_stage` and `settle` refuse it instead of
-  /// trusting it; the refusal traces above show that.
-  val theEndingCountsTheLines =
-    damaged or ending == -1 or ending == referenceLines.length()
-
-  /// A transcript at the output path was published or settled from a verified
-  /// journal, so it is the run's own lines in order: no stale text, no blank
-  /// line and no line out of place.
-  val theTranscriptIsTheRunsOwn = published implies out == referenceLines
-
-  /// A file this program did not write is still what it was.
-  val anExistingFileSurvives = foreign implies out == List(FOREIGN)
-
-  val inv = all {
-    recordsAreTheDetectedPrefix,
-    replayIsTheCommittedPrefix,
-    theAsrRunsOncePerRegion,
-    durableRecordsAreNeverLost,
-    theEndingCountsTheLines,
-    theTranscriptIsTheRunsOwn,
-    anExistingFileSurvives,
-  }
+    .expect(s.ending == 3 and s.out == Present(List(TEXT, TEXT)) and s.phase == IDLE)
+    .expect(s.file == List(TEXT, BLANK, TEXT) and not(settleReady))
 }
