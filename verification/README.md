@@ -4,7 +4,7 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| Rust | `cargo test --lib` | Exercises the actual conversions and replays the five Quint traces. |
+| Rust | `cargo test --lib` | Checks the conversions and replays five timeline traces and four journal recovery traces from Quint. |
 | Kani 0.68.0 on Linux | `cargo kani -Z stubbing` | Checks sample ranges in `src/core.rs`, the clock and gap policy in `src/timeline.rs`, and `Boundary::decode` in `src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash. |
 | Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model below. |
 | Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, and the journal's durable prefix, replay without the ASR, publication, settle and refusals, within the [model bounds](quint/README.md). |
@@ -56,8 +56,8 @@ theorems are:
 | `reachable_iff_chain` | `Reachable regions t` iff `Chain (Step regions) initialState t`, so a path from a named state states the same reachability with its start made explicit. |
 | `surplus_records_reject_terminal` | When recorded frames outnumber the cursor (`cursor < records.length`), no terminal `TerminalStep` (`finish`, `discard`, `publish`) can fire, because each requires `cursor = records.length`. |
 | `recovery_completes` | From any reachable state `s` there exists a finite `Chain (LiveStep regions) s t` of steps to `Finished regions t`: a published non-empty transcript, or `NoSpeech` with the journal discarded. Every step on that path keeps the process running or finishes without a crash. `progressMeasure` decreases on the commit, replay and recognition steps the proof chooses; the theorem asserts existence of a completion path, not that every enabled step decreases the measure or terminates. |
-| `recovery_publishes_nonempty` | A non-empty uninterrupted transcript always reaches publication. |
-| `recovery_discards_no_speech` | An empty uninterrupted transcript always reaches `NoSpeech` with the journal discarded and no output. |
+| `recovery_publishes_nonempty` | If the uninterrupted transcript is non-empty, every reachable state has a crash-free path to publication. |
+| `recovery_discards_no_speech` | If the uninterrupted transcript is empty, every reachable state has a crash-free path to `NoSpeech` with the journal discarded and no output. |
 | `all_blank_regions_discard_not_publish` | When every region trims blank, the run discards the journal and publishes nothing. |
 | `all_blank_reachable_output_none` | When every region trims blank, every reachable state has `output = none`, from `Inv.output_sound` and the empty transcript; no output is published at any point. |
 | `zero_interval_regions_are_skipped` | Every zero-interval detection is dropped before the journal. |
@@ -128,4 +128,4 @@ Use a disposable copy for the first three checks. Run each original command succ
 2. In `nearestTick`, replace `(n + p / 2) / p` with `n / p`. Lean should reject `roundedTicks_error`.
 3. In `lean/Recovery.lean`'s `renderRecords`, replace `if trimBlank r.text then renderRecords rs` with `if false then renderRecords rs`. Lean should reject `renderRecords_continuousRecords`, because `referenceLines` still omits the blank record. Restore it; then add `asr := s.asr + 1` to `Step.replay`'s result and Lean should reject `step_preserves_inv`'s `asr_eq`. Restore it. Then replace the chain's start `s` with `initialState` in `live_completion_aux`'s conclusion: Lean should reject the proof, which builds the chain from `s`. Restore it. Then delete the `(hmatch : rec.boundary = reg.boundary)` premise from `Step.replay`: Lean should reject `replay_impossible_of_mismatch`, which needs the equality to exclude a mismatched replay. Restore it. Then delete the `(hcursor : s.cursor = s.records.length)` premise from `TerminalStep.discard`: Lean should reject `surplus_records_reject_terminal`, which needs that equality to exclude a terminal step when records are surplus. Restore it. Then add `'\u200B'` to `isWhiteSpace`'s character list: Lean should reject `rust_whitespace_and_line_breaks`, which pins U+200B as non-whitespace. Restore it.
 4. After the Quint job, run `python verification/quint/faults.py`. Each of the five mutations must violate its expected invariant within four transitions.
-5. Run `python verification/quint/journal_faults.py`. Each of the eight journal mutations must be caught by the invariant it names within its step bound.
+5. Run `python verification/quint/journal_faults.py`. Check that the verifier detects each journal mutation within its step bound.
