@@ -929,6 +929,16 @@ private def blankRegion : Region :=
 private def speechRegion : Region :=
   { boundary := sampleBoundary 1, text := ['a', '\n', 'b'] }
 
+/-- Rust's `str::trim` treats Unicode `White_Space`, including the ideographic
+space U+3000, as blank and not U+200B, and `replace(['\n', '\r'], " ")` maps
+each CR and LF to one space. -/
+theorem rust_whitespace_and_line_breaks :
+    trimBlank ['\u3000'] = true ∧
+      trimBlank ['\u00A0', '\u2028'] = true ∧
+      trimBlank ['\u200B'] = false ∧
+      renderedLine ['a', '\r', '\n', '\u3000'] = ['a', ' ', ' ', '\u3000'] := by
+  decide
+
 /-- A concrete sequence with a whitespace-only region: the blank result is
 kept as a record, is omitted from the transcript, and a newline in a text
 result becomes a space. -/
