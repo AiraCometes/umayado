@@ -29,6 +29,22 @@ const VAD: Gguf = Gguf {
     ..A
 };
 
+/// Every fixed-size GGUF value type and its size.
+const SCALARS: [(u32, usize); 11] = [
+    (0, 1),
+    (1, 1),
+    (2, 2),
+    (3, 2),
+    (4, 4),
+    (5, 4),
+    (6, 4),
+    (7, 1),
+    (10, 8),
+    (11, 8),
+    (12, 8),
+];
+const ALIGNMENT: usize = 1024;
+
 fn text(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend((text.len() as u64).to_le_bytes());
     bytes.extend(text.as_bytes());
@@ -45,7 +61,13 @@ impl Gguf {
         let texts = texts.iter().filter(|(_, value)| !value.is_empty());
         let mut bytes = b"GGUF\x03\0\0\0".to_vec();
         bytes.extend(1_u64.to_le_bytes());
-        bytes.extend((texts.clone().count() as u64 + 3).to_le_bytes());
+        let keys = texts.clone().count() + SCALARS.len() + 4;
+        bytes.extend((keys as u64).to_le_bytes());
+        for (kind, size) in SCALARS {
+            text(&mut bytes, "scalar");
+            bytes.extend(kind.to_le_bytes());
+            bytes.resize(bytes.len() + size, 0xff);
+        }
         for (key, value) in texts {
             text(&mut bytes, key);
             bytes.extend(8_u32.to_le_bytes());
@@ -54,6 +76,8 @@ impl Gguf {
         text(&mut bytes, "general.file_type");
         bytes.extend(4_u32.to_le_bytes());
         bytes.extend(self.file_type.to_le_bytes());
+        text(&mut bytes, "general.alignment");
+        bytes.extend([4, ALIGNMENT as u32].map(u32::to_le_bytes).concat());
         text(&mut bytes, "tokens");
         bytes.extend([9_u32, 8, 2, 0].map(u32::to_le_bytes).concat());
         text(&mut bytes, "あ");
@@ -61,11 +85,11 @@ impl Gguf {
         text(&mut bytes, "scores");
         bytes.extend([9_u32, 6, 2, 0, 0, 0].map(u32::to_le_bytes).concat());
         text(&mut bytes, "tensor");
-        bytes.extend(1_u32.to_le_bytes());
-        bytes.extend(64_u64.to_le_bytes());
+        bytes.extend(2_u32.to_le_bytes());
+        bytes.extend([8_u64, 8].map(u64::to_le_bytes).concat());
         bytes.extend(24_u32.to_le_bytes());
         bytes.extend(0_u64.to_le_bytes());
-        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        bytes.resize(bytes.len().next_multiple_of(ALIGNMENT), 0);
         bytes.extend(self.weights);
         bytes
     }
