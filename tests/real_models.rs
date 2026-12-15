@@ -1,13 +1,17 @@
 //! End-to-end tests against the real `speech.dll` and GGUF models.
 //!
 //! Every test here is `#[ignore]` because it loads a 650 MB model. Run them
-//! with the three paths in the environment:
+//! with these environment variables:
 //!
 //! ```text
 //! set UMAYADO_DLL=...\speech.dll
 //! set UMAYADO_ASR=...\Haas-616M-ja-dialogue-v1.0-Q8_0.gguf
 //! set UMAYADO_VAD=...\silero-vad-309K-v6.2-F32.gguf
 //! set UMAYADO_MEDIA=...\mf\in
+//! set UMAYADO_MODELS=...\models
+//! set UMAYADO_ASR_ID=dena-ai/Haas-ja-v1.0-dialogue@v1.0:Q8_0
+//! set UMAYADO_ASR_ID_B=third-intelligence/Haas-ja-v1.0@v1.0:Q8_0
+//! set UMAYADO_VAD_ID=snakers4/silero-vad@v6.2:F32
 //! cargo test --release --test real_models -- --ignored --nocapture
 //! ```
 //!

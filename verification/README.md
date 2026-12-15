@@ -99,13 +99,18 @@ and `oneContent` is `one_content`.
 | `chosen_fits` | A chosen model is in the folder, does the task and has the name. |
 | `chosen_has_wanted_content` | A selector with a hash never gives another content. |
 | `chosen_is_the_only_content` | Without a hash, every file the name leads to has the chosen content, so different files under one name are refused. |
-| `order_does_not_matter` | The chosen content does not depend on the order the folder is read in. |
+| `order_does_not_matter` | If a lookup without a hash succeeds in both orders of the same catalog, both results have the same content. |
 | `listed_id_is_choosable` | If all files with the same ID and task have identical content, the full ID selects that content even when it also abbreviates another ID. |
-| `moving_keeps_the_content` | If the same models stay in the catalog and only their paths change, the selector still refuses the request or selects the same content as before. |
+| `moving_keeps_the_content` | Changing only the paths in a catalog, keeping the models in the same order, preserves the refusal or the selected content. |
 | `refused_job_keeps_the_journal`, `a_journal_has_one_pair_of_models` | After any jobs with any models, one pair of contents made every record, and a job with another pair leaves the journal as it was. |
 
 The proofs assume that the identity hash tells contents apart and that no file
-changes while one choice is made. `models.qnt` covers files that change, and the
+changes while one choice is made. Rust derives IDs from file contents. Assuming
+distinct contents have distinct SHA-256 hashes, different IDs imply different
+hashes. For a lookup without a hash, Rust can therefore reject competing IDs
+before hashing the files. Lean checks content directly.
+
+`models.qnt` covers files that change, and the
 unit tests in `src/models_tests.rs` cover the GGUF reader, the held file and the
 real journal. No check here reads the weights: a file whose weights are damaged
 is listed like any other, and only a selector with its SHA-256 refuses it. A file
