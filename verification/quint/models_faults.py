@@ -15,7 +15,7 @@ FAULTS: list[Fault] = [
     Fault(
         "a model replaced between the hash and the load is used",
         "theLoadedModelsAreTheFixedOnes",
-        "    s.phase == FIXED,\n    under(s.disk, s.named) == s.fixed,\n",
+        "    s.phase == FIXED,\n    under(s.disk, s.jobChoice) == s.fixed,\n",
         "    s.phase == FIXED,\n",
         steps=3,
     ),
@@ -36,7 +36,7 @@ FAULTS: list[Fault] = [
     Fault(
         "a model of another task is chosen for recognition",
         "eachModelDoesItsTask",
-        "    recognises(s.disk.get(s.chosen.asr)),\n",
+        "    recognises(s.disk.get(s.nextChoice.asr)),\n",
         "",
         steps=3,
     ),
@@ -44,7 +44,7 @@ FAULTS: list[Fault] = [
         "a job follows the choice made while it runs",
         "aJournalHoldsOnePairOfModels",
         '      .with("records", s.records.append(s.loaded))',
-        '      .with("records", s.records.append(under(s.disk, s.chosen)))',
+        '      .with("records", s.records.append(under(s.disk, s.nextChoice)))',
         steps=4,
     ),
     Fault(
@@ -60,7 +60,7 @@ FAULTS: list[Fault] = [
         "a held file can be replaced",
         "aHeldFileStays",
         "    not(s.holds and s.phase != IDLE and "
-        "Set(s.named.asr, s.named.vad).contains(name)),\n",
+        "Set(s.jobChoice.asr, s.jobChoice.vad).contains(name)),\n",
         "",
         steps=2,
     ),
