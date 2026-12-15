@@ -16,7 +16,7 @@ inductive Task where
 
 structure Model where
   id : Nat
-  short : List Nat
+  shortenedIds : List Nat
   task : Task
   content : Nat
   path : Nat
@@ -28,7 +28,7 @@ structure Selector where
   deriving DecidableEq, Repr
 
 def Model.fit (m : Model) (name : Nat) : Fit :=
-  if m.id = name then .whole else if name ∈ m.short then .short else .no
+  if m.id = name then .whole else if name ∈ m.shortenedIds then .short else .no
 
 inductive Refusal where
   | unknown
