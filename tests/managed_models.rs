@@ -1,5 +1,3 @@
-//! The command line with a models folder, where no model can load.
-
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -12,7 +10,6 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-/// The exit code, stdout and stderr of `umayado` with `args`.
 fn umayado(models: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let run = Command::new(env!("CARGO_BIN_EXE_umayado"))
         .env("UMAYADO_MODELS", models)
@@ -27,7 +24,6 @@ fn temp() -> TempDir {
     tempfile::tempdir().expect("一時ディレクトリを作れません")
 }
 
-/// A WAV file of one second of silence.
 fn wav(path: &Path) {
     let mut bytes = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
     bytes.extend(16_000_u32.to_le_bytes());
@@ -35,6 +31,23 @@ fn wav(path: &Path) {
     bytes.extend(b"\x02\0\x10\0data\0\x7d\0\0");
     bytes.resize(44 + 32_000, 0);
     fs::write(path, bytes).expect("WAV を書けません");
+}
+
+#[test]
+fn first_launch_lists_an_empty_default_folder_without_creating_it() {
+    let dir = temp();
+    let exe = dir
+        .path()
+        .join(format!("umayado{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_umayado"), &exe).unwrap();
+    let output = Command::new(exe)
+        .env_remove("UMAYADO_MODELS")
+        .args(["--list-models", "--with-sha256"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("使えるモデルはありません"));
+    assert!(!dir.path().join("models").exists());
 }
 
 #[test]

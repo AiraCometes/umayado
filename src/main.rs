@@ -12,7 +12,7 @@ use umayado::refuse::Refusal;
 const USAGE: &str = "\
 使い方: umayado <入力> --model <ASR.gguf> --vad <VAD.gguf> [-o <出力.txt>]
         umayado <入力> --model-id <ID> --vad-id <ID> [-o <出力.txt>]
-        umayado --list-models
+        umayado --list-models [--with-sha256]
 
   録音を日本語の TXT に書き出します（1 行 1 発話、UTF-8、LF）。
   --model  音声認識モデル（例: Haas-616M-ja-dialogue-v1.0-Q8_0.gguf）
@@ -25,6 +25,9 @@ const USAGE: &str = "\
   --models       モデルのフォルダー。既定は環境変数 UMAYADO_MODELS、なければ
                  実行ファイルの隣の models
   --list-models  フォルダーにあるモデルの ID を一覧する
+  --with-sha256  一覧の各ファイルを読み、内容を固定できる ID を表示する
+  例: umayado recording.wav --model-id Haas-ja-v1.0-dialogue --vad-id silero-vad
+  ASR と VAD は片方だけパスでも指定できます。再開時は元の両モデルを選んでください。
   ID は 組織/名前@版:量子化 の形です。1 つに決まるなら、名前のほかは省けます。
   末尾に #<SHA-256> を付けると、内容が違うファイルを使いません。
 ";
@@ -36,7 +39,7 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(Command::List { folder }) => list(folder),
+        Ok(Command::List { folder, hashes }) => list(folder, hashes),
         Ok(Command::Run(job)) => run(job),
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
@@ -47,7 +50,10 @@ fn main() -> ExitCode {
 
 enum Command {
     Help,
-    List { folder: Option<PathBuf> },
+    List {
+        folder: Option<PathBuf>,
+        hashes: bool,
+    },
     Run(Job),
 }
 
@@ -59,7 +65,6 @@ struct Job {
     output: PathBuf,
 }
 
-/// How the command line names a model, before the models folder is known.
 enum Choice {
     File(PathBuf),
     Id(Selector),
@@ -103,6 +108,7 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut vad_id: Option<OsString> = None;
     let mut folder: Option<PathBuf> = None;
     let mut listing = false;
+    let mut hashes = false;
     let mut output: Option<PathBuf> = None;
 
     while let Some(argument) = args.next() {
@@ -114,6 +120,7 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
             Some("--vad-id") => vad_id = Some(value(args, "--vad-id")?),
             Some("--models") => folder = Some(value(args, "--models")?.into()),
             Some("--list-models") => listing = true,
+            Some("--with-sha256") => hashes = true,
             Some("-o" | "--output") => output = Some(value(args, "-o")?.into()),
             Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("不明なオプションです: {flag}"));
@@ -128,7 +135,19 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     }
 
     if listing {
-        return Ok(Command::List { folder });
+        if input.is_some()
+            || output.is_some()
+            || model.is_some()
+            || vad.is_some()
+            || model_id.is_some()
+            || vad_id.is_some()
+        {
+            return Err("--list-models と文字起こしの指定は併用できません".into());
+        }
+        return Ok(Command::List { folder, hashes });
+    }
+    if hashes {
+        return Err("--with-sha256 には --list-models が必要です".into());
     }
     let input = input.ok_or_else(|| String::from("入力ファイルを指定してください"))?;
     let model = Choice::from_flags("--model", model, model_id)?;
@@ -148,9 +167,14 @@ fn value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsStri
         .ok_or_else(|| format!("{flag} の値を指定してください"))
 }
 
-fn list(folder: Option<PathBuf>) -> ExitCode {
+fn list(folder: Option<PathBuf>, hashes: bool) -> ExitCode {
     let found = program_folder().and_then(|program| {
-        let folder = models_folder(folder, &program);
+        let configured = configured_folder(folder);
+        let is_default = configured.is_none();
+        let folder = configured.unwrap_or_else(|| program.join("models"));
+        if is_default && matches!(folder.try_exists(), Ok(false)) {
+            return Ok((folder, Catalog::default()));
+        }
         let catalog = Catalog::scan(&folder).map_err(Refusal::Model)?;
         Ok((folder, catalog))
     });
@@ -172,7 +196,9 @@ fn list(folder: Option<PathBuf>) -> ExitCode {
             if let Some(title) = title.take() {
                 println!("\n{title}");
             }
-            show(entry);
+            if let Err(error) = show(entry, hashes) {
+                return fail(&Refusal::Model(error));
+            }
         }
     }
     if !catalog.unusable.is_empty() {
@@ -184,12 +210,18 @@ fn list(folder: Option<PathBuf>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn show(entry: &Entry) {
+fn show(entry: &Entry, hashes: bool) -> Result<(), umayado::models::SelectError> {
     let task = match (entry.task(), entry.task_name()) {
         (Some(_), _) => String::new(),
         (None, name) => format!("（{}）", name.unwrap_or("種類の記載なし")),
     };
-    println!("  {}{task}\n    {}", entry.id(), entry.path().display());
+    let id = if hashes {
+        entry.selector()?.to_string()
+    } else {
+        entry.id()
+    };
+    println!("  {id}{task}\n    {}", entry.path().display());
+    Ok(())
 }
 
 fn run(job: Job) -> ExitCode {
@@ -198,7 +230,7 @@ fn run(job: Job) -> ExitCode {
         Ok(path) => path,
         Err(refusal) => return fail(&refusal),
     };
-    let folder = models_folder(job.folder, &program);
+    let folder = configured_folder(job.folder).unwrap_or_else(|| program.join("models"));
     let outcome = app::transcribe(
         &job.input,
         job.model.source(&folder),
@@ -278,14 +310,12 @@ impl Progress {
     }
 }
 
-fn models_folder(given: Option<PathBuf>, program: &Path) -> PathBuf {
-    given
-        .or_else(|| {
-            std::env::var_os("UMAYADO_MODELS")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| program.join("models"))
+fn configured_folder(given: Option<PathBuf>) -> Option<PathBuf> {
+    given.or_else(|| {
+        std::env::var_os("UMAYADO_MODELS")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 fn program_folder() -> Result<PathBuf, Refusal> {

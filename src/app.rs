@@ -28,8 +28,7 @@ pub struct Summary {
 
 /// Transcribes `input` into `output`.
 ///
-/// Both models are fixed before either loads, and stay the same files until
-/// this returns. No other model is loaded.
+/// Only the selected files are loaded. Windows holds them read-only during the job.
 ///
 /// # Errors
 ///
@@ -64,8 +63,7 @@ pub fn transcribe(
         path: input.to_path_buf(),
         detail: error.to_string(),
     })?;
-    let asr_model = pin(&asr_model.into(), Task::Recognition)?;
-    let vad_model = pin(&vad_model.into(), Task::Detection)?;
+    let (asr_model, vad_model) = pin_models(asr_model.into(), vad_model.into())?;
     let identity = resume::identity(
         output,
         [
@@ -133,13 +131,21 @@ pub fn transcribe(
     })
 }
 
-fn pin(source: &ModelSource, task: Task) -> Result<PinnedModel, Refusal> {
-    match source {
-        ModelSource::File(path) => PinnedModel::open(path).map_err(|error| asset(path, error)),
-        ModelSource::Managed { folder, selector } => Catalog::scan(folder)
-            .and_then(|catalog| catalog.pin(selector, task))
-            .map_err(Refusal::Model),
-    }
+fn pin_models(asr: ModelSource, vad: ModelSource) -> Result<(PinnedModel, PinnedModel), Refusal> {
+    let mut catalog = None;
+    let mut pin = |source: ModelSource, task| match source {
+        ModelSource::File(path) => PinnedModel::open(&path).map_err(|error| asset(&path, error)),
+        ModelSource::Managed { folder, selector } => {
+            let current = match catalog.take() {
+                Some((root, entries)) if root == folder => entries,
+                _ => Catalog::scan(&folder).map_err(Refusal::Model)?,
+            };
+            let pinned = current.pin(&selector, task).map_err(Refusal::Model)?;
+            catalog = Some((folder, current));
+            Ok(pinned)
+        }
+    };
+    Ok((pin(asr, Task::Recognition)?, pin(vad, Task::Detection)?))
 }
 
 fn asset(path: &Path, error: io::Error) -> Refusal {

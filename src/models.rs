@@ -167,10 +167,21 @@ impl Entry {
             text.push(':');
             text.push_str(&weight_type(part));
         }
-        text
+        text.replace('%', "%25").replace('#', "%23")
     }
 
-    /// Compares whole spellings, so that a name may hold any separator.
+    /// Returns the exact ID and SHA-256 to reuse this file's contents.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read or its header changed since scanning.
+    pub fn selector(&self) -> Result<Selector, SelectError> {
+        Ok(Selector {
+            name: self.id(),
+            content: Some(PinnedModel::listed(self)?.content()),
+        })
+    }
+
     fn fit(&self, name: &str) -> Fit {
         let spelled =
             |parts: u8| self.spelling(std::array::from_fn(|i| parts & (1 << i) != 0)) == name;
@@ -231,7 +242,7 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// Returns an error when `root` or a folder in it cannot be listed.
+    /// Returns an error when the root cannot be listed. Unreadable subfolders appear in `unusable`.
     pub fn scan(root: &Path) -> Result<Self, SelectError> {
         let mut catalog = Self::default();
         let mut folders = vec![root.to_path_buf()];
@@ -240,7 +251,18 @@ impl Catalog {
                 path: folder.clone(),
                 detail: error.to_string(),
             };
-            for item in fs::read_dir(&folder).map_err(failed)? {
+            let items = match fs::read_dir(&folder) {
+                Ok(items) => items,
+                Err(error) if folder == root => return Err(failed(error)),
+                Err(error) => {
+                    catalog.unusable.push(Unusable {
+                        path: folder,
+                        reason: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            for item in items {
                 let item = item.map_err(failed)?;
                 let path = item.path();
                 if item.file_type().map_err(failed)?.is_dir() {
@@ -266,12 +288,20 @@ impl Catalog {
         Ok(catalog)
     }
 
-    /// Fixes the model for `task` that `selector` names.
+    /// Resolves a choice to its path and digest without loading the inference engine.
     ///
     /// # Errors
     ///
-    /// Returns an error unless the selector names one content. Copies of one
-    /// file are one content, and files that only share an ID are not.
+    /// Returns missing, incompatible, ambiguous or changed selections.
+    pub fn resolve(
+        &self,
+        selector: &Selector,
+        task: Task,
+    ) -> Result<(PathBuf, ContentHash), SelectError> {
+        let model = self.pin(selector, task)?;
+        Ok((model.path, model.content))
+    }
+
     pub(crate) fn pin(&self, selector: &Selector, task: Task) -> Result<PinnedModel, SelectError> {
         let fits: Vec<_> = self
             .models
@@ -296,7 +326,6 @@ impl Catalog {
             .map(|(entry, _)| entry)
             .collect();
 
-        // The ID is part of the bytes, so different IDs need no hashing.
         if selector.content.is_none() && named.iter().any(|entry| entry.id() != named[0].id()) {
             return Err(SelectError::Ambiguous {
                 selector: selector.clone(),
@@ -333,13 +362,10 @@ impl Catalog {
     }
 }
 
-/// How a selector's name fits a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fit {
     No,
-    /// It is the ID without some of its parts.
     Short,
-    /// It is the whole ID.
     Whole,
 }
 
@@ -349,9 +375,6 @@ enum Miss {
     WrongTask,
 }
 
-/// The fit to take, given each model's fit and whether it does the task. A
-/// whole ID wins, so that every listed ID stays choosable even when it is also
-/// short for another.
 fn best_fit(models: &[(Fit, bool)]) -> Result<Fit, Miss> {
     let any = |fit, does_task| models.contains(&(fit, does_task));
     if any(Fit::Whole, true) {
@@ -367,13 +390,10 @@ fn best_fit(models: &[(Fit, bool)]) -> Result<Fit, Miss> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Conflict {
-    /// No file has the content asked for.
     Absent,
-    /// The files differ and no content was asked for.
     Several,
 }
 
-/// The index of the content to use among those of the named files.
 fn one_content<H: PartialEq>(wanted: Option<&H>, contents: &[H]) -> Result<usize, Conflict> {
     match wanted {
         Some(wanted) => contents
@@ -399,18 +419,22 @@ pub(crate) struct PinnedModel {
 
 impl PinnedModel {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = open_held(path)?;
+        let path = if path.is_symlink() {
+            path.canonicalize()?
+        } else {
+            path.to_path_buf()
+        };
+        let file = open_held(&path)?;
         let stamp = stamp(&file.metadata()?)?;
         let content = ContentHash(resume::hash_file(&file)?);
         Ok(Self {
             file,
-            path: path.to_path_buf(),
+            path,
             content,
             stamp,
         })
     }
 
-    /// Opens a listed model, which can have become another one since.
     fn listed(entry: &Entry) -> Result<Self, SelectError> {
         Self::open(&entry.path)
             .and_then(|pinned| {
@@ -434,7 +458,6 @@ impl PinnedModel {
         self.content
     }
 
-    /// Fails when the path no longer leads to the file that was hashed.
     pub(crate) fn check(&self) -> io::Result<()> {
         if stamp(&fs::metadata(&self.path)?)? == self.stamp {
             Ok(())
@@ -459,7 +482,6 @@ fn open_held(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-/// A length, a modification time, and the device and inode where there is one.
 type Stamp = (u64, SystemTime, Option<(u64, u64)>);
 
 fn stamp(metadata: &fs::Metadata) -> io::Result<Stamp> {
@@ -557,8 +579,6 @@ impl fmt::Display for SelectError {
 
 impl std::error::Error for SelectError {}
 
-/// What the two decisions promise for any three models. Kani checks every
-/// input, and a unit test walks the same checks where Kani does not run.
 #[cfg(any(all(test, not(miri)), kani))]
 mod promises {
     use super::*;

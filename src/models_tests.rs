@@ -29,7 +29,6 @@ const VAD: Gguf = Gguf {
     ..A
 };
 
-/// Every fixed-size GGUF value type and its size.
 const SCALARS: [(u32, usize); 11] = [
     (0, 1),
     (1, 1),
@@ -108,6 +107,24 @@ fn folder() -> TempDir {
 
 fn pin(folder: &TempDir, selector: &str, task: Task) -> Result<PinnedModel, SelectError> {
     Catalog::scan(folder.path())?.pin(&Selector::parse(selector).unwrap(), task)
+}
+
+#[test]
+fn listed_ids_round_trip_with_reserved_characters_and_content() {
+    let root = folder();
+    for (index, name) in ["foo#bar", "foo%23bar"].into_iter().enumerate() {
+        Gguf { name, ..A }.put(&root, &format!("{index}.gguf"));
+    }
+    let catalog = Catalog::scan(root.path()).unwrap();
+    assert_eq!(catalog.models.len(), 2);
+    assert_ne!(catalog.models[0].id(), catalog.models[1].id());
+    for entry in &catalog.models {
+        for id in [entry.id(), entry.selector().unwrap().to_string()] {
+            let choice = Selector::parse(&id).unwrap();
+            let (path, _) = catalog.resolve(&choice, Task::Recognition).unwrap();
+            assert_eq!(path, entry.path());
+        }
+    }
 }
 
 #[test]
@@ -333,7 +350,6 @@ fn a_model_gone_or_replaced_after_the_listing_is_refused() {
     ));
 }
 
-/// Windows refuses the replacement, and elsewhere the check reports it.
 #[test]
 fn a_fixed_model_is_not_replaced_unnoticed() {
     let folder = folder();

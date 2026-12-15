@@ -1,5 +1,3 @@
-//! Reads what a GGUF file says about itself, without its weights.
-
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 
@@ -10,7 +8,6 @@ const DEFAULT_ALIGNMENT: u32 = 32;
 const MAX_DIMENSIONS: u32 = 8;
 const MAX_KEPT_TEXT: u64 = 1024;
 
-/// The general keys of a file. No text is blank or holds a control character.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Header {
     pub name: Option<String>,
@@ -20,12 +17,6 @@ pub(crate) struct Header {
     pub task: Option<String>,
 }
 
-/// Reads the header of `file` from its start.
-///
-/// # Errors
-///
-/// `InvalidData` says in Japanese what is wrong with the file. Any other kind
-/// is a failed read.
 pub(crate) fn read_header(file: &File) -> io::Result<Header> {
     let mut bytes = BufReader::new(file);
     bytes.rewind()?;
@@ -91,7 +82,6 @@ impl Reader<'_> {
             if dimensions > MAX_DIMENSIONS {
                 return Err(damaged("テンソルの次元数が不正です"));
             }
-            // The dimensions, then the 4-byte type.
             self.skip(u64::from(dimensions) * 8 + 4)?;
             last = last.max(Some(self.u64()?));
         }
@@ -168,8 +158,6 @@ impl Reader<'_> {
         Ok(bytes)
     }
 
-    /// Claims the next `bytes` of the file, so that no length it gives can ask
-    /// for more memory or more turns of a loop than the file has bytes.
     fn advance(&mut self, bytes: u64) -> io::Result<()> {
         self.at = self
             .at
@@ -190,9 +178,6 @@ fn scalar_size(kind: u32) -> io::Result<u64> {
     }
 }
 
-/// Whether a tensor `offset` bytes into the data section starts inside a file
-/// of `len` bytes, when its header ends at `header_end` and the data section
-/// follows at the next multiple of `alignment`, a power of two.
 fn starts_inside(header_end: u64, alignment: u32, offset: u64, len: u64) -> bool {
     let mask = u64::from(alignment) - 1;
     header_end
