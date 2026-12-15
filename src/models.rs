@@ -1,9 +1,4 @@
 //! The GGUF models kept in a folder, and the choice of one for a job.
-//!
-//! The folder is read afresh each time and nothing else is stored. A model is
-//! named by what its file says about itself ([`Entry::id`]), told apart by its
-//! bytes ([`ContentHash`]) and found at a path. Moving a file changes only the
-//! path, and replacing one under the same name changes only the bytes.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -100,7 +95,6 @@ impl From<&PathBuf> for ModelSource {
     }
 }
 
-/// A model file in a folder, as its header describes it.
 #[derive(Clone, Debug)]
 pub struct Entry {
     header: Header,
@@ -125,7 +119,8 @@ impl Entry {
     }
 
     /// `organization/name@version:weights`, without the parts the file does not
-    /// give. Two files can share it.
+    /// give. A `%` is written `%25` and a `#` is written `%23`. Two files can
+    /// share it.
     #[must_use]
     pub fn id(&self) -> String {
         self.spelling([true; 3])
@@ -221,14 +216,12 @@ fn weight_type(code: u32) -> String {
     name.to_owned()
 }
 
-/// A `.gguf` file that cannot be offered, and why.
 #[derive(Clone, Debug)]
 pub struct Unusable {
     pub path: PathBuf,
     pub reason: String,
 }
 
-/// What a folder held when it was read.
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     /// Sorted by ID, then path.

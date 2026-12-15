@@ -11,9 +11,6 @@
 //! cargo test --release --test real_models -- --ignored --nocapture
 //! ```
 //!
-//! The model switching test also takes the folder `UMAYADO_MODELS` and the IDs
-//! `UMAYADO_ASR_ID`, `UMAYADO_ASR_ID_B` and `UMAYADO_VAD_ID` of models in it.
-//!
 //! `UMAYADO_LONG` optionally names a one-hour recording for the memory test,
 //! which then also checks that the window never grew beyond one region.
 

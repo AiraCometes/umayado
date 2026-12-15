@@ -1,9 +1,3 @@
-/-! The choice of one model in `src/models.rs`, for a folder of any size, and
-the journal any number of jobs share.
-
-`closest` is `best_fit` with the filter after it, `oneContent` is `one_content`,
-and `choose` is `Catalog::pin` with every file already hashed. -/
-
 set_option autoImplicit false
 
 namespace Umayado.ModelSelection
@@ -20,8 +14,6 @@ inductive Task where
   | other
   deriving DecidableEq, Repr
 
-/-- A listed file. `short` holds the ID without some of its parts, and `content`
-stands for the SHA-256. -/
 structure Model where
   id : Nat
   short : List Nat
@@ -74,7 +66,6 @@ theorem mem_closest {models : List Model} {name : Nat} {task : Task} {m : Model}
   unfold closest at h
   split at h <;> simp [named] at h <;> simp [h]
 
-/-- A choice is one of the closest models, made by `oneContent`. -/
 theorem choose_ok {models : List Model} {selector : Selector} {task : Task} {m : Model}
     (h : choose models selector task = .ok m) :
     ∃ first rest, closest models selector.name task = first :: rest ∧
@@ -105,13 +96,11 @@ theorem chosen_mem {models : List Model} {selector : Selector} {task : Task} {m 
   rw [found]
   exact oneContent_mem one
 
-/-- A chosen model is in the folder, does the task and has the name. -/
 theorem chosen_fits {models : List Model} {selector : Selector} {task : Task} {m : Model}
     (h : choose models selector task = .ok m) :
     m ∈ models ∧ m.task = task ∧ m.fit selector.name ≠ .no :=
   mem_closest (chosen_mem h)
 
-/-- A selector with a hash never gives another content. -/
 theorem chosen_has_wanted_content {models : List Model} {name wanted : Nat} {task : Task}
     {m : Model} (h : choose models ⟨name, some wanted⟩ task = .ok m) : m.content = wanted := by
   obtain ⟨first, rest, _, one⟩ := choose_ok h
@@ -124,7 +113,6 @@ theorem chosen_has_wanted_content {models : List Model} {name wanted : Nat} {tas
     cases one
     simpa using List.find?_some found
 
-/-- Without a hash, every model the name leads to has the chosen content. -/
 theorem chosen_is_the_only_content {models : List Model} {name : Nat} {task : Task} {m : Model}
     (h : choose models ⟨name, none⟩ task = .ok m) :
     ∀ other ∈ closest models name task, other.content = m.content := by
@@ -154,8 +142,6 @@ theorem mem_closest_congr {models others : List Model} (same : ∀ x, x ∈ mode
   · rw [ite_eq_left e, ite_eq_left (empty.mp e)]; exact named_same _ x
   · rw [ite_eq_right e, ite_eq_right (fun e' => e (empty.mpr e'))]; exact named_same _ x
 
-/-- The content chosen without a hash depends on which files the folder holds and
-not on the order they are read in. -/
 theorem order_does_not_matter {models others : List Model} {name : Nat} {task : Task}
     {m n : Model} (same : ∀ x, x ∈ models ↔ x ∈ others)
     (hm : choose models ⟨name, none⟩ task = .ok m)
@@ -163,8 +149,6 @@ theorem order_does_not_matter {models others : List Model} {name : Nat} {task : 
   (chosen_is_the_only_content hm n
     ((mem_closest_congr same name task n).mpr (chosen_mem hn))).symm
 
-/-- A listed ID gives its model's content, even when the ID is also short for
-another model, unless a file of other content has the same ID and task. -/
 theorem listed_id_is_choosable {models : List Model} {m : Model} (mem : m ∈ models)
     (alone : ∀ x ∈ models, x.id = m.id → x.task = m.task → x.content = m.content) :
     ∃ chosen, choose models ⟨m.id, none⟩ m.task = .ok chosen ∧ chosen.content = m.content := by
@@ -192,7 +176,6 @@ theorem listed_id_is_choosable {models : List Model} {m : Model} (mem : m ∈ mo
 
 def moved (to : Model → Nat) (m : Model) : Model := { m with path := to m }
 
-/-- Moving or renaming files changes neither a refusal nor the chosen content. -/
 theorem moving_keeps_the_content (models : List Model) (selector : Selector) (task : Task)
     (to : Model → Nat) :
     (choose (models.map (moved to)) selector task).map Model.content =
@@ -234,15 +217,12 @@ theorem moving_keeps_the_content (models : List Model) (selector : Selector) (ta
       rw [same]
       cases (first :: rest).find? (fun m => m.content == wanted) <;> rfl
 
-/-- The contents a job hashed, recognizer then detector. -/
 abbrev Contents := Nat × Nat
 
 structure Journal where
   identity : Option Nat
   records : List Contents
 
-/-- One job: it starts a journal, adds `count` records to one with its identity,
-or is refused and leaves the journal as it is. -/
 def attempt (identity : Contents → Nat) (journal : Journal) (job : Contents × Nat) : Journal :=
   match journal.identity with
   | none => ⟨some (identity job.1), List.replicate job.2 job.1⟩
@@ -255,8 +235,6 @@ theorem refused_job_keeps_the_journal {identity : Contents → Nat} {made : Nat}
     attempt identity ⟨some made, records⟩ job = ⟨some made, records⟩ := by
   simp [attempt, other]
 
-/-- After any jobs with any models, one pair of models made every record, as long
-as the identity tells contents apart, which SHA-256 is assumed to do. -/
 theorem a_journal_has_one_pair_of_models {identity : Contents → Nat}
     (apart : ∀ a b, identity a = identity b → a = b) (jobs : List (Contents × Nat)) :
     ∃ pair, ∀ record ∈ (jobs.foldl (attempt identity) ⟨none, []⟩).records, record = pair := by

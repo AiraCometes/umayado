@@ -1,8 +1,4 @@
-// The choice of models for a job: `src/models.rs`, and the order in which
-// `transcribe` in `src/app.rs` fixes, loads and records with them.
 module models {
-  // A file's content. Its last digit names the model and its tens digit
-  // changes when other weights are written under the same name.
   pure val MISSING = 0
   pure val A = 1
   pure val B = 2
@@ -24,22 +20,17 @@ module models {
   pure val NONE: Pair = { asr: MISSING, vad: MISSING }
 
   type State = {
-    // The content under each name in the folder.
     disk: int -> int,
     // Windows keeps a held file as it is. Other systems do not.
     holds: bool,
-    // The names chosen for the next job, which can change during this one.
     chosen: Pair,
     phase: int,
-    // This job's names, and the contents it hashed and loaded.
     named: Pair,
     fixed: Pair,
     loaded: Pair,
-    // The journal's identity, `NONE` with no journal, and what made each record.
     identity: Pair,
     records: List[Pair],
     out: List[Pair],
-    // How many records the jobs so far have written for the next transcript.
     written: int,
   }
 
@@ -68,13 +59,11 @@ module models {
   action chooseAsr(name: int): bool = s' = s.with("chosen", s.chosen.with("asr", name))
   action chooseVad(name: int): bool = s' = s.with("chosen", s.chosen.with("vad", name))
 
-  // Writes, removes or restores the file under a name.
   action rewrite(name: int, content: int): bool = all {
     not(s.holds and s.phase != IDLE and Set(s.named.asr, s.named.vad).contains(name)),
     s' = s.with("disk", s.disk.set(name, content)),
   }
 
-  // `pin`: hashes the files the choice leads to now.
   action fix = all {
     s.phase == IDLE,
     recognises(s.disk.get(s.chosen.asr)),
@@ -85,8 +74,6 @@ module models {
       .with("fixed", under(s.disk, s.chosen)),
   }
 
-  // `Model::load` reads the paths again, `PinnedModel::check` compares, and
-  // `Journal::open` takes a new journal or one with this job's identity.
   action load = all {
     s.phase == FIXED,
     under(s.disk, s.named) == s.fixed,
@@ -119,7 +106,6 @@ module models {
     s' = s.with("phase", IDLE),
   }
 
-  // The user takes the transcript away, so the next job can use its path.
   action publish = all {
     s.phase == LOADED,
     s.records.length() == REGIONS,
@@ -147,7 +133,6 @@ module models {
     }
   }
 
-  // The engine runs the contents whose hashes are in the journal's identity.
   val theLoadedModelsAreTheFixedOnes = s.phase == LOADED implies s.loaded == s.fixed
 
   val eachModelDoesItsTask =
@@ -159,7 +144,6 @@ module models {
   val aTranscriptComesFromOnePairOfModels =
     s.out.indices().forall(i => s.out.nth(i) == s.out.nth(0))
 
-  // Neither a refusal nor a crash takes a record away.
   val noProgressIsLost = s.records.length() == s.written
 
   val aHeldFileStays = (s.holds and s.phase != IDLE) implies under(s.disk, s.named) == s.fixed
