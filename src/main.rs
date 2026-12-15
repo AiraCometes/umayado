@@ -25,6 +25,8 @@ const USAGE: &str = "\
   --models       モデルのフォルダー。既定は環境変数 UMAYADO_MODELS、なければ
                  実行ファイルの隣の models
   --list-models  フォルダーにあるモデルの ID を一覧する
+  ID は 組織/名前@版:量子化 の形です。1 つに決まるなら、名前のほかは省けます。
+  末尾に #<SHA-256> を付けると、内容が違うファイルを使いません。
 ";
 
 fn main() -> ExitCode {

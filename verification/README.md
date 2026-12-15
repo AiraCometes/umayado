@@ -5,9 +5,9 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 | Check | Command | Coverage |
 | --- | --- | --- |
 | Rust | `cargo test --lib` | Checks the conversions and replays five timeline traces and four journal recovery traces from Quint. |
-| Kani 0.68.0 on Linux | `cargo kani -Z stubbing` | Checks sample ranges in `src/core.rs`, the clock and gap policy in `src/timeline.rs`, and `Boundary::decode` in `src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash. |
-| Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model below. |
-| Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, and the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
+| Kani 0.68.0 on Linux | `cargo kani -Z stubbing` | Checks sample ranges in `src/core.rs`, the clock and gap policy in `src/timeline.rs`, and `Boundary::decode` in `src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash. Also checks the model choice: the fit and the content taken for any three files in `src/models.rs`, and whether a tensor starts inside its file in `src/gguf.rs`. |
+| Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean && lean -DwarningAsError=true ModelSelection.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model and the model choice below. |
+| Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, and the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, and the models a job fixes, loads and records with, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
 
 ## Recovery model
 
@@ -88,6 +88,29 @@ same `start < stop && stop <= pushed` condition that the Kani harness
 `decoded_region_is_nonempty_and_already_read` checks for `Boundary::decode`, and
 `detected` uses it to model `Pass::emit` skipping empty spans.
 
+## Choosing a model
+
+`lean/ModelSelection.lean` states `Catalog::pin` for a folder of any size and the
+journal for any number of jobs. `closest` is `best_fit` with the filter after it
+and `oneContent` is `one_content`.
+
+| Theorem | Property |
+| --- | --- |
+| `chosen_fits` | A chosen model is in the folder, does the task and has the name. |
+| `chosen_has_wanted_content` | A selector with a hash never gives another content. |
+| `chosen_is_the_only_content` | Without a hash, every file the name leads to has the chosen content, so different files under one name are refused. |
+| `order_does_not_matter` | The chosen content does not depend on the order the folder is read in. |
+| `listed_id_is_choosable` | A listed ID gives its own model even when it is also short for another. |
+| `moving_keeps_the_content` | Moving or renaming files changes neither a refusal nor the chosen content. |
+| `refused_job_keeps_the_journal`, `a_journal_has_one_pair_of_models` | After any jobs with any models, one pair of contents made every record, and a job with another pair leaves the journal as it was. |
+
+The proofs assume that the identity hash tells contents apart and that no file
+changes while one choice is made. `models.qnt` covers files that change, and the
+unit tests in `src/models_tests.rs` cover the GGUF reader, the held file and the
+real journal. No check here reads the weights: a file whose weights are damaged
+is listed like any other, and only a selector with its SHA-256 refuses it. A file
+cut inside its last tensor is listed too, and the engine refuses it.
+
 ## Checking the workflows
 
 Run these commands from the repository root. CI runs each one in a separate Linux job.
@@ -119,13 +142,17 @@ sh verification/anneal/capture.sh "$work" "$work/capture"
 - Kani substitutes a nonnegative length for `frames_to_ticks` in the clock monotonicity check. Two gap checks substitute an arbitrary sample count for `ticks_to_samples`. Review the stubs if either conversion changes its range.
 - When `arrive`, `note_lost` or `drain` changes, update the corresponding Quint transitions and replay the same events in `quint_loss_traces`. Compare output length, damage count and the first damage position. The models and Rust are maintained separately.
 - When a record, the ending frame, `render_stage`, `settle`, the `NoSpeech` refusal or `transcribe`'s output checks change, update `journal.qnt`, `journal_faults.py`, `quint_journal_recovery_traces` and `lean/Recovery.lean`. The journal model assumes the ASR gives the same text for the same audio, which the identity hash pins, and treats one record as one step. Keep `renderRecords` compared with the separately written `referenceLines`, keep `trimBlank` on the Rust Unicode `White_Space` set (U+200B is not whitespace) and `renderedLine` on CR/LF replacement, keep `detected` aligned with `Pass::emit` clamping each span to `pushed` and skipping the empty results (the Lean input regions are already clamped), keep `Boundary::Valid` aligned with the Kani check on `Boundary::decode`, keep `TerminalStep` requiring `cursor = records.length`, and keep the `NoSpeech` discard flags on the state before the discard clears the journal.
+- When `Catalog::pin`, `best_fit`, `one_content`, or the order of fixing, loading and opening the journal in `transcribe` changes, update `lean/ModelSelection.lean`, `quint/models.qnt` and `models_faults.py`. Kani and the unit test `the_decisions_keep_their_promises_for_every_three_models` share their assertions, so one edit changes both.
 
 ## Checking that failures are detected
 
-Use a disposable copy for the first three checks. Run each original command successfully before changing the copy.
+Use a disposable copy for checks 1 to 3, 7 and 8. Run each original command successfully before changing the copy.
 
 1. In `next_start`, replace `pts.saturating_add(length)` with `pts + length`. Kani should report addition overflow in `the_clock_never_moves_backwards`.
 2. In `nearestTick`, replace `(n + p / 2) / p` with `n / p`. Lean should reject `roundedTicks_error`.
 3. In `lean/Recovery.lean`'s `renderRecords`, replace `if trimBlank r.text then renderRecords rs` with `if false then renderRecords rs`. Lean should reject `renderRecords_continuousRecords`, because `referenceLines` still omits the blank record. Restore it; then add `asr := s.asr + 1` to `Step.replay`'s result and Lean should reject `step_preserves_inv`'s `asr_eq`. Restore it. Then replace the chain's start `s` with `initialState` in `live_completion_aux`'s conclusion: Lean should reject the proof, which builds the chain from `s`. Restore it. Then delete the `(hmatch : rec.boundary = reg.boundary)` premise from `Step.replay`: Lean should reject `replay_impossible_of_mismatch`, which needs the equality to exclude a mismatched replay. Restore it. Then delete the `(hcursor : s.cursor = s.records.length)` premise from `TerminalStep.discard`: Lean should reject `surplus_records_reject_terminal`, which needs that equality to exclude a terminal step when records are surplus. Restore it. Then add `'\u200B'` to `isWhiteSpace`'s character list: Lean should reject `rust_whitespace_and_line_breaks`, which pins U+200B as non-whitespace. Restore it.
 4. After the Quint job, run `python verification/quint/faults.py`. Each of the five mutations must violate its expected invariant within four transitions.
 5. Run `python verification/quint/journal_faults.py`. Each of the 17 journal mutations must violate its named invariant within its step bound. CI runs both scripts with `--check-anchors` to check that each mutation still matches the model.
+6. Run `python verification/quint/models_faults.py`. Each of the seven mutations must violate its named invariant within its step bound.
+7. In `lean/ModelSelection.lean`'s `oneContent`, replace `.error .ambiguous` with `.ok first`. Lean should reject `chosen_is_the_only_content`.
+8. In `src/models.rs`'s `best_fit`, try `Fit::Short` before `Fit::Whole`. Kani and the unit test named above should fail.

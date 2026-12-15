@@ -7,6 +7,7 @@ cd "$(dirname "$0")"
 : "${QUINT_MAX_STEPS:=8}"
 : "${JOURNAL_MAX_STEPS:=10}"
 : "${DAMAGED_MAX_STEPS:=6}"
+: "${MODELS_MAX_STEPS:=10}"
 
 command -v node >/dev/null || { echo "node is needed for quint" >&2; exit 1; }
 command -v java >/dev/null || { echo "a JRE 17 or newer is needed for Apalache" >&2; exit 1; }
@@ -54,8 +55,19 @@ damaged() {
   echo "verified: no journal from another version is accepted within $DAMAGED_MAX_STEPS steps"
 }
 
+models() {
+  echo "verifying the choice of models within $MODELS_MAX_STEPS steps"
+  npx --no-install quint verify \
+    --verbosity=0 \
+    --max-steps="$MODELS_MAX_STEPS" \
+    --apalache-version="$APALACHE_VERSION" \
+    --invariant=inv \
+    models.qnt
+  echo "verified: no model-choice invariant broken within $MODELS_MAX_STEPS steps"
+}
+
 tests() {
-  for model in timeline.qnt journal.qnt; do
+  for model in timeline.qnt journal.qnt models.qnt; do
     npx --no-install quint typecheck "$model"
     npx --no-install quint test --backend=typescript "$model"
     npx --no-install quint run --backend=typescript --max-samples=20000 --max-steps=16 --invariant=inv "$model"
@@ -76,6 +88,7 @@ tests() {
   fi
   "$PYTHON" faults.py --check-anchors
   "$PYTHON" journal_faults.py --check-anchors
+  "$PYTHON" models_faults.py --check-anchors
   echo "verified: every mutation still finds its anchor"
 }
 
@@ -85,9 +98,11 @@ case "${1:-all}" in
     timeline
     journal init
     damaged
+    models
     ;;
   tests) tests ;;
   timeline) timeline ;;
+  models) models ;;
   journal-verify-[0-3]) journal "initPart${1#journal-verify-}" ;;
   journal-damaged) damaged ;;
   *) echo "unknown check: $1" >&2; exit 2 ;;
