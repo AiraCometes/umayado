@@ -12,6 +12,12 @@ use crate::pipeline::{Detector, Transcript, run_detected};
 const ID: Hash = [42; 32];
 
 fn wav(path: &Path, seconds: u32) {
+    wav_with(path, seconds, &[8000, 0, 8000, -4000]);
+}
+
+/// Writes one level per second, so every region's fake ASR answer is the one
+/// the caller chose for it.
+fn wav_with(path: &Path, seconds: u32, levels: &[i16]) {
     let rate = 44_100_u32;
     let len = (seconds * rate + rate / 4) * 2;
     let mut out = BufWriter::new(File::create(path).unwrap());
@@ -22,7 +28,6 @@ fn wav(path: &Path, seconds: u32) {
     out.write_all(&(rate * 2).to_le_bytes()).unwrap();
     out.write_all(b"\x02\0\x10\0data").unwrap();
     out.write_all(&len.to_le_bytes()).unwrap();
-    let levels = [8000_i16, 0, 8000, -4000];
     for i in 0..=seconds as usize {
         let frames = if i == seconds as usize {
             rate / 4
@@ -39,7 +44,24 @@ fn wav(path: &Path, seconds: u32) {
     out.flush().unwrap();
 }
 
+/// Writes three one-second regions whose fake ASR answers are `answers`:
+/// silence for `BLANK`, `SPEECH_TEXT` for anything else.
+fn wav_answers(path: &Path, answers: [&str; REGIONS]) {
+    wav_with(
+        path,
+        2,
+        &answers.map(|answer| if answer == BLANK { 0 } else { 8000 }),
+    );
+}
+
 const SECOND: u64 = 16_000;
+const REGIONS: usize = 3;
+
+/// The fake ASR's answers. `BLANK` mixes whitespace `str::trim` drops,
+/// including U+3000, U+00A0 and U+000B, which an ASCII check would keep.
+const SPEECH_TEXT: &str = "同じ\r\n発話";
+const OTHER_TEXT: &str = "別の発話";
+const BLANK: &str = "\u{3000}\u{00a0}\u{000b}\n";
 
 #[derive(Default)]
 struct Periodic {
@@ -85,11 +107,11 @@ fn drive(
             calls.set(calls.get() + 1);
             let sample = samples[samples.len() / 2];
             let text = if sample.abs() < 0.01 {
-                " \n"
+                BLANK
             } else if sample > 0.0 {
-                "同じ\r\n発話"
+                SPEECH_TEXT
             } else {
-                "別の発話"
+                OTHER_TEXT
             };
             Ok(text.to_owned())
         },
@@ -205,7 +227,7 @@ fn kill_and_kill_during_replay_preserve_spans_results_and_final_bytes() {
     let expected = records(&mut control);
     assert_eq!(calls.get(), 7);
     assert_eq!(expected[0].text, expected[2].text);
-    assert_eq!(expected[1].text, " \n");
+    assert_eq!(expected[1].text, BLANK);
     assert_eq!(expected[6].boundary.span.start().index(), 97_000);
     let control_output = dir.path().join("control.txt");
     control.publish(&control_output).unwrap();
@@ -237,6 +259,181 @@ fn kill_and_kill_during_replay_preserve_spans_results_and_final_bytes() {
         "同じ  発話\n同じ  発話\n別の発話\n同じ  発話\n同じ  発話\n"
     );
     assert!(!state.exists());
+}
+
+/// One recovery trace of `journal.qnt`: the model's region answers and its
+/// `asr` and `replayed` counters. `saved` records reached the disk before the
+/// crash, `torn` cuts the next frame half written, and `opens` is how many
+/// processes open the journal before the run that finishes; a crash during a
+/// replay writes nothing, so a second open stands in for it.
+struct RecoveryTrace {
+    name: &'static str,
+    answers: [&'static str; REGIONS],
+    saved: usize,
+    torn: bool,
+    opens: usize,
+    asr: usize,
+    replayed: usize,
+}
+
+/// Replays the recovery traces of `journal.qnt` on the real journal, with the
+/// model's counters and transcript.
+#[test]
+fn quint_journal_recovery_traces() {
+    let traces = [
+        RecoveryTrace {
+            name: "aTornRecordIsRewrittenTest",
+            answers: [SPEECH_TEXT, BLANK, SPEECH_TEXT],
+            saved: 2,
+            torn: true,
+            opens: 1,
+            asr: 1,
+            replayed: 2,
+        },
+        RecoveryTrace {
+            name: "aCompleteUnsyncedRecordIsReusedTest",
+            answers: [SPEECH_TEXT, BLANK, SPEECH_TEXT],
+            saved: 1,
+            torn: false,
+            opens: 1,
+            asr: 2,
+            replayed: 1,
+        },
+        RecoveryTrace {
+            name: "aBlankRecordSurvivesACrashTest",
+            answers: [BLANK, SPEECH_TEXT, SPEECH_TEXT],
+            saved: 2,
+            torn: false,
+            opens: 1,
+            asr: 1,
+            replayed: 2,
+        },
+        RecoveryTrace {
+            name: "aCrashDuringReplayRecoversTest",
+            answers: [SPEECH_TEXT, BLANK, SPEECH_TEXT],
+            saved: 2,
+            torn: false,
+            opens: 2,
+            asr: 1,
+            replayed: 2,
+        },
+    ];
+    for trace in traces {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("audio.wav");
+        wav_answers(&input, trace.answers);
+        let state = dir.path().join("audio.rsm");
+        let calls = Cell::new(0);
+
+        let mut control = Journal::open(dir.path().join("control.rsm"), ID).unwrap();
+        drive(&input, &mut control, &calls, &mut |_, _| {}).unwrap();
+        let expected = records(&mut control);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|record| record.text.as_str())
+                .collect::<Vec<_>>(),
+            trace.answers,
+            "{}",
+            trace.name
+        );
+        drop(control);
+
+        let mut journal = Journal::open(state.clone(), ID).unwrap();
+        for record in &expected[..trace.saved] {
+            journal
+                .append(&record.boundary, &record.text, File::sync_all)
+                .unwrap();
+        }
+        if trace.torn {
+            let record = &expected[trace.saved];
+            journal
+                .append(&record.boundary, &record.text, File::sync_all)
+                .unwrap();
+            let end = journal.file.stream_position().unwrap();
+            journal.file.set_len(end - 1).unwrap();
+        }
+        drop(journal);
+        let mut journal = Journal::open(state.clone(), ID).unwrap();
+        for _ in 1..trace.opens {
+            drop(journal);
+            journal = Journal::open(state.clone(), ID).unwrap();
+        }
+
+        calls.set(0);
+        let run = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+        assert_eq!(calls.get(), trace.asr, "{}", trace.name);
+        assert_eq!(journal.replayed(), trace.replayed, "{}", trace.name);
+        assert_eq!(records(&mut journal), expected, "{}", trace.name);
+        let ending = ending_of(&run);
+        assert_eq!(ending.count, 2, "{}", trace.name);
+        journal.end(ending).unwrap();
+        let output = dir.path().join("audio.txt");
+        journal.publish(&output).unwrap();
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "同じ  発話\n同じ  発話\n",
+            "{}",
+            trace.name
+        );
+        assert!(!state.exists(), "{}", trace.name);
+    }
+}
+
+#[test]
+fn an_all_blank_run_is_no_speech_and_leaves_nothing_to_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav_answers(&input, [BLANK; REGIONS]);
+    let state = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    let calls = Cell::new(0);
+    let error = drive(&input, &mut journal, &calls, &mut |_, _| {})
+        .expect_err("an all-blank run published a transcript");
+    assert!(
+        matches!(error, PipelineError::NoSpeech { damaged: false }),
+        "{error:?}"
+    );
+    assert_eq!(calls.get(), REGIONS);
+    let stored: Vec<String> = records(&mut journal)
+        .into_iter()
+        .map(|record| record.text)
+        .collect();
+    assert_eq!(stored, [BLANK; REGIONS]);
+    // `transcribe` discards the journal on `NoSpeech`, so no resume state is
+    // left behind.
+    journal.discard();
+    assert!(!state.exists());
+    assert!(!dir.path().join("audio.txt").exists());
+}
+
+#[test]
+fn a_whitespace_only_result_adds_no_line_but_text_beside_it_does() {
+    // `journal.qnt`'s `BLANK` is what `str::trim` drops: a result of U+3000,
+    // U+00A0 and U+000B adds no line, while the same characters beside text
+    // stay in its line.
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(dir.path().join("audio.rsm"), ID).unwrap();
+    assert!(!journal.text(region_at(0), |_| Ok(BLANK.into())).unwrap());
+    assert!(
+        journal
+            .text(region_at(1), |_| Ok("\u{3000}発話\u{00a0}".into()))
+            .unwrap()
+    );
+    journal
+        .end(Ending {
+            count: 1,
+            length: SamplePos::new(100),
+            max_window_samples: 0,
+            damage: None,
+        })
+        .unwrap();
+    journal.publish(&output).unwrap();
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        "\u{3000}発話\u{00a0}\n"
+    );
 }
 
 fn boundary() -> Boundary {
