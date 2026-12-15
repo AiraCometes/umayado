@@ -97,18 +97,7 @@ pub fn transcribe(
         };
         pipeline::run_with(&mut source, &vad, &mut target, progress)
     };
-    let run = match run {
-        Ok(run) => run,
-        Err(error) => {
-            if matches!(
-                error,
-                PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
-            ) {
-                journal.discard();
-            }
-            return Err(Refusal::pipeline(input, output, error));
-        }
-    };
+    let (run, mut journal) = finish_pipeline(journal, input, output, run)?;
     let ending = Ending {
         count: u64::try_from(run.count).unwrap_or(u64::MAX),
         length: run.length,
@@ -136,6 +125,26 @@ pub fn transcribe(
         max_window_samples: run.max_window_samples,
         recalled,
     })
+}
+
+pub(crate) fn finish_pipeline(
+    journal: Journal,
+    input: &Path,
+    output: &Path,
+    run: Result<pipeline::Transcript, PipelineError>,
+) -> Result<(pipeline::Transcript, Journal), Refusal> {
+    match run {
+        Ok(run) => Ok((run, journal)),
+        Err(error) => {
+            if matches!(
+                error,
+                PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
+            ) {
+                journal.discard();
+            }
+            Err(Refusal::pipeline(input, output, error))
+        }
+    }
 }
 
 fn settle(checkpoint: &Path, identity: [u8; 32], output: &Path) -> Result<Summary, Refusal> {
