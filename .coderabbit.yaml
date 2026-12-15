@@ -1,7 +1,0 @@
-language: ja-JP
-reviews:
-  profile: quiet
-  auto_review:
-    enabled: true
-    drafts: false
-    auto_incremental_review: false
