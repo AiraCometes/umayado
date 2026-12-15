@@ -12,12 +12,13 @@ that replay never runs the ASR for a committed record, and that a completed
 recovered run publishes the same lines as a run that was never interrupted.
 
 The model matches the Rust boundary checks and text handling: `trimBlank` uses
-the Unicode `White_Space` set of `str::trim` (including U+3000), and
-`renderedLine` maps each CR and LF to one space as `render_stage` does. Regions
-whose span is empty are dropped by `Pass::emit` before the journal sees them, as
-`detected` models. A run whose detected regions render to no lines ends in
-`NoSpeech`, discards the journal and publishes nothing; a non-blank run writes
-the ending and publishes its lines.
+the Unicode `White_Space` set of `str::trim` (including U+3000, excluding
+U+200B), and `renderedLine` maps each CR and LF to one space as `render_stage`
+does. The model's `regions` are the detector's regions after `Pass::emit` has
+clamped each span to `pushed`; `detected` drops those whose clamped span is
+empty before the journal sees them. A run whose detected regions render to no
+lines ends in `NoSpeech`, discards the journal and publishes nothing; a
+non-blank run writes the ending and publishes its lines.
 
 The model fixes the ASR answer per region (the identity hash pins the input,
 models, DLL and thread count), treats a boundary match as the equality of the
@@ -67,11 +68,12 @@ structure Region where
   text : Text
   deriving DecidableEq, Repr
 
-/-- A region `Pass::emit` hands to the journal: a non-empty span already read. -/
+/-- A region whose span is non-empty after `Pass::emit` clamps it to `pushed`. -/
 def Region.Active (r : Region) : Bool :=
   decide (Boundary.Valid r.boundary)
 
-/-- The regions after `Pass::emit` drops empty spans. -/
+/-- The regions after `Pass::emit`: the input `regions` are already clamped to
+`pushed`, and this drops those whose clamped span is empty. -/
 def detected (regions : List Region) : List Region :=
   regions.filter Region.Active
 
@@ -162,12 +164,56 @@ inductive Finished (regions : List Region) : State → Prop where
       (hdiscarded : s.discarded = true) :
       Finished regions s
 
+/-- Terminal transitions once every region is taken: write or check the
+ending, discard the journal on `NoSpeech`, or publish the transcript. Each
+requires every recorded frame to be consumed (`cursor = records.length`), so
+surplus records reject the ending. -/
+inductive TerminalStep (regions : List Region) : State → State → Prop where
+  | finish (s : State)
+      (hlive : s.live = true)
+      (hcomplete : s.cursor = regions.length)
+      (hcursor : s.cursor = s.records.length)
+      (hsynced : s.synced = s.records.length)
+      (hcount : 0 < countLines s.records)
+      (hending : ∀ k, s.ending = some k → k = countLines s.records) :
+      TerminalStep regions s
+        { s with ending := some (countLines s.records) }
+  | discard (s : State)
+      (hlive : s.live = true)
+      (hcomplete : s.cursor = regions.length)
+      (hcursor : s.cursor = s.records.length)
+      (hsynced : s.synced = s.records.length)
+      (hempty : countLines s.records = 0)
+      (hending : s.ending = none)
+      (houtput : s.output = none) :
+      TerminalStep regions s
+        { s with live := false, discarded := true }
+  | publish (s : State)
+      (hlive : s.live = true)
+      (hcomplete : s.cursor = regions.length)
+      (hcursor : s.cursor = s.records.length)
+      (hcount : 0 < countLines s.records)
+      (hending : ∃ k, s.ending = some k ∧ k = countLines s.records)
+      (houtput : s.output = none) :
+      TerminalStep regions s
+        { s with
+            live := false
+            output := some (renderRecords s.records)
+            discarded := true }
+
+/-- A terminal transition leaves the cursor alone. -/
+theorem TerminalStep.cursor_eq {regions : List Region} {s t : State}
+    (h : TerminalStep regions s t) : t.cursor = s.cursor := by
+  cases h <;> rfl
+
 /-- Transitions mirroring `Journal::text`, `append`, `cut`, `end`, `publish` and
 the `NoSpeech` discard in `transcribe`. A write is `recognize` followed by
 `commit` (its `sync_all`); a crash can land between them, leaving the frame
 complete or torn. `reopen` cuts a torn tail and restarts replay from the first
-region. `discard` removes the journal without writing an ending or output when
-every record renders blank; `publish` requires at least one rendered line. -/
+region. `terminal` embeds `TerminalStep`: `discard` removes the journal without
+writing an ending or output when every record renders blank; `publish`
+requires at least one rendered line; all three require
+`cursor = records.length`. -/
 inductive Step (regions : List Region) : State → State → Prop where
   | replay (s : State) (rec : Record) (reg : Region)
       (hlive : s.live = true)
@@ -216,34 +262,8 @@ inductive Step (regions : List Region) : State → State → Prop where
             synced := s.records.length
             replayed := 0
             asr := 0 }
-  | finish (s : State)
-      (hlive : s.live = true)
-      (hcomplete : s.cursor = regions.length)
-      (hsynced : s.synced = s.records.length)
-      (hcount : 0 < countLines s.records)
-      (hending : ∀ k, s.ending = some k → k = countLines s.records) :
-      Step regions s
-        { s with ending := some (countLines s.records) }
-  | discard (s : State)
-      (hlive : s.live = true)
-      (hcomplete : s.cursor = regions.length)
-      (hsynced : s.synced = s.records.length)
-      (hempty : countLines s.records = 0)
-      (hending : s.ending = none)
-      (houtput : s.output = none) :
-      Step regions s
-        { s with live := false, discarded := true }
-  | publish (s : State)
-      (hlive : s.live = true)
-      (hcomplete : s.cursor = regions.length)
-      (hcount : 0 < countLines s.records)
-      (hending : ∃ k, s.ending = some k ∧ k = countLines s.records)
-      (houtput : s.output = none) :
-      Step regions s
-        { s with
-            live := false
-            output := some (renderRecords s.records)
-            discarded := true }
+  | terminal {s t : State} (hterm : TerminalStep regions s t) :
+      Step regions s t
 
 /-- The state update made by `Step.replay`. -/
 def ReplayResult (s t : State) : Prop :=
@@ -669,89 +689,91 @@ theorem step_preserves_inv {regions : List Region} {s t : State}
       · intro h
         rw [hnotdiscarded] at h
         cases h
-  | finish hlive hcomplete hsynced hcount hending =>
-      have hrecs := records_of_live_complete hinv hlive hcomplete
-      have hlen : s.records.length = regions.length := by
-        rw [hrecs]
-        simp [continuousRecords]
-      have hsound : countLines s.records = (continuousLines regions).length := by
-        unfold countLines
-        rw [hrecs, renderRecords_continuousRecords]
-      inv_fields
-      · exact hinv.records_prefix
-      · exact hinv.synced_bounds
-      · exact hinv.cursor_le_regions
-      · exact hinv.replay_count
-      · exact hinv.live_bounds
-      · intro k hk
-        dsimp only at hk
-        have hk_eq : k = countLines s.records :=
-          (Option.some.inj hk).symm
-        subst hk_eq
-        exact ⟨hsynced, hlen, hsound, hcount⟩
-      · intro out hout
-        have hsnd := hinv.output_sound out hout
-        have hfalse := hsnd.2.2.1
-        rw [hfalse] at hlive
-        cases hlive
-      · intro h
-        have hfalse := hinv.live_not_discarded hlive
-        rw [hfalse] at h
-        cases h
-  | discard hlive hcomplete hsynced hempty hending houtput =>
-      have hrecs := records_of_live_complete hinv hlive hcomplete
-      have hlines_len : (continuousLines regions).length = 0 := by
-        unfold countLines at hempty
-        rw [hrecs, renderRecords_continuousRecords] at hempty
-        exact hempty
-      have hlines_empty : continuousLines regions = [] := by
-        cases h : continuousLines regions with
-        | nil => rfl
-        | cons x xs => simp [h] at hlines_len
-      inv_fields
-      · exact hinv.records_prefix
-      · exact hinv.synced_bounds
-      · exact hinv.cursor_le_regions
-      · exact hinv.replay_count
-      · intro h; cases h
-      · intro k hk
-        dsimp only at hk
-        rw [hending] at hk
-        cases hk
-      · intro out hout
-        dsimp only at hout
-        rw [houtput] at hout
-        cases hout
-      · intro _
-        exact ⟨rfl, fun _ => hlines_empty⟩
-  | publish hlive hcomplete hcount hending houtput =>
-      have hrecs := records_of_live_complete hinv hlive hcomplete
-      have hlines : renderRecords s.records = continuousLines regions := by
-        rw [hrecs]
-        exact renderRecords_continuousRecords regions
-      have hnonempty : renderRecords s.records ≠ [] := by
-        unfold countLines at hcount
-        intro h
-        rw [h] at hcount
-        simp at hcount
-      inv_fields
-      · exact hinv.records_prefix
-      · exact hinv.synced_bounds
-      · exact hinv.cursor_le_regions
-      · exact hinv.replay_count
-      · intro h; cases h
-      · exact hinv.ending_sound
-      · intro out hout
-        dsimp only at hout
-        have hout_eq : out = renderRecords s.records :=
-          (Option.some.inj hout).symm
-        subst hout_eq
-        exact ⟨hlines, hnonempty, rfl, rfl⟩
-      · intro _
-        refine ⟨rfl, ?_⟩
-        intro hnone
-        dsimp only at hnone
-        simp at hnone
+  | terminal hterm =>
+      cases hterm with
+      | finish hlive hcomplete hcursor hsynced hcount hending =>
+          have hrecs := records_of_live_complete hinv hlive hcomplete
+          have hlen : s.records.length = regions.length := by
+            rw [hrecs]
+            simp [continuousRecords]
+          have hsound : countLines s.records = (continuousLines regions).length := by
+            unfold countLines
+            rw [hrecs, renderRecords_continuousRecords]
+          inv_fields
+          · exact hinv.records_prefix
+          · exact hinv.synced_bounds
+          · exact hinv.cursor_le_regions
+          · exact hinv.replay_count
+          · exact hinv.live_bounds
+          · intro k hk
+            dsimp only at hk
+            have hk_eq : k = countLines s.records :=
+              (Option.some.inj hk).symm
+            subst hk_eq
+            exact ⟨hsynced, hlen, hsound, hcount⟩
+          · intro out hout
+            have hsnd := hinv.output_sound out hout
+            have hfalse := hsnd.2.2.1
+            rw [hfalse] at hlive
+            cases hlive
+          · intro h
+            have hfalse := hinv.live_not_discarded hlive
+            rw [hfalse] at h
+            cases h
+      | discard hlive hcomplete hcursor hsynced hempty hending houtput =>
+          have hrecs := records_of_live_complete hinv hlive hcomplete
+          have hlines_len : (continuousLines regions).length = 0 := by
+            unfold countLines at hempty
+            rw [hrecs, renderRecords_continuousRecords] at hempty
+            exact hempty
+          have hlines_empty : continuousLines regions = [] := by
+            cases h : continuousLines regions with
+            | nil => rfl
+            | cons x xs => simp [h] at hlines_len
+          inv_fields
+          · exact hinv.records_prefix
+          · exact hinv.synced_bounds
+          · exact hinv.cursor_le_regions
+          · exact hinv.replay_count
+          · intro h; cases h
+          · intro k hk
+            dsimp only at hk
+            rw [hending] at hk
+            cases hk
+          · intro out hout
+            dsimp only at hout
+            rw [houtput] at hout
+            cases hout
+          · intro _
+            exact ⟨rfl, fun _ => hlines_empty⟩
+      | publish hlive hcomplete hcursor hcount hending houtput =>
+          have hrecs := records_of_live_complete hinv hlive hcomplete
+          have hlines : renderRecords s.records = continuousLines regions := by
+            rw [hrecs]
+            exact renderRecords_continuousRecords regions
+          have hnonempty : renderRecords s.records ≠ [] := by
+            unfold countLines at hcount
+            intro h
+            rw [h] at hcount
+            simp at hcount
+          inv_fields
+          · exact hinv.records_prefix
+          · exact hinv.synced_bounds
+          · exact hinv.cursor_le_regions
+          · exact hinv.replay_count
+          · intro h; cases h
+          · exact hinv.ending_sound
+          · intro out hout
+            dsimp only at hout
+            have hout_eq : out = renderRecords s.records :=
+              (Option.some.inj hout).symm
+            subst hout_eq
+            exact ⟨hlines, hnonempty, rfl, rfl⟩
+          · intro _
+            refine ⟨rfl, ?_⟩
+            intro hnone
+            dsimp only at hnone
+            simp at hnone
 
 theorem reachable_inv {regions : List Region} {s : State}
     (h : Reachable regions s) : Inv regions s := by
@@ -868,15 +890,23 @@ theorem replay_impossible_of_mismatch (regions : List Region) (s : State)
   | reopen hnotlive houtput hnotdiscarded =>
       have hc := hshape.cursor
       simp at hc
-  | finish hlive hcomplete hsynced hcount hending =>
+  | terminal hterm =>
       have hc := hshape.cursor
-      simp at hc
-  | discard hlive hcomplete hsynced hempty hending houtput =>
-      have hc := hshape.cursor
-      simp at hc
-  | publish hlive hcomplete hcount hending houtput =>
-      have hc := hshape.cursor
-      simp at hc
+      have ht := TerminalStep.cursor_eq hterm
+      omega
+
+/-- Surplus recorded frames (`cursor < records.length`) reject every terminal
+transition: `finish`, `discard` and `publish` each require
+`cursor = records.length`, so they cannot fire before the surplus frames are
+consumed. -/
+theorem surplus_records_reject_terminal {regions : List Region} {s t : State}
+    (hsurplus : s.cursor < s.records.length) :
+    ¬ TerminalStep regions s t := by
+  intro hterm
+  cases hterm with
+  | finish hlive hcomplete hcursor hsynced hcount hending => omega
+  | discard hlive hcomplete hcursor hsynced hempty hending houtput => omega
+  | publish hlive hcomplete hcursor hcount hending houtput => omega
 
 def pendingWrites (s : State) : Nat :=
   if s.synced < s.records.length then 1 else 0
@@ -884,9 +914,11 @@ def pendingWrites (s : State) : Nat :=
 def progressMeasure (regions : List Region) (s : State) : Nat :=
   (regions.length - s.cursor) * 2 + pendingWrites s
 
-/-- From a live, unpublished state the run can commit, replay, recognise, then
-either publish a non-empty transcript or discard the journal on `NoSpeech`;
-`progressMeasure` decreases on every commit, replay and recognition. -/
+/-- From a live, unpublished state there exists a finite stall-free completion
+path: it commits pending writes, replays or recognises regions, then publishes
+a non-empty transcript or discards the journal on `NoSpeech`. The proof inducts
+on `progressMeasure`, which decreases on the commit, replay and recognition
+steps that path chooses; it does not claim progress on every enabled step. -/
 theorem live_completion_aux (regions : List Region) :
     ∀ (k : Nat) (s : State),
       Reachable regions s →
@@ -993,6 +1025,10 @@ theorem live_completion_aux (regions : List Region) :
               (continuousLines regions).length := by
             unfold countLines
             rw [hrecs, renderRecords_continuousRecords]
+          have hlen : s.records.length = regions.length := by
+            rw [hrecs]
+            simp [continuousRecords]
+          have hcursor_records : s.cursor = s.records.length := by omega
           by_cases hempty : countLines s.records = 0
           · have hlines_empty : continuousLines regions = [] := by
               have hzero : (continuousLines regions).length = 0 := by omega
@@ -1009,28 +1045,31 @@ theorem live_completion_aux (regions : List Region) :
                   omega
             let t : State := { s with live := false, discarded := true }
             have hstep : Step regions s t :=
-              Step.discard s hlive hcomplete hsynced_eq hempty hending_none hout
+              Step.terminal
+                (TerminalStep.discard s hlive hcomplete hcursor_records hsynced_eq
+                  hempty hending_none hout)
             have hdiscard_live : LiveStep regions s t := by
               refine ⟨hstep, ?_⟩
               simp [Stalls, t, hout, hinv.live_not_discarded hlive]
             refine ⟨t, Chain.single hdiscard_live, ?_⟩
             exact Finished.noSpeech t hlines_empty hout rfl rfl
           · have hcount_pos : 0 < countLines s.records := by omega
-            have hlen : s.records.length = regions.length := by
-              rw [hrecs]
-              simp [continuousRecords]
             have hending : ∀ k, s.ending = some k → k = countLines s.records := by
               intro k hk
               have hkref := (hinv.ending_sound k hk).2.2.1
               omega
             let t1 : State := { s with ending := some (countLines s.records) }
             have hstep1 : Step regions s t1 :=
-              Step.finish s hlive hcomplete hsynced_eq hcount_pos hending
+              Step.terminal
+                (TerminalStep.finish s hlive hcomplete hcursor_records hsynced_eq
+                  hcount_pos hending)
             have hlive1 : t1.live = true := hlive
             have hout1 : t1.output = none := hout
             have hcount1 : 0 < countLines t1.records := by
               change 0 < countLines s.records
               exact hcount_pos
+            have hcursor1 : t1.cursor = t1.records.length := by
+              simpa [t1] using hcursor_records
             have hending1 : ∃ k, t1.ending = some k ∧ k = countLines t1.records := by
               refine ⟨countLines s.records, ?_, ?_⟩
               · simp [t1]
@@ -1041,7 +1080,9 @@ theorem live_completion_aux (regions : List Region) :
                   output := some (renderRecords t1.records)
                   discarded := true }
             have hstep2 : Step regions t1 t2 :=
-              Step.publish t1 hlive1 hcomplete hcount1 hending1 hout1
+              Step.terminal
+                (TerminalStep.publish t1 hlive1 hcomplete hcursor1 hcount1
+                  hending1 hout1)
             have hpublish : LiveStep regions t1 t2 := by
               refine ⟨hstep2, ?_⟩
               intro hstall
@@ -1058,9 +1099,10 @@ theorem live_completion_aux (regions : List Region) :
               change some (renderRecords t1.records) = some (continuousLines regions)
               rw [hlines]
 
-/-- From any reachable state a finite path of live steps reaches the run's
-outcome: a published non-empty transcript, or `NoSpeech` with the journal
-discarded. No step on that path is a crash. -/
+/-- Every reachable state has a finite path of live steps to the run's outcome:
+a published non-empty transcript, or `NoSpeech` with the journal discarded.
+No step on that path is a crash. The theorem asserts existence of a completion
+path, not that every live step decreases `progressMeasure` or terminates. -/
 theorem recovery_completes (regions : List Region) (s : State)
     (hs : Reachable regions s) :
     ∃ t, Chain (LiveStep regions) s t ∧ Reachable regions t ∧ Finished regions t := by
@@ -1170,7 +1212,23 @@ theorem all_blank_regions_discard_not_publish (regions : List Region)
     recovery_discards_no_speech regions s hs hlines
   exact ⟨t, hchain, hout, hdisc, hlive⟩
 
-/-- Every zero-interval detection is dropped before the journal. -/
+/-- When every region trims blank, every reachable state has no published
+output: `Inv.output_sound` forces any output to be the empty transcript, which
+it also forbids. -/
+theorem all_blank_reachable_output_none (regions : List Region)
+    (hblank : ∀ r ∈ regions, trimBlank r.text = true) :
+    ∀ s, Reachable regions s → s.output = none := by
+  have hlines := continuousLines_eq_nil_of_all_blank hblank
+  intro s hs
+  cases hout : s.output with
+  | none => rfl
+  | some out =>
+      have hsnd := (reachable_inv hs).output_sound out hout
+      rw [hlines] at hsnd
+      exact absurd hsnd.1 hsnd.2.1
+
+/-- Every detection whose span is zero-interval after clamping to `pushed` is
+dropped before the journal. -/
 theorem zero_interval_regions_are_skipped (regions : List Region)
     (hzero : ∀ r ∈ regions, r.boundary.start = r.boundary.stop) :
     detected regions = [] := by
@@ -1225,7 +1283,8 @@ private def speechRegion : Region :=
 space U+3000, as blank and not U+200B, and `replace(['\n', '\r'], " ")` maps
 each CR and LF to one space. -/
 theorem rust_whitespace_and_line_breaks :
-    trimBlank ['\u3000'] = true ∧
+    isWhiteSpace '\u200B' = false ∧
+      trimBlank ['\u3000'] = true ∧
       trimBlank ['\u00A0', '\u2028'] = true ∧
       trimBlank ['\u200B'] = false ∧
       renderedLine ['a', '\r', '\n', '\u3000'] = ['a', ' ', ' ', '\u3000'] := by
@@ -1277,11 +1336,13 @@ run_cmd do
       ``completed_records_are_continuous, ``ending_counts_lines,
       ``completed_transcript_matches_continuous,
       ``replay_impossible_of_mismatch,
+      ``surplus_records_reject_terminal,
       ``reachable_iff_chain, ``chain_liveStep_is_step, ``crashComplete_stalls,
       ``crashTorn_stalls, ``crash_not_liveStep,
       ``recovery_completes, ``recovery_publishes_nonempty,
       ``recovery_discards_no_speech,
       ``all_blank_regions_discard_not_publish,
+      ``all_blank_reachable_output_none,
       ``zero_interval_regions_are_skipped,
       ``zero_interval_regions_discard_not_publish,
       ``rust_whitespace_and_line_breaks,

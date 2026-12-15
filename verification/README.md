@@ -15,19 +15,23 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 `lean/Recovery.lean` models an arbitrary finite list of regions (`Region` carries
 a `Boundary` and its ASR text, including a whitespace-only result) and any
 finite sequence of transitions in `Reachable`. `trimBlank` uses the 25 Unicode
-`White_Space` characters of Rust `str::trim`, including U+3000, and
-`renderedLine` maps each CR and LF to one space as `render_stage` does. Regions
-whose boundary fails `Boundary::Valid` (`start < stop && stop <= pushed`) are
-dropped by `detected`, matching `Pass::emit` skipping empty spans before the
-journal sees them. A write is `recognize` (append a record, blank or not)
-followed by `commit` (its `sync_all`). A crash either keeps a complete unsynced
-frame (`crashComplete`) or cuts the tail to the synced prefix (`crashTorn`);
-`reopen` clears a torn tail and restarts replay from the first region. `replay`
-consumes a record only when its boundary equals the re-detected region's
-boundary and does not increment the ASR call counter. `finish` writes or checks
-the ending count after at least one rendered line, `publish` writes the
-non-blank lines, and `discard` is the `NoSpeech` path for records that render no
-line: it removes the journal and leaves the output absent.
+`White_Space` characters of Rust `str::trim`, including U+3000 and excluding
+U+200B, and `renderedLine` maps each CR and LF to one space as `render_stage`
+does. The model's input regions are the detector's regions after `Pass::emit`
+has clamped each span to `pushed`; `detected` keeps those that pass
+`Boundary::Valid` (`start < stop && stop <= pushed`), matching `Pass::emit`
+skipping spans that are empty after clamping before the journal sees them. A
+write is `recognize` (append a record, blank or not) followed by `commit` (its
+`sync_all`). A crash either keeps a complete unsynced frame (`crashComplete`)
+or cuts the tail to the synced prefix (`crashTorn`); `reopen` clears a torn tail
+and restarts replay from the first region. `replay` consumes a record only when
+its boundary equals the re-detected region's boundary and does not increment
+the ASR call counter. The terminal transitions (`TerminalStep`) all require
+every recorded frame to be consumed (`cursor = records.length`): `finish` writes
+or checks the ending count after at least one rendered line, `publish` writes
+the non-blank lines, and `discard` is the `NoSpeech` path for records that
+render no line: it removes the journal and leaves the output absent. Surplus
+records therefore reject every terminal transition.
 
 `Inv` is preserved by every `Step`, so `reachable_inv` holds for any finite
 number of crashes and restarts. `Reachable` fixes its start at `initialState`,
@@ -50,14 +54,16 @@ theorems are:
 | `ending_counts_lines` | The ending stores the reference transcript's line count, not the record count. |
 | `completed_transcript_matches_continuous` | The published transcript equals the uninterrupted run's transcript. |
 | `reachable_iff_chain` | `Reachable regions t` iff `Chain (Step regions) initialState t`, so a path from a named state states the same reachability with its start made explicit. |
-| `recovery_completes` | From any reachable state `s` a finite `Chain (LiveStep regions) s t` of steps leads to `Finished regions t`: a published non-empty transcript, or `NoSpeech` with the journal discarded. Every step on that path keeps the process running or finishes without a crash. `progressMeasure` decreases on each commit, replay and recognition in the proof. |
+| `surplus_records_reject_terminal` | When recorded frames outnumber the cursor (`cursor < records.length`), no terminal `TerminalStep` (`finish`, `discard`, `publish`) can fire, because each requires `cursor = records.length`. |
+| `recovery_completes` | From any reachable state `s` there exists a finite `Chain (LiveStep regions) s t` of steps to `Finished regions t`: a published non-empty transcript, or `NoSpeech` with the journal discarded. Every step on that path keeps the process running or finishes without a crash. `progressMeasure` decreases on the commit, replay and recognition steps the proof chooses; the theorem asserts existence of a completion path, not that every enabled step decreases the measure or terminates. |
 | `recovery_publishes_nonempty` | A non-empty uninterrupted transcript always reaches publication. |
 | `recovery_discards_no_speech` | An empty uninterrupted transcript always reaches `NoSpeech` with the journal discarded and no output. |
 | `all_blank_regions_discard_not_publish` | When every region trims blank, the run discards the journal and publishes nothing. |
+| `all_blank_reachable_output_none` | When every region trims blank, every reachable state has `output = none`, from `Inv.output_sound` and the empty transcript; no output is published at any point. |
 | `zero_interval_regions_are_skipped` | Every zero-interval detection is dropped before the journal. |
 | `zero_interval_regions_discard_not_publish` | When every detection has a zero interval, the run has no records and completes as `NoSpeech` with the journal discarded. |
 | `replay_impossible_of_mismatch` | If the stored record lookup and the detected region lookup at `cursor` have different boundaries, no actual `Step` has the shape of `Step.replay`: the replay constructor cannot fire in a mismatch state. |
-| `rust_whitespace_and_line_breaks` | `trimBlank` treats U+3000 and other Unicode `White_Space` characters as blank and U+200B as non-blank; CR and LF each become one space. |
+| `rust_whitespace_and_line_breaks` | `isWhiteSpace '\u200B' = false`, `trimBlank` treats U+3000 and other Unicode `White_Space` characters as blank and U+200B as non-blank; CR and LF each become one space. |
 | `zero_interval_is_not_active` | A concrete zero-interval detection is inactive, is dropped by `detected`, and leaves only blank full-width text in the mixed example. |
 | `all_blank_and_zero_interval_discard_not_publish` | Full-width blank text plus a zero-interval speech detection completes as `NoSpeech` with the journal discarded, not as publication. |
 | `chain_liveStep_is_step` | A `LiveStep` chain is a chain of `Step`s. |
@@ -112,7 +118,7 @@ sh verification/anneal/capture.sh "$work" "$work/capture"
 - When `frames_to_ticks` changes, compare the Rust expression with `nearestTick` and `framesToTicks` in `lean/TickRounding.lean`. The half-tick bound applies before saturation. The Rust test `a_frame_length_is_rounded_to_the_nearest_tick` checks every frame count from 0 through 2,000,000 for 12 time-base and rate pairs. The bound alone permits either direction at a tie.
 - Kani substitutes a nonnegative length for `frames_to_ticks` in the clock monotonicity check. Two gap checks substitute an arbitrary sample count for `ticks_to_samples`. Review the stubs if either conversion changes its range.
 - When `arrive`, `note_lost` or `drain` changes, update the corresponding Quint transitions and replay the same events in `quint_loss_traces`. Compare output length, damage count and the first damage position. The models and Rust are maintained separately.
-- When a record, the ending frame, `render_stage`, `settle` or `transcribe`'s output checks change, update `journal.qnt`, `journal_faults.py` and `lean/Recovery.lean`. The journal model assumes the ASR gives the same text for the same audio, which the identity hash pins, and treats one record as one step. Keep `renderRecords` compared with the separately written `referenceLines`, keep `trimBlank` on the Rust Unicode `White_Space` set and `renderedLine` on CR/LF replacement, keep `detected` aligned with `Pass::emit` skipping empty spans, and keep `Boundary::Valid` aligned with the Kani check on `Boundary::decode`.
+- When a record, the ending frame, `render_stage`, `settle` or `transcribe`'s output checks change, update `journal.qnt`, `journal_faults.py` and `lean/Recovery.lean`. The journal model assumes the ASR gives the same text for the same audio, which the identity hash pins, and treats one record as one step. Keep `renderRecords` compared with the separately written `referenceLines`, keep `trimBlank` on the Rust Unicode `White_Space` set (U+200B is not whitespace) and `renderedLine` on CR/LF replacement, keep `detected` aligned with `Pass::emit` clamping each span to `pushed` and skipping the empty results (the Lean input regions are already clamped), keep `Boundary::Valid` aligned with the Kani check on `Boundary::decode`, and keep `TerminalStep` requiring `cursor = records.length`.
 
 ## Checking that failures are detected
 
@@ -120,6 +126,6 @@ Use a disposable copy for the first three checks. Run each original command succ
 
 1. In `next_start`, replace `pts.saturating_add(length)` with `pts + length`. Kani should report addition overflow in `the_clock_never_moves_backwards`.
 2. In `nearestTick`, replace `(n + p / 2) / p` with `n / p`. Lean should reject `roundedTicks_error`.
-3. In `lean/Recovery.lean`'s `renderRecords`, replace `if trimBlank r.text then renderRecords rs` with `if false then renderRecords rs`. Lean should reject `renderRecords_continuousRecords`, because `referenceLines` still omits the blank record. Restore it; then add `asr := s.asr + 1` to `Step.replay`'s result and Lean should reject `step_preserves_inv`'s `asr_eq`. Restore it. Then replace the chain's start `s` with `initialState` in `live_completion_aux`'s conclusion: Lean should reject the proof, which builds the chain from `s`. Restore it. Then delete the `(hmatch : rec.boundary = reg.boundary)` premise from `Step.replay`: Lean should reject `replay_impossible_of_mismatch`, which needs the equality to exclude a mismatched replay. Restore it.
+3. In `lean/Recovery.lean`'s `renderRecords`, replace `if trimBlank r.text then renderRecords rs` with `if false then renderRecords rs`. Lean should reject `renderRecords_continuousRecords`, because `referenceLines` still omits the blank record. Restore it; then add `asr := s.asr + 1` to `Step.replay`'s result and Lean should reject `step_preserves_inv`'s `asr_eq`. Restore it. Then replace the chain's start `s` with `initialState` in `live_completion_aux`'s conclusion: Lean should reject the proof, which builds the chain from `s`. Restore it. Then delete the `(hmatch : rec.boundary = reg.boundary)` premise from `Step.replay`: Lean should reject `replay_impossible_of_mismatch`, which needs the equality to exclude a mismatched replay. Restore it. Then delete the `(hcursor : s.cursor = s.records.length)` premise from `TerminalStep.discard`: Lean should reject `surplus_records_reject_terminal`, which needs that equality to exclude a terminal step when records are surplus. Restore it. Then add `'\u200B'` to `isWhiteSpace`'s character list: Lean should reject `rust_whitespace_and_line_breaks`, which pins U+200B as non-whitespace. Restore it.
 4. After the Quint job, run `python verification/quint/faults.py`. Each of the five mutations must violate its expected invariant within four transitions.
 5. Run `python verification/quint/journal_faults.py`. Each of the eight journal mutations must be caught by the invariant it names within its step bound.
