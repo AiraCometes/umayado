@@ -5,15 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 
 : "${QUINT_MAX_STEPS:=8}"
-# From a fresh start a run publishes within 5 steps, a journal torn by a crash
-# is rewritten, replayed and published within 10, and an edited transcript is
-# refused within 8. 12 is the first bound that also publishes after a second
-# crash during a replay, but it takes several times longer than 10, which is
-# the default.
 : "${JOURNAL_MAX_STEPS:=10}"
-# A journal written by another version of the program shows its refusal within
-# 5 steps; 6 leaves one transition of slack. The run is checked separately
-# because its starting states are not ones the code reaches from `init`.
 : "${DAMAGED_MAX_STEPS:=6}"
 
 command -v node >/dev/null || { echo "node is needed for quint" >&2; exit 1; }
@@ -65,10 +57,6 @@ npx --no-install quint run journal.qnt \
   --max-steps=16 \
   --invariant=inv
 
-# The mutation scripts rewrite one anchor each. A model edit that removes an
-# anchor would leave the model unchanged and the check passing, so every CI run
-# checks the anchors without running Apalache. The full injection, which needs
-# a verify per fault, is run by hand: see the README.
 # `python3` is a Store stub on Windows that exits without running anything, so
 # the candidate has to start, not just exist.
 PYTHON=

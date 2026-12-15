@@ -9,7 +9,6 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 | Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model below. |
 | Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, and the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
 
-
 ## Recovery model
 
 `lean/Recovery.lean` models an arbitrary finite list of regions (`Region` carries
@@ -37,9 +36,10 @@ records therefore reject every terminal transition.
 number of crashes and restarts. `Reachable` fixes its start at `initialState`,
 so `Chain` names a finite chain of transitions with both ends explicit and
 `reachable_iff_chain` shows it agrees with `Reachable` at `initialState`.
-`Stalls s t` holds when a step stops the process with the output and journal
-untouched, which is what both crashes do (`crashComplete_stalls`,
-`crashTorn_stalls`), and `LiveStep` is a `Step` that does not stall. `Finished`
+`StopsWithoutFinishing s t` holds when a step stops the process without
+changing the output or discarding the journal, which is what both crashes do
+(`crashComplete_stops_without_finishing`, `crashTorn_stops_without_finishing`),
+and `LiveStep` is a `Step` that does not stop without finishing. `Finished`
 names the two terminal outcomes, publication of a non-empty transcript or
 `NoSpeech` with an empty transcript and a discarded journal. The audited
 theorems are:
@@ -64,10 +64,10 @@ theorems are:
 | `zero_interval_regions_discard_not_publish` | When every detection has a zero interval, the run has no records and completes as `NoSpeech` with the journal discarded. |
 | `replay_impossible_of_mismatch` | If the stored record lookup and the detected region lookup at `cursor` have different boundaries, no actual `Step` has the shape of `Step.replay`: the replay constructor cannot fire in a mismatch state. |
 | `rust_whitespace_and_line_breaks` | `isWhiteSpace '\u200B' = false`, `trimBlank` treats U+3000 and other Unicode `White_Space` characters as blank and U+200B as non-blank; CR and LF each become one space. |
-| `zero_interval_is_not_active` | A concrete zero-interval detection is inactive, is dropped by `detected`, and leaves only blank full-width text in the mixed example. |
+| `zero_interval_is_dropped_and_blank_renders_no_lines` | A concrete zero-interval detection fails `Boundary.Valid`, is dropped by `detected`, and leaves only blank full-width text, which renders no lines, in the mixed example. |
 | `all_blank_and_zero_interval_discard_not_publish` | Full-width blank text plus a zero-interval speech detection completes as `NoSpeech` with the journal discarded, not as publication. |
 | `chain_liveStep_is_step` | A `LiveStep` chain is a chain of `Step`s. |
-| `crash_not_liveStep` | Neither `crashComplete` nor `crashTorn` ends a `LiveStep`, because both stall (`crashComplete_stalls`, `crashTorn_stalls`), so a `LiveStep` chain contains no crash. |
+| `crash_not_liveStep` | Neither `crashComplete` nor `crashTorn` ends a `LiveStep`, because both stop without finishing (`crashComplete_stops_without_finishing`, `crashTorn_stops_without_finishing`), so a `LiveStep` chain contains no crash. |
 | `whitespace_is_recorded_but_not_rendered` | A concrete whitespace-only region is kept as a record, omitted from the transcript, and CR/LF in a text result become spaces. |
 
 `referenceLines` is written separately from `renderRecords`, so a regression in

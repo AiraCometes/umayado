@@ -7,7 +7,7 @@ and the step bound that reaches a state showing it. `quint verify` has to name
 that invariant in a counterexample, so a run that fails for any other reason
 does not count as a catch.
 
-    python verification/quint/journal_faults.py [--check-anchors]
+    python verification/quint/journal_faults.py [--check-anchors] [--max-steps N]
 
 The bounds are the shortest paths that show each fault: one step less and the
 named invariant holds. The faults whose guard only a journal from another
@@ -49,7 +49,7 @@ FAULTS: list[Fault] = [
     Fault(
         "a torn tail is read as a record",
         "recordsAreTheDetectedPrefix",
-        '      .with("file", whole(s.file))',
+        '      .with("file", withoutTornTail(s.file))',
         '      .with("file", s.file)',
         steps=3,
     ),
@@ -63,13 +63,13 @@ FAULTS: list[Fault] = [
     Fault(
         "a record is appended over one that was not replayed",
         "recordsAreTheDetectedPrefix",
-        "    cursor == whole(s.file).length(),\n"
-        "    s.file == whole(s.file),\n"
+        "    cursor == withoutTornTail(s.file).length(),\n"
+        "    s.file == withoutTornTail(s.file),\n"
         "    s' = s\n"
         '      .with("taken", s.taken.append(truth.nth(cursor)))\n'
         '      .with("file", s.file.append(truth.nth(cursor)))\n'
         '      .with("synced", s.file.length() + 1)',
-        "    s.file == whole(s.file),\n"
+        "    s.file == withoutTornTail(s.file),\n"
         "    s' = s\n"
         '      .with("taken", s.taken.append(truth.nth(cursor)))\n'
         '      .with("file", s.file.append(truth.nth(cursor)))\n'
@@ -86,15 +86,15 @@ FAULTS: list[Fault] = [
     Fault(
         "publishing replaces a file it did not write",
         "anExistingFileSurvives",
-        "    s.ending == lines.length(),\n    s.out == Absent,",
-        "    s.ending == lines.length(),",
+        "    s.ending == renderedLines.length(),\n    s.out == Absent,",
+        "    s.ending == renderedLines.length(),",
         steps=6,
     ),
     Fault(
         "settling trusts the count but not the bytes",
         "theTranscriptIsTheRunsOwn",
-        "    s.out == Present(lines),\n    s.file == whole(s.file),",
-        "    s.file == whole(s.file),",
+        "    s.out == Present(renderedLines),\n    s.file == withoutTornTail(s.file),",
+        "    s.file == withoutTornTail(s.file),",
         steps=8,
     ),
     Fault(
@@ -116,7 +116,7 @@ FAULTS: list[Fault] = [
     Fault(
         "publishing accepts an ending that contradicts the records",
         "aDamagedJournalIsRefused",
-        "    s.ending == lines.length(),\n    s.out == Absent,",
+        "    s.ending == renderedLines.length(),\n    s.out == Absent,",
         "    s.out == Absent,",
         steps=5,
         init="damagedInit",
@@ -124,7 +124,7 @@ FAULTS: list[Fault] = [
     Fault(
         "settling accepts an ending that contradicts the records",
         "aDamagedJournalIsRefused",
-        "    s.ending != -1,\n    s.ending == lines.length(),\n  }",
+        "    s.ending != -1,\n    s.ending == renderedLines.length(),\n  }",
         "    s.ending != -1,\n  }",
         steps=2,
         init="damagedInit",

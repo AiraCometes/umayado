@@ -2,32 +2,6 @@ import Lean
 
 set_option autoImplicit false
 
-/-!
-`src/resume.rs` records one sync'd frame per recognised region, including a
-region whose ASR text trims to blank, and replays the committed prefix on the
-next invocation without calling the ASR. This file models an arbitrary finite
-list of regions, commits, and any finite number of crashes and restarts. It
-proves that the journal is always a prefix of the uninterrupted run's records,
-that replay never runs the ASR for a committed record, and that a completed
-recovered run publishes the same lines as a run that was never interrupted.
-
-The model matches the Rust boundary checks and text handling: `trimBlank` uses
-the Unicode `White_Space` set of `str::trim` (including U+3000, excluding
-U+200B), and `renderedLine` maps each CR and LF to one space as `render_stage`
-does. The model's `regions` are the detector's regions after `Pass::emit` has
-clamped each span to `pushed`; `detected` drops those whose clamped span is
-empty before the journal sees them. A run whose detected regions render to no
-lines ends in `NoSpeech`, discards the journal and publishes nothing; a
-non-blank run writes the ending and publishes its lines.
-
-The model fixes the ASR answer per region (the identity hash pins the input,
-models, DLL and thread count), treats a boundary match as the equality of the
-ordinal, span, pushed sample position and audio hash checked by `Journal::text`,
-and assumes `File::sync_all` either leaves the last unsynced frame complete or
-tears it off. The bit-level `Boundary::decode` check and torn frame bytes are
-covered by Kani and the Rust tests; `verification/README.md` records the alignment.
--/
-
 namespace Umayado.Recovery
 
 abbrev Text := List Char
@@ -39,15 +13,12 @@ def isWhiteSpace (c : Char) : Bool :=
     '\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009', '\u200A',
     '\u2028', '\u2029', '\u202F', '\u205F', '\u3000'])
 
-/-- `str::trim().is_empty()` in the model: every character is Unicode White_Space. -/
 def trimBlank (text : Text) : Bool :=
   text.all isWhiteSpace
 
-/-- The per-character replacement `replace(['\n', '\r'], " ")`. -/
 def normalizeLineBreak (c : Char) : Char :=
   if c = '\n' ∨ c = '\r' then ' ' else c
 
-/-- The line `render_stage` writes: CR and LF become spaces, then the line ends. -/
 def renderedLine (text : Text) : Text :=
   text.map normalizeLineBreak
 
@@ -59,7 +30,6 @@ structure Boundary where
   audio : Nat
   deriving DecidableEq, Repr
 
-/-- What `Boundary::decode` and `Journal::text` require of a stored boundary. -/
 abbrev Boundary.Valid (b : Boundary) : Prop :=
   b.start < b.stop ∧ b.stop ≤ b.pushed
 
@@ -68,12 +38,9 @@ structure Region where
   text : Text
   deriving DecidableEq, Repr
 
-/-- A region whose span is non-empty after `Pass::emit` clamps it to `pushed`. -/
 def Region.Active (r : Region) : Bool :=
   decide (Boundary.Valid r.boundary)
 
-/-- The regions after `Pass::emit`: the input `regions` are already clamped to
-`pushed`, and this drops those whose clamped span is empty. -/
 def detected (regions : List Region) : List Region :=
   regions.filter Region.Active
 
@@ -89,19 +56,15 @@ def toRecord (r : Region) : Record :=
 
 end Region
 
-/-- One record per detected region, including blank results. -/
 def continuousRecords (regions : List Region) : List Record :=
   regions.map Region.toRecord
 
-/-- The lines `render_stage` writes: every non-blank record in order. -/
 def renderRecords : List Record → List Text
   | [] => []
   | r :: rs =>
       if trimBlank r.text then renderRecords rs
       else renderedLine r.text :: renderRecords rs
 
-/-- The uninterrupted run's transcript, written separately from `renderRecords`
-so a regression in `renderRecords` cannot move both sides of a comparison. -/
 def referenceLines : List Region → List Text
   | [] => []
   | r :: rs =>
@@ -115,27 +78,16 @@ def countLines (records : List Record) : Nat :=
   (renderRecords records).length
 
 structure State where
-  /-- Regions taken in the current invocation, replayed or recognised. -/
   cursor : Nat
-  /-- Records the journal held when the current invocation opened it. -/
   opened : Nat
-  /-- Complete record frames currently on disk (a torn tail is not a record). -/
   records : List Record
-  /-- How many of those frames are known synced. -/
   synced : Nat
-  /-- Records replayed in the current invocation instead of running the ASR. -/
   replayed : Nat
-  /-- ASR calls in the current invocation. -/
   asr : Nat
-  /-- Whether a process is running. -/
   live : Bool
-  /-- Whether disk ends in a torn frame that `Journal::new` / `read_frame` cuts. -/
   torn : Bool
-  /-- The line count stored in the ending frame, when the journal has one. -/
   ending : Option Nat
-  /-- Lines published at the output path, when publication happened. -/
   output : Option (List Text)
-  /-- Whether the journal was removed after publication or `NoSpeech`. -/
   discarded : Bool
 
 def initialState : State where
@@ -164,10 +116,6 @@ inductive Finished (regions : List Region) : State → Prop where
       (hdiscarded : s.discarded = true) :
       Finished regions s
 
-/-- Terminal transitions once every region is taken: write or check the
-ending, discard the journal on `NoSpeech`, or publish the transcript. Each
-requires every recorded frame to be consumed (`cursor = records.length`), so
-surplus records reject the ending. -/
 inductive TerminalStep (regions : List Region) : State → State → Prop where
   | finish (s : State)
       (hlive : s.live = true)
@@ -201,19 +149,10 @@ inductive TerminalStep (regions : List Region) : State → State → Prop where
             output := some (renderRecords s.records)
             discarded := true }
 
-/-- A terminal transition leaves the cursor alone. -/
 theorem TerminalStep.cursor_eq {regions : List Region} {s t : State}
     (h : TerminalStep regions s t) : t.cursor = s.cursor := by
   cases h <;> rfl
 
-/-- Transitions mirroring `Journal::text`, `append`, `cut`, `end`, `publish` and
-the `NoSpeech` discard in `transcribe`. A write is `recognize` followed by
-`commit` (its `sync_all`); a crash can land between them, leaving the frame
-complete or torn. `reopen` cuts a torn tail and restarts replay from the first
-region. `terminal` embeds `TerminalStep`: `discard` removes the journal without
-writing an ending or output when every record renders blank; `publish`
-requires at least one rendered line; all three require
-`cursor = records.length`. -/
 inductive Step (regions : List Region) : State → State → Prop where
   | replay (s : State) (rec : Record) (reg : Region)
       (hlive : s.live = true)
@@ -265,7 +204,6 @@ inductive Step (regions : List Region) : State → State → Prop where
   | terminal {s t : State} (hterm : TerminalStep regions s t) :
       Step regions s t
 
-/-- The state update made by `Step.replay`. -/
 def ReplayResult (s t : State) : Prop :=
   t = { s with cursor := s.cursor + 1, replayed := s.replayed + 1 }
 
@@ -282,45 +220,35 @@ theorem replayed {s t : State} (h : ReplayResult s t) :
 
 end ReplayResult
 
-/-- `crashComplete` and `crashTorn` leave the process stopped with the output
-untouched. `publish` changes the output, and `discard` removes the journal, so
-neither of those stalls. -/
-def Stalls (s t : State) : Prop :=
+def StopsWithoutFinishing (s t : State) : Prop :=
   t.live = false ∧ t.output = s.output ∧ t.discarded = s.discarded
 
-/-- A transition that keeps a recovered run going: a `Step` that is not a crash. -/
 def LiveStep (regions : List Region) (s t : State) : Prop :=
-  Step regions s t ∧ ¬ Stalls s t
+  Step regions s t ∧ ¬ StopsWithoutFinishing s t
 
 theorem LiveStep.of_live {regions : List Region} {s t : State}
     (h : Step regions s t) (hlive : t.live = true) : LiveStep regions s t := by
   refine ⟨h, ?_⟩
-  simp [Stalls, hlive]
+  simp [StopsWithoutFinishing, hlive]
 
-/-- The result of `crashComplete` is a step that stalls. -/
-theorem crashComplete_stalls (s : State) :
-    Stalls s { s with live := false, torn := false, synced := s.records.length } :=
+theorem crashComplete_stops_without_finishing (s : State) :
+    StopsWithoutFinishing s { s with live := false, torn := false, synced := s.records.length } :=
   ⟨rfl, rfl, rfl⟩
 
-/-- The result of `crashTorn` is a step that stalls. -/
-theorem crashTorn_stalls (s : State) :
-    Stalls s { s with live := false, torn := true, records := s.records.take s.synced } :=
+theorem crashTorn_stops_without_finishing (s : State) :
+    StopsWithoutFinishing s { s with live := false, torn := true, records := s.records.take s.synced } :=
   ⟨rfl, rfl, rfl⟩
 
-/-- Neither crash ends a `LiveStep`, so a `LiveStep` chain contains no crash. -/
 theorem crash_not_liveStep {regions : List Region} (s : State) :
     ¬ LiveStep regions s { s with live := false, torn := false, synced := s.records.length } ∧
       ¬ LiveStep regions s
         { s with live := false, torn := true, records := s.records.take s.synced } :=
-  ⟨fun h => h.2 (crashComplete_stalls s), fun h => h.2 (crashTorn_stalls s)⟩
+  ⟨fun h => h.2 (crashComplete_stops_without_finishing s), fun h => h.2 (crashTorn_stops_without_finishing s)⟩
 
 inductive Reachable (regions : List Region) : State → Prop where
   | initial : Reachable regions initialState
   | step {s t : State} : Reachable regions s → Step regions s t → Reachable regions t
 
-/-- A finite chain of transitions. `Reachable` fixes the start at `initialState`,
-so it cannot say that a particular state leads to another; `Chain` names both
-ends, which is what a completion claim needs. -/
 inductive Chain (r : State → State → Prop) : State → State → Prop where
   | refl (s : State) : Chain r s s
   | step {s t u : State} : r s t → Chain r t u → Chain r s u
@@ -344,7 +272,6 @@ theorem mono {r q : State → State → Prop}
 
 end Chain
 
-/-- Reachability is a chain from the initial state. -/
 theorem chain_of_reachable {regions : List Region} {s : State}
     (h : Reachable regions s) : Chain (Step regions) initialState s := by
   induction h with
@@ -356,25 +283,18 @@ theorem reachable_of_chain {regions : List Region} {s : State} (hs : Reachable r
   | _, .refl _ => hs
   | _, .step hstep rest => reachable_of_chain (Reachable.step hs hstep) rest
 
-/-- `Reachable` is `Chain` from `initialState`, so a path claim from a named
-state is neither more nor less than the old reachability. -/
 theorem reachable_iff_chain {regions : List Region} {t : State} :
     Reachable regions t ↔ Chain (Step regions) initialState t :=
   ⟨chain_of_reachable, reachable_of_chain .initial⟩
 
-/-- The stall-free continuation is a path of `Step`s. -/
 theorem chain_liveStep_is_step {regions : List Region} {s t : State}
     (h : Chain (LiveStep regions) s t) : Chain (Step regions) s t :=
   Chain.mono (fun hst => hst.1) h
 
 structure Inv (regions : List Region) (s : State) : Prop where
-  /-- The journal on disk is a prefix of the continuous run's records, blanks
-  included. -/
   records_prefix : s.records <+: continuousRecords regions
   synced_bounds : s.synced ≤ s.records.length ∧ s.opened ≤ s.synced
   cursor_le_regions : s.cursor ≤ regions.length
-  /-- Replay consumes exactly the committed prefix that existed at open, and
-  every region taken is either replayed or one ASR call. -/
   replay_count :
     s.replayed = Nat.min s.cursor s.opened ∧
       s.asr = s.cursor - s.replayed
@@ -384,10 +304,8 @@ structure Inv (regions : List Region) (s : State) : Prop where
   ending_sound : ∀ k, s.ending = some k →
     s.synced = s.records.length ∧ s.records.length = regions.length ∧
       k = (continuousLines regions).length ∧ 0 < k
-  /-- A published transcript is non-empty and matches the uninterrupted run. -/
   output_sound : ∀ out, s.output = some out →
     out = continuousLines regions ∧ out ≠ [] ∧ s.live = false ∧ s.discarded = true
-  /-- Every discarded terminal state is silent: no speech and no output. -/
   discarded_sound : s.discarded = true →
     s.live = false ∧ (s.output = none → continuousLines regions = [])
 
@@ -781,30 +699,22 @@ theorem reachable_inv {regions : List Region} {s : State}
   | initial => exact initialInv regions
   | step _ hstep ih => exact step_preserves_inv hstep ih
 
-/-- The journal on disk is always a prefix of the uninterrupted run's records,
-blanks included. -/
 theorem records_are_prefix {regions : List Region} {s : State}
     (h : Reachable regions s) : s.records <+: continuousRecords regions :=
   (reachable_inv h).records_prefix
 
-/-- Replay takes only the committed prefix that existed when the invocation
-opened, and every region taken is either replayed or one ASR call. -/
 theorem replay_skips_recognition {regions : List Region} {s : State}
     (h : Reachable regions s) :
     s.replayed = Nat.min s.cursor s.opened ∧
       s.asr = s.cursor - s.replayed :=
   (reachable_inv h).replay_count
 
-/-- ASR calls in an invocation are exactly the regions taken beyond the
-committed prefix; a committed record is never recognised again. -/
 theorem asr_calls_only_for_uncommitted {regions : List Region} {s : State}
     (h : Reachable regions s) :
     s.asr = s.cursor - Nat.min s.cursor s.opened := by
   have hi := reachable_inv h
   rw [hi.asr_eq, hi.replayed_eq]
 
-/-- On completion the invocation replayed every committed record and called
-the ASR only for the rest. -/
 theorem completion_replay_count {regions : List Region} {s : State}
     (h : Reachable regions s) (hcomplete : s.cursor = regions.length) :
     s.replayed = s.opened ∧ s.asr = regions.length - s.opened := by
@@ -824,39 +734,29 @@ theorem completion_replay_count {regions : List Region} {s : State}
   rw [hrep, hcomplete] at hasr
   exact hasr
 
-/-- A completed live run's journal holds exactly the uninterrupted records,
-blanks included. -/
 theorem completed_records_are_continuous {regions : List Region} {s : State}
     (h : Reachable regions s) (hlive : s.live = true)
     (hcomplete : s.cursor = regions.length) :
     s.records = continuousRecords regions :=
   records_of_live_complete (reachable_inv h) hlive hcomplete
 
-/-- The stored ending counts the reference transcript's lines, not blank
-records. -/
 theorem ending_counts_lines {regions : List Region} {s : State} {k : Nat}
     (h : Reachable regions s) (hk : s.ending = some k) :
     k = (continuousLines regions).length :=
   ((reachable_inv h).ending_sound k hk).2.2.1
 
-/-- A recovered run's published transcript equals the uninterrupted run's
-transcript, for any region list and any finite sequence of crashes. -/
 theorem completed_transcript_matches_continuous
     {regions : List Region} {s : State} {out : List Text}
     (h : Reachable regions s) (hout : s.output = some out) :
     out = continuousLines regions :=
   ((reachable_inv h).output_sound out hout).1
 
-/-- Looking up a position inside a prefix finds the same element in the whole. -/
 theorem isPrefix_getElem? {α : Type} {xs ys : List α} {i : Nat}
     (h : xs <+: ys) (hi : i < xs.length) : xs[i]? = ys[i]? := by
   obtain ⟨suffix, rfl⟩ := h
   rw [List.getElem?_append]
   simp [hi]
 
-/-- A state whose stored record boundary differs from the re-detected region's
-boundary has no transition with the shape of `Step.replay`: the actual
-`Step.replay` constructor cannot fire. -/
 theorem replay_impossible_of_mismatch (regions : List Region) (s : State)
     (rec : Record) (reg : Region)
     (hrecord : s.records[s.cursor]? = some rec)
@@ -895,10 +795,6 @@ theorem replay_impossible_of_mismatch (regions : List Region) (s : State)
       have ht := TerminalStep.cursor_eq hterm
       omega
 
-/-- Surplus recorded frames (`cursor < records.length`) reject every terminal
-transition: `finish`, `discard` and `publish` each require
-`cursor = records.length`, so they cannot fire before the surplus frames are
-consumed. -/
 theorem surplus_records_reject_terminal {regions : List Region} {s t : State}
     (hsurplus : s.cursor < s.records.length) :
     ¬ TerminalStep regions s t := by
@@ -914,11 +810,6 @@ def pendingWrites (s : State) : Nat :=
 def progressMeasure (regions : List Region) (s : State) : Nat :=
   (regions.length - s.cursor) * 2 + pendingWrites s
 
-/-- From a live, unpublished state there exists a finite stall-free completion
-path: it commits pending writes, replays or recognises regions, then publishes
-a non-empty transcript or discards the journal on `NoSpeech`. The proof inducts
-on `progressMeasure`, which decreases on the commit, replay and recognition
-steps that path chooses; it does not claim progress on every enabled step. -/
 theorem live_completion_aux (regions : List Region) :
     ∀ (k : Nat) (s : State),
       Reachable regions s →
@@ -1050,7 +941,7 @@ theorem live_completion_aux (regions : List Region) :
                   hempty hending_none hout)
             have hdiscard_live : LiveStep regions s t := by
               refine ⟨hstep, ?_⟩
-              simp [Stalls, t, hout, hinv.live_not_discarded hlive]
+              simp [StopsWithoutFinishing, t, hout, hinv.live_not_discarded hlive]
             refine ⟨t, Chain.single hdiscard_live, ?_⟩
             exact Finished.noSpeech t hlines_empty hout rfl rfl
           · have hcount_pos : 0 < countLines s.records := by omega
@@ -1087,7 +978,7 @@ theorem live_completion_aux (regions : List Region) :
               refine ⟨hstep2, ?_⟩
               intro hstall
               have hdisc := hinv.live_not_discarded hlive1
-              simp [Stalls, t2, t1, hout, hdisc] at hstall
+              simp [StopsWithoutFinishing, t2, t1, hout, hdisc] at hstall
             have hlines : renderRecords t1.records = continuousLines regions := by
               change renderRecords s.records = continuousLines regions
               rw [hrecs]
@@ -1099,10 +990,6 @@ theorem live_completion_aux (regions : List Region) :
               change some (renderRecords t1.records) = some (continuousLines regions)
               rw [hlines]
 
-/-- Every reachable state has a finite path of live steps to the run's outcome:
-a published non-empty transcript, or `NoSpeech` with the journal discarded.
-No step on that path is a crash. The theorem asserts existence of a completion
-path, not that every live step decreases `progressMeasure` or terminates. -/
 theorem recovery_completes (regions : List Region) (s : State)
     (hs : Reachable regions s) :
     ∃ t, Chain (LiveStep regions) s t ∧ Reachable regions t ∧ Finished regions t := by
@@ -1144,7 +1031,7 @@ theorem recovery_completes (regions : List Region) (s : State)
               replayed := 0
               asr := 0 }
         have hstep : Step regions s t := Step.reopen s hnotlive houtput_none hnotdiscarded
-        have hreopen : LiveStep regions s t := ⟨hstep, by simp [Stalls, t]⟩
+        have hreopen : LiveStep regions s t := ⟨hstep, by simp [StopsWithoutFinishing, t]⟩
         have hreach : Reachable regions t := Reachable.step hs hstep
         have hliveT : t.live = true := rfl
         have houtT : t.output = none := houtput_none
@@ -1154,8 +1041,6 @@ theorem recovery_completes (regions : List Region) (s : State)
         have hpath : Chain (LiveStep regions) s u := Chain.step hreopen hchain
         exact ⟨u, hpath, reachable_of_chain hs (chain_liveStep_is_step hpath), hfin⟩
 
-/-- A non-empty uninterrupted transcript is always published, never discarded
-as silence. -/
 theorem recovery_publishes_nonempty (regions : List Region) (s : State)
     (hs : Reachable regions s) (hlines : continuousLines regions ≠ []) :
     ∃ t, Chain (LiveStep regions) s t ∧ Reachable regions t ∧
@@ -1166,8 +1051,6 @@ theorem recovery_publishes_nonempty (regions : List Region) (s : State)
   | published hout hlive hdisc => exact ⟨t, hchain, hreach, hout, hlive, hdisc⟩
   | noSpeech hempty _ _ _ => exact absurd hempty hlines
 
-/-- An empty uninterrupted transcript is `NoSpeech`: the journal is discarded
-and no empty transcript is published. -/
 theorem recovery_discards_no_speech (regions : List Region) (s : State)
     (hs : Reachable regions s) (hempty : continuousLines regions = []) :
     ∃ t, Chain (LiveStep regions) s t ∧ Reachable regions t ∧
@@ -1182,7 +1065,6 @@ theorem recovery_discards_no_speech (regions : List Region) (s : State)
   | noSpeech _ hout hlive hdisc =>
       exact ⟨t, hchain, hreach, hout, hdisc, hlive⟩
 
-/-- A single blank character is enough to make text render to no line. -/
 theorem continuousLines_eq_nil_of_all_blank {regions : List Region}
     (h : ∀ r ∈ regions, trimBlank r.text = true) :
     continuousLines regions = [] := by
@@ -1197,8 +1079,6 @@ theorem continuousLines_eq_nil_of_all_blank {regions : List Region}
         simpa [continuousLines] using ih hrs
       simp [continuousLines, referenceLines, hr, hrest]
 
-/-- All-whitespace input completes as `NoSpeech` with the journal discarded;
-it never publishes an empty transcript. -/
 theorem all_blank_regions_discard_not_publish (regions : List Region)
     (hblank : ∀ r ∈ regions, trimBlank r.text = true) :
     continuousLines regions = [] ∧
@@ -1212,9 +1092,6 @@ theorem all_blank_regions_discard_not_publish (regions : List Region)
     recovery_discards_no_speech regions s hs hlines
   exact ⟨t, hchain, hout, hdisc, hlive⟩
 
-/-- When every region trims blank, every reachable state has no published
-output: `Inv.output_sound` forces any output to be the empty transcript, which
-it also forbids. -/
 theorem all_blank_reachable_output_none (regions : List Region)
     (hblank : ∀ r ∈ regions, trimBlank r.text = true) :
     ∀ s, Reachable regions s → s.output = none := by
@@ -1227,8 +1104,6 @@ theorem all_blank_reachable_output_none (regions : List Region)
       rw [hlines] at hsnd
       exact absurd hsnd.1 hsnd.2.1
 
-/-- Every detection whose span is zero-interval after clamping to `pushed` is
-dropped before the journal. -/
 theorem zero_interval_regions_are_skipped (regions : List Region)
     (hzero : ∀ r ∈ regions, r.boundary.start = r.boundary.stop) :
     detected regions = [] := by
@@ -1238,8 +1113,6 @@ theorem zero_interval_regions_are_skipped (regions : List Region)
   have hrzero : r.boundary.start = r.boundary.stop := hzero r hr
   simp [Region.Active, Boundary.Valid, hrzero]
 
-/-- A run whose detections are all zero-interval has no records and completes
-as `NoSpeech`, discarding the journal instead of publishing. -/
 theorem zero_interval_regions_discard_not_publish (regions : List Region)
     (hzero : ∀ r ∈ regions, r.boundary.start = r.boundary.stop) :
     detected regions = [] ∧
@@ -1279,9 +1152,6 @@ private def zeroSpanRegion : Region :=
 private def speechRegion : Region :=
   { boundary := sampleBoundary 1, text := ['a', '\n', 'b'] }
 
-/-- Rust's `str::trim` treats Unicode `White_Space`, including the ideographic
-space U+3000, as blank and not U+200B, and `replace(['\n', '\r'], " ")` maps
-each CR and LF to one space. -/
 theorem rust_whitespace_and_line_breaks :
     isWhiteSpace '\u200B' = false ∧
       trimBlank ['\u3000'] = true ∧
@@ -1290,26 +1160,19 @@ theorem rust_whitespace_and_line_breaks :
       renderedLine ['a', '\r', '\n', '\u3000'] = ['a', ' ', ' ', '\u3000'] := by
   decide
 
-/-- A concrete sequence with a whitespace-only region: the blank result is
-kept as a record, is omitted from the transcript, and a newline in a text
-result becomes a space. -/
 theorem whitespace_is_recorded_but_not_rendered :
     (continuousRecords [blankRegion, speechRegion]).length = 2 ∧
       (continuousLines [blankRegion, speechRegion]).length = 1 ∧
       continuousLines [blankRegion, speechRegion] = [['a', ' ', 'b']] := by
   decide
 
-/-- Empty spans are dropped before the journal, and a list containing only
-blank or zero-interval regions renders to no lines. -/
-theorem zero_interval_is_not_active :
+theorem zero_interval_is_dropped_and_blank_renders_no_lines :
     detected [zeroSpanRegion, speechRegion] = [speechRegion] ∧
       detected [fullWidthBlankRegion, zeroSpanRegion] = [fullWidthBlankRegion] ∧
       continuousLines (detected [fullWidthBlankRegion, zeroSpanRegion]) = [] ∧
       ¬ Boundary.Valid emptyBoundary := by
   decide
 
-/-- Blank full-width text plus a zero-interval speech detection complete as
-`NoSpeech`: the journal is discarded and no transcript is published. -/
 theorem all_blank_and_zero_interval_discard_not_publish :
     detected [fullWidthBlankRegion, zeroSpanRegion] = [fullWidthBlankRegion] ∧
       continuousLines (detected [fullWidthBlankRegion, zeroSpanRegion]) = [] ∧
@@ -1337,8 +1200,8 @@ run_cmd do
       ``completed_transcript_matches_continuous,
       ``replay_impossible_of_mismatch,
       ``surplus_records_reject_terminal,
-      ``reachable_iff_chain, ``chain_liveStep_is_step, ``crashComplete_stalls,
-      ``crashTorn_stalls, ``crash_not_liveStep,
+      ``reachable_iff_chain, ``chain_liveStep_is_step, ``crashComplete_stops_without_finishing,
+      ``crashTorn_stops_without_finishing, ``crash_not_liveStep,
       ``recovery_completes, ``recovery_publishes_nonempty,
       ``recovery_discards_no_speech,
       ``all_blank_regions_discard_not_publish,
@@ -1346,12 +1209,11 @@ run_cmd do
       ``zero_interval_regions_are_skipped,
       ``zero_interval_regions_discard_not_publish,
       ``rust_whitespace_and_line_breaks,
-      ``zero_interval_is_not_active,
+      ``zero_interval_is_dropped_and_blank_renders_no_lines,
       ``all_blank_and_zero_interval_discard_not_publish,
       ``whitespace_is_recorded_but_not_rendered] do
     for ax in ← Lean.collectAxioms theoremName do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
         throwError "Unexpected axiom {ax} in {theoremName}"
-
 
 end Umayado.Recovery

@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 """Runs a Quint model against mutations that break what it claims.
 
-Each fault is a change to a model that a regression in the Rust it follows
-could make too, together with the invariant that has to report it, the step
-bound that reaches a state showing it, and the initializer to start from.
-`quint verify` has to name that invariant in a counterexample, so a run that
-fails for any other reason does not count as a catch.
-
 `faults.py` and `journal_faults.py` each list their model's faults and share
 this runner:
 
@@ -43,32 +37,23 @@ BROKEN = "\u274c"
 
 
 class Fault(NamedTuple):
-    """One change to the model, and the invariant that has to catch it."""
-
     breaks: str
     caught_by: str
     old: str
     new: str
-    # How many times `old` must appear, so the fault hits the intended sites.
-    occurrences: int = 1
-    # How many transitions the shortest path that shows this fault needs, and
-    # the initializer to start from. Zero takes the script's default bound.
-    steps: int = 0
+    expected_occurrences: int = 1
+    steps: int | None = None
     init: str = "init"
 
 
-def anchors(faults: list[Fault], source: str) -> int:
-    """Report every fault whose anchor no longer appears as often as it
-    expects, and return how many there were. A model edit that changes one of
-    these lines stops the fault from testing anything: `replace` would leave
-    the model unchanged and `quint verify` would pass."""
+def anchor_mismatches(faults: list[Fault], source: str) -> int:
     missing = 0
     for fault in faults:
         count = source.count(fault.old)
-        if count != fault.occurrences:
+        if count != fault.expected_occurrences:
             print(
                 f"cannot inject: {fault.breaks}: its anchor appears {count} times, "
-                f"not {fault.occurrences}"
+                f"not {fault.expected_occurrences}"
             )
             missing += 1
     return missing
@@ -87,8 +72,7 @@ def run(command: list[str]) -> tuple[int, str]:
     return done.returncode, f"{done.stdout or ''}{done.stderr or ''}".strip()
 
 
-def broken(output: str) -> set[str]:
-    """The invariants the counterexample in `output` breaks."""
+def broken_invariants(output: str) -> set[str]:
     return {
         line.split(BROKEN, 1)[1].strip() for line in output.splitlines() if BROKEN in line
     }
@@ -141,7 +125,7 @@ def main(
         sys.stdout.reconfigure(errors="replace")
 
     source = (HERE / model).read_text(encoding="utf-8")
-    missing = anchors(faults, source)
+    missing = anchor_mismatches(faults, source)
     if missing:
         print(f"{missing} fault(s) could not be injected")
         return 2
@@ -151,9 +135,14 @@ def main(
 
     missed = 0
     for fault in faults:
-        within = int(options.max_steps) if options.max_steps else fault.steps or default_steps
+        if options.max_steps:
+            within = int(options.max_steps)
+        elif fault.steps is not None:
+            within = fault.steps
+        else:
+            within = default_steps
         code, output = injected(fault, source, model, within)
-        if code != 0 and fault.caught_by in broken(output):
+        if code != 0 and fault.caught_by in broken_invariants(output):
             print(f"caught by {fault.caught_by}: {fault.breaks} (within {within} steps)")
             continue
         if code == 0:
@@ -161,8 +150,6 @@ def main(
             print(output)
             missed += 1
             continue
-        # No counterexample and no clean model: this fault was not checked, and
-        # the next one would not be either.
         print(
             f"NOT CHECKED: {fault.breaks}: quint verify exited {code} "
             f"without reporting {fault.caught_by}"

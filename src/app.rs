@@ -20,8 +20,8 @@ pub struct Summary {
     /// What the decoder had to skip.
     pub damage: Option<Damage>,
     pub max_window_samples: u64,
-    /// How many utterances took their text from an earlier run of the same
-    /// command instead of the ASR.
+    /// How many regions, including blank ones, reused their text from an
+    /// earlier run of the same command instead of the ASR.
     pub recalled: usize,
 }
 
@@ -191,9 +191,6 @@ fn sidecar(output: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Where a run keeps its resumable state: `output` with `.rsm` appended.
-///
-/// A later invocation with the same arguments goes on from that file instead
-/// of recognizing the same audio twice.
 #[must_use]
 pub fn state_path(output: &Path) -> PathBuf {
     resume::journal_path(output)

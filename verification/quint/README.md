@@ -86,8 +86,9 @@ then takes several times longer. The `--init=damagedInit` run uses
 `quint test` replays fifteen traces: a finished run publishing its lines, a
 torn crash, a complete unsynced record, a blank record across a crash, a
 recrash during a replay, an all-blank run discarded as `NoSpeech`, settle, an
-edited transcript, a foreign file before and during the run, another input's
-header, another input's header with matching records, ending and output, a
+edited transcript, a foreign file before the first record and after the ending,
+another input's header, another input's header with matching records, ending and
+output, a
 stale record, an ending that contradicts the run, and an ending that
 contradicts a settle. `tamperStale`, `tamperEnding` and `changeIdentity` are not
 in `step`: `verify` starts from the states those traces reach instead, and the
@@ -106,3 +107,18 @@ that `sync_all` either keeps a frame whole or leaves it torn; and that records
 below a synced one do not reorder. Byte lengths, checksums, the nonce and the
 stage file are not modelled. The Rust tests truncate a frame at every offset,
 corrupt its last byte, and compare the published bytes.
+
+The model does not include a crash inside `Journal::end`'s own write and sync:
+`append_ending` calls `File::sync_all`, so the model writes the ending in one
+step and has no torn-ending state. The Rust test
+`a_zeroed_terminal_frame_is_written_again` covers that cut. It also omits
+`Journal::finish`'s branch for fewer re-detected regions than records and
+`scan_ending`'s branch for data after the ending, because with `REGIONS` fixed
+the model cannot hold more records than regions or any record after the ending.
+
+`Journal::new`, called by `Journal::open` and `Journal::probe`, calls
+`end_without_zero_padding` only to skip trailing zero bytes when locating the
+end of the last written frame; it does not shorten the file. A torn frame is cut by `Journal::cut` when replay reads
+`Frame::Torn` in `Journal::text`, or in `Journal::finish` after the last
+replayed region, and the cut calls `sync_all`. A complete frame left by a failed
+sync is kept and `Journal::open` syncs it before replay.

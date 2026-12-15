@@ -165,8 +165,7 @@ fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
 fn lock(file: &File) -> Result<(), StateError> {
     fs2::FileExt::try_lock_exclusive(file).map_err(|error| {
         let contended = error.kind() == io::ErrorKind::WouldBlock
-            || (error.raw_os_error().is_some()
-                && error.raw_os_error() == fs2::lock_contended_error().raw_os_error());
+            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error();
         if contended {
             StateError::Busy
         } else {
@@ -179,11 +178,9 @@ fn read_header(file: &mut File, identity: Hash) -> Result<[u8; 16], StateError> 
     let mut prior = [0; HEADER_LEN as usize];
     file.read_exact(&mut prior)
         .map_err(|error| match error.kind() {
-            io::ErrorKind::UnexpectedEof => {
-                StateError::Unusable(String::from(
+            io::ErrorKind::UnexpectedEof => StateError::Unusable(String::from(
                 "再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）",
-            ))
-            }
+            )),
             _ => StateError::Io(error),
         })?;
     if &prior[..8] != MAGIC || Sha256::digest(&prior[..56]).as_slice() != &prior[56..] {
