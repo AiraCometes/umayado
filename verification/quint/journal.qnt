@@ -87,10 +87,22 @@ module journal {
     s.ending == renderedLines.length(),
   }
 
+  pure val masks = 0.to(ipow(2, REGIONS) - 1)
+
   action init = all {
-    nondet m = 0.to(ipow(2, REGIONS) - 1).oneOf()
+    nondet m = masks.oneOf()
     initWith(m)
   }
+
+  action initPart(part) = all {
+    nondet m = masks.filter(mask => mask % 4 == part).oneOf()
+    initWith(m)
+  }
+
+  action initPart0 = initPart(0)
+  action initPart1 = initPart(1)
+  action initPart2 = initPart(2)
+  action initPart3 = initPart(3)
 
   action initWith(m) = s' = {
     mask: m,

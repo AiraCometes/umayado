@@ -1,10 +1,13 @@
 # Model checking
 
-Two Quint models share this folder and one CI entry, `sh verification/quint/verify.sh`.
-The entry also runs `--check-anchors` on both mutation scripts, which only
-checks that every fault still finds its anchor; a fault that no longer matches
-would otherwise leave its model unchanged and its check passing. The injections
-themselves need one `quint verify` per fault and are run by hand.
+Two Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
+With no argument it runs every check in sequence. CI runs one named check per
+matrix job through the same script and keeps the aggregate `quint` check; the
+journal's fresh-start verification is split into four `journal-verify-0` through
+`journal-verify-3` jobs. The entry also runs `--check-anchors` on both mutation
+scripts, which only checks that every fault still finds its anchor; a fault that
+no longer matches would otherwise leave its model unchanged and its check
+passing. The injections themselves need one `quint verify` per fault and are run by hand.
 
 ## Timeline model
 
@@ -80,7 +83,10 @@ by default: a run publishes within 5 steps, a journal torn by a crash is
 rewritten, replayed and published within 10, an edited transcript is refused
 within 8, and a journal from another version shows its refusal within 5. Set it
 to 12 to also check a publication after a second crash during a replay; the run
-then takes several times longer. The `--init=damagedInit` run uses
+then takes several times longer. The fresh-start `init` is the disjoint union of
+`initPart0` through `initPart3`, which split the masks modulo four so every mask
+is covered for any `REGIONS`; CI verifies the four parts with the same
+`JOURNAL_MAX_STEPS` and `inv`. The `--init=damagedInit` run uses
 `DAMAGED_MAX_STEPS`, 6 by default.
 
 `quint test` replays fifteen traces: a finished run publishing its lines, a
@@ -96,9 +102,8 @@ three model a journal written by another version of the program.
 `python verification/quint/journal_faults.py` injects seventeen regressions a
 Rust change could make and requires the invariant it names to report each one.
 Each fault carries the shortest step bound that shows it (one step less and the
-invariant holds) and the starting set it needs. The fresh-start run is the
-slowest step of the CI entry, about ten minutes here at the default bound, so
-the injection, which needs one verify per fault, stays out of CI.
+invariant holds) and the starting set it needs. Each injection needs a separate
+verification run, so these checks stay out of CI.
 
 The model assumes the ASR answers the same audio with the same text, because
 the identity hash pins the input, both models, the DLL and the thread count;

@@ -19,57 +19,76 @@ echo "java     $(java -version 2>&1 | head -n 1)"
 echo "quint    $(npx --no-install quint --version)"
 echo "apalache $APALACHE_VERSION, downloaded by quint into \$HOME/.quint"
 
-npx --no-install quint typecheck timeline.qnt
-# The bundled evaluator avoids a GitHub API request on each fresh CI runner.
-npx --no-install quint test --backend=typescript timeline.qnt
-echo "verifying every timeline state within $QUINT_MAX_STEPS steps"
-npx --no-install quint verify \
-  --verbosity=0 \
-  --max-steps="$QUINT_MAX_STEPS" \
-  --apalache-version="$APALACHE_VERSION" \
-  --invariant=inv \
-  timeline.qnt
-echo "verified: no timeline invariant broken within $QUINT_MAX_STEPS steps"
-npx --no-install quint run --backend=typescript --max-samples=20000 --max-steps=16 --invariant=inv timeline.qnt
+timeline() {
+  echo "verifying every timeline state within $QUINT_MAX_STEPS steps"
+  npx --no-install quint verify \
+    --verbosity=0 \
+    --max-steps="$QUINT_MAX_STEPS" \
+    --apalache-version="$APALACHE_VERSION" \
+    --invariant=inv \
+    timeline.qnt
+  echo "verified: no timeline invariant broken within $QUINT_MAX_STEPS steps"
+}
 
-npx --no-install quint typecheck journal.qnt
-npx --no-install quint test --backend=typescript journal.qnt
-echo "verifying every journal state within $JOURNAL_MAX_STEPS steps"
-npx --no-install quint verify \
-  --verbosity=0 \
-  --max-steps="$JOURNAL_MAX_STEPS" \
-  --apalache-version="$APALACHE_VERSION" \
-  --invariant=inv \
-  journal.qnt
-echo "verified: no journal invariant broken within $JOURNAL_MAX_STEPS steps"
-echo "verifying the same actions on a journal written by another version"
-npx --no-install quint verify \
-  --verbosity=0 \
-  --max-steps="$DAMAGED_MAX_STEPS" \
-  --apalache-version="$APALACHE_VERSION" \
-  --init=damagedInit \
-  --invariant=damagedInv \
-  journal.qnt
-echo "verified: no journal from another version is accepted within $DAMAGED_MAX_STEPS steps"
-npx --no-install quint run journal.qnt \
-  --backend=typescript \
-  --max-samples=20000 \
-  --max-steps=16 \
-  --invariant=inv
+journal() {
+  echo "verifying journal $1 within $JOURNAL_MAX_STEPS steps"
+  npx --no-install quint verify \
+    --verbosity=0 \
+    --max-steps="$JOURNAL_MAX_STEPS" \
+    --apalache-version="$APALACHE_VERSION" \
+    --init="$1" \
+    --invariant=inv \
+    journal.qnt
+  echo "verified: journal $1 within $JOURNAL_MAX_STEPS steps"
+}
 
-# `python3` is a Store stub on Windows that exits without running anything, so
-# the candidate has to start, not just exist.
-PYTHON=
-for candidate in python3 python; do
-  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -V >/dev/null 2>&1; then
-    PYTHON=$candidate
-    break
+damaged() {
+  echo "verifying the same actions on a journal written by another version"
+  npx --no-install quint verify \
+    --verbosity=0 \
+    --max-steps="$DAMAGED_MAX_STEPS" \
+    --apalache-version="$APALACHE_VERSION" \
+    --init=damagedInit \
+    --invariant=damagedInv \
+    journal.qnt
+  echo "verified: no journal from another version is accepted within $DAMAGED_MAX_STEPS steps"
+}
+
+tests() {
+  for model in timeline.qnt journal.qnt; do
+    npx --no-install quint typecheck "$model"
+    npx --no-install quint test --backend=typescript "$model"
+    npx --no-install quint run --backend=typescript --max-samples=20000 --max-steps=16 --invariant=inv "$model"
+  done
+
+  # `python3` is a Store stub on Windows that exits without running anything, so
+  # the candidate has to start, not just exist.
+  PYTHON=
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -V >/dev/null 2>&1; then
+      PYTHON=$candidate
+      break
+    fi
+  done
+  if [ -z "$PYTHON" ]; then
+    echo "python is needed for the mutation anchor check" >&2
+    exit 1
   fi
-done
-if [ -z "$PYTHON" ]; then
-  echo "python is needed for the mutation anchor check" >&2
-  exit 1
-fi
-"$PYTHON" faults.py --check-anchors
-"$PYTHON" journal_faults.py --check-anchors
-echo "verified: every mutation still finds its anchor"
+  "$PYTHON" faults.py --check-anchors
+  "$PYTHON" journal_faults.py --check-anchors
+  echo "verified: every mutation still finds its anchor"
+}
+
+case "${1:-all}" in
+  all)
+    tests
+    timeline
+    journal init
+    damaged
+    ;;
+  tests) tests ;;
+  timeline) timeline ;;
+  journal-verify-[0-3]) journal "initPart${1#journal-verify-}" ;;
+  journal-damaged) damaged ;;
+  *) echo "unknown check: $1" >&2; exit 2 ;;
+esac
