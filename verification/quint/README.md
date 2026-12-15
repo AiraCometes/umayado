@@ -4,7 +4,10 @@ Two Quint models share this folder and the full entry, `sh verification/quint/ve
 With no argument it runs every check in sequence. CI runs one named check per
 matrix job through the same script and keeps the aggregate `quint` check; the
 journal's fresh-start verification is split into four `journal-verify-0` through
-`journal-verify-3` jobs. The entry also runs `--check-anchors` on both mutation
+`journal-verify-3` jobs. The matrix narrows to `tests` only when a pull request
+or push changes neither `verification/quint/` nor `.github/workflows/ci.yml`;
+any other change, or a comparison that cannot be made, runs all seven checks.
+The entry also runs `--check-anchors` on both mutation
 scripts, which only checks that every fault still finds its anchor; a fault that
 no longer matches would otherwise leave its model unchanged and its check
 passing. The injections themselves need one `quint verify` per fault and are run by hand.
