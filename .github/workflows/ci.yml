@@ -65,8 +65,20 @@ jobs:
       - name: Miri on the pure tests
         run: cargo +nightly miri test --lib
 
-  quint:
+  quint_checks:
+    name: quint (${{ matrix.check }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - journal-verify-0
+          - journal-verify-1
+          - journal-verify-2
+          - journal-verify-3
+          - timeline
+          - journal-damaged
+          - tests
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -78,7 +90,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - run: sh verification/quint/verify.sh
+      - name: Run ${{ matrix.check }}
+        env:
+          QUINT_CHECK: ${{ matrix.check }}
+        run: sh verification/quint/verify.sh "$QUINT_CHECK"
+
+  quint:
+    needs: quint_checks
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every Quint check to pass
+        env:
+          RESULT: ${{ needs.quint_checks.result }}
+        run: test "$RESULT" = success
 
   lean:
     runs-on: ubuntu-latest
