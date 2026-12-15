@@ -26,7 +26,10 @@ pub fn journal_path(output: &Path) -> PathBuf {
 }
 
 pub(crate) fn file_hash(path: &Path) -> io::Result<Hash> {
-    let mut file = File::open(path)?;
+    hash_file(&File::open(path)?)
+}
+
+pub(crate) fn hash_file(mut file: &File) -> io::Result<Hash> {
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
     Ok(hash.finalize().into())

@@ -1,19 +1,30 @@
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use umayado::app;
 use umayado::core::SamplePos;
+use umayado::engine::Task;
+use umayado::models::{Catalog, Entry, ModelSource, Selector};
 use umayado::refuse::Refusal;
 
 const USAGE: &str = "\
 使い方: umayado <入力> --model <ASR.gguf> --vad <VAD.gguf> [-o <出力.txt>]
+        umayado <入力> --model-id <ID> --vad-id <ID> [-o <出力.txt>]
+        umayado --list-models
 
   録音を日本語の TXT に書き出します（1 行 1 発話、UTF-8、LF）。
   --model  音声認識モデル（例: Haas-616M-ja-dialogue-v1.0-Q8_0.gguf）
   --vad    音声区間検出モデル（例: silero-vad-309K-v6.2-F32.gguf）
   -o       出力先。既定は入力の拡張子を .txt に変えたもの
+
+  モデルのフォルダーに置いた GGUF は、ファイルの場所の代わりに ID で選べます。
+  --model-id     音声認識モデルの ID（--model の代わり）
+  --vad-id       音声区間検出モデルの ID（--vad の代わり）
+  --models       モデルのフォルダー。既定は環境変数 UMAYADO_MODELS、なければ
+                 実行ファイルの隣の models
+  --list-models  フォルダーにあるモデルの ID を一覧する
 ";
 
 fn main() -> ExitCode {
@@ -23,7 +34,8 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(Command::Run(job)) => run(&job),
+        Ok(Command::List { folder }) => list(folder),
+        Ok(Command::Run(job)) => run(job),
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
             ExitCode::from(2)
@@ -33,28 +45,74 @@ fn main() -> ExitCode {
 
 enum Command {
     Help,
+    List { folder: Option<PathBuf> },
     Run(Job),
 }
 
 struct Job {
     input: PathBuf,
-    model: PathBuf,
-    vad: PathBuf,
+    model: Choice,
+    vad: Choice,
+    folder: Option<PathBuf>,
     output: PathBuf,
+}
+
+/// How the command line names a model, before the models folder is known.
+enum Choice {
+    File(PathBuf),
+    Id(Selector),
+}
+
+impl Choice {
+    fn from_flags(flag: &str, file: Option<PathBuf>, id: Option<OsString>) -> Result<Self, String> {
+        match (file, id) {
+            (Some(path), None) => Ok(Self::File(path)),
+            (None, Some(id)) => id
+                .to_str()
+                .and_then(Selector::parse)
+                .map(Self::Id)
+                .ok_or_else(|| {
+                    format!(
+                        "{flag}-id の値が不正です: {}（# の後ろは 64 桁の SHA-256 です）",
+                        id.display()
+                    )
+                }),
+            (None, None) => Err(format!("{flag} か {flag}-id を指定してください")),
+            (Some(_), Some(_)) => Err(format!("{flag} と {flag}-id は同時に指定できません")),
+        }
+    }
+
+    fn source(self, folder: &Path) -> ModelSource {
+        match self {
+            Self::File(path) => ModelSource::File(path),
+            Self::Id(selector) => ModelSource::Managed {
+                folder: folder.to_path_buf(),
+                selector,
+            },
+        }
+    }
 }
 
 fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut input: Option<PathBuf> = None;
     let mut model: Option<PathBuf> = None;
     let mut vad: Option<PathBuf> = None;
+    let mut model_id: Option<OsString> = None;
+    let mut vad_id: Option<OsString> = None;
+    let mut folder: Option<PathBuf> = None;
+    let mut listing = false;
     let mut output: Option<PathBuf> = None;
 
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("-h" | "--help") => return Ok(Command::Help),
-            Some("--model") => model = Some(value(args, "--model")?),
-            Some("--vad") => vad = Some(value(args, "--vad")?),
-            Some("-o" | "--output") => output = Some(value(args, "-o")?),
+            Some("--model") => model = Some(value(args, "--model")?.into()),
+            Some("--vad") => vad = Some(value(args, "--vad")?.into()),
+            Some("--model-id") => model_id = Some(value(args, "--model-id")?),
+            Some("--vad-id") => vad_id = Some(value(args, "--vad-id")?),
+            Some("--models") => folder = Some(value(args, "--models")?.into()),
+            Some("--list-models") => listing = true,
+            Some("-o" | "--output") => output = Some(value(args, "-o")?.into()),
             Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("不明なオプションです: {flag}"));
             }
@@ -67,36 +125,84 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
     }
 
+    if listing {
+        return Ok(Command::List { folder });
+    }
     let input = input.ok_or_else(|| String::from("入力ファイルを指定してください"))?;
-    let model = model.ok_or_else(|| String::from("--model を指定してください"))?;
-    let vad = vad.ok_or_else(|| String::from("--vad を指定してください"))?;
+    let model = Choice::from_flags("--model", model, model_id)?;
+    let vad = Choice::from_flags("--vad", vad, vad_id)?;
     let output = output.unwrap_or_else(|| input.with_extension("txt"));
     Ok(Command::Run(Job {
         input,
         model,
         vad,
+        folder,
         output,
     }))
 }
 
-fn value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<PathBuf, String> {
+fn value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString, String> {
     args.next()
-        .map(PathBuf::from)
         .ok_or_else(|| format!("{flag} の値を指定してください"))
 }
 
-fn run(job: &Job) -> ExitCode {
+fn list(folder: Option<PathBuf>) -> ExitCode {
+    let found = program_folder().and_then(|program| {
+        let folder = models_folder(folder, &program);
+        let catalog = Catalog::scan(&folder).map_err(Refusal::Model)?;
+        Ok((folder, catalog))
+    });
+    let (folder, catalog) = match found {
+        Ok(found) => found,
+        Err(refusal) => return fail(&refusal),
+    };
+    println!("モデルのフォルダー: {}", folder.display());
+    if catalog.models.is_empty() {
+        println!("使えるモデルはありません。");
+    }
+    for (task, title) in [
+        (Some(Task::Recognition), "音声認識（--model-id）"),
+        (Some(Task::Detection), "音声区間検出（--vad-id）"),
+        (None, "umayado では使わないモデル"),
+    ] {
+        let mut title = Some(title);
+        for entry in catalog.models.iter().filter(|entry| entry.task() == task) {
+            if let Some(title) = title.take() {
+                println!("\n{title}");
+            }
+            show(entry);
+        }
+    }
+    if !catalog.unusable.is_empty() {
+        println!("\n使えないファイル");
+    }
+    for file in &catalog.unusable {
+        println!("  {}\n    {}", file.path.display(), file.reason);
+    }
+    ExitCode::SUCCESS
+}
+
+fn show(entry: &Entry) {
+    let task = match (entry.task(), entry.task_name()) {
+        (Some(_), _) => String::new(),
+        (None, name) => format!("（{}）", name.unwrap_or("種類の記載なし")),
+    };
+    println!("  {}{task}\n    {}", entry.id(), entry.path().display());
+}
+
+fn run(job: Job) -> ExitCode {
     let mut progress = Progress::new();
-    let dll = match dll_path() {
+    let program = match program_folder() {
         Ok(path) => path,
         Err(refusal) => return fail(&refusal),
     };
+    let folder = models_folder(job.folder, &program);
     let outcome = app::transcribe(
         &job.input,
-        &job.model,
-        &job.vad,
+        job.model.source(&folder),
+        job.vad.source(&folder),
         &job.output,
-        &dll,
+        &program.join("speech.dll"),
         &mut |at, duration| progress.update(at.seconds(), duration.map(SamplePos::seconds)),
     );
     progress.finish();
@@ -170,14 +276,25 @@ impl Progress {
     }
 }
 
-fn dll_path() -> Result<PathBuf, Refusal> {
+fn models_folder(given: Option<PathBuf>, program: &Path) -> PathBuf {
+    given
+        .or_else(|| {
+            std::env::var_os("UMAYADO_MODELS")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| program.join("models"))
+}
+
+fn program_folder() -> Result<PathBuf, Refusal> {
     let exe = std::env::current_exe().map_err(|error| Refusal::Engine {
         detail: format!("実行ファイルの場所を調べられません: {error}"),
     })?;
-    let directory = exe.parent().ok_or_else(|| Refusal::Engine {
-        detail: format!("実行ファイルの場所がありません: {}", exe.display()),
-    })?;
-    Ok(directory.join("speech.dll"))
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| Refusal::Engine {
+            detail: format!("実行ファイルの場所がありません: {}", exe.display()),
+        })
 }
 
 fn clock(seconds: f64) -> String {

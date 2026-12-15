@@ -11,6 +11,9 @@
 //! cargo test --release --test real_models -- --ignored --nocapture
 //! ```
 //!
+//! The model switching test also takes the folder `UMAYADO_MODELS` and the IDs
+//! `UMAYADO_ASR_ID`, `UMAYADO_ASR_ID_B` and `UMAYADO_VAD_ID` of models in it.
+//!
 //! `UMAYADO_LONG` optionally names a one-hour recording for the memory test,
 //! which then also checks that the window never grew beyond one region.
 
@@ -31,6 +34,7 @@ use umayado::app;
 use umayado::core::{SamplePos, Utterance};
 use umayado::decode::AudioSource;
 use umayado::engine::{Engine, Model, Task};
+use umayado::models::{ModelSource, Selector};
 use umayado::pipeline;
 use umayado::refuse::Refusal;
 
@@ -435,6 +439,44 @@ fn a_model_of_the_wrong_task_is_refused() {
     assert!(matches!(refusal, Refusal::Engine { .. }), "{refusal}");
     assert_eq!(refusal.exit_code(), 1);
     assert_clean(&output);
+}
+
+#[test]
+#[ignore = "loads two real recognition models from UMAYADO_MODELS"]
+fn switching_models_and_back_gives_the_first_transcript_again() {
+    let fixtures = Fixtures::from_env();
+    let var =
+        |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} を設定してください"));
+    let folder = PathBuf::from(var("UMAYADO_MODELS"));
+    let (a, b, vad) = (
+        var("UMAYADO_ASR_ID"),
+        var("UMAYADO_ASR_ID_B"),
+        var("UMAYADO_VAD_ID"),
+    );
+    let managed = |id: &str| ModelSource::Managed {
+        folder: folder.clone(),
+        selector: Selector::parse(id).expect("ID"),
+    };
+    let input = fixtures.media.join("a.opus");
+    let dir = temp();
+    let texts = [&a, &b, &a].map(|id| {
+        let output = dir.path().join("out.txt");
+        let summary = app::transcribe(
+            &input,
+            managed(id),
+            managed(&vad),
+            &output,
+            &fixtures.dll,
+            &mut |_, _| {},
+        )
+        .unwrap_or_else(|refusal| panic!("{id}: {refusal}"));
+        assert!(summary.count > 0, "{id}");
+        let text = fs::read_to_string(&output).expect("transcript");
+        fs::remove_file(&output).expect("remove");
+        text
+    });
+    assert_eq!(texts[0], texts[2]);
+    assert_ne!(texts[0], texts[1], "2 つのモデルの結果が同じです");
 }
 
 #[test]

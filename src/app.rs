@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::core::SamplePos;
 use crate::decode::{AudioSource, Damage};
 use crate::engine::{Engine, Model, Task};
+use crate::models::{Catalog, ModelSource, PinnedModel};
 use crate::pipeline::{self, PipelineError};
 use crate::refuse::Refusal;
 use crate::resume::{self, Ending, Journal, Resume, StateError};
@@ -27,14 +28,17 @@ pub struct Summary {
 
 /// Transcribes `input` into `output`.
 ///
+/// Both models are fixed before either loads, and stay the same files until
+/// this returns. No other model is loaded.
+///
 /// # Errors
 ///
 /// Returns a [`Refusal`] when transcription or publication fails. Saved
 /// recognition can be reused on the next run with the same input and settings.
 pub fn transcribe(
     input: &Path,
-    asr_model: &Path,
-    vad_model: &Path,
+    asr_model: impl Into<ModelSource>,
+    vad_model: impl Into<ModelSource>,
     output: &Path,
     dll: &Path,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
@@ -56,21 +60,19 @@ pub fn transcribe(
 
     let threads = Engine::worker_threads();
     let executable = std::env::current_exe().map_err(|error| Refusal::output(output, error))?;
-    let hash_asset = |path: &Path| {
-        resume::file_hash(path).map_err(|error| Refusal::Engine {
-            detail: format!("{}: {error}", path.display()),
-        })
-    };
+    let input_hash = resume::file_hash(input).map_err(|error| Refusal::Unreadable {
+        path: input.to_path_buf(),
+        detail: error.to_string(),
+    })?;
+    let asr_model = pin(&asr_model.into(), Task::Recognition)?;
+    let vad_model = pin(&vad_model.into(), Task::Detection)?;
     let identity = resume::identity(
         output,
         [
-            resume::file_hash(input).map_err(|error| Refusal::Unreadable {
-                path: input.to_path_buf(),
-                detail: error.to_string(),
-            })?,
-            hash_asset(asr_model)?,
-            hash_asset(vad_model)?,
-            hash_asset(dll)?,
+            input_hash,
+            asr_model.content().bytes(),
+            vad_model.content().bytes(),
+            resume::file_hash(dll).map_err(|error| asset(dll, error))?,
             resume::file_hash(&executable).map_err(|error| Refusal::output(output, error))?,
         ],
         threads,
@@ -82,9 +84,13 @@ pub fn transcribe(
     }
 
     let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
-    let asr =
-        Model::load(&engine, asr_model, Task::Recognition, threads).map_err(Refusal::engine)?;
-    let vad = Model::load(&engine, vad_model, Task::Detection, threads).map_err(Refusal::engine)?;
+    let load = |model: &PinnedModel, task| {
+        let loaded = Model::load(&engine, model.path(), task, threads).map_err(Refusal::engine)?;
+        model.check().map_err(|error| asset(model.path(), error))?;
+        Ok(loaded)
+    };
+    let asr = load(&asr_model, Task::Recognition)?;
+    let vad = load(&vad_model, Task::Detection)?;
 
     let mut journal = Journal::open(checkpoint.clone(), identity)
         .map_err(|error| Refusal::state(&checkpoint, error))?;
@@ -125,6 +131,21 @@ pub fn transcribe(
         max_window_samples: run.max_window_samples,
         recalled,
     })
+}
+
+fn pin(source: &ModelSource, task: Task) -> Result<PinnedModel, Refusal> {
+    match source {
+        ModelSource::File(path) => PinnedModel::open(path).map_err(|error| asset(path, error)),
+        ModelSource::Managed { folder, selector } => Catalog::scan(folder)
+            .and_then(|catalog| catalog.pin(selector, task))
+            .map_err(Refusal::Model),
+    }
+}
+
+fn asset(path: &Path, error: io::Error) -> Refusal {
+    Refusal::Engine {
+        detail: format!("{}: {error}", path.display()),
+    }
 }
 
 pub(crate) fn finish_pipeline(

@@ -4,6 +4,8 @@ pub mod app;
 pub mod core;
 pub mod decode;
 pub mod engine;
+mod gguf;
+pub mod models;
 pub mod pipeline;
 mod priming;
 pub mod refuse;
