@@ -124,6 +124,9 @@ fn is_regular(path: &Path) -> Result<bool, StateError> {
 }
 
 fn create_journal(path: &Path, identity: Hash) -> Result<(), StateError> {
+    #[cfg(windows)]
+    let mut initial = tempfile::Builder::new().make_in(directory(path), |p| File::create_new(p))?;
+    #[cfg(not(windows))]
     let mut initial = tempfile::NamedTempFile::new_in(directory(path))?;
     let mut storage = [std::mem::MaybeUninit::uninit(); 16];
     let nonce: &mut [u8; 16] = getrandom::fill_uninit(&mut storage)

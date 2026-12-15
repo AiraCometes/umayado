@@ -88,8 +88,7 @@ torn crash, a complete unsynced record, a blank record across a crash, a
 recrash during a replay, an all-blank run discarded as `NoSpeech`, settle, an
 edited transcript, a foreign file before the first record and after the ending,
 another input's header, another input's header with matching records, ending and
-output, a
-stale record, an ending that contradicts the run, and an ending that
+output, a stale record, an ending that contradicts the run, and an ending that
 contradicts a settle. `tamperStale`, `tamperEnding` and `changeIdentity` are not
 in `step`: `verify` starts from the states those traces reach instead, and the
 three model a journal written by another version of the program.

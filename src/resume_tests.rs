@@ -816,6 +816,18 @@ fn a_terminal_frame_is_reused_without_running_the_asr_again() {
     assert!(!state.exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn a_new_journal_has_no_temporary_attribute() {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Journal::open(dir.path().join("audio.rsm"), ID).unwrap();
+    let attributes = journal.file.metadata().unwrap().file_attributes();
+    assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY.0, 0);
+}
+
 #[test]
 fn a_zeroed_terminal_frame_is_written_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -828,20 +840,31 @@ fn a_zeroed_terminal_frame_is_written_again() {
         max_window_samples: 3,
         damage: None,
     };
+    let ending_at = usize::try_from(journal.file.stream_position().unwrap()).unwrap();
     journal.end(ending).unwrap();
-    let ending_at = journal.file.stream_position().unwrap();
     drop(journal);
     let complete = fs::read(&path).unwrap();
+    assert!(ending_at < complete.len());
 
+    let check_recovery = |damaged: &[u8]| {
+        fs::write(&path, damaged).unwrap();
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        assert!(
+            journal
+                .text(first_region(), |_| panic!("unexpected ASR"))
+                .unwrap()
+        );
+        journal.finish().unwrap();
+        journal.end(ending).unwrap();
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), complete);
+    };
     let mut zeroed = complete.clone();
-    zeroed[ending_at as usize..].fill(0);
-    fs::write(&path, &zeroed).unwrap();
-    let mut journal = Journal::open(path.clone(), ID).unwrap();
-    assert!(journal.text(first_region(), |_| Ok("結果".into())).unwrap());
-    journal.finish().unwrap();
-    journal.end(ending).unwrap();
-    drop(journal);
-    assert_eq!(fs::read(&path).unwrap(), complete);
+    zeroed[ending_at..].fill(0);
+    check_recovery(&zeroed);
+    for cut in ending_at..complete.len() {
+        check_recovery(&complete[..cut]);
+    }
 }
 
 #[test]
