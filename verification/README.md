@@ -100,8 +100,8 @@ and `oneContent` is `one_content`.
 | `chosen_has_wanted_content` | A selector with a hash never gives another content. |
 | `chosen_is_the_only_content` | Without a hash, every file the name leads to has the chosen content, so different files under one name are refused. |
 | `order_does_not_matter` | The chosen content does not depend on the order the folder is read in. |
-| `listed_id_is_choosable` | A listed ID gives its own model even when it is also short for another. |
-| `moving_keeps_the_content` | Moving or renaming files changes neither a refusal nor the chosen content. |
+| `listed_id_is_choosable` | If all files with the same ID and task have identical content, the full ID selects that content even when it also abbreviates another ID. |
+| `moving_keeps_the_content` | If the same models stay in the catalog and only their paths change, the selector still refuses the request or selects the same content as before. |
 | `refused_job_keeps_the_journal`, `a_journal_has_one_pair_of_models` | After any jobs with any models, one pair of contents made every record, and a job with another pair leaves the journal as it was. |
 
 The proofs assume that the identity hash tells contents apart and that no file
