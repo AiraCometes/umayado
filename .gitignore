@@ -4,3 +4,4 @@ speech.dll
 *.part
 .ohmyrust/
 mutants.out*/
+__pycache__/
