@@ -491,6 +491,54 @@ fn an_all_blank_run_is_no_speech_and_leaves_nothing_to_resume() {
 }
 
 #[test]
+fn a_processing_error_after_a_saved_utterance_keeps_the_journal_reusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("audio.wav");
+    wav_answers(&input, [SPEECH_TEXT, BLANK, SPEECH_TEXT]);
+    let state = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    let calls = Cell::new(0);
+    let first = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+    let stored = records(&mut journal);
+    assert_eq!(stored.len(), REGIONS);
+    journal.file.seek(SeekFrom::Start(0)).unwrap();
+    let mut bytes = Vec::new();
+    journal.file.read_to_end(&mut bytes).unwrap();
+
+    let Err(refusal) = crate::app::finish_pipeline(
+        journal,
+        &input,
+        &output,
+        Err(PipelineError::RegionUnfinished { limit: 960_000 }),
+    ) else {
+        panic!("a processing error published a transcript");
+    };
+    assert!(
+        matches!(refusal, Refusal::RegionUnfinished { seconds: 60 }),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.exit_code(), 1);
+    assert_eq!(fs::read(&state).unwrap(), bytes);
+    assert!(!output.exists());
+
+    let mut journal = Journal::open(state.clone(), ID).unwrap();
+    calls.set(0);
+    let reused = drive(&input, &mut journal, &calls, &mut |_, _| {}).unwrap();
+    assert_eq!(calls.get(), 0, "a retained journal ran the ASR again");
+    assert_eq!(records(&mut journal), stored);
+    assert_eq!(reused.count, first.count);
+    assert_eq!(reused.length, first.length);
+    journal.end(ending_of(&reused)).unwrap();
+    journal.publish(&output).unwrap();
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        "同じ  発話\n同じ  発話\n"
+    );
+    assert!(!state.exists());
+}
+
+#[test]
 fn zero_length_spans_are_skipped_without_asr_or_records_and_no_speech() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("audio.wav");
@@ -829,6 +877,14 @@ fn a_finished_journal_settles_a_crash_after_publish() {
     let stage = journal.render_stage(&output).unwrap();
     fs::copy(&stage, &output).unwrap();
     drop(journal);
+    let journal_bytes = fs::read(&path).unwrap();
+    let output_bytes = fs::read(&output).unwrap();
+    assert!(matches!(
+        settle(&path, [0; 32], &output),
+        Err(StateError::Unusable(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), journal_bytes);
+    assert_eq!(fs::read(&output).unwrap(), output_bytes);
 
     let (stored, count) = settle(&path, ID, &output).unwrap().unwrap();
     assert_eq!(stored, ending);
