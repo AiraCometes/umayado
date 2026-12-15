@@ -821,6 +821,17 @@ module journal {
     .expect(out == List(FOREIGN) and foreign and not(published) and not(live))
     .expect(file == List(TEXT, BLANK, TEXT) and ending == 2)
 
+  /// A run that heard no text must not publish an empty transcript. It has no
+  /// text to write, so `app::transcribe` refuses it as NoSpeech and discards
+  /// the journal instead of moving an empty stage into place.
+  run anAllBlankRunIsNotPublishedTest = initWith(maskOf(BLANK, BLANK, BLANK))
+    .then(record)
+    .then(record)
+    .then(record)
+    .then(end)
+    .then(publish)
+    .expect(not(published))
+
   /// Every record is the region at its position: the durable journal is an
   /// ordered prefix of what the run detected, blanks included. A record that
   /// moved, vanished, doubled or skipped a blank breaks this. Only a journal
