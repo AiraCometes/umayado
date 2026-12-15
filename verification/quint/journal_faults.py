@@ -137,6 +137,43 @@ FAULTS: list[Fault] = [
         steps=1,
         init="damagedInit",
     ),
+    Fault(
+        "a journal from another input is probed when the output is there",
+        "aForeignHeaderIsNeverRead",
+        "  action probe = all {\n"
+        "    s.phase == IDLE,\n"
+        "    s.identityOk,\n"
+        "    s.out != Absent,",
+        "  action probe = all {\n"
+        "    s.phase == IDLE,\n"
+        "    s.out != Absent,",
+        steps=1,
+        init="damagedInit",
+    ),
+    Fault(
+        "NoSpeech discards a run that heard text",
+        "noSpeechDiscardsOnlyAFinishedBlankRun",
+        "  action noSpeech = all {\n"
+        "    s.phase == RUNNING,\n"
+        "    cursor == REGIONS,\n"
+        "    not(heard),",
+        "  action noSpeech = all {\n"
+        "    s.phase == RUNNING,\n"
+        "    cursor == REGIONS,",
+        steps=4,
+    ),
+    Fault(
+        "NoSpeech discards before every region is taken",
+        "noSpeechDiscardsOnlyAFinishedBlankRun",
+        "  action noSpeech = all {\n"
+        "    s.phase == RUNNING,\n"
+        "    cursor == REGIONS,\n"
+        "    not(heard),",
+        "  action noSpeech = all {\n"
+        "    s.phase == RUNNING,\n"
+        "    not(heard),",
+        steps=1,
+    ),
 ]
 
 

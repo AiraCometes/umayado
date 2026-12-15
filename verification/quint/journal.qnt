@@ -150,6 +150,13 @@ module journal {
     // states is to refuse, and `aDamagedJournalIsRefused` and the refusal
     // traces check it.
     damaged: bool,
+    // Whether this run has discarded its journal before taking every region.
+    // Ghost state: the discard clears the records that would show it, so the
+    // flag keeps the cursor the discard saw.
+    discardedEarly: bool,
+    // Whether this run has discarded its journal while the reference
+    // transcript had a line. Ghost state like `discardedEarly`.
+    discardedWithSpeech: bool,
   }
 
   var s: State
@@ -243,6 +250,8 @@ module journal {
     asr: 0,
     identityOk: true,
     damaged: false,
+    discardedEarly: false,
+    discardedWithSpeech: false,
   }
 
   /// `Journal::append` with its `sync_all`: the region at `cursor` is
@@ -329,6 +338,8 @@ module journal {
     cursor == REGIONS,
     not(heard),
     s' = s
+      .with("discardedEarly", s.discardedEarly or cursor != REGIONS)
+      .with("discardedWithSpeech", s.discardedWithSpeech or referenceLines != List())
       .with("phase", IDLE)
       .with("taken", List())
       .with("file", List())
@@ -527,6 +538,8 @@ module journal {
       asr: 0,
       identityOk: true,
       damaged: true,
+      discardedEarly: false,
+      discardedWithSpeech: false,
     }
   }
 
@@ -551,6 +564,8 @@ module journal {
       asr: 0,
       identityOk: true,
       damaged: true,
+      discardedEarly: false,
+      discardedWithSpeech: false,
     }
   }
 
@@ -574,6 +589,8 @@ module journal {
       asr: 0,
       identityOk: true,
       damaged: true,
+      discardedEarly: false,
+      discardedWithSpeech: false,
     }
   }
 
@@ -597,6 +614,35 @@ module journal {
       asr: 0,
       identityOk: false,
       damaged: true,
+      discardedEarly: false,
+      discardedWithSpeech: false,
+    }
+  }
+
+  /// A journal whose header names another input, while its records, ending
+  /// and the output all agree: only the header check stops the run from
+  /// probing and settling it. The run must refuse the header before it opens,
+  /// probes or settles anything.
+  action foreignSettleStart = all {
+    nondet m = 1.to(ipow(2, REGIONS) - 1).oneOf()
+    s' = {
+      mask: m,
+      phase: IDLE,
+      taken: List(),
+      opened: 0,
+      file: texts(m),
+      synced: REGIONS,
+      durable: REGIONS,
+      ending: linesOf(m).length(),
+      out: Present(linesOf(m)),
+      foreign: false,
+      published: false,
+      replayed: 0,
+      asr: 0,
+      identityOk: false,
+      damaged: true,
+      discardedEarly: false,
+      discardedWithSpeech: false,
     }
   }
 
@@ -608,6 +654,7 @@ module journal {
     endingStart,
     settleStart,
     foreignStart,
+    foreignSettleStart,
   }
 
   /// Every record is the region at its position: the durable journal is an
@@ -684,6 +731,16 @@ module journal {
       not(s.published),
     }
 
+  /// A run discards its journal as `NoSpeech` only after taking every region
+  /// and only when the reference transcript is empty. The discard clears the
+  /// synced records, so `durableRecordsAreNeverLost` cannot see one that
+  /// removed them too early or after speech; the ghost flags keep what the
+  /// discard saw and this compares them with the reference.
+  val noSpeechDiscardsOnlyAFinishedBlankRun = all {
+    not(s.discardedEarly),
+    not(s.discardedWithSpeech),
+  }
+
   /// What a run that starts from `init` must never break, up to the step
   /// bound `verify.sh` picks.
   val inv = all {
@@ -695,6 +752,7 @@ module journal {
     theTranscriptIsTheRunsOwn,
     anExistingFileSurvives,
     aRunStartsWithoutAnOutput,
+    noSpeechDiscardsOnlyAFinishedBlankRun,
   }
 
   /// What the code's own actions must also never break when the journal on
@@ -719,7 +777,7 @@ module journal {
     .then(publish)
     .expect(s.file == List(TEXT, BLANK, TEXT) and s.ending == 2 and count == 2)
     .expect(s.out == Present(List(TEXT, TEXT)) and s.published and s.asr == 3 and s.replayed == 0)
-    .expect(s.phase == IDLE)
+    .expect(s.phase == IDLE and not(s.discardedEarly) and not(s.discardedWithSpeech))
 
   /// A torn record is cut at open and recognised again. The records before it
   /// are replayed without the ASR, and the bytes end up those of a run that
@@ -800,6 +858,7 @@ module journal {
     .then(noSpeech)
     .expect(s.file == List() and s.ending == -1 and s.out == Absent and not(s.published))
     .expect(s.phase == IDLE and s.taken == List() and s.asr == 0 and s.opened == 0)
+    .expect(not(s.discardedEarly) and not(s.discardedWithSpeech))
 
   /// A published transcript settles on the next run: the journal goes, the
   /// transcript stays, and the count is the line count. The next run probes
@@ -866,6 +925,21 @@ module journal {
     .then(refuseIdentity)
     .expect(s.phase == IDLE and not(s.identityOk) and s.file == List(TEXT, TEXT, BLANK))
     .expect(s.ending == 2 and s.out == Absent and not(s.published))
+
+  /// A journal from another input whose records, ending and output all agree
+  /// is still refused by its header: the output and journal stay put and the
+  /// run settles nothing.
+  run aForeignJournalWithMatchingOutputIsRefusedTest = initWith(maskOf(TEXT, BLANK, TEXT))
+    .then(record)
+    .then(record)
+    .then(record)
+    .then(end)
+    .then(publish)
+    .then(changeIdentity)
+    .then(refuseIdentity)
+    .expect(s.phase == IDLE and not(s.identityOk) and s.published and s.damaged)
+    .expect(s.out == Present(List(TEXT, TEXT)) and s.file == List(TEXT, BLANK, TEXT))
+    .expect(s.ending == 2 and not(s.discardedEarly) and not(s.discardedWithSpeech))
 
   /// A record made from other audio is refused where it sits. The run stops
   /// with the journal, the ending and the output untouched.

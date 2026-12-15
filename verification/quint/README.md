@@ -39,9 +39,11 @@ Two starting sets share the code's own actions. `quint verify` walks `step`
 from `init`, a fresh run with no output. `--init=damagedInit` walks the same
 `step` from the journals another version of the program can leave: a record
 from other audio, an ending that contradicts its records with the output
-absent, the same journal after the output was published, and a header from
-another input. The run proposes no action the code does not have, so "nothing
-accepts that journal" is a statement about the code and not about a checker.
+absent, the same journal after the output was published, a header from another
+input with no output, and a header from another input whose records, ending and
+output all agree. The run proposes no action the code does not have, so
+"nothing accepts that journal" is a statement about the code and not about a
+checker.
 
 The invariants compare the state with a reference, not with another copy of the
 same code path:
@@ -57,6 +59,7 @@ same code path:
 | `theTranscriptIsTheRunsOwn` | A published or settled transcript is the reference transcript, with at least one line: no stale text, no blank line and no line out of order. |
 | `anExistingFileSurvives` | A file the program did not write is still what it was. |
 | `aRunStartsWithoutAnOutput` | A run opens the journal only while the output is absent, so an output that is already there is settled or refused, never recognised into. |
+| `noSpeechDiscardsOnlyAFinishedBlankRun` | A run discards its journal as `NoSpeech` only after taking every region and only when the reference transcript is empty. |
 | `aDamagedJournalIsRefused` | A journal that is not this run's is never published or settled. |
 | `aForeignHeaderIsNeverRead` | A journal whose header names another input is never opened, so no region is taken from it. |
 
@@ -65,7 +68,10 @@ broken `render` cannot move both sides of a comparison at once. The ending
 count is the one the run accumulates as it takes regions, which is
 `run.count`, not a value derived from the reference, so a broken accumulation
 shows up. The output is absent or a list of lines, and the two are different
-states: an empty transcript is not the same as no file.
+states: an empty transcript is not the same as no file. `discardedEarly` and
+`discardedWithSpeech` record the cursor and the reference transcript before
+`noSpeech` clears the journal, because the discard removes the synced records
+that `durableRecordsAreNeverLost` would otherwise compare.
 
 The model stops at three regions (`REGIONS`), each blank, text, or stale
 because the audio no longer matches. A journal holds at most three records plus
@@ -77,16 +83,17 @@ to 12 to also check a publication after a second crash during a replay; the run
 then takes several times longer. The `--init=damagedInit` run uses
 `DAMAGED_MAX_STEPS`, 6 by default.
 
-`quint test` replays fourteen traces: a finished run publishing its lines, a
+`quint test` replays fifteen traces: a finished run publishing its lines, a
 torn crash, a complete unsynced record, a blank record across a crash, a
 recrash during a replay, an all-blank run discarded as `NoSpeech`, settle, an
 edited transcript, a foreign file before and during the run, another input's
-header, a stale record, an ending that contradicts the run, and an ending that
+header, another input's header with matching records, ending and output, a
+stale record, an ending that contradicts the run, and an ending that
 contradicts a settle. `tamperStale`, `tamperEnding` and `changeIdentity` are not
 in `step`: `verify` starts from the states those traces reach instead, and the
 three model a journal written by another version of the program.
 
-`python verification/quint/journal_faults.py` injects fourteen regressions a
+`python verification/quint/journal_faults.py` injects seventeen regressions a
 Rust change could make and requires the invariant it names to report each one.
 Each fault carries the shortest step bound that shows it (one step less and the
 invariant holds) and the starting set it needs. The fresh-start run is the
