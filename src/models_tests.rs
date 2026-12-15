@@ -293,6 +293,161 @@ fn a_model_of_another_task_is_refused_by_its_task() {
 }
 
 #[test]
+fn a_short_id_offers_reselectable_choices_when_ids_and_contents_mix() {
+    let folder = folder();
+    let v1 = A.put(&folder, "v1.gguf");
+    let mut other_bytes = A.bytes();
+    other_bytes.push(b'x');
+    let other = folder.path().join("other.gguf");
+    fs::write(&other, other_bytes).unwrap();
+    let v2 = Gguf {
+        version: "v2",
+        weights: [2; 64],
+        ..A
+    }
+    .put(&folder, "v2.gguf");
+
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let selector = Selector::parse("org/asr").unwrap();
+    let Err(SelectError::Ambiguous { choices, .. }) = catalog.pin(&selector, Task::Recognition)
+    else {
+        panic!("名前が複数の ID に当てはまりました");
+    };
+    let paths: Vec<_> = choices.iter().map(|(_, path)| path.clone()).collect();
+    assert_eq!(paths, [other, v1, v2]);
+    let texts: Vec<_> = choices.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|id| id.starts_with("org/asr@v1:Q8_0#"))
+            .count(),
+        2,
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&String::from("org/asr@v2:Q8_0")),
+        "{texts:?}"
+    );
+    for (text, path) in &choices {
+        let choice = Selector::parse(text).unwrap();
+        let chosen = catalog.pin(&choice, Task::Recognition).unwrap();
+        assert_eq!(chosen.path(), path);
+    }
+}
+
+#[cfg(windows)]
+fn hold_for_write(path: &Path) -> File {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_hashed_choice_uses_the_matching_file_while_a_sibling_is_locked() {
+    for locked_first in [true, false] {
+        let folder = folder();
+        let one = A.put(&folder, if locked_first { "a.gguf" } else { "z.gguf" });
+        let two = Gguf {
+            weights: [2; 64],
+            ..A
+        }
+        .put(&folder, if locked_first { "z.gguf" } else { "a.gguf" });
+        let (locked, healthy) = if locked_first {
+            (&one, &two)
+        } else {
+            (&two, &one)
+        };
+        let _lock = hold_for_write(locked);
+        let catalog = Catalog::scan(folder.path()).unwrap();
+        let hash = PinnedModel::open(healthy).unwrap().content();
+        let selector = Selector::parse(&format!("org/asr@v1:Q8_0#{hash}")).unwrap();
+        let chosen = catalog.pin(&selector, Task::Recognition).unwrap();
+        assert_eq!(chosen.path(), healthy);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_hashed_choice_reports_an_unreadable_sibling_when_no_file_matches() {
+    let folder = folder();
+    let locked = A.put(&folder, "a.gguf");
+    Gguf {
+        weights: [2; 64],
+        ..A
+    }
+    .put(&folder, "z.gguf");
+    let scratch = tempfile::tempdir().unwrap();
+    let absent = Gguf {
+        weights: [3; 64],
+        ..A
+    }
+    .put(&scratch, "absent.gguf");
+    let hash = PinnedModel::open(&absent).unwrap().content();
+    let _lock = hold_for_write(&locked);
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let selector = Selector::parse(&format!("org/asr@v1:Q8_0#{hash}")).unwrap();
+    let Err(error) = catalog.pin(&selector, Task::Recognition) else {
+        panic!("存在しない内容が選ばれました");
+    };
+    assert!(
+        matches!(error, SelectError::Changed { ref path, .. } if path == &locked),
+        "{error}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_hashless_choice_does_not_pick_a_sibling_when_another_cannot_be_read() {
+    let folder = folder();
+    let locked = A.put(&folder, "a.gguf");
+    Gguf {
+        weights: [2; 64],
+        ..A
+    }
+    .put(&folder, "z.gguf");
+    let _lock = hold_for_write(&locked);
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    for selector in ["asr", "org/asr@v1:Q8_0"] {
+        let Err(error) = catalog.pin(&Selector::parse(selector).unwrap(), Task::Recognition) else {
+            panic!("{selector}: 読めない候補があるのに選びました");
+        };
+        assert!(
+            matches!(error, SelectError::Changed { ref path, .. } if path == &locked),
+            "{selector}: {error}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_mixed_short_id_waits_for_an_unreadable_duplicate_to_be_readable() {
+    let folder = folder();
+    let locked = A.put(&folder, "a.gguf");
+    let mut other_bytes = A.bytes();
+    other_bytes.push(b'x');
+    fs::write(folder.path().join("b.gguf"), other_bytes).unwrap();
+    Gguf {
+        version: "v2",
+        weights: [2; 64],
+        ..A
+    }
+    .put(&folder, "c.gguf");
+    let _lock = hold_for_write(&locked);
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let Err(error) = catalog.pin(&Selector::parse("org/asr").unwrap(), Task::Recognition) else {
+        panic!("読めない重複 ID があるのに選びました");
+    };
+    assert!(
+        matches!(error, SelectError::Changed { ref path, .. } if path == &locked),
+        "{error}"
+    );
+}
+
+#[test]
 fn files_sharing_an_id_are_told_apart_by_content() {
     let folder = folder();
     A.put(&folder, "1.gguf");

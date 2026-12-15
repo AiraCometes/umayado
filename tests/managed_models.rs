@@ -33,6 +33,42 @@ fn wav(path: &Path) {
     fs::write(path, bytes).expect("WAV を書けません");
 }
 
+fn gguf(name: &str, version: &str, file_type: u32, task: &str, weights: u8) -> Vec<u8> {
+    fn text(out: &mut Vec<u8>, value: &str) {
+        out.extend((value.len() as u64).to_le_bytes());
+        out.extend(value.as_bytes());
+    }
+    let mut out = b"GGUF\x03\0\0\0".to_vec();
+    out.extend(1_u64.to_le_bytes());
+    out.extend(6_u64.to_le_bytes());
+    for (key, value) in [
+        ("general.organization", "org"),
+        ("general.name", name),
+        ("general.version", version),
+        ("speech.task", task),
+    ] {
+        text(&mut out, key);
+        out.extend(8_u32.to_le_bytes());
+        text(&mut out, value);
+    }
+    text(&mut out, "general.file_type");
+    out.extend(4_u32.to_le_bytes());
+    out.extend(file_type.to_le_bytes());
+    text(&mut out, "general.alignment");
+    out.extend(4_u32.to_le_bytes());
+    out.extend(32_u32.to_le_bytes());
+    text(&mut out, "");
+    out.extend(1_u32.to_le_bytes());
+    out.extend(1_u64.to_le_bytes());
+    out.extend(0_u32.to_le_bytes());
+    out.extend(0_u64.to_le_bytes());
+    while out.len() % 32 != 0 {
+        out.push(0);
+    }
+    out.extend([weights; 64]);
+    out
+}
+
 #[test]
 fn first_launch_lists_an_empty_default_folder_without_creating_it() {
     let dir = temp();
@@ -96,6 +132,116 @@ fn an_unknown_id_is_refused_after_the_input_and_the_output() {
     assert!(stderr.contains("モデル x が見つかりません"), "{stderr}");
     assert!(!output.exists());
     assert!(!dir.path().join("a.txt.rsm").exists());
+}
+
+#[test]
+fn help_states_that_windows_refuses_writes_to_a_held_model() {
+    let output = Command::new(env!("CARGO_BIN_EXE_umayado"))
+        .args(["--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Windows"), "{stdout}");
+    assert!(stdout.contains("書き込み"), "{stdout}");
+    assert!(stdout.contains("移動"), "{stdout}");
+}
+
+#[test]
+fn a_short_id_offers_hash_only_where_needed_and_every_choice_selects_again() {
+    let models = temp();
+    fs::write(
+        models.path().join("v1.gguf"),
+        gguf("asr", "v1", 7, "recognition", 1),
+    )
+    .unwrap();
+    let mut other = gguf("asr", "v1", 7, "recognition", 1);
+    other.push(b'x');
+    fs::write(models.path().join("other.gguf"), other).unwrap();
+    fs::write(
+        models.path().join("v2.gguf"),
+        gguf("asr", "v2", 7, "recognition", 2),
+    )
+    .unwrap();
+    let vad = models.path().join("vad.gguf");
+    fs::write(&vad, gguf("vad", "v1", 0, "detection", 1)).unwrap();
+    let dir = temp();
+    let input = dir.path().join("a.wav");
+    wav(&input);
+    let output = dir.path().join("a.txt");
+    let (input, vad, models_path, output) = (
+        input.to_str().unwrap(),
+        vad.to_str().unwrap(),
+        models.path().to_str().unwrap(),
+        output.to_str().unwrap(),
+    );
+    let run = |id: &str| {
+        umayado(
+            models.path(),
+            &[
+                input,
+                "--model-id",
+                id,
+                "--vad",
+                vad,
+                "--models",
+                models_path,
+                "-o",
+                output,
+            ],
+        )
+    };
+
+    let (code, _, stderr) = run("org/asr");
+    assert_eq!(code, Some(2), "{stderr}");
+    let choices: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("  ")?;
+            rest.split_once('（').map(|(selector, _)| selector)
+        })
+        .collect();
+    assert_eq!(choices.len(), 3, "{stderr}");
+    assert_eq!(
+        choices.iter().filter(|choice| choice.contains('#')).count(),
+        2,
+        "{stderr}"
+    );
+    assert!(choices.contains(&"org/asr@v2:Q8_0"), "{stderr}");
+
+    for choice in choices {
+        let (code, _, stderr) = run(choice);
+        assert_eq!(code, Some(1), "{choice}: {stderr}");
+        assert!(!stderr.contains("複数あります"), "{choice}: {stderr}");
+        assert!(!stderr.contains("使えません"), "{choice}: {stderr}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn hash_listing_keeps_other_models_and_reports_a_locked_file_as_unusable() {
+    let models = temp();
+    let asr = models.path().join("asr.gguf");
+    fs::write(&asr, gguf("asr", "v1", 7, "recognition", 1)).unwrap();
+    let locked = models.path().join("a.gguf");
+    fs::write(&locked, gguf("vad", "v1", 0, "detection", 1)).unwrap();
+    let other = models.path().join("b.gguf");
+    fs::write(&other, gguf("vad", "v1", 0, "detection", 1)).unwrap();
+    let _held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&locked)
+        .unwrap();
+
+    let (code, stdout, stderr) = umayado(models.path(), &["--list-models", "--with-sha256"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("org/asr@v1:Q8_0#"), "{stdout}");
+    assert!(stdout.contains("org/vad@v1:F32#"), "{stdout}");
+    assert!(stdout.contains(other.to_str().unwrap()), "{stdout}");
+    assert!(stdout.contains("使えないファイル"), "{stdout}");
+    assert!(stdout.contains(locked.to_str().unwrap()), "{stdout}");
+    assert!(stdout.contains("os error 32"), "{stdout}");
+    assert!(!stderr.contains("エラー"), "{stderr}");
 }
 
 #[test]
