@@ -113,15 +113,40 @@ unreadability.
 The proofs assume that the identity hash tells contents apart and that no file
 changes while one choice is made. A candidate that cannot be opened or read is
 modelled as unreadable, not as different or missing content. Rust derives IDs
-from file headers, so a file can be readable when it is scanned and unreadable
-when it is selected. For a lookup with a hash, Rust uses the readable candidates
-and reports an unreadable one only when no readable candidate matches. Without
-a hash, an unreadable candidate under the chosen name refuses the choice. Lean
-checks content directly, and Kani checks the choice for three candidates.
+from file headers, so the scan and the choice can see different candidates.
+On Windows, an exclusive lock on a file makes its header unreadable during
+`Catalog::scan`. The scan puts that file only in `Catalog::unusable` and leaves
+its ID out of the catalog. A later hashless choice can select another readable
+file under the same name without a warning even when its content differs. A
+hash lookup for the skipped file reports `OtherContent` with only the remaining
+contents.
+
+This differs from a file whose header was read during the scan and that fails
+to open when `Catalog::pin` selects it. That file stays a candidate. A hashless
+choice refuses it as `Changed`. A hashed choice uses a readable match, or
+reports the unreadable candidate when no readable candidate matches. Lean, Kani
+and Quint model neither a header failure during `Catalog::scan` nor a candidate
+that disappears before the choice. Lean checks content directly, and Kani
+checks the choice for three candidates. The shared assertions in
+`promises::of_one_content` require an `Index` choice without a hash to name a
+readable candidate. The all-unreadable `Index(0)` mutation therefore fails
+`the_decisions_keep_their_promises_for_every_three_models`.
+
+`ModelSelection.lean` models refusal kinds without candidate details. Its
+`Refusal` has a kind (`unknown`, `wrongTask`, `ambiguous`, `otherContent` or
+`unreadable`) and no candidate path or content. Without a hash, `oneContent`
+selects `first` when all fitting candidates are readable and have equal
+contents. The model therefore accepts several distinct full IDs with equal
+contents, while Rust refuses that case as `SelectError::Ambiguous` and lists
+the candidates. The model carries no candidate path or hash, so it covers
+neither the candidate list nor Rust's display. Rust shows a singleton or
+same-content group by ID, and files of one ID with different contents as
+`ID#SHA-256`. It does not model Rust's `Changed` or `Unknown` payloads either.
 
 `models.qnt` covers files that change and a selected candidate that cannot be
-read, and the unit tests in `src/models_tests.rs` cover the GGUF reader, the
-held file, unreadable candidates and the real journal. Directory enumeration
+read. The unit tests in `src/models_tests.rs` cover the GGUF reader, the held
+file, unreadable candidates, a failed directory entry fetch and a failed file
+type fetch during `Catalog::scan`, and the real journal. Directory enumeration
 failures during `Catalog::scan` are outside the Lean, Kani and Quint models. No
 check here reads the weights: a file whose weights are damaged is listed like
 any other, and only a selector with its SHA-256 refuses it. A file cut inside
