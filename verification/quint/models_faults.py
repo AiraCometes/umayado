@@ -64,6 +64,14 @@ FAULTS: list[Fault] = [
         "",
         steps=2,
     ),
+    Fault(
+        "an unusable candidate is fixed",
+        "theFixedModelsAreUsable",
+        "    s.usable.get(s.nextChoice.asr),\n"
+        "    s.usable.get(s.nextChoice.vad),\n",
+        "",
+        steps=2,
+    ),
 ]
 
 if __name__ == "__main__":

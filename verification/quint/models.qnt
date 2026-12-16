@@ -29,6 +29,7 @@ module models {
     disk: int -> Content,
     // Windows keeps a held file as it is. Other systems do not.
     holds: bool,
+    usable: int -> bool,
     nextChoice: NamePair,
     phase: int,
     jobChoice: NamePair,
@@ -50,6 +51,7 @@ module models {
     s' = {
       disk: NAMES.mapBy(name => original(name)),
       holds: holds,
+      usable: NAMES.mapBy(name => true),
       nextChoice: { asr: A, vad: V },
       phase: IDLE,
       jobChoice: { asr: A, vad: V },
@@ -70,10 +72,17 @@ module models {
     s' = s.with("disk", s.disk.set(name, content)),
   }
 
+  action makeUnusable(name: int): bool = all {
+    not(s.phase != IDLE and Set(s.jobChoice.asr, s.jobChoice.vad).contains(name)),
+    s' = s.with("usable", s.usable.set(name, false)),
+  }
+
   action pin = all {
     s.phase == IDLE,
     recognises(s.disk.get(s.nextChoice.asr)),
     detects(s.disk.get(s.nextChoice.vad)),
+    s.usable.get(s.nextChoice.asr),
+    s.usable.get(s.nextChoice.vad),
     s' = s
       .with("phase", FIXED)
       .with("jobChoice", s.nextChoice)
@@ -134,6 +143,7 @@ module models {
       chooseAsr(name),
       chooseVad(name),
       rewrite(name, content),
+      makeUnusable(name),
       pin,
       load,
       refuse,
@@ -148,6 +158,9 @@ module models {
   val eachModelDoesItsTask =
     s.phase == LOADED implies (recognises(s.loaded.asr) and detects(s.loaded.vad))
 
+  val theFixedModelsAreUsable =
+    s.phase != IDLE implies (s.usable.get(s.jobChoice.asr) and s.usable.get(s.jobChoice.vad))
+
   val aJournalHoldsOnePairOfModels =
     s.records.indices().forall(i => s.records.nth(i) == s.identity)
 
@@ -161,6 +174,7 @@ module models {
   val inv = and {
     theLoadedModelsAreTheFixedOnes,
     eachModelDoesItsTask,
+    theFixedModelsAreUsable,
     aJournalHoldsOnePairOfModels,
     aTranscriptComesFromOnePairOfModels,
     noProgressIsLost,
@@ -218,6 +232,12 @@ module models {
       .then(all { not(recognises(s.disk.get(s.nextChoice.asr))), s' = s })
       .then(chooseAsr(A))
       .then(rewrite(A, MISSING))
+      .then(pin)
+      .fail()
+
+  run anUnusableModelIsNotFixedTest =
+    init
+      .then(makeUnusable(A))
       .then(pin)
       .fail()
 }

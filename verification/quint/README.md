@@ -135,14 +135,16 @@ sync is kept and `Journal::open` syncs it before replay.
 `models.qnt` follows how a job takes its two models: `Catalog::pin` in
 `src/models.rs` fixes the contents, then `transcribe` in `src/app.rs` loads
 them by path, opens the journal and records with them. Files can be replaced,
-removed and restored between any two steps, and the choice for the next job can
-change while one runs, as it will in a GUI. Both kinds of system are starting
-states: one that keeps a held file as it is (Windows) and one that does not.
+removed and restored between any two steps, and a candidate that cannot be read
+cannot be fixed. The choice for the next job can change while one runs, as it
+will in a GUI. Both kinds of system are starting states: one that keeps a held
+file as it is (Windows) and one that does not.
 
 | Invariant | What it says |
 | --- | --- |
 | `theLoadedModelsAreTheFixedOnes` | The engine runs the contents whose hashes are in the journal's identity. |
 | `eachModelDoesItsTask` | A loaded recognizer recognises and a loaded detector detects. |
+| `theFixedModelsAreUsable` | A job fixes only candidates that can be read, and its chosen candidates stay readable while it runs. |
 | `aJournalHoldsOnePairOfModels` | Every record was made by the pair of contents in the journal's identity. |
 | `aTranscriptComesFromOnePairOfModels` | Every line of a published transcript was made by one pair. |
 | `noProgressIsLost` | Neither a refusal nor a crash takes a record away. |
@@ -151,13 +153,16 @@ states: one that keeps a held file as it is (Windows) and one that does not.
 `quint verify` checks every state within `MODELS_MAX_STEPS`, 10 by default, for
 two recognizers, two detectors, two contents under each name and two regions. A
 job that meets another model's journal is refused at step 7. `quint test`
-replays five traces: A to B to A with a detector switch, a refusal of B followed
-by A resuming, other weights under the same name, a new choice during a job, and
-a model that is missing or does another task. `python
-verification/quint/models_faults.py` injects seven regressions, each with the
-step bound that shows it, and takes about 75 seconds.
+replays six traces: A to B to A with a detector switch, a refusal of B followed
+by A resuming, other weights under the same name, a new choice during a job, a
+model that is missing or does another task, and a candidate that cannot be read.
+`python verification/quint/models_faults.py` injects eight regressions, each
+with the step bound that shows it.
 
 The model treats a hash as the content, so it assumes SHA-256 has no collision.
 It fixes both models in one step, and the load compares contents where
-`PinnedModel::check` compares length, modification time and inode. Names that
-fit several files are left to the Lean and Kani checks.
+`PinnedModel::check` compares length, modification time and inode. A file that
+cannot be read is tracked by the `usable` map during pin. The model lets a file
+become unreadable only while no active job uses it; changes to a fixed file are
+covered by `rewrite` and refusal. Names that fit several files are left to the
+Lean and Kani checks.
