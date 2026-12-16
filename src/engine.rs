@@ -44,7 +44,7 @@ impl Task {
         }
     }
 
-    fn japanese(self) -> &'static str {
+    pub(crate) fn japanese(self) -> &'static str {
         match self {
             Self::Recognition => "音声認識",
             Self::Detection => "音声区間検出",

@@ -1,13 +1,13 @@
 # Model checking
 
-Two Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
+Three Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
 With no argument it runs every check in sequence. CI runs one named check per
 matrix job through the same script and keeps the aggregate `quint` check; the
 journal's fresh-start verification is split into four `journal-verify-0` through
 `journal-verify-3` jobs. The matrix narrows to `tests` only when a pull request
 or push changes neither `verification/quint/` nor `.github/workflows/ci.yml`;
-any other change, or a comparison that cannot be made, runs all seven checks.
-The entry also runs `--check-anchors` on both mutation
+any other change, or a comparison that cannot be made, runs all eight checks.
+The entry also runs `--check-anchors` on the three mutation
 scripts, which only checks that every fault still finds its anchor; a fault that
 no longer matches would otherwise leave its model unchanged and its check
 passing. The injections themselves need one `quint verify` per fault and are run by hand.
@@ -129,3 +129,40 @@ end of the last written frame; it does not shorten the file. A torn frame is cut
 `Frame::Torn` in `Journal::text`, or in `Journal::finish` after the last
 replayed region, and the cut calls `sync_all`. A complete frame left by a failed
 sync is kept and `Journal::open` syncs it before replay.
+
+## Model-choice model
+
+`models.qnt` follows how a job takes its two models: `Catalog::pin` in
+`src/models.rs` fixes the contents, then `transcribe` in `src/app.rs` loads
+them by path, opens the journal and records with them. Files can be replaced,
+removed and restored between any two steps, and a candidate that cannot be read
+cannot be fixed. The choice for the next job can change while one runs, as it
+will in a GUI. Both kinds of system are starting states: one that keeps a held
+file as it is (Windows) and one that does not.
+
+| Invariant | What it says |
+| --- | --- |
+| `theLoadedModelsAreTheFixedOnes` | The engine runs the contents whose hashes are in the journal's identity. |
+| `eachModelDoesItsTask` | A loaded recognizer recognises and a loaded detector detects. |
+| `theFixedModelsAreUsable` | A job fixes only candidates that can be read, and its chosen candidates stay readable while it runs. |
+| `aJournalHoldsOnePairOfModels` | Every record was made by the pair of contents in the journal's identity. |
+| `aTranscriptComesFromOnePairOfModels` | Every line of a published transcript was made by one pair. |
+| `noProgressIsLost` | Neither a refusal nor a crash takes a record away. |
+| `aHeldFileStays` | Where the system keeps held files, the fixed files do not change during the job. |
+
+`quint verify` checks every state within `MODELS_MAX_STEPS`, 10 by default, for
+two recognizers, two detectors, two contents under each name and two regions. A
+job that meets another model's journal is refused at step 7. `quint test`
+replays six traces: A to B to A with a detector switch, a refusal of B followed
+by A resuming, other weights under the same name, a new choice during a job, a
+model that is missing or does another task, and a candidate that cannot be read.
+`python verification/quint/models_faults.py` injects eight regressions, each
+with the step bound that shows it.
+
+The model treats a hash as the content, so it assumes SHA-256 has no collision.
+It fixes both models in one step, and the load compares contents where
+`PinnedModel::check` compares length, modification time and inode. A file that
+cannot be read is tracked by the `usable` map during pin. The model lets a file
+become unreadable only while no active job uses it; changes to a fixed file are
+covered by `rewrite` and refusal. Names that fit several files are left to the
+Lean and Kani checks.

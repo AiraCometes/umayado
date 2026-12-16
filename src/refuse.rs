@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::decode::DecodeError;
 use crate::engine::EngineError;
+use crate::models::SelectError;
 use crate::pipeline::PipelineError;
 use crate::resume::{self, StateError};
 
@@ -33,6 +34,8 @@ pub enum Refusal {
     StateUnusable { path: PathBuf, reason: String },
     /// The transcript could not be written or moved into place.
     OutputFailed { path: PathBuf, detail: String },
+    /// A model folder or managed model could not be used.
+    Model(SelectError),
     /// The engine or a model could not be used.
     Engine { detail: String },
     /// The speech detector kept one region open for longer than the window
@@ -135,7 +138,8 @@ impl Refusal {
         }
     }
 
-    /// The exit status: 2 for refused input, 1 for every other error.
+    /// The exit status: 2 for refused input or model choice, 1 for every other
+    /// error.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -147,7 +151,8 @@ impl Refusal {
             | Self::OutputExists { .. }
             | Self::PartExists { .. }
             | Self::StateBusy { .. }
-            | Self::StateUnusable { .. } => 2,
+            | Self::StateUnusable { .. }
+            | Self::Model(_) => 2,
             Self::OutputFailed { .. }
             | Self::Engine { .. }
             | Self::RegionUnfinished { .. }
@@ -219,6 +224,7 @@ impl fmt::Display for Refusal {
                 "出力ファイルを書き込めません: {}\n  理由: {detail}",
                 path.display()
             ),
+            Self::Model(error) => error.fmt(formatter),
             Self::Engine { detail } => write!(formatter, "音声認識エンジンのエラー: {detail}"),
             Self::RegionUnfinished { seconds } => write!(
                 formatter,
