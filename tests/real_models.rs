@@ -1,22 +1,11 @@
 //! End-to-end tests against the real `speech.dll` and GGUF models.
 //!
-//! Every test here is `#[ignore]` because it loads a 650 MB model. Run them
-//! with these environment variables:
-//!
-//! ```text
-//! set UMAYADO_DLL=...\speech.dll
-//! set UMAYADO_ASR=...\Haas-616M-ja-dialogue-v1.0-Q8_0.gguf
-//! set UMAYADO_VAD=...\silero-vad-309K-v6.2-F32.gguf
-//! set UMAYADO_MEDIA=...\mf\in
-//! set UMAYADO_MODELS=...\models
-//! set UMAYADO_ASR_ID=dena-ai/Haas-ja-v1.0-dialogue@v1.0:Q8_0
-//! set UMAYADO_ASR_ID_B=third-intelligence/Haas-ja-v1.0@v1.0:Q8_0
-//! set UMAYADO_VAD_ID=snakers4/silero-vad@v6.2:F32
-//! cargo test --release --test real_models -- --ignored --nocapture
-//! ```
-//!
-//! `UMAYADO_LONG` optionally names a one-hour recording for the memory test,
-//! which then also checks that the window never grew beyond one region.
+//! Every test here is `#[ignore]` because it uses the real models, test media,
+//! or ffmpeg. A test that uses the fixtures reads `UMAYADO_DLL`, `UMAYADO_ASR`,
+//! `UMAYADO_VAD`, and `UMAYADO_MEDIA` from the environment. The model-switching
+//! test also reads `UMAYADO_MODELS`, `UMAYADO_ASR_ID`, `UMAYADO_ASR_ID_B`, and
+//! `UMAYADO_VAD_ID`. The long-recording test reads `UMAYADO_LONG` when it is
+//! set. See `verification/README.md` for the concrete values and command.
 
 #![allow(
     clippy::expect_used,
