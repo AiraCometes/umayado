@@ -1,11 +1,4 @@
 //! End-to-end tests against the real `speech.dll` and GGUF models.
-//!
-//! Every test here is `#[ignore]` because it uses the real models, test media,
-//! or ffmpeg. A test that uses the fixtures reads `UMAYADO_DLL`, `UMAYADO_ASR`,
-//! `UMAYADO_VAD`, and `UMAYADO_MEDIA` from the environment. The model-switching
-//! test also reads `UMAYADO_MODELS`, `UMAYADO_ASR_ID`, `UMAYADO_ASR_ID_B`, and
-//! `UMAYADO_VAD_ID`. The long-recording test reads `UMAYADO_LONG` when it is
-//! set. See `verification/README.md` for the concrete values and command.
 
 #![allow(
     clippy::expect_used,

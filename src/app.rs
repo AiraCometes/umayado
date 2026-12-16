@@ -28,10 +28,9 @@ pub struct Summary {
 
 /// Transcribes `input` into `output`.
 ///
-/// Only the selected files are loaded. On Windows, a held model file refuses
-/// writes, moves and deletes during the job, including a file named by path.
-/// A file another process holds open for writing is refused for both ID and
-/// path selection.
+/// Only the selected files are loaded. On Windows, selecting a model by ID
+/// or path fails if another process has that file open for writing.
+/// Windows prevents writes, moves, and deletions while the job holds the file.
 ///
 /// # Errors
 ///
