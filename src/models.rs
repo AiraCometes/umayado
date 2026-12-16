@@ -221,6 +221,17 @@ pub struct Unusable {
     pub reason: String,
 }
 
+type Listed = io::Result<(PathBuf, io::Result<bool>)>;
+
+fn read_folder(folder: &Path) -> io::Result<impl Iterator<Item = Listed> + use<>> {
+    Ok(fs::read_dir(folder)?.map(|item| {
+        item.map(|item| {
+            let path = item.path();
+            (path, item.file_type().map(|file_type| file_type.is_dir()))
+        })
+    }))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     /// Sorted by ID, then path.
@@ -240,10 +251,18 @@ impl Catalog {
     /// path and error. A failed directory entry fetch ends that folder's
     /// listing.
     pub fn scan(root: &Path) -> Result<Self, SelectError> {
+        Self::scan_listed(root, read_folder)
+    }
+
+    fn scan_listed<I, L>(root: &Path, mut list: L) -> Result<Self, SelectError>
+    where
+        I: Iterator<Item = Listed>,
+        L: FnMut(&Path) -> io::Result<I>,
+    {
         let mut catalog = Self::default();
         let mut folders = vec![root.to_path_buf()];
         while let Some(folder) = folders.pop() {
-            let items = match fs::read_dir(&folder) {
+            let items = match list(&folder) {
                 Ok(items) => items,
                 Err(error) => {
                     if folder == root {
@@ -260,7 +279,7 @@ impl Catalog {
                 }
             };
             for item in items {
-                let item = match item {
+                let (path, is_dir) = match item {
                     Ok(item) => item,
                     Err(error) => {
                         catalog.unusable.push(Unusable {
@@ -270,9 +289,8 @@ impl Catalog {
                         break;
                     }
                 };
-                let path = item.path();
-                let is_dir = match item.file_type() {
-                    Ok(file_type) => file_type.is_dir(),
+                let is_dir = match is_dir {
+                    Ok(is_dir) => is_dir,
                     Err(error) => {
                         catalog.unusable.push(Unusable {
                             path,

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeMap;
+
 use tempfile::TempDir;
 
 use super::*;
@@ -107,6 +109,99 @@ fn folder() -> TempDir {
 
 fn pin(folder: &TempDir, selector: &str, task: Task) -> Result<PinnedModel, SelectError> {
     Catalog::scan(folder.path())?.pin(&Selector::parse(selector).unwrap(), task)
+}
+
+#[test]
+fn a_failed_entry_ends_only_its_folder_and_keeps_the_siblings() {
+    let folder = folder();
+    let root = folder.path();
+    let good = A.put(&folder, "good.gguf");
+    let kept = VAD.put(&folder, "other/keep.gguf");
+    let only = VAD.put(&folder, "sub/only.gguf");
+    let after = A.put(&folder, "sub/after.gguf");
+    let sub = root.join("sub");
+    let other = root.join("other");
+    let mut listings: BTreeMap<PathBuf, Vec<Listed>> = BTreeMap::new();
+    listings.insert(
+        root.to_path_buf(),
+        vec![
+            Ok((good.clone(), Ok(false))),
+            Ok((other.clone(), Ok(true))),
+            Ok((sub.clone(), Ok(true))),
+        ],
+    );
+    listings.insert(other, vec![Ok((kept.clone(), Ok(false)))]);
+    listings.insert(
+        sub.clone(),
+        vec![
+            Ok((only.clone(), Ok(false))),
+            Err(io::Error::other(
+                "injected I/O failure (directory entry retrieval)",
+            )),
+            Ok((after.clone(), Ok(false))),
+        ],
+    );
+    let catalog = Catalog::scan_listed(root, |folder| {
+        Ok(listings.remove(folder).unwrap_or_default().into_iter())
+    })
+    .unwrap();
+    let paths: Vec<_> = catalog
+        .models
+        .iter()
+        .map(|entry| entry.path().to_path_buf())
+        .collect();
+    assert_eq!(paths, [good, kept, only]);
+    assert_eq!(catalog.unusable.len(), 1);
+    assert_eq!(catalog.unusable[0].path, sub);
+    assert_eq!(
+        catalog.unusable[0].reason,
+        "injected I/O failure (directory entry retrieval)"
+    );
+}
+
+#[test]
+fn a_failed_file_type_skips_only_that_file() {
+    let folder = folder();
+    let root = folder.path();
+    let good = A.put(&folder, "good.gguf");
+    let before = VAD.put(&folder, "sub/aa.gguf");
+    let bad = VAD.put(&folder, "sub/bad.gguf");
+    let after = VAD.put(&folder, "sub/zz.gguf");
+    let sub = root.join("sub");
+    let mut listings: BTreeMap<PathBuf, Vec<Listed>> = BTreeMap::new();
+    listings.insert(
+        root.to_path_buf(),
+        vec![Ok((good.clone(), Ok(false))), Ok((sub.clone(), Ok(true)))],
+    );
+    listings.insert(
+        sub,
+        vec![
+            Ok((before.clone(), Ok(false))),
+            Ok((
+                bad.clone(),
+                Err(io::Error::other(
+                    "injected I/O failure (directory entry file type retrieval)",
+                )),
+            )),
+            Ok((after.clone(), Ok(false))),
+        ],
+    );
+    let catalog = Catalog::scan_listed(root, |folder| {
+        Ok(listings.remove(folder).unwrap_or_default().into_iter())
+    })
+    .unwrap();
+    let paths: Vec<_> = catalog
+        .models
+        .iter()
+        .map(|entry| entry.path().to_path_buf())
+        .collect();
+    assert_eq!(paths, [good, before, after]);
+    assert_eq!(catalog.unusable.len(), 1);
+    assert_eq!(catalog.unusable[0].path, bad);
+    assert_eq!(
+        catalog.unusable[0].reason,
+        "injected I/O failure (directory entry file type retrieval)"
+    );
 }
 
 #[test]
