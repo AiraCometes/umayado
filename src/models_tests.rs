@@ -141,8 +141,13 @@ fn the_decisions_keep_their_promises_for_every_three_models() {
         }
     }
     for contents in 0..27_u8 {
-        let contents = [contents / 9, contents / 3 % 3, contents % 3];
-        for wanted in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let values = [None, Some(0), Some(1)];
+        let contents = [
+            values[(contents / 9) as usize],
+            values[(contents / 3 % 3) as usize],
+            values[(contents % 3) as usize],
+        ];
+        for wanted in [None, Some(0), Some(1), Some(2)] {
             promises::of_one_content(wanted, contents);
         }
     }

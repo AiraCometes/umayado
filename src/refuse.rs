@@ -34,7 +34,7 @@ pub enum Refusal {
     StateUnusable { path: PathBuf, reason: String },
     /// The transcript could not be written or moved into place.
     OutputFailed { path: PathBuf, detail: String },
-    /// No managed model could be chosen for the job.
+    /// A model folder or managed model could not be used.
     Model(SelectError),
     /// The engine or a model could not be used.
     Engine { detail: String },
@@ -138,7 +138,8 @@ impl Refusal {
         }
     }
 
-    /// The exit status: 2 for refused input, 1 for every other error.
+    /// The exit status: 2 for refused input or model choice, 1 for every other
+    /// error.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {

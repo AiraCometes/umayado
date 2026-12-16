@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use umayado::app;
 use umayado::core::SamplePos;
 use umayado::engine::Task;
-use umayado::models::{Catalog, Entry, ModelSource, Selector};
+use umayado::models::{Catalog, Entry, ModelSource, SelectError, Selector, Unusable};
 use umayado::refuse::Refusal;
 
 const USAGE: &str = "\
@@ -30,6 +30,8 @@ const USAGE: &str = "\
   ASR と VAD は片方だけパスでも指定できます。再開時は元の両モデルを選んでください。
   ID は 組織/名前@版:量子化 の形です。1 つに決まるなら、名前のほかは省けます。
   末尾に #<SHA-256> を付けると、内容が違うファイルを使いません。
+  モデルファイルは処理中、読み取り専用で開いたままにします。Windows では、
+  ほかのプログラムが書き込み中や移動中のファイルは、直接パスで指定しても使えません。
 ";
 
 fn main() -> ExitCode {
@@ -178,7 +180,7 @@ fn list(folder: Option<PathBuf>, hashes: bool) -> ExitCode {
         let catalog = Catalog::scan(&folder).map_err(Refusal::Model)?;
         Ok((folder, catalog))
     });
-    let (folder, catalog) = match found {
+    let (folder, mut catalog) = match found {
         Ok(found) => found,
         Err(refusal) => return fail(&refusal),
     };
@@ -197,10 +199,18 @@ fn list(folder: Option<PathBuf>, hashes: bool) -> ExitCode {
                 println!("\n{title}");
             }
             if let Err(error) = show(entry, hashes) {
-                return fail(&Refusal::Model(error));
+                let reason = match error {
+                    SelectError::Changed { detail, .. } => detail,
+                    other => other.to_string(),
+                };
+                catalog.unusable.push(Unusable {
+                    path: entry.path().to_path_buf(),
+                    reason,
+                });
             }
         }
     }
+    catalog.unusable.sort_by(|a, b| a.path.cmp(&b.path));
     if !catalog.unusable.is_empty() {
         println!("\n使えないファイル");
     }
@@ -210,7 +220,7 @@ fn list(folder: Option<PathBuf>, hashes: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn show(entry: &Entry, hashes: bool) -> Result<(), umayado::models::SelectError> {
+fn show(entry: &Entry, hashes: bool) -> Result<(), SelectError> {
     let task = match (entry.task(), entry.task_name()) {
         (Some(_), _) => String::new(),
         (None, name) => format!("（{}）", name.unwrap_or("種類の記載なし")),

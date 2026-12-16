@@ -160,7 +160,7 @@ impl Entry {
         }
         if let Some(part) = self.header.file_type.filter(|_| weights) {
             text.push(':');
-            text.push_str(&weight_type(part));
+            text.push_str(&llama_ftype_name(part));
         }
         text.replace('%', "%25").replace('#', "%23")
     }
@@ -190,8 +190,7 @@ impl Entry {
     }
 }
 
-/// The name llama.cpp gives a `general.file_type`.
-fn weight_type(code: u32) -> String {
+fn llama_ftype_name(code: u32) -> String {
     let name = match code {
         0 => "F32",
         1 => "F16",
@@ -235,19 +234,24 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// Returns an error when the root cannot be listed. Unreadable subfolders appear in `unusable`.
+    /// Returns an error when the root cannot be listed. A folder under `root`
+    /// that cannot be listed, a directory entry that cannot be fetched, and a
+    /// file whose type or header cannot be read appear in `unusable` with their
+    /// path and error. A failed directory entry fetch ends that folder's
+    /// listing.
     pub fn scan(root: &Path) -> Result<Self, SelectError> {
         let mut catalog = Self::default();
         let mut folders = vec![root.to_path_buf()];
         while let Some(folder) = folders.pop() {
-            let failed = |error: io::Error| SelectError::Folder {
-                path: folder.clone(),
-                detail: error.to_string(),
-            };
             let items = match fs::read_dir(&folder) {
                 Ok(items) => items,
-                Err(error) if folder == root => return Err(failed(error)),
                 Err(error) => {
+                    if folder == root {
+                        return Err(SelectError::Folder {
+                            path: folder,
+                            detail: error.to_string(),
+                        });
+                    }
                     catalog.unusable.push(Unusable {
                         path: folder,
                         reason: error.to_string(),
@@ -256,9 +260,28 @@ impl Catalog {
                 }
             };
             for item in items {
-                let item = item.map_err(failed)?;
+                let item = match item {
+                    Ok(item) => item,
+                    Err(error) => {
+                        catalog.unusable.push(Unusable {
+                            path: folder.clone(),
+                            reason: error.to_string(),
+                        });
+                        break;
+                    }
+                };
                 let path = item.path();
-                if item.file_type().map_err(failed)?.is_dir() {
+                let is_dir = match item.file_type() {
+                    Ok(file_type) => file_type.is_dir(),
+                    Err(error) => {
+                        catalog.unusable.push(Unusable {
+                            path,
+                            reason: error.to_string(),
+                        });
+                        continue;
+                    }
+                };
+                if is_dir {
                     folders.push(path);
                 } else if path
                     .extension()
@@ -319,39 +342,61 @@ impl Catalog {
             .map(|(entry, _)| entry)
             .collect();
 
-        if selector.content.is_none() && named.iter().any(|entry| entry.id() != named[0].id()) {
-            return Err(SelectError::Ambiguous {
-                selector: selector.clone(),
-                choices: named
-                    .iter()
-                    .map(|entry| (entry.id(), entry.path.clone()))
-                    .collect(),
-            });
-        }
-        let mut pinned = named
-            .iter()
-            .map(|entry| PinnedModel::listed(entry))
-            .collect::<Result<Vec<_>, _>>()?;
-        let contents: Vec<_> = pinned.iter().map(PinnedModel::content).collect();
-        one_content(selector.content.as_ref(), &contents)
-            .map(|index| pinned.swap_remove(index))
-            .map_err(|conflict| {
-                let found = named
-                    .iter()
-                    .zip(&contents)
-                    .map(|(entry, content)| {
-                        (format!("{}#{content}", entry.id()), entry.path.clone())
-                    })
-                    .collect();
-                let selector = selector.clone();
-                match conflict {
-                    Conflict::Several => SelectError::Ambiguous {
-                        selector,
-                        choices: found,
-                    },
-                    Conflict::Absent => SelectError::OtherContent { selector, found },
+        if let Some(wanted) = selector.content.as_ref() {
+            let (candidates, mut opened) = listed_entries(&named);
+            return match one_content(Some(wanted), &candidates) {
+                ContentChoice::Index(index) | ContentChoice::Unreadable(index) => {
+                    opened.swap_remove(index)
                 }
-            })
+                ContentChoice::Conflict(_) => Err(SelectError::OtherContent {
+                    selector: selector.clone(),
+                    found: content_choices(&named, &candidates),
+                }),
+            };
+        }
+        if named.iter().all(|entry| entry.id() == named[0].id()) {
+            let (candidates, mut opened) = listed_entries(&named);
+            return match one_content(None, &candidates) {
+                ContentChoice::Index(index) | ContentChoice::Unreadable(index) => {
+                    opened.swap_remove(index)
+                }
+                ContentChoice::Conflict(_) => Err(SelectError::Ambiguous {
+                    selector: selector.clone(),
+                    choices: content_choices(&named, &candidates),
+                }),
+            };
+        }
+        let mut choices = Vec::new();
+        let mut start = 0;
+        while start < named.len() {
+            let id = named[start].id();
+            let mut end = start + 1;
+            while end < named.len() && named[end].id() == id {
+                end += 1;
+            }
+            let group = &named[start..end];
+            if let [entry] = group {
+                choices.push((id, entry.path.clone()));
+            } else {
+                let (candidates, mut opened) = listed_entries(group);
+                match one_content(None, &candidates) {
+                    ContentChoice::Index(_) => {
+                        choices.extend(group.iter().map(|entry| (id.clone(), entry.path.clone())));
+                    }
+                    ContentChoice::Conflict(_) => {
+                        choices.extend(content_choices(group, &candidates));
+                    }
+                    ContentChoice::Unreadable(index) => {
+                        opened.swap_remove(index)?;
+                    }
+                }
+            }
+            start = end;
+        }
+        Err(SelectError::Ambiguous {
+            selector: selector.clone(),
+            choices,
+        })
     }
 }
 
@@ -387,21 +432,77 @@ enum Conflict {
     Several,
 }
 
-fn one_content<H: PartialEq>(wanted: Option<&H>, contents: &[H]) -> Result<usize, Conflict> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentChoice {
+    Index(usize),
+    Unreadable(usize),
+    Conflict(Conflict),
+}
+
+fn one_content<H: PartialEq>(wanted: Option<&H>, candidates: &[Option<H>]) -> ContentChoice {
     match wanted {
-        Some(wanted) => contents
-            .iter()
-            .position(|content| content == wanted)
-            .ok_or(Conflict::Absent),
-        None if contents.iter().all(|content| *content == contents[0]) => Ok(0),
-        None => Err(Conflict::Several),
+        Some(wanted) => {
+            if let Some(index) = candidates
+                .iter()
+                .position(|candidate| candidate.as_ref() == Some(wanted))
+            {
+                ContentChoice::Index(index)
+            } else if let Some(index) = candidates.iter().position(Option::is_none) {
+                ContentChoice::Unreadable(index)
+            } else {
+                ContentChoice::Conflict(Conflict::Absent)
+            }
+        }
+        None => {
+            if let Some(index) = candidates.iter().position(Option::is_none) {
+                ContentChoice::Unreadable(index)
+            } else if candidates.is_empty() {
+                ContentChoice::Conflict(Conflict::Absent)
+            } else if candidates
+                .iter()
+                .all(|candidate| candidate == &candidates[0])
+            {
+                ContentChoice::Index(0)
+            } else {
+                ContentChoice::Conflict(Conflict::Several)
+            }
+        }
     }
 }
 
-/// A model file fixed for one job: hashed, and held open until dropped.
-///
-/// Windows refuses to write, move or delete the file meanwhile. Other systems
-/// allow it, so [`PinnedModel::check`] runs once the engine has read the path.
+fn listed_entries(
+    entries: &[&Entry],
+) -> (
+    Vec<Option<ContentHash>>,
+    Vec<Result<PinnedModel, SelectError>>,
+) {
+    entries
+        .iter()
+        .map(|entry| match PinnedModel::listed(entry) {
+            Ok(pinned) => (Some(pinned.content()), Ok(pinned)),
+            Err(error) => (None, Err(error)),
+        })
+        .unzip()
+}
+
+fn content_choices(
+    entries: &[&Entry],
+    candidates: &[Option<ContentHash>],
+) -> Vec<(String, PathBuf)> {
+    entries
+        .iter()
+        .zip(candidates)
+        .filter_map(|(entry, content)| {
+            content
+                .as_ref()
+                .map(|content| (format!("{}#{content}", entry.id()), entry.path.clone()))
+        })
+        .collect()
+}
+
+/// Windows refuses to write, move or delete a model file while it is held
+/// open. Other systems allow it, so [`PinnedModel::check`] runs once the engine
+/// has read the path.
 #[derive(Debug)]
 pub(crate) struct PinnedModel {
     file: File,
@@ -488,11 +589,10 @@ fn stamp(metadata: &fs::Metadata) -> io::Result<Stamp> {
     Ok((metadata.len(), metadata.modified()?, inode))
 }
 
-/// Why a managed model could not be chosen. Each string beside a path is a
-/// selector for that file.
+/// Why a model folder or managed model could not be used.
 #[derive(Debug)]
 pub enum SelectError {
-    /// The models folder cannot be listed.
+    /// The root models folder cannot be listed.
     Folder { path: PathBuf, detail: String },
     /// No model has the name.
     Unknown {
@@ -511,7 +611,7 @@ pub enum SelectError {
         selector: Selector,
         found: Vec<(String, PathBuf)>,
     },
-    /// The file went away or changed after it was listed.
+    /// The file cannot be opened, went away or changed after it was listed.
     Changed { path: PathBuf, detail: String },
 }
 
@@ -591,16 +691,30 @@ mod promises {
         }
     }
 
-    pub(super) fn of_one_content(wanted: Option<u8>, contents: [u8; 3]) {
-        match (one_content(wanted.as_ref(), &contents), wanted) {
-            (Ok(index), Some(wanted)) => assert!(contents[index] == wanted),
-            (Ok(index), None) => assert!(contents.iter().all(|other| *other == contents[index])),
-            (Err(conflict), Some(wanted)) => {
-                assert!(conflict == Conflict::Absent && !contents.contains(&wanted));
+    pub(super) fn of_one_content(wanted: Option<u8>, candidates: [Option<u8>; 3]) {
+        match (one_content(wanted.as_ref(), &candidates), wanted) {
+            (ContentChoice::Index(index), Some(wanted)) => {
+                assert_eq!(candidates[index], Some(wanted));
             }
-            (Err(conflict), None) => {
-                assert!(conflict == Conflict::Several);
-                assert!(contents.iter().any(|other| *other != contents[0]));
+            (ContentChoice::Index(index), None) => {
+                assert!(candidates.iter().all(|other| *other == candidates[index]));
+            }
+            (ContentChoice::Unreadable(index), Some(wanted)) => {
+                assert!(candidates[index].is_none());
+                assert!(!candidates.contains(&Some(wanted)));
+            }
+            (ContentChoice::Unreadable(index), None) => {
+                assert!(candidates[index].is_none());
+            }
+            (ContentChoice::Conflict(conflict), Some(wanted)) => {
+                assert_eq!(conflict, Conflict::Absent);
+                assert!(candidates.iter().all(Option::is_some));
+                assert!(!candidates.contains(&Some(wanted)));
+            }
+            (ContentChoice::Conflict(conflict), None) => {
+                assert_eq!(conflict, Conflict::Several);
+                assert!(candidates.iter().all(Option::is_some));
+                assert!(candidates.iter().any(|other| *other != candidates[0]));
             }
         }
     }
@@ -625,10 +739,22 @@ mod proofs {
         promises::of_best_fit([any_model(), any_model(), any_model()]);
     }
 
+    fn any_candidate() -> Option<u8> {
+        match kani::any::<u8>() % 4 {
+            0 => None,
+            1 => Some(0),
+            2 => Some(1),
+            _ => Some(2),
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(5)]
     fn a_chosen_content_is_the_one_asked_for_or_the_only_one() {
-        promises::of_one_content(kani::any(), kani::any());
+        promises::of_one_content(
+            kani::any(),
+            [any_candidate(), any_candidate(), any_candidate()],
+        );
     }
 }
 

@@ -62,9 +62,7 @@ fn gguf(name: &str, version: &str, file_type: u32, task: &str, weights: u8) -> V
     out.extend(1_u64.to_le_bytes());
     out.extend(0_u32.to_le_bytes());
     out.extend(0_u64.to_le_bytes());
-    while out.len() % 32 != 0 {
-        out.push(0);
-    }
+    out.resize(out.len().next_multiple_of(32), 0);
     out.extend([weights; 64]);
     out
 }
