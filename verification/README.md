@@ -90,7 +90,7 @@ same `start < stop && stop <= pushed` condition that the Kani harness
 
 ## Choosing a model
 
-`lean/ModelSelection.lean` states `Catalog::pin` for a folder of any size and the
+`lean/ModelSelection.lean` models selection from a catalog of any size and the
 journal for any number of jobs. `closest` is `best_fit` with the filter after it.
 `Model.readable` records whether a candidate can be opened and read during that
 choice, and `oneContent` is `one_content` with each candidate's content or
@@ -111,37 +111,25 @@ unreadability.
 | `refused_job_keeps_the_journal`, `a_journal_has_one_pair_of_models` | After any jobs with any models, one pair of contents made every record, and a job with another pair leaves the journal as it was. |
 
 The proofs assume that the identity hash tells contents apart and that no file
-changes while one choice is made. A candidate that cannot be opened or read is
-modelled as unreadable, not as different or missing content. Rust derives IDs
-from file headers, so the scan and the choice can see different candidates.
-On Windows, an exclusive lock on a file makes its header unreadable during
-`Catalog::scan`. The scan puts that file only in `Catalog::unusable` and leaves
-its ID out of the catalog. A later hashless choice can select another readable
-file under the same name without a warning even when its content differs. A
-hash lookup for the skipped file reports `OtherContent` with only the remaining
-contents.
+changes during selection. Lean starts with the entries in the catalog. On
+Windows, an exclusive lock can prevent `Catalog::scan` from reading a header.
+The scan records the path in `Catalog::unusable` and excludes the file from ID
+matching. Without a hash, another file with the same ID but different content
+can then be selected without warning.
 
-This differs from a file whose header was read during the scan and that fails
-to open when `Catalog::pin` selects it. That file stays a candidate. A hashless
-choice refuses it as `Changed`. A hashed choice uses a readable match, or
-reports the unreadable candidate when no readable candidate matches. Lean, Kani
-and Quint model neither a header failure during `Catalog::scan` nor a candidate
-that disappears before the choice. Lean checks content directly, and Kani
-checks the choice for three candidates. The shared assertions in
-`promises::of_one_content` require an `Index` choice without a hash to name a
-readable candidate. The all-unreadable `Index(0)` mutation therefore fails
-`the_decisions_keep_their_promises_for_every_three_models`.
+If an entry becomes unreadable after the scan, it remains a candidate.
+For a single matching ID, a hashless lookup then returns `Changed`. With a
+hash, Rust selects a readable match if one exists.
 
-`ModelSelection.lean` models refusal kinds without candidate details. Its
-`Refusal` has a kind (`unknown`, `wrongTask`, `ambiguous`, `otherContent` or
-`unreadable`) and no candidate path or content. Without a hash, `oneContent`
-selects `first` when all fitting candidates are readable and have equal
-contents. The model therefore accepts several distinct full IDs with equal
-contents, while Rust refuses that case as `SelectError::Ambiguous` and lists
-the candidates. The model carries no candidate path or hash, so it covers
-neither the candidate list nor Rust's display. Rust shows a singleton or
-same-content group by ID, and files of one ID with different contents as
-`ID#SHA-256`. It does not model Rust's `Changed` or `Unknown` payloads either.
+Lean compares contents directly. It omits Rust's separate check for multiple
+full IDs and the list of candidates in error messages. For example, suppose a
+short name matches two distinct full IDs, each with one file. If one file
+becomes unreadable, a hashless lookup returns `Ambiguous` in Rust and
+`unreadable` in Lean. Both reject the choice.
+
+Kani and the Rust unit tests share the checks in `promises::of_one_content`.
+A hashless choice must point to a readable candidate even when all three
+candidates have the same read result.
 
 `models.qnt` covers files that change and a selected candidate that cannot be
 read. The unit tests in `src/models_tests.rs` cover the GGUF reader, the held
