@@ -195,7 +195,7 @@ jobs:
         with:
           version: "2.5.1"
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --lib
+      - run: cargo test --lib --test managed_models
 
   actionlint:
     runs-on: ubuntu-latest
