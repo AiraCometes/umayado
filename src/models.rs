@@ -697,6 +697,7 @@ mod promises {
                 assert_eq!(candidates[index], Some(wanted));
             }
             (ContentChoice::Index(index), None) => {
+                assert!(candidates[index].is_some());
                 assert!(candidates.iter().all(|other| *other == candidates[index]));
             }
             (ContentChoice::Unreadable(index), Some(wanted)) => {
