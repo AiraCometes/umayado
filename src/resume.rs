@@ -434,9 +434,12 @@ impl Settled {
     }
 }
 
+const LEGACY_TEXT_KIND: u8 = 0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Kind {
-    Text = 0,
+    Text = LEGACY_TEXT_KIND,
     Timed = 1,
     Turn = 2,
 }
@@ -524,7 +527,7 @@ impl Journal {
         self.replayed
     }
 
-    fn checksum(&self, bytes: &[u8]) -> Hash {
+    fn plain_checksum(&self, bytes: &[u8]) -> Hash {
         Sha256::new()
             .chain_update(self.nonce)
             .chain_update(bytes)
@@ -532,16 +535,20 @@ impl Journal {
             .into()
     }
 
-    fn seal(&self, kind: Kind, body: &[u8]) -> Hash {
-        if kind == Kind::Text {
-            return self.checksum(body);
-        }
+    fn tagged_checksum(&self, kind: Kind, body: &[u8]) -> Hash {
         Sha256::new()
             .chain_update(self.nonce)
             .chain_update((kind as u32).to_le_bytes())
             .chain_update(body)
             .finalize()
             .into()
+    }
+
+    fn seal(&self, kind: Kind, body: &[u8]) -> Hash {
+        if kind == Kind::Text {
+            return self.plain_checksum(body);
+        }
+        self.tagged_checksum(kind, body)
     }
 
     fn read_frame(&mut self) -> io::Result<Frame> {
@@ -605,7 +612,7 @@ impl Journal {
         let (body, checksum) = bytes.split_at(ENDING_FIELDS);
         let mut authenticated = ENDING_MARK.to_vec();
         authenticated.extend_from_slice(body);
-        if self.checksum(&authenticated) != checksum {
+        if self.plain_checksum(&authenticated) != checksum {
             return Err(mismatch("復旧ファイルの終了情報が破損しています"));
         }
         Ok(Frame::Ending(Ending::decode(body)?))
@@ -647,7 +654,7 @@ impl Journal {
     ) -> io::Result<()> {
         let body = ending.encode();
         let mut bytes = body.clone();
-        bytes.extend_from_slice(&self.checksum(&body));
+        bytes.extend_from_slice(&self.plain_checksum(&body));
         self.file.write_all(&bytes)?;
         self.known_written_end = self.file.stream_position()?;
         sync(&self.file)
@@ -739,7 +746,7 @@ impl Journal {
         Ok(!heard.is_blank())
     }
 
-    fn turns(&mut self, turns: &[Settled]) -> io::Result<()> {
+    fn replay_or_append_turns(&mut self, turns: &[Settled]) -> io::Result<()> {
         let mut written = false;
         for settled in turns {
             match self.replay()? {
@@ -849,7 +856,7 @@ impl Journal {
         }
     }
 
-    pub(crate) fn line_count(&mut self) -> io::Result<usize> {
+    pub(crate) fn final_line_count(&mut self) -> io::Result<usize> {
         self.transcript_lines(|_| Ok(()))
     }
 
@@ -1012,7 +1019,7 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
     }
 
     fn save_settled(&mut self, at_end: bool) -> Result<(), PipelineError> {
-        let count = self.diarizer.turn_count()?;
+        let count = self.diarizer.settled_turn_count()?;
         let mut settled = Vec::new();
         for index in self.next_turn..count {
             let mut turn = self.diarizer.turn(index)?;
@@ -1031,7 +1038,7 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
             }
             self.next_turn = index + 1;
         }
-        self.journal.turns(&settled)?;
+        self.journal.replay_or_append_turns(&settled)?;
         Ok(())
     }
 }

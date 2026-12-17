@@ -209,7 +209,7 @@ impl Detector for Detection<'_> {
 pub(crate) trait Diarizer {
     fn push(&mut self, samples: &[f32]) -> Result<(), EngineError>;
     fn end(&mut self) -> Result<(), EngineError>;
-    fn turn_count(&self) -> Result<usize, EngineError>;
+    fn settled_turn_count(&self) -> Result<usize, EngineError>;
     fn turn(&self, index: usize) -> Result<Turn, EngineError>;
 }
 
@@ -222,7 +222,7 @@ impl Diarizer for Diarization<'_> {
         Diarization::end(self)
     }
 
-    fn turn_count(&self) -> Result<usize, EngineError> {
+    fn settled_turn_count(&self) -> Result<usize, EngineError> {
         self.segment_count()
     }
 

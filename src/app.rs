@@ -159,7 +159,7 @@ pub fn transcribe_with(
     let (run, mut journal) = finish_pipeline(journal, input, output, run)?;
     let count = if diarization.is_some() {
         journal
-            .line_count()
+            .final_line_count()
             .map_err(|error| Refusal::journal(&checkpoint, error))?
     } else {
         run.count

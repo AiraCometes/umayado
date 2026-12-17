@@ -121,10 +121,10 @@ fn without_padding(region: Span) -> Span {
     }
 }
 
-const COVERAGE: u64 = 50;
-const OVERLAP: u64 = 20;
-const PARTICIPATION: u64 = 10;
-const DOMINANCE: u64 = 80;
+const MIN_COVERAGE_PERCENT: u64 = 50;
+const MIN_OVERLAP_PERCENT: u64 = 20;
+const MIN_PARTICIPATION_PERCENT: u64 = 10;
+const MIN_DOMINANCE_PERCENT: u64 = 80;
 
 fn at_least(part: u64, whole: u64, percent: u64) -> bool {
     u128::from(part) * 100 >= u128::from(whole) * u128::from(percent)
@@ -139,15 +139,15 @@ struct Speech {
 
 impl Speech {
     fn is_sparse(self) -> bool {
-        self.covered == 0 || !at_least(self.covered, self.sentence, COVERAGE)
+        self.covered == 0 || !at_least(self.covered, self.sentence, MIN_COVERAGE_PERCENT)
     }
 
     fn is_overlap(self) -> bool {
-        at_least(self.overlapped, self.covered, OVERLAP)
+        at_least(self.overlapped, self.covered, MIN_OVERLAP_PERCENT)
     }
 
     fn is_mostly(self, talk: u64) -> bool {
-        at_least(talk, self.covered, DOMINANCE)
+        at_least(talk, self.covered, MIN_DOMINANCE_PERCENT)
     }
 }
 
@@ -204,7 +204,7 @@ fn voice(sentence: Span, turns: &[Turn]) -> Voice {
     if speech.is_overlap() {
         let together: Vec<u32> = talks
             .into_iter()
-            .filter(|(_, talk)| at_least(talk.shared, speech.overlapped, PARTICIPATION))
+            .filter(|(_, talk)| at_least(talk.shared, speech.overlapped, MIN_PARTICIPATION_PERCENT))
             .map(|(speaker, _)| speaker)
             .collect();
         return if together.len() > 1 {
@@ -219,7 +219,7 @@ fn voice(sentence: Span, turns: &[Turn]) -> Voice {
         .map_or(Voice::Unknown, |(speaker, _)| Voice::One(speaker))
 }
 
-fn ranked(turns: &[Turn]) -> Vec<Turn> {
+fn renumber_by_turn_history(turns: &[Turn]) -> Vec<Turn> {
     let mut spoken: BTreeMap<u32, Vec<Turn>> = BTreeMap::new();
     for turn in turns {
         spoken.entry(turn.speaker).or_default().push(*turn);
@@ -233,7 +233,7 @@ fn ranked(turns: &[Turn]) -> Vec<Turn> {
             .map(|turn| (turn.span.start(), turn.span.end()))
             .cmp(b.iter().map(|turn| (turn.span.start(), turn.span.end())))
     });
-    let mut ranked: Vec<Turn> = speakers
+    let mut renumbered: Vec<Turn> = speakers
         .into_iter()
         .zip(0..)
         .flat_map(|(group, speaker)| {
@@ -243,8 +243,8 @@ fn ranked(turns: &[Turn]) -> Vec<Turn> {
             })
         })
         .collect();
-    ranked.sort_unstable_by_key(|turn| (turn.span.start(), turn.span.end(), turn.speaker));
-    ranked
+    renumbered.sort_unstable_by_key(|turn| (turn.span.start(), turn.span.end(), turn.speaker));
+    renumbered
 }
 
 pub(crate) struct Labels {
@@ -255,7 +255,7 @@ pub(crate) struct Labels {
 impl Labels {
     pub(crate) fn new(turns: &[Turn]) -> Self {
         Self {
-            turns: ranked(turns),
+            turns: renumber_by_turn_history(turns),
             named: Vec::new(),
         }
     }
@@ -328,7 +328,7 @@ mod proofs {
     fn a_whole_is_a_large_enough_share_at_any_length() {
         let (part, whole): (u64, u64) = (kani::any(), kani::any());
         if part >= whole {
-            assert!(at_least(part, whole, DOMINANCE));
+            assert!(at_least(part, whole, MIN_DOMINANCE_PERCENT));
         }
     }
 

@@ -694,7 +694,7 @@ fn a_valid_checksum_can_end_in_zero() {
         .find(|text| {
             body.truncate(RECORD_FIELDS);
             body.extend_from_slice(text.as_bytes());
-            journal.checksum(&body).last() == Some(&0)
+            journal.plain_checksum(&body).last() == Some(&0)
         })
         .unwrap();
     journal.text(first_region(), |_| Ok(text)).unwrap();

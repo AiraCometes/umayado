@@ -384,7 +384,11 @@ theorem moving_keeps_the_content (models : List Model) (selector : Selector) (ta
       rw [same, hasUnreadable_map (first :: rest) to]
       cases (first :: rest).find? (fun m => m.readable && m.content == wanted) <;> rfl
 
-abbrev Contents := Nat × Nat × Option Nat
+structure Contents where
+  asr : Nat
+  vad : Nat
+  diarization : Option Nat
+  deriving DecidableEq, Repr
 
 structure Journal where
   identity : Option Nat
@@ -429,7 +433,7 @@ theorem a_journal_has_one_choice_of_models {identity : Contents → Nat}
       · rw [refused_job_keeps_the_journal e]
         exact ih pair records h
   cases jobs with
-  | nil => exact ⟨(0, 0, none), by simp⟩
+  | nil => exact ⟨{ asr := 0, vad := 0, diarization := none }, by simp⟩
   | cons job jobs =>
     exact ⟨job.1, keep jobs job.1 _ fun _ mem => List.eq_of_mem_replicate mem⟩
 

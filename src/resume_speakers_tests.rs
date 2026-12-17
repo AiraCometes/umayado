@@ -130,7 +130,7 @@ impl Diarizer for Delayed {
         Ok(())
     }
 
-    fn turn_count(&self) -> Result<usize, EngineError> {
+    fn settled_turn_count(&self) -> Result<usize, EngineError> {
         Ok(self
             .turns
             .iter()
@@ -173,7 +173,7 @@ impl Diarizer for Overhanging {
         Ok(())
     }
 
-    fn turn_count(&self) -> Result<usize, EngineError> {
+    fn settled_turn_count(&self) -> Result<usize, EngineError> {
         if self.ended {
             Ok(2)
         } else if self.pushed >= 8_000 {
@@ -228,13 +228,19 @@ fn drive(
 
 fn end(journal: &mut Journal, run: &Transcript) -> Ending {
     let ending = Ending {
-        count: journal.line_count().unwrap() as u64,
+        count: journal.final_line_count().unwrap() as u64,
         length: run.length,
         max_window_samples: run.max_window_samples,
         damage: run.damage,
     };
     journal.end(ending).unwrap();
     ending
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Region,
+    Turn,
 }
 
 struct Job {
@@ -271,16 +277,17 @@ impl Job {
         fs::read(&self.state).unwrap()
     }
 
-    fn frames(&self) -> Vec<(usize, bool)> {
+    fn frames(&self) -> Vec<(usize, FrameKind)> {
         let mut journal = self.open();
-        let mut frames = vec![(HEADER_LEN as usize, false)];
+        let mut frames = vec![(HEADER_LEN as usize, FrameKind::Turn)];
         loop {
             let frame = journal.read_frame().unwrap();
             let end = journal.file.stream_position().unwrap() as usize;
             match frame {
                 Frame::Eof => return frames,
                 Frame::Torn => panic!("the journal is torn"),
-                frame => frames.push((end, matches!(frame, Frame::Record(_)))),
+                Frame::Record(_) => frames.push((end, FrameKind::Region)),
+                Frame::Turn(_) | Frame::Ending(_) => frames.push((end, FrameKind::Turn)),
             }
         }
     }
@@ -293,14 +300,17 @@ fn a_run_cut_at_any_frame_resumes_to_the_same_bytes_without_repeating_the_asr() 
     let frames = job.frames();
     let order: String = frames[1..]
         .iter()
-        .map(|(_, region)| if *region { 'r' } else { 't' })
+        .map(|(_, kind)| match kind {
+            FrameKind::Region => 'r',
+            FrameKind::Turn => 't',
+        })
         .collect();
     assert_eq!(order, "rtrttrrttrt", "turns and regions did not interleave");
 
     for (index, (at, _)) in frames.iter().enumerate() {
         let saved = frames[..=index]
             .iter()
-            .filter(|(_, region)| *region)
+            .filter(|(_, kind)| *kind == FrameKind::Region)
             .count();
         for cut in [*at, at + 1, at + 9] {
             if cut > complete.len() || (cut > *at && index + 1 == frames.len()) {
@@ -343,7 +353,7 @@ fn a_frame_torn_at_any_byte_or_zeroed_from_there_is_written_again() {
         })
         .collect();
     let write = |journal: &mut Journal| {
-        journal.turns(&turns).unwrap();
+        journal.replay_or_append_turns(&turns).unwrap();
         let region = Region {
             index: 0,
             ordinal: 0,
@@ -382,9 +392,19 @@ fn a_changed_byte_in_any_frame_is_refused_and_left_alone() {
     let job = Job::new();
     let complete = job.complete();
     let frames = job.frames();
+    const FRAME_LENGTH_OFFSET: usize = 0;
+    const FRAME_KIND_OFFSET: usize = 4;
+    const BOUNDARY_START_OFFSET: usize = 8;
+    const BOUNDARY_ORDINAL_OFFSET: usize = BOUNDARY_START_OFFSET + 4;
+    const CHECKSUM_LAST_OFFSET: usize = 1;
     for pair in frames.windows(2) {
         let (start, end) = (pair[0].0, pair[1].0);
-        for at in [start, start + 4, start + 12, end - 1] {
+        for at in [
+            start + FRAME_LENGTH_OFFSET,
+            start + FRAME_KIND_OFFSET,
+            start + BOUNDARY_ORDINAL_OFFSET,
+            end - CHECKSUM_LAST_OFFSET,
+        ] {
             let mut damaged = complete.clone();
             damaged[at] ^= 1;
             fs::write(&job.state, &damaged).unwrap();
@@ -440,7 +460,7 @@ fn turns_missing_at_the_end_of_a_replay_are_refused() {
             speaker: 0,
         },
     };
-    journal.turns(&[settled]).unwrap();
+    journal.replay_or_append_turns(&[settled]).unwrap();
     drop(journal);
     let error = job.open().finish().unwrap_err();
     assert!(error.to_string().contains("話者の区間"), "{error}");
@@ -489,7 +509,7 @@ fn drive_in_chunks(chunk_size: usize) -> (Vec<Turn>, String) {
     }
     let turns = journal.saved_turns().unwrap();
     let ending = Ending {
-        count: journal.line_count().unwrap() as u64,
+        count: journal.final_line_count().unwrap() as u64,
         length: SamplePos::new(total as u64),
         max_window_samples: 0,
         damage: None,

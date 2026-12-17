@@ -147,6 +147,10 @@ and the turn-and-region journal in `src/resume.rs`. `ranked_rename` and
 `renumbering_the_speakers_changes_no_transcript` show that renumbering the
 model's speakers changes no line, while `different_speakers_keep_different_ranks`
 shows that two speakers who ever speak apart get different ranks.
+`Diarization.lean`'s `rank` gives speakers with identical turn histories the same
+rank, while Rust gives them neighbouring ranks and sorts turns again;
+`renumbering_the_models_speakers_changes_no_line` covers that this changes no
+line.
 `a_number_never_changes_in_any_later_line` and `two_speakers_never_share_a_number`
 show that a line's number follows the order the transcript first names that
 speaker and never changes. `one_voice_does_not_depend_on_the_order` shows that
