@@ -197,14 +197,26 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     targets: list[tuple[Path, str]] = []
-    if args.all:
-        for relative in policy.get("lean", {}).get("files", []):
-            targets.append((root / relative, relative))
+    seen: set[Path] = set()
+    audit_all = bool(args.all)
     for raw in args.paths:
         path = Path(raw)
         if not path.is_absolute():
             path = Path.cwd() / path
-        targets.append((path, raw))
+        if path.suffix != ".lean":
+            audit_all = True
+            continue
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            targets.append((path, raw))
+    if audit_all:
+        for relative in policy.get("lean", {}).get("files", []):
+            full = root / relative
+            resolved = full.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                targets.append((full, relative))
     if not targets:
         parser.error("pass one or more Lean files, or --all")
 
