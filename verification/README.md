@@ -173,16 +173,19 @@ nonce; the Rust tests cover torn frames and the persisted bytes. Kani checks
 `a_whole_is_a_large_enough_share_at_any_length`,
 `two_speakers_are_never_both_the_only_one` and
 `padding_is_removed_only_from_a_region_that_keeps_speech` in `src/speakers.rs`,
-and `decoded_turn_is_nonempty_and_the_one_saved` checks `Settled::decode` in
-`src/resume.rs`. `ModelSelection.lean` adds `Task.diarization` so model choice
-covers a run that names speakers.
+and `decoded_turn_is_nonempty_and_the_one_saved` checks `Settled::decode` and
+`no_single_bit_flip_in_header_aliases_another_frame_kind` checks the frame kind
+tags in `src/resume.rs`. `ModelSelection.lean` adds `Task.diarization` so model
+choice covers a run that names speakers.
 
 `diarization.qnt` follows turns and regions saved in the order the run meets
 them, a turn settling before or after its region, the model numbering the two
 people the other way round in another run, and refusal of a journal written
 with another numbering. It models whole-frame prefix crashes and conservatively
-treats unsynced turns as droppable; byte-level truncation and header bit flips
-are left to the Rust tests. `python verification/quint/diarization_faults.py`
+treats unsynced turns as droppable; `Kind::Turns` writes one batch frame synced
+with `File::sync_all` under the same single-frame crash assumption as plain
+records above, while byte-level truncation and header bit flips are covered by
+the Rust tests. `python verification/quint/diarization_faults.py`
 injects six regressions, each with the step bound that shows it; CI runs it
 with `--check-anchors`.
 

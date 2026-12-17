@@ -721,6 +721,9 @@ impl Journal {
     }
 
     fn replay(&mut self) -> io::Result<Option<Frame>> {
+        if !self.pending_turns.is_empty() {
+            return Err(mismatch("復旧ファイルと再計算した話者の区間が一致しません"));
+        }
         if !self.replaying {
             return Ok(None);
         }
@@ -732,9 +735,6 @@ impl Journal {
                 return Err(mismatch(
                     "復旧ファイルは前回の実行で完了していますが、音声区間をもう一度検出しました",
                 ));
-            }
-            Frame::Record(_) if !self.pending_turns.is_empty() => {
-                return Err(mismatch("復旧ファイルと再計算した話者の区間が一致しません"));
             }
             frame => return Ok(Some(frame)),
         }

@@ -734,6 +734,62 @@ fn a_turn_ending_past_the_pushed_audio_waits_for_later_chunks() {
 }
 
 #[test]
+fn a_region_before_unconsumed_turns_at_eof_is_refused_without_asr() {
+    let first = Settled {
+        ordinal: 0,
+        turn: Turn {
+            span: span(0, 8_000),
+            speaker: 0,
+        },
+    };
+    let second = Settled {
+        ordinal: 1,
+        turn: Turn {
+            span: span(8_000, 16_000),
+            speaker: 1,
+        },
+    };
+    for trailing_torn in [false, true] {
+        let job = Job::new();
+        {
+            let mut journal = job.open();
+            journal.replay_or_append_turns(&[first, second]).unwrap();
+        }
+        if trailing_torn {
+            let mut bytes = fs::read(&job.state).unwrap();
+            bytes.extend_from_slice(&[1, 2, 3]);
+            fs::write(&job.state, &bytes).unwrap();
+        }
+        let saved_bytes = fs::read(&job.state).unwrap();
+        let calls = Cell::new(0);
+        let mut journal = job.open();
+        journal.replay_or_append_turns(&[first]).unwrap();
+        let region = Region {
+            index: 0,
+            ordinal: 0,
+            span: span(0, 8_000),
+            pushed: SamplePos::new(16_000),
+            at_end: false,
+            samples: &[],
+        };
+        let error = journal
+            .heard(&region, |_| {
+                calls.set(calls.get() + 1);
+                Ok(Recognition::from(String::from("発話。")))
+            })
+            .expect_err("region appended while saved batch turn remained unconsumed");
+        assert!(matches!(error, PipelineError::Output(_)), "{error:?}");
+        assert_eq!(calls.get(), 0, "trailing_torn={trailing_torn}");
+        drop(journal);
+        assert_eq!(
+            fs::read(&job.state).unwrap(),
+            saved_bytes,
+            "trailing_torn={trailing_torn}"
+        );
+    }
+}
+
+#[test]
 fn the_models_own_numbers_do_not_reach_the_transcript() {
     let bytes = |diarizer: Delayed| {
         let job = Job::new();
