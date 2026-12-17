@@ -272,8 +272,8 @@ fn kill_and_kill_during_replay_preserve_spans_results_and_final_bytes() {
     let baseline = drive(&input, &mut control, &calls, &mut |_, _| {}).unwrap();
     let expected = records(&mut control);
     assert_eq!(calls.get(), 7);
-    assert_eq!(expected[0].text, expected[2].text);
-    assert_eq!(expected[1].text, WHITESPACE_TEXT);
+    assert_eq!(expected[0].text(), expected[2].text());
+    assert_eq!(expected[1].text(), WHITESPACE_TEXT);
     assert_eq!(expected[6].boundary.span.start().index(), 97_000);
     let control_output = dir.path().join("control.txt");
     control.publish(&control_output).unwrap();
@@ -373,7 +373,7 @@ fn quint_journal_recovery_traces() {
         assert_eq!(
             expected
                 .iter()
-                .map(|record| record.text.as_str())
+                .map(|record| record.text())
                 .collect::<Vec<_>>(),
             trace.answers,
             "{}",
@@ -388,14 +388,14 @@ fn quint_journal_recovery_traces() {
         };
         for record in &expected[..synced] {
             journal
-                .append(&record.boundary, &record.text, File::sync_all)
+                .append(&record.boundary, record.text(), File::sync_all)
                 .unwrap();
         }
         match trace.interruption {
             Interruption::Unsynced => {
                 let record = &expected[synced];
                 let error = journal
-                    .append(&record.boundary, &record.text, |_| {
+                    .append(&record.boundary, record.text(), |_| {
                         Err(io::Error::other("sync failed"))
                     })
                     .unwrap_err();
@@ -404,7 +404,7 @@ fn quint_journal_recovery_traces() {
             Interruption::Torn => {
                 let record = &expected[trace.saved];
                 journal
-                    .append(&record.boundary, &record.text, File::sync_all)
+                    .append(&record.boundary, record.text(), File::sync_all)
                     .unwrap();
                 let end = journal.file.stream_position().unwrap();
                 journal.file.set_len(end - 1).unwrap();
@@ -462,7 +462,7 @@ fn an_all_blank_run_is_no_speech_and_leaves_nothing_to_resume() {
     assert_eq!(calls.get(), REGIONS);
     let stored: Vec<String> = records(&mut journal)
         .into_iter()
-        .map(|record| record.text)
+        .map(|record| record.text().to_owned())
         .collect();
     assert_eq!(stored, [WHITESPACE_TEXT; REGIONS]);
     let Err(refusal) = crate::app::finish_pipeline(journal, &input, &output, run) else {
@@ -580,7 +580,7 @@ fn zero_length_spans_mixed_with_a_blank_region_give_no_speech() {
     assert_eq!(calls.get(), 1);
     let stored = records(&mut journal);
     assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].text, WHITESPACE_TEXT);
+    assert_eq!(stored[0].text(), WHITESPACE_TEXT);
     assert_eq!(stored[0].boundary.ordinal, 1);
     assert_eq!(stored[0].boundary.span.start().index(), 17_000);
     assert_eq!(stored[0].boundary.span.end().index(), 19_000);
@@ -1184,7 +1184,7 @@ fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
 
     let mut journal = Journal::open(state.clone(), ID).unwrap();
     journal
-        .append(&expected[0].boundary, &expected[0].text, File::sync_all)
+        .append(&expected[0].boundary, expected[0].text(), File::sync_all)
         .unwrap();
     drop(journal);
     calls.set(0);

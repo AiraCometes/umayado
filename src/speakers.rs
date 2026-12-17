@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use crate::core::{RATE, SamplePos, Span};
+use crate::core::{RATE, Span};
 use crate::pipeline::SPEECH_PAD_MS;
 
 /// A stretch the diarization model gave to one speaker.
@@ -91,10 +91,6 @@ impl Recognition {
 
     pub(crate) fn tokens(&self) -> &[Token] {
         &self.tokens
-    }
-
-    pub(crate) fn into_parts(self) -> (String, Vec<Token>) {
-        (self.text, self.tokens)
     }
 
     pub(crate) fn is_blank(&self) -> bool {
@@ -259,24 +255,26 @@ fn voice(sentence: Span, turns: &[Turn]) -> Voice {
 /// model's speakers gives the same result. Speakers with equal lists cannot be
 /// told apart by any line.
 fn ranked(turns: &[Turn]) -> Vec<Turn> {
-    let mut spoken: BTreeMap<u32, Vec<(SamplePos, SamplePos)>> = BTreeMap::new();
+    let mut spoken: BTreeMap<u32, Vec<Turn>> = BTreeMap::new();
     for turn in turns {
-        spoken
-            .entry(turn.speaker)
-            .or_default()
-            .push((turn.span.start(), turn.span.end()));
+        spoken.entry(turn.speaker).or_default().push(*turn);
     }
     let mut speakers: Vec<_> = spoken.into_values().collect();
-    for spans in &mut speakers {
-        spans.sort_unstable();
+    for group in &mut speakers {
+        group.sort_unstable_by_key(|turn| (turn.span.start(), turn.span.end()));
     }
-    speakers.sort_unstable();
+    speakers.sort_unstable_by(|a, b| {
+        a.iter()
+            .map(|turn| (turn.span.start(), turn.span.end()))
+            .cmp(b.iter().map(|turn| (turn.span.start(), turn.span.end())))
+    });
     let mut ranked: Vec<Turn> = speakers
         .into_iter()
         .zip(0..)
-        .flat_map(|(spans, speaker)| {
-            spans.into_iter().filter_map(move |(start, end)| {
-                Span::new(start, end).map(|span| Turn { span, speaker })
+        .flat_map(|(group, speaker)| {
+            group.into_iter().map(move |turn| Turn {
+                span: turn.span,
+                speaker,
             })
         })
         .collect();
@@ -390,7 +388,10 @@ mod proofs {
     #[kani::proof]
     fn padding_is_removed_only_from_a_region_that_keeps_speech() {
         let (start, end): (u64, u64) = (kani::any(), kani::any());
-        let region = Span::new(SamplePos::new(start), SamplePos::new(end));
+        let region = Span::new(
+            crate::core::SamplePos::new(start),
+            crate::core::SamplePos::new(end),
+        );
         if let Some(region) = region.filter(|region| !region.is_empty()) {
             let kept = without_padding(region);
             assert!(!kept.is_empty());

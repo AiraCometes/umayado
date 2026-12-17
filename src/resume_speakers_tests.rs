@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::decode::AudioSource;
 use crate::engine::EngineError;
-use crate::pipeline::{Detector, Transcript, run_detected};
+use crate::pipeline::{Detector, Regions, Transcript, run_detected};
 use crate::refuse::Refusal;
 
 const PLAIN: Hash = [42; 32];
@@ -145,6 +145,53 @@ impl Diarizer for Delayed {
 
     fn turn(&self, index: usize) -> Result<Turn, EngineError> {
         let (start, end, speaker) = self.turns[index];
+        Ok(Turn {
+            span: span(start, end),
+            speaker,
+        })
+    }
+}
+
+/// Settles a turn while its end lies just past the pushed audio, then one
+/// more only at the end of the file.
+#[derive(Clone)]
+struct Overhanging {
+    pushed: u64,
+    ended: bool,
+}
+
+impl Overhanging {
+    fn new() -> Self {
+        Self {
+            pushed: 0,
+            ended: false,
+        }
+    }
+}
+
+impl Diarizer for Overhanging {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        self.pushed += samples.len() as u64;
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), EngineError> {
+        self.ended = true;
+        Ok(())
+    }
+
+    fn turn_count(&self) -> Result<usize, EngineError> {
+        if self.ended {
+            Ok(2)
+        } else if self.pushed >= 8_000 {
+            Ok(1)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn turn(&self, index: usize) -> Result<Turn, EngineError> {
+        let (start, end, speaker) = [(0, 8_160, 6), (80_000, 96_160, 3)][index];
         Ok(Turn {
             span: span(start, end),
             speaker,
@@ -409,6 +456,87 @@ fn turns_missing_at_the_end_of_a_replay_are_refused() {
     assert!(error.to_string().contains("話者の区間"), "{error}");
 }
 
+fn drive_in_chunks(chunk_size: usize) -> (Vec<Turn>, String) {
+    let job = Job::new();
+    let total = (SECONDS * SECOND) as usize;
+    let samples = vec![0.0_f32; total];
+    let mut journal = job.open();
+    {
+        let mut target =
+            ResumeSpeakers::new(&mut journal, Overhanging::new(), |region: &Region<'_>| {
+                let text = if region.ordinal == 0 {
+                    "一言。"
+                } else {
+                    "二言。"
+                };
+                Ok(Recognition::from(text.to_owned()))
+            });
+        for chunk in samples.chunks(chunk_size) {
+            target.pushed(chunk).unwrap();
+        }
+        target
+            .region(Region {
+                index: 0,
+                ordinal: 0,
+                span: span(0, 12_000),
+                pushed: SamplePos::new(total as u64),
+                at_end: false,
+                samples: &[],
+            })
+            .unwrap();
+        target.ended().unwrap();
+        target
+            .region(Region {
+                index: 1,
+                ordinal: 1,
+                span: span(80_000, 96_000),
+                pushed: SamplePos::new(total as u64),
+                at_end: true,
+                samples: &[],
+            })
+            .unwrap();
+        target.finish().unwrap();
+    }
+    let turns = journal.saved_turns().unwrap();
+    let ending = Ending {
+        count: journal.line_count().unwrap() as u64,
+        length: SamplePos::new(total as u64),
+        max_window_samples: 0,
+        damage: None,
+    };
+    journal.end(ending).unwrap();
+    journal.publish(&job.output).unwrap();
+    (turns, fs::read_to_string(&job.output).unwrap())
+}
+
+#[test]
+fn a_turn_ending_past_the_pushed_audio_waits_for_later_chunks() {
+    let expected = vec![
+        Turn {
+            span: span(0, 8_160),
+            speaker: 6,
+        },
+        Turn {
+            span: span(80_000, 96_000),
+            speaker: 3,
+        },
+    ];
+    let mut runs = Vec::new();
+    for chunk_size in [8_000, 13_000] {
+        let (turns, text) = drive_in_chunks(chunk_size);
+        assert_eq!(turns, expected, "chunks of {chunk_size}");
+        assert_eq!(
+            text, "[話者1] 一言。\n[話者2] 二言。\n",
+            "chunks of {chunk_size}"
+        );
+        runs.push((turns, text));
+    }
+    assert_eq!(
+        runs[0], runs[1],
+        "chunk size changed the saved turns or output"
+    );
+}
+
 #[test]
 fn the_models_own_numbers_do_not_reach_the_transcript() {
     let bytes = |diarizer: Delayed| {
@@ -511,7 +639,7 @@ proptest! {
         let mut bytes = Vec::new();
         encode_timed(&heard, &mut bytes);
         let record = Record::decode_timed(boundary(), &bytes).unwrap();
-        prop_assert_eq!(Recognition::new(record.text, record.tokens), Some(heard));
+        prop_assert_eq!(record.heard, heard);
         for cut in 0..4 + pieces.len() * TOKEN_FIELDS {
             prop_assert!(Record::decode_timed(boundary(), &bytes[..cut]).is_none());
         }

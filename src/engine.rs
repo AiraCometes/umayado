@@ -171,6 +171,7 @@ struct Fns {
 }
 
 /// What only a run that names the speakers calls.
+#[derive(Clone, Copy, Debug)]
 struct SpeakerFns {
     request_set_bool: FnRequestSetBool,
     request_set_string: FnRequestSetString,
@@ -729,16 +730,15 @@ impl<'m> Detection<'m> {
 #[derive(Debug)]
 pub struct Diarization<'m> {
     request: Request<'m>,
+    fns: SpeakerFns,
     ptr: *mut c_void,
 }
 
 impl Drop for Diarization<'_> {
     fn drop(&mut self) {
-        if let Ok(fns) = self.request.model.engine.speaker_fns() {
-            // SAFETY: `ptr` came from `speech_diarization_start` and is freed
-            // once, before the request and model it was started on.
-            unsafe { (fns.diarization_free)(self.ptr) };
-        }
+        // SAFETY: `ptr` came from `speech_diarization_start` and is freed
+        // once, before the request and model it was started on.
+        unsafe { (self.fns.diarization_free)(self.ptr) };
     }
 }
 
@@ -751,7 +751,7 @@ impl<'m> Diarization<'m> {
     /// diarization model, or it does not take the streaming mode.
     pub fn start(model: &'m Model) -> Result<Self, EngineError> {
         let engine = &model.engine;
-        let fns = engine.speaker_fns()?;
+        let fns = *engine.speaker_fns()?;
         let request = model.request()?;
         // SAFETY: `request` is live and the library copies the string.
         let status = unsafe {
@@ -770,6 +770,7 @@ impl<'m> Diarization<'m> {
         }
         Ok(Self {
             request,
+            fns,
             ptr: diarization,
         })
     }
@@ -780,13 +781,11 @@ impl<'m> Diarization<'m> {
     ///
     /// Returns an error when the diarization has ended or its push failed.
     pub fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
-        let engine = &self.request.model.engine;
         // SAFETY: `ptr` is a live diarization and `samples` is valid for
         // `samples.len()` reads for the whole call.
-        let status = unsafe {
-            (engine.speaker_fns()?.diarization_push)(self.ptr, samples.as_ptr(), samples.len())
-        };
-        engine.check(status, "話者分離")
+        let status =
+            unsafe { (self.fns.diarization_push)(self.ptr, samples.as_ptr(), samples.len()) };
+        self.request.model.engine.check(status, "話者分離")
     }
 
     /// Ends the audio and settles the segments left.
@@ -795,10 +794,9 @@ impl<'m> Diarization<'m> {
     ///
     /// Returns an error when the diarization already ended or failed.
     pub fn end(&mut self) -> Result<(), EngineError> {
-        let engine = &self.request.model.engine;
         // SAFETY: `ptr` is a live diarization that has not ended.
-        let status = unsafe { (engine.speaker_fns()?.diarization_end)(self.ptr) };
-        engine.check(status, "話者分離の終了")
+        let status = unsafe { (self.fns.diarization_end)(self.ptr) };
+        self.request.model.engine.check(status, "話者分離の終了")
     }
 
     /// The number of segments settled so far. A settled segment never changes.
@@ -807,9 +805,8 @@ impl<'m> Diarization<'m> {
     ///
     /// Returns an error when the library cannot diarize.
     pub fn segment_count(&self) -> Result<usize, EngineError> {
-        let fns = self.request.model.engine.speaker_fns()?;
         // SAFETY: `ptr` is a live diarization.
-        Ok(unsafe { (fns.diarization_segment_count)(self.ptr) })
+        Ok(unsafe { (self.fns.diarization_segment_count)(self.ptr) })
     }
 
     /// The segment at `index`, in the order they settled, and the model's
@@ -820,21 +817,17 @@ impl<'m> Diarization<'m> {
     /// Returns an error when the library refuses the index, or gives a time or
     /// speaker that a real segment cannot have.
     pub fn segment(&self, index: usize) -> Result<(Span, u32), EngineError> {
-        let engine = &self.request.model.engine;
         let (mut start, mut end) = (0.0_f64, 0.0_f64);
         let mut speaker: c_int = -1;
         // SAFETY: `ptr` is a live diarization and the three values outlive the
         // call, which only writes them.
         let status = unsafe {
-            (engine.speaker_fns()?.diarization_segment)(
-                self.ptr,
-                index,
-                &mut start,
-                &mut end,
-                &mut speaker,
-            )
+            (self.fns.diarization_segment)(self.ptr, index, &mut start, &mut end, &mut speaker)
         };
-        engine.check(status, "話者の区間の取り出し")?;
+        self.request
+            .model
+            .engine
+            .check(status, "話者の区間の取り出し")?;
         Span::from_seconds(start, end)
             .zip(u32::try_from(speaker).ok())
             .ok_or_else(|| {

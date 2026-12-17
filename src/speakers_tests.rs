@@ -4,6 +4,7 @@ use proptest::prelude::*;
 use proptest::test_runner::Config;
 
 use super::*;
+use crate::core::SamplePos;
 
 /// Miri's isolation refuses proptest's on-disk failure file.
 fn config() -> Config {

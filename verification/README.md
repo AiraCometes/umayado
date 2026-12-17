@@ -4,10 +4,10 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| Rust | `cargo test --lib` | Checks the conversions and replays five timeline traces and four journal recovery traces from Quint. The Windows job also runs `cargo test --test managed_models`. |
-| Kani 0.68.0 on Linux | `cargo kani -Z stubbing` | Checks sample ranges in `src/core.rs`, the clock and gap policy in `src/timeline.rs`, and `Boundary::decode` in `src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash. Also checks the model-choice decisions in `src/models.rs`: the fit for three files, and the content chosen for three candidates when any of them cannot be read, plus whether a tensor starts inside its file in `src/gguf.rs`. |
-| Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean && lean -DwarningAsError=true ModelSelection.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model and the model choice below. |
-| Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, and the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, and the models a job fixes, loads and records with, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
+| Rust | `cargo test --lib` | Checks the conversions, the speaker lines and the saved turns, and replays five timeline traces and four journal recovery traces from Quint. The Windows job also runs `cargo test --test managed_models`. |
+| Kani 0.68.0 on Linux | `cargo kani -Z stubbing` | Checks sample ranges and span overlap and placement in `src/core.rs`, the clock and gap policy in `src/timeline.rs`, and `Boundary::decode` and `Settled::decode` in `src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash, and a decoded turn is accepted exactly when `start < end`, preserving its ordinal, span and speaker. Also checks in `src/speakers.rs` that a whole is a large enough share at any length, two speakers are never both the only one without an overlap, and removing padding leaves a non-empty span inside its region. Checks the model-choice decisions in `src/models.rs`: the fit for three files, and the content chosen for three candidates when any of them cannot be read, plus whether a tensor starts inside its file in `src/gguf.rs`. |
+| Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean && lean -DwarningAsError=true ModelSelection.lean && lean -DwarningAsError=true Diarization.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model, the model choice (including `Task.diarization`) and the speaker lines and journal below. |
+| Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, the models a job fixes, loads and records with, and a journal with speakers that keeps one numbering of its turns, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
 
 ## Recovery model
 
@@ -91,10 +91,10 @@ same `start < stop && stop <= pushed` condition that the Kani harness
 ## Choosing a model
 
 `lean/ModelSelection.lean` models selection from a catalog of any size and the
-journal for any number of jobs. `closest` is `best_fit` with the filter after it.
-`Model.readable` records whether a candidate can be opened and read during that
-choice, and `oneContent` is `one_content` with each candidate's content or
-unreadability.
+journal for any number of jobs. `closest` is `best_fit` with the filter after
+it. `Task` covers recognition, detection and diarization. `Model.readable`
+records whether a candidate can be opened and read during that choice, and
+`oneContent` is `one_content` with each candidate's content or unreadability.
 
 | Theorem | Property |
 | --- | --- |
@@ -108,7 +108,7 @@ unreadability.
 | `order_does_not_matter` | If a lookup without a hash succeeds in both orders of the same catalog, both results have the same content. |
 | `listed_id_is_choosable` | If all files with the same ID and task can be read and have identical content, the full ID selects that content even when it also abbreviates another ID. |
 | `moving_keeps_the_content` | Changing only the paths in a catalog, keeping the models in the same order, preserves the refusal or the selected content. |
-| `refused_job_keeps_the_journal`, `a_journal_has_one_pair_of_models` | After any jobs with any models, one pair of contents made every record, and a job with another pair leaves the journal as it was. |
+| `refused_job_keeps_the_journal`, `a_journal_has_one_choice_of_models` | After any jobs with any recognizer, detector and optional diarization model, one choice of models made every record, and a job with another choice leaves the journal as it was. |
 
 The proofs assume that the identity hash tells contents apart and that no file
 changes during selection. Lean starts with the entries in the catalog. On
@@ -139,6 +139,43 @@ failures during `Catalog::scan` are outside the Lean, Kani and Quint models. No
 check here reads the weights: a file whose weights are damaged is listed like
 any other, and only a selector with its SHA-256 refuses it. A file cut inside
 its last tensor is listed too, and the engine refuses it.
+
+## Diarization
+
+`lean/Diarization.lean` models the ranking and numbering in `src/speakers.rs`
+and the turn-and-region journal in `src/resume.rs`. `ranked_rename` and
+`renumbering_the_speakers_changes_no_transcript` show that renumbering the
+model's speakers changes no line, while `different_speakers_keep_different_ranks`
+shows that two speakers who ever speak apart get different ranks.
+`a_number_never_changes_in_any_later_line` and `two_speakers_never_share_a_number`
+show that a line's number follows the order the transcript first names that
+speaker and never changes. `one_voice_does_not_depend_on_the_order` shows that
+naming one speaker does not depend on the order candidates are looked at,
+`only_one_speaker_dominates` shows at most one speaker holds a sentence without
+an overlap, `an_overlap_names_at_least_two` shows an overlap names at least two,
+and `silence_names_nobody` shows silence names nobody.
+
+`Saved` models any sequence of writes and crashes keeping a prefix of the
+events in order. `another_diarization_is_refused` shows that another order of
+turns and regions is refused, `the_asr_runs_only_for_unsaved_regions` shows that
+replayed regions are not recognised again, and
+`a_finished_journal_gives_the_uninterrupted_transcript` shows that a finished
+journal gives the uninterrupted transcript. The model assumes the same turns
+and regions are produced again and does not model frame bytes, checksums or the
+nonce; the Rust tests cover torn frames and the persisted bytes. Kani checks
+`a_whole_is_a_large_enough_share_at_any_length`,
+`two_speakers_are_never_both_the_only_one` and
+`padding_is_removed_only_from_a_region_that_keeps_speech` in `src/speakers.rs`,
+and `decoded_turn_is_nonempty_and_the_one_saved` checks `Settled::decode` in
+`src/resume.rs`. `ModelSelection.lean` adds `Task.diarization` so model choice
+covers a run that names speakers.
+
+`diarization.qnt` follows turns and regions saved in the order the run meets
+them, a turn settling before or after its region, the model numbering the two
+people the other way round in another run, and refusal of a journal written
+with another numbering. `python verification/quint/diarization_faults.py`
+injects six regressions, each with the step bound that shows it; CI runs it
+with `--check-anchors`.
 
 ## Checking the workflows
 
@@ -173,6 +210,7 @@ Run the ignored end-to-end tests with these environment variables:
 set UMAYADO_DLL=...\speech.dll
 set UMAYADO_ASR=...\Haas-616M-ja-dialogue-v1.0-Q8_0.gguf
 set UMAYADO_VAD=...\silero-vad-309K-v6.2-F32.gguf
+set UMAYADO_DIARIZATION=...\diarization.gguf
 set UMAYADO_MEDIA=...\mf\in
 set UMAYADO_MODELS=...\models
 set UMAYADO_ASR_ID=dena-ai/Haas-ja-v1.0-dialogue@v1.0:Q8_0
@@ -181,10 +219,10 @@ set UMAYADO_VAD_ID=snakers4/silero-vad@v6.2:F32
 cargo test --release --test real_models -- --ignored --nocapture
 ```
 
-The four fixture variables are required by tests that use the fixtures. The
-model-switching test also requires the four model-ID variables and
-`UMAYADO_MODELS`. `UMAYADO_LONG` optionally names a one-hour recording for the
-memory test.
+The four fixture variables are required by tests that use the fixtures.
+`UMAYADO_DIARIZATION` is required by the speaker tests. The model-switching test
+also requires the four model-ID variables and `UMAYADO_MODELS`. `UMAYADO_LONG`
+optionally names a one-hour recording for the memory test.
 
 ## Keeping the models aligned
 

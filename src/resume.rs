@@ -355,11 +355,14 @@ impl Boundary {
 #[derive(Debug, PartialEq, Eq)]
 struct Record {
     boundary: Boundary,
-    text: String,
-    tokens: Vec<Token>,
+    heard: Recognition,
 }
 
 impl Record {
+    fn text(&self) -> &str {
+        self.heard.text()
+    }
+
     fn decode_timed(boundary: Boundary, timed: &[u8]) -> Option<Self> {
         let (count, rest) = timed.split_first_chunk()?;
         let size = usize::try_from(u32::from_le_bytes(*count))
@@ -379,11 +382,9 @@ impl Record {
             })
             .collect::<Option<_>>()?;
         let text = std::str::from_utf8(text).ok()?.to_owned();
-        let (text, tokens) = Recognition::new(text, tokens)?.into_parts();
         Some(Self {
             boundary,
-            text,
-            tokens,
+            heard: Recognition::new(text, tokens)?,
         })
     }
 }
@@ -591,8 +592,7 @@ impl Journal {
                 .to_owned();
             Ok(Frame::Record(Record {
                 boundary,
-                text,
-                tokens: Vec::new(),
+                heard: Recognition::from(text),
             }))
         })();
         match read {
@@ -730,7 +730,7 @@ impl Journal {
         match self.replay()? {
             Some(Frame::Record(record)) if record.boundary == boundary => {
                 self.replayed += 1;
-                return Ok(!record.text.trim().is_empty());
+                return Ok(!record.heard.is_blank());
             }
             Some(_) => {
                 return Err(mismatch("復旧ファイルと再検出した音声区間が一致しません").into());
@@ -824,16 +824,14 @@ impl Journal {
         let mut count = 0;
         loop {
             match self.read_frame()? {
-                Frame::Record(record) if record.text.trim().is_empty() => {}
+                Frame::Record(record) if record.heard.is_blank() => {}
                 Frame::Record(record) => match &mut labels {
                     None => {
-                        write(&record.text)?;
+                        write(record.text())?;
                         count += 1;
                     }
                     Some(labels) => {
-                        let heard = Recognition::new(record.text, record.tokens)
-                            .ok_or_else(|| mismatch("復旧ファイルの単語の時刻が不正です"))?;
-                        for line in labels.lines(record.boundary.span, &heard) {
+                        for line in labels.lines(record.boundary.span, &record.heard) {
                             write(&line)?;
                             count += 1;
                         }
@@ -1033,21 +1031,26 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
         }
     }
 
-    fn save_settled(&mut self) -> Result<(), PipelineError> {
+    fn save_settled(&mut self, at_end: bool) -> Result<(), PipelineError> {
         let count = self.diarizer.turn_count()?;
         let mut settled = Vec::new();
         for index in self.next_turn..count {
             let mut turn = self.diarizer.turn(index)?;
-            // The model works on frames, so the last one can end past the audio.
-            turn.span = turn.span.clamped(self.pushed);
+            if !at_end && turn.span.end() > self.pushed {
+                break;
+            }
+            if at_end {
+                // The model works on frames, so the last one can end past the audio.
+                turn.span = turn.span.clamped(self.pushed);
+            }
             if !turn.span.is_empty() {
                 settled.push(Settled {
                     ordinal: index as u64,
                     turn,
                 });
             }
+            self.next_turn = index + 1;
         }
-        self.next_turn = count;
         self.journal.turns(&settled)?;
         Ok(())
     }
@@ -1062,12 +1065,12 @@ where
         self.journal.pushed(samples);
         self.pushed = self.pushed.after(samples.len() as u64);
         self.diarizer.push(samples)?;
-        self.save_settled()
+        self.save_settled(false)
     }
 
     fn ended(&mut self) -> Result<(), PipelineError> {
         self.diarizer.end()?;
-        self.save_settled()
+        self.save_settled(true)
     }
 
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
