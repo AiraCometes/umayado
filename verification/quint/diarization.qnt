@@ -10,11 +10,8 @@ module diarization {
   type Event = Turn({ region: int, speaker: int }) | Text(int)
 
   type State = {
-    // Who really says each region.
     people: List[int],
-    // Whether a turn settles only after the region it belongs to is saved.
     late: bool,
-    // Whether the model numbers the two people the other way round.
     swapped: bool,
     running: bool,
     mode: int,
@@ -57,7 +54,6 @@ module diarization {
     else if (named.length() > 1 and named.nth(1) == speaker) 2
     else named.length() + 1
 
-  // One number a region, where UNKNOWN is a line that names nobody.
   pure def render(events: List[Event]): List[int] =
     events.foldl({ named: List(), lines: List() }, (made, event) => match event {
       | Turn(_) => made
@@ -72,7 +68,6 @@ module diarization {
       }
     }).lines
 
-  // Written from the people themselves, without the events or the numbering.
   pure def reference(people: List[int], mode: int): List[int] =
     range(0, REGIONS).foldl(List(), (lines, i) =>
       lines.append(
@@ -113,7 +108,6 @@ module diarization {
     initWith(List(a, b, c), late, swapped)
   }
 
-  // The library is free to number the people differently in another run.
   action renumber = all {
     not(s.running),
     s' = s.with("swapped", not(s.swapped)),
@@ -165,7 +159,6 @@ module diarization {
       .with("asr", s.asr + if (isText(event)) 1 else 0),
   }
 
-  // What was not synced is kept whole or torn, and a torn frame is cut.
   action crash(kept: int): bool = all {
     s.running,
     s.synced <= kept,

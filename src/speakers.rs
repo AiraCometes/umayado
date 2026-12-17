@@ -1,35 +1,21 @@
-//! Who said each line, decided on the 16 kHz sample timeline in integers.
-//!
-//! Everything here is a function of what the models observed, so the same
-//! observations give the same lines on every machine and after any crash.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::core::{RATE, Span};
 use crate::pipeline::SPEECH_PAD_MS;
 
-/// A stretch the diarization model gave to one speaker.
-///
-/// `speaker` is the model's own number, which says only that two turns with the
-/// same number have the same speaker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Turn {
     pub span: Span,
     pub speaker: u32,
 }
 
-/// When the part of a recognized text that ends at byte `text_end` was said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Token {
     pub span: Span,
     pub text_end: usize,
 }
 
-/// The text of one region and the times of its parts.
-///
-/// The tokens' ends rise along the text on character boundaries and only blank
-/// text follows the last one. There are none when the times are not known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Recognition {
     text: String,
@@ -46,7 +32,6 @@ impl From<String> for Recognition {
 }
 
 impl Recognition {
-    /// `None` unless `tokens` cover `text` as the type requires.
     pub(crate) fn new(text: String, tokens: Vec<Token>) -> Option<Self> {
         let mut at = 0;
         for token in &tokens {
@@ -58,8 +43,6 @@ impl Recognition {
         (tokens.is_empty() || text[at..].trim().is_empty()).then_some(Self { text, tokens })
     }
 
-    /// Finds each piece in `text`. Pieces that do not spell the text, such as
-    /// the halves of one character, leave the whole text without times.
     pub(crate) fn from_pieces(text: String, pieces: &[(Span, String)]) -> Self {
         let mut tokens = Vec::with_capacity(pieces.len());
         let mut at = 0;
@@ -97,8 +80,6 @@ impl Recognition {
         self.text.trim().is_empty()
     }
 
-    /// The sentences of the text and when each was said. A text without times
-    /// is one sentence said throughout `region`.
     fn sentences(&self, region: Span) -> Vec<(Range<usize>, Span)> {
         let mut sentences = Vec::new();
         let mut start = 0;
@@ -131,8 +112,6 @@ fn ends_sentence(text: &str, at: usize) -> bool {
             .is_some_and(|next| !stop(next) && !closing(next))
 }
 
-/// The region without the silence the VAD pads it with, or all of a region too
-/// short to hold any speech between its pads.
 fn without_padding(region: Span) -> Span {
     const PAD: u64 = SPEECH_PAD_MS as u64 * RATE as u64 / 1_000;
     if region.samples() > 2 * PAD {
@@ -142,22 +121,15 @@ fn without_padding(region: Span) -> Span {
     }
 }
 
-/// Speech must fill this much of a sentence for anyone to be named.
 const COVERAGE: u64 = 50;
-/// This much of the speech said by several speakers at once is an overlap.
 const OVERLAP: u64 = 20;
-/// A speaker belongs to an overlap when they take part in this much of it.
 const PARTICIPATION: u64 = 10;
-/// One speaker must hold this much of the speech to be named alone.
 const DOMINANCE: u64 = 80;
 
-/// Whether `part` is at least `percent` % of `whole`.
 fn at_least(part: u64, whole: u64, percent: u64) -> bool {
     u128::from(part) * 100 >= u128::from(whole) * u128::from(percent)
 }
 
-/// How many samples of a sentence anyone speaks in, and how many of those
-/// several speakers share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Speech {
     sentence: u64,
@@ -174,7 +146,6 @@ impl Speech {
         at_least(self.overlapped, self.covered, OVERLAP)
     }
 
-    /// Holds for at most one speaker when the speech is no overlap.
     fn is_mostly(self, talk: u64) -> bool {
         at_least(talk, self.covered, DOMINANCE)
     }
@@ -183,7 +154,6 @@ impl Speech {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Voice {
     One(u32),
-    /// At least two speakers, in rising order.
     Several(Vec<u32>),
     Unknown,
 }
@@ -249,11 +219,6 @@ fn voice(sentence: Span, turns: &[Turn]) -> Voice {
         .map_or(Voice::Unknown, |(speaker, _)| Voice::One(speaker))
 }
 
-/// Numbers the speakers by when they speak instead of by the model's numbers.
-///
-/// Two speakers are ordered by their whole lists of turns, so renumbering the
-/// model's speakers gives the same result. Speakers with equal lists cannot be
-/// told apart by any line.
 fn ranked(turns: &[Turn]) -> Vec<Turn> {
     let mut spoken: BTreeMap<u32, Vec<Turn>> = BTreeMap::new();
     for turn in turns {
@@ -282,16 +247,12 @@ fn ranked(turns: &[Turn]) -> Vec<Turn> {
     ranked
 }
 
-/// Writes the lines of a transcript in order, with the speakers numbered from 1
-/// as the lines first name them.
 pub(crate) struct Labels {
     turns: Vec<Turn>,
     named: Vec<u32>,
 }
 
 impl Labels {
-    /// Needs every turn of the recording, since a turn can settle long after
-    /// the region it belongs to.
     pub(crate) fn new(turns: &[Turn]) -> Self {
         Self {
             turns: ranked(turns),
@@ -299,7 +260,6 @@ impl Labels {
         }
     }
 
-    /// The lines of the next region, at least one for a text that is not blank.
     pub(crate) fn lines(&mut self, region: Span, heard: &Recognition) -> Vec<String> {
         if heard.is_blank() {
             return Vec::new();
@@ -360,7 +320,6 @@ mod proofs {
             overlapped: kani::any(),
         };
         kani::assume(speech.overlapped <= speech.covered && speech.covered <= speech.sentence);
-        // No region is longer than the window it is cut from.
         kani::assume(speech.sentence <= crate::core::WINDOW_LIMIT);
         speech
     }
@@ -378,7 +337,6 @@ mod proofs {
         let speech = any_speech();
         let (a, b): (u64, u64) = (kani::any(), kani::any());
         kani::assume(a <= speech.covered && b <= speech.covered);
-        // Samples counted for both speakers are overlapped ones.
         kani::assume(a + b <= speech.covered + speech.overlapped);
         if !speech.is_sparse() && !speech.is_overlap() {
             assert!(!(speech.is_mostly(a) && speech.is_mostly(b)));

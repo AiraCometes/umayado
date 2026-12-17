@@ -283,7 +283,6 @@ fn a_diarization_model_is_listed_and_chosen_for_that_task_only() {
         "{stderr}"
     );
 
-    // Past the choice of models, only speech.dll is missing here.
     for speakers in [
         ["--diarize-id", "who"],
         ["--diarize", who.to_str().unwrap()],

@@ -150,7 +150,6 @@ fn an_unknown_line_uses_no_number_and_a_blank_text_gives_no_line() {
 
 #[test]
 fn numbers_follow_the_transcript_and_not_the_recording() {
-    // Speaker 5 is heard first, but no line is theirs.
     let turns = [
         turn(0, 100, 5),
         turn(2_000, 3_000, 8),
@@ -165,8 +164,6 @@ fn numbers_follow_the_transcript_and_not_the_recording() {
     assert_eq!(line(6_000), ["[重複: 話者1, 話者2] 文"]);
 }
 
-/// With the model's numbers as the tie-break, whoever it numbered lower would
-/// become 話者1 here.
 #[test]
 fn speakers_first_named_together_are_numbered_by_when_they_speak() {
     for (a, b) in [(0, 1), (1, 0)] {
@@ -305,7 +302,6 @@ fn split(line: &str) -> (&str, &str) {
     line.strip_prefix('[').unwrap().split_once("] ").unwrap()
 }
 
-/// Counts every sample on its own instead of cutting the sentence at the turns.
 fn counted(sentence: Span, turns: &[Turn]) -> (u64, u64, BTreeMap<u32, (u64, u64)>) {
     let (mut covered, mut overlapped) = (0, 0);
     let mut talks: BTreeMap<u32, (u64, u64)> = BTreeMap::new();

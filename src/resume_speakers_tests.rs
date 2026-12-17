@@ -15,7 +15,6 @@ const MODEL: Hash = [7; 32];
 const SECOND: u64 = 16_000;
 const SECONDS: u64 = 6;
 
-/// Two people talk in the second region, and the third belongs to nobody.
 const TRANSCRIPT: &str = "\
 [話者1] 一番です。
 [話者1] はい。
@@ -45,7 +44,6 @@ fn wav(path: &Path) {
     fs::write(path, bytes).unwrap();
 }
 
-/// Gives one region a second, and the last one only at the end of the audio.
 #[derive(Default)]
 struct Regular {
     pushed: u64,
@@ -87,8 +85,6 @@ impl Detector for Regular {
     }
 }
 
-/// Settles each turn a fixed delay after it ends, as the model does, so some
-/// turns are saved before the region they belong to and some long after.
 #[derive(Clone)]
 struct Delayed {
     turns: Vec<(u64, u64, u32)>,
@@ -106,7 +102,6 @@ impl Delayed {
                 (22_000, 28_000, 3),
                 (80_000, 96_160, 3),
                 (80_000, 96_160, 6),
-                // Only past the end of the audio, so it is never saved.
                 (96_000, 96_160, 6),
             ],
             delay: 20_000,
@@ -152,8 +147,6 @@ impl Diarizer for Delayed {
     }
 }
 
-/// Settles a turn while its end lies just past the pushed audio, then one
-/// more only at the end of the file.
 #[derive(Clone)]
 struct Overhanging {
     pushed: u64,
@@ -268,7 +261,6 @@ impl Job {
         Journal::open(self.state.clone(), key()).unwrap()
     }
 
-    /// Runs to the ending without publishing, and returns the journal's bytes.
     fn complete(&self) -> Vec<u8> {
         let calls = Cell::new(0);
         let mut journal = self.open();
@@ -279,7 +271,6 @@ impl Job {
         fs::read(&self.state).unwrap()
     }
 
-    /// Where each frame ends, and whether it is a region's.
     fn frames(&self) -> Vec<(usize, bool)> {
         let mut journal = self.open();
         let mut frames = vec![(HEADER_LEN as usize, false)];
@@ -393,7 +384,6 @@ fn a_changed_byte_in_any_frame_is_refused_and_left_alone() {
     let frames = job.frames();
     for pair in frames.windows(2) {
         let (start, end) = (pair[0].0, pair[1].0);
-        // The length, the kind in the length's check, the body, the checksum.
         for at in [start, start + 4, start + 12, end - 1] {
             let mut damaged = complete.clone();
             damaged[at] ^= 1;

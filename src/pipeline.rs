@@ -130,11 +130,9 @@ pub(crate) struct Region<'a> {
 }
 
 pub(crate) trait Regions {
-    /// Sees every chunk, before the regions it completes.
     fn pushed(&mut self, _samples: &[f32]) -> Result<(), PipelineError> {
         Ok(())
     }
-    /// The audio has ended, and only the regions the end completes are left.
     fn ended(&mut self) -> Result<(), PipelineError> {
         Ok(())
     }
@@ -208,8 +206,6 @@ impl Detector for Detection<'_> {
     }
 }
 
-/// Gives turns as they settle, in an order that does not depend on how the
-/// audio was cut into chunks.
 pub(crate) trait Diarizer {
     fn push(&mut self, samples: &[f32]) -> Result<(), EngineError>;
     fn end(&mut self) -> Result<(), EngineError>;
@@ -346,8 +342,6 @@ pub(crate) fn recognise(asr: &Model, samples: &[f32]) -> Result<String, Pipeline
     Ok(request.transcribe()?)
 }
 
-/// Recognizes a region and places the time of each part of its text on the
-/// file's timeline.
 pub(crate) fn recognise_timed(
     asr: &Model,
     region: &Region<'_>,

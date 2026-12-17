@@ -384,8 +384,6 @@ theorem moving_keeps_the_content (models : List Model) (selector : Selector) (ta
       rw [same, hasUnreadable_map (first :: rest) to]
       cases (first :: rest).find? (fun m => m.readable && m.content == wanted) <;> rfl
 
-/-- The recognizer, the detector, and the diarization model of a run that names
-the speakers. -/
 abbrev Contents := Nat × Nat × Option Nat
 
 structure Journal where

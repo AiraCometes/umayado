@@ -657,7 +657,6 @@ mod verification {
         assert!(hull.start() <= a.start() && b.end() <= hull.end());
     }
 
-    /// Both spans hold the later of their starts.
     fn holds_start(a: Span, b: Span) -> bool {
         let at = a.start().max(b.start());
         at < a.end() && at < b.end()

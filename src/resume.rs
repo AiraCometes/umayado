@@ -55,9 +55,6 @@ pub(crate) fn identity(output: &Path, files: [Hash; 5], threads: i32) -> io::Res
     Ok(hash.finalize().into())
 }
 
-/// What a run must share with a journal to continue it, and how the journal's
-/// lines read. The two cannot disagree: lines that name speakers need the
-/// diarization model's hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     identity: Hash,
@@ -80,7 +77,6 @@ impl From<Hash> for Key {
 }
 
 impl Key {
-    /// The key of a run that also names the speakers `diarization` finds.
     pub(crate) fn with_speakers(plain: Hash, diarization: Hash) -> Self {
         let identity = Sha256::new()
             .chain_update(b"speakers\0")
@@ -403,7 +399,6 @@ fn encode_timed(heard: &Recognition, bytes: &mut Vec<u8>) {
     bytes.extend_from_slice(heard.text().as_bytes());
 }
 
-/// A turn the diarization settled, and its place among all it gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Settled {
     ordinal: u64,
@@ -439,8 +434,6 @@ impl Settled {
     }
 }
 
-/// What a frame holds. Its code is mixed into the check on the frame's length,
-/// where 0 leaves the records of a plain run as they were before the others.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Text = 0,
@@ -539,7 +532,6 @@ impl Journal {
             .into()
     }
 
-    /// Every frame but a plain record also authenticates its kind.
     fn seal(&self, kind: Kind, body: &[u8]) -> Hash {
         if kind == Kind::Text {
             return self.checksum(body);
@@ -632,7 +624,6 @@ impl Journal {
         sync(&self.file)
     }
 
-    /// Writes a frame without making it durable.
     fn write_frame(&mut self, kind: Kind, body: &[u8]) -> io::Result<()> {
         let len = body.len() - kind.fields();
         if len > MAX_TEXT {
@@ -680,8 +671,6 @@ impl Journal {
         self.file.sync_all()
     }
 
-    /// The next frame an earlier run left, or `None` from where this run has
-    /// to write its own.
     fn replay(&mut self) -> io::Result<Option<Frame>> {
         if !self.replaying {
             return Ok(None);
@@ -750,9 +739,6 @@ impl Journal {
         Ok(!heard.is_blank())
     }
 
-    /// Saves turns that settled together, or checks them against the ones an
-    /// earlier run saved. Accepting another answer here could give one person's
-    /// number to someone else halfway through the transcript.
     fn turns(&mut self, turns: &[Settled]) -> io::Result<()> {
         let mut written = false;
         for settled in turns {
@@ -863,8 +849,6 @@ impl Journal {
         }
     }
 
-    /// How many lines the transcript has. A region can give several when they
-    /// name speakers, which is settled only after the last turn.
     pub(crate) fn line_count(&mut self) -> io::Result<usize> {
         self.transcript_lines(|_| Ok(()))
     }
@@ -1008,10 +992,6 @@ where
     }
 }
 
-/// A resumable run that also saves who speaks when.
-///
-/// Turns are saved before the regions the same chunk completes, so one ordered
-/// journal holds both and a later run meets them in the same order.
 pub(crate) struct ResumeSpeakers<'a, D, F> {
     journal: &'a mut Journal,
     diarizer: D,

@@ -1,15 +1,5 @@
 set_option autoImplicit false
 
-/-!
-`src/speakers.rs` and the journal of `src/resume.rs` that feeds it.
-
-The first part follows `ranked`: speakers are told apart by when they speak, so
-the model's own numbers never reach the transcript. `before` stands for the
-order Rust puts the sorted histories in. Speakers with equal histories share a
-rank here, where Rust gives them neighbouring ranks and sorts the turns again;
-the property test `renumbering_the_models_speakers_changes_no_line` covers them.
--/
-
 namespace Umayado.Diarization
 
 structure Turn where
@@ -124,7 +114,6 @@ theorem length_filter_lt {p q : Nat → Bool} {x : Nat} (sub : ∀ y, p y = true
         | true => simp [hy, hy']; omega
         | false => simpa [List.filter_cons, hy, hy'] using rest
 
-/-- Ranking never gives two people one number when they ever speak apart. -/
 theorem different_speakers_keep_different_ranks {before : History → History → Bool}
     (irrefl : ∀ h, before h h = false)
     (trans : ∀ a b c, before a b = true → before b c = true → before a c = true)
@@ -133,8 +122,6 @@ theorem different_speakers_keep_different_ranks {before : History → History �
     rank before turns t.speaker < rank before turns u.speaker :=
   length_filter_lt (fun _ h => trans _ _ _ h order) order (irrefl _)
     (mem_distinct (List.mem_map_of_mem ht))
-
-/-! The numbers `Labels::number` shows, given in the order the lines name people. -/
 
 def name (named : List Nat) (speaker : Nat) : List Nat :=
   if speaker ∈ named then named else named ++ [speaker]
@@ -180,8 +167,6 @@ theorem two_speakers_never_share_a_number {named : List Nat} {a b : Nat} (ha : a
   have ga := idxOf_get ha
   rw [index, idxOf_get hb] at ga
   exact (Option.some.inj ga).symm
-
-/-! How `voice` decides a sentence, given who speaks in each of its samples. -/
 
 inductive Voice where
   | one (speaker : Nat)
@@ -234,7 +219,6 @@ theorem talk_of_two {a b : Nat} (ne : a ≠ b) (samples : List (List Nat)) :
     · simp only [ha, hb, ite_false]
       omega
 
-/-- Without an overlap, at most one person holds a sentence. -/
 theorem only_one_speaker_dominates {samples : List (List Nat)} {a b : Nat}
     (apart : ¬covered samples * 20 ≤ overlapped samples * 100)
     (ha : covered samples * 80 ≤ talk samples a * 100)
@@ -244,7 +228,6 @@ theorem only_one_speaker_dominates {samples : List (List Nat)} {a b : Nat}
   · have := talk_of_two e samples
     omega
 
-/-- A sentence given to one person does not depend on who was looked at first. -/
 theorem one_voice_does_not_depend_on_the_order {among others : List Nat}
     {samples : List (List Nat)} (same : ∀ a, a ∈ among ↔ a ∈ others) {a : Nat}
     (h : voice among samples = .one a) : voice others samples = .one a := by
@@ -291,15 +274,11 @@ theorem silence_names_nobody (among : List Nat) (n : Nat) :
     voice among (List.replicate n []) = .unknown := by
   simp [voice, covered, List.countP_replicate]
 
-/-! The journal holds turns and regions in the one order the run met them in. -/
-
 inductive Event where
   | turn (t : Turn)
   | region (boundary : Nat) (text : List Char)
   deriving DecidableEq, Repr
 
-/-- The events left to write once every saved one was met again, or `none` when
-the run met something else. -/
 def replay : List Event → List Event → Option (List Event)
   | [], events => some events
   | _ :: _, [] => none
@@ -317,8 +296,6 @@ theorem replay_eq_some {saved events rest : List Event} :
       · simp [replay, h, ih]
       · simp [replay, h]
 
-/-- Every journal that runs, stopped anywhere, and crashes, losing any tail, can
-leave. -/
 inductive Saved (events : List Event) : List Event → Prop where
   | fresh : Saved events []
   | run {saved rest : List Event} (before : Saved events saved)
@@ -367,7 +344,6 @@ def regionsOf (events : List Event) : List (Nat × List Char) :=
     | .turn _ => none
     | .region boundary text => some (boundary, text)
 
-/-- The lines are some function of the ranked turns and the saved texts. -/
 def transcript {Lines : Type} (before : History → History → Bool)
     (lines : List Turn → List (Nat × List Char) → Lines) (events : List Event) : Lines :=
   lines (ranked before (turnsOf events)) (regionsOf events)

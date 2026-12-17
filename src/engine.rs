@@ -170,7 +170,6 @@ struct Fns {
     detection_speaking: FnDetectionSpeaking,
 }
 
-/// What only a run that names the speakers calls.
 #[derive(Clone, Copy, Debug)]
 struct SpeakerFns {
     request_set_bool: FnRequestSetBool,
@@ -205,7 +204,6 @@ impl SpeakerFns {
 /// The library, once it has proved it speaks this program's API version.
 pub struct Engine {
     fns: Fns,
-    /// Missing in an older library, which can still run without speakers.
     speaker_fns: Result<SpeakerFns, EngineError>,
     _library: Library,
 }
@@ -548,7 +546,6 @@ impl Request<'_> {
         let status = unsafe { (fns.request_set_bool)(self.ptr, OPT_TIMESTAMPS, 1) };
         let (text, result) = self.recognise()?;
         if status < 0 {
-            // The model has no times to give, and its text is still good.
             return Ok((text, Vec::new()));
         }
         // SAFETY: `result` belongs to this live request, which nothing has run
