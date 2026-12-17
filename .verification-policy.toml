@@ -1,0 +1,96 @@
+# Trusted computing base (TCB) and formal-verification policy.
+# Changes to these files or paths require human approval.
+
+[tcb]
+paths = [
+  "verification/",
+  "hk.pkl",
+  "mise.toml",
+  ".verification-policy.toml",
+  ".github/workflows/",
+  "scripts/verify/",
+  "clippy.toml",
+  "deny.toml",
+  ".config/nextest.toml",
+  "mise.local.toml",
+  ".mise.toml",
+  ".config/mise",
+  ".tool-versions",
+  "rust-toolchain",
+  "rust-toolchain.toml",
+  ".cargo/",
+  ".gitattributes",
+]
+
+[unsafe_policy]
+allowed_files = ["src/app.rs", "src/decode.rs", "src/engine.rs"]
+soundness_boundary_files = ["src/app.rs", "src/decode.rs", "src/engine.rs"]
+
+[lean]
+allowed_axioms = ["propext", "Classical.choice", "Quot.sound"]
+files = [
+  "verification/lean/TickRounding.lean",
+  "verification/lean/Recovery.lean",
+  "verification/lean/ModelSelection.lean",
+  "verification/lean/Diarization.lean",
+]
+
+[stop_hook]
+timeout_seconds = 45
+max_retries = 3
+
+[trusted_assumptions]
+kani_assume_sites = 9
+kani_stub_sites = 3
+ignored_tests = 32
+min_test_count = 226
+min_kani_proof_count = 19
+unsafe_files = ["src/app.rs", "src/decode.rs", "src/engine.rs"]
+
+[[spec_sync]]
+spec = "verification/quint/timeline.qnt"
+sources = ["src/timeline.rs", "src/core.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "62a903c1b95ac300bf4c31fbdc3675e9a2fd1f33e464f74c24f93e8ab6252d6c"
+
+[[spec_sync]]
+spec = "verification/quint/journal.qnt"
+sources = ["src/resume.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "106088597eb39aad4182bc0e86907afdce1f32af1df765b5e103db13df44accb"
+
+[[spec_sync]]
+spec = "verification/quint/models.qnt"
+sources = ["src/models.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "d6b701b5346f99c5161f673bba6523fda6c30bd444c3501ef8acdbf4681d1b97"
+
+[[spec_sync]]
+spec = "verification/quint/diarization.qnt"
+sources = ["src/speakers.rs", "src/resume.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "c80beea3049f3ba6cc6d578be8e44bcc2ec793d2ade0887d60feb0c7346cf890"
+
+[[spec_sync]]
+spec = "verification/lean/TickRounding.lean"
+sources = ["src/timeline.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "c431d984241b765c681db1049cb223a3872a34f1dc2e94aaea812bb82469b11d"
+
+[[spec_sync]]
+spec = "verification/lean/Recovery.lean"
+sources = ["src/resume.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "7e79ff31589bef633999bdec3a78fbcf09fa3dd42c179e9b3f4332b56b4724c5"
+
+[[spec_sync]]
+spec = "verification/lean/ModelSelection.lean"
+sources = ["src/models.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "36a08e1aa94beb99ab68658f6b893728ece0ca8035acf7652c39a775ecf103a8"
+
+[[spec_sync]]
+spec = "verification/lean/Diarization.lean"
+sources = ["src/speakers.rs", "src/resume.rs"]
+sync_commit = "d7e7d5b"
+content_sha256 = "e43874ffc6d77cd3c586ff5c55ddf52262dc49137a4bbaef208f1466dfd53e32"
