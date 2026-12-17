@@ -581,9 +581,7 @@ impl Journal {
         if offset >= self.known_written_end {
             return Ok(Frame::Eof);
         }
-        if offset.saturating_add(8) > self.known_written_end
-            && self.file.metadata()?.len() > offset.saturating_add(8)
-        {
+        if offset.saturating_add(8) > self.known_written_end {
             return Ok(Frame::Torn);
         }
         let mut size = [0; 8];
