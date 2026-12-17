@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use umayado::app;
+use umayado::app::{self, Models};
 use umayado::core::SamplePos;
 use umayado::engine::Task;
 use umayado::models::{Catalog, Entry, ModelSource, SelectError, Selector, Unusable};
@@ -18,16 +18,23 @@ const USAGE: &str = "\
   --model  音声認識モデル（例: Haas-616M-ja-dialogue-v1.0-Q8_0.gguf）
   --vad    音声区間検出モデル（例: silero-vad-309K-v6.2-F32.gguf）
   -o       出力先。既定は入力の拡張子を .txt に変えたもの
+  --diarize <話者分離.gguf>
+           各行の頭に、誰の発話かを書きます。番号は書き起こしに出てくる順です。
+             [話者1] 本文
+             [重複: 話者1, 話者2] 本文   何人かが同時に話している
+             [不明] 本文                 誰の発話か決めきれない
 
   モデルのフォルダーに置いた GGUF は、ファイルの場所の代わりに ID で選べます。
   --model-id     音声認識モデルの ID（--model の代わり）
   --vad-id       音声区間検出モデルの ID（--vad の代わり）
+  --diarize-id   話者分離モデルの ID（--diarize の代わり）
   --models       モデルのフォルダー。既定は環境変数 UMAYADO_MODELS、なければ
                  実行ファイルの隣の models
   --list-models  フォルダーにあるモデルの ID を一覧する
   --with-sha256  一覧の各ファイルを読み、内容を固定できる ID を表示する
   例: umayado recording.wav --model-id Haas-ja-v1.0-dialogue --vad-id silero-vad
-  ASR と VAD は片方だけパスでも指定できます。再開時は元の両モデルを選んでください。
+  モデルごとにパスと ID のどちらでも指定できます。再開時は、話者分離の有無も含めて
+  元と同じモデルを選んでください。
   ID は 組織/名前@版:量子化 の形です。1 つに決まるなら、名前のほかは省けます。
   末尾に #<SHA-256> を付けると、内容が違うファイルを使いません。
   モデルファイルは処理中、読み取り専用で開いたままにします。Windows では、
@@ -42,7 +49,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::List { folder, hashes }) => list(folder, hashes),
-        Ok(Command::Run(job)) => run(job),
+        Ok(Command::Run(job)) => run(*job),
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
             ExitCode::from(2)
@@ -56,13 +63,14 @@ enum Command {
         folder: Option<PathBuf>,
         hashes: bool,
     },
-    Run(Job),
+    Run(Box<Job>),
 }
 
 struct Job {
     input: PathBuf,
     model: Choice,
     vad: Choice,
+    diarization: Option<Choice>,
     folder: Option<PathBuf>,
     output: PathBuf,
 }
@@ -108,6 +116,8 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut vad: Option<PathBuf> = None;
     let mut model_id: Option<OsString> = None;
     let mut vad_id: Option<OsString> = None;
+    let mut diarize: Option<PathBuf> = None;
+    let mut diarize_id: Option<OsString> = None;
     let mut folder: Option<PathBuf> = None;
     let mut listing = false;
     let mut hashes = false;
@@ -120,6 +130,8 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
             Some("--vad") => vad = Some(value(args, "--vad")?.into()),
             Some("--model-id") => model_id = Some(value(args, "--model-id")?),
             Some("--vad-id") => vad_id = Some(value(args, "--vad-id")?),
+            Some("--diarize") => diarize = Some(value(args, "--diarize")?.into()),
+            Some("--diarize-id") => diarize_id = Some(value(args, "--diarize-id")?),
             Some("--models") => folder = Some(value(args, "--models")?.into()),
             Some("--list-models") => listing = true,
             Some("--with-sha256") => hashes = true,
@@ -143,6 +155,8 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
             || vad.is_some()
             || model_id.is_some()
             || vad_id.is_some()
+            || diarize.is_some()
+            || diarize_id.is_some()
         {
             return Err("--list-models と文字起こしの指定は併用できません".into());
         }
@@ -154,14 +168,20 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let input = input.ok_or_else(|| String::from("入力ファイルを指定してください"))?;
     let model = Choice::from_flags("--model", model, model_id)?;
     let vad = Choice::from_flags("--vad", vad, vad_id)?;
+    let diarization = if diarize.is_some() || diarize_id.is_some() {
+        Some(Choice::from_flags("--diarize", diarize, diarize_id)?)
+    } else {
+        None
+    };
     let output = output.unwrap_or_else(|| input.with_extension("txt"));
-    Ok(Command::Run(Job {
+    Ok(Command::Run(Box::new(Job {
         input,
         model,
         vad,
+        diarization,
         folder,
         output,
-    }))
+    })))
 }
 
 fn value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString, String> {
@@ -191,6 +211,7 @@ fn list(folder: Option<PathBuf>, hashes: bool) -> ExitCode {
     for (task, title) in [
         (Some(Task::Recognition), "音声認識（--model-id）"),
         (Some(Task::Detection), "音声区間検出（--vad-id）"),
+        (Some(Task::Diarization), "話者分離（--diarize-id）"),
         (None, "umayado では使わないモデル"),
     ] {
         let mut title = Some(title);
@@ -241,10 +262,14 @@ fn run(job: Job) -> ExitCode {
         Err(refusal) => return fail(&refusal),
     };
     let folder = configured_folder(job.folder).unwrap_or_else(|| program.join("models"));
-    let outcome = app::transcribe(
+    let models = Models {
+        asr: job.model.source(&folder),
+        vad: job.vad.source(&folder),
+        diarization: job.diarization.map(|choice| choice.source(&folder)),
+    };
+    let outcome = app::transcribe_with(
         &job.input,
-        job.model.source(&folder),
-        job.vad.source(&folder),
+        models,
         &job.output,
         &program.join("speech.dll"),
         &mut |at, duration| progress.update(at.seconds(), duration.map(SamplePos::seconds)),

@@ -243,6 +243,57 @@ fn hash_listing_keeps_other_models_and_reports_a_locked_file_as_unusable() {
 }
 
 #[test]
+fn a_diarization_model_is_listed_and_chosen_for_that_task_only() {
+    let models = temp();
+    for (name, task) in [
+        ("asr", "recognition"),
+        ("vad", "detection"),
+        ("who", "diarization"),
+    ] {
+        fs::write(
+            models.path().join(format!("{name}.gguf")),
+            gguf(name, "v1", 7, task, 1),
+        )
+        .unwrap();
+    }
+    let (code, stdout, _) = umayado(models.path(), &["--list-models"]);
+    assert_eq!(code, Some(0));
+    let (_, speakers) = stdout.split_once("話者分離（--diarize-id）").unwrap();
+    assert!(speakers.contains("org/who@v1:Q8_0"), "{stdout}");
+    assert!(!speakers.contains("org/vad@v1:Q8_0"), "{stdout}");
+    assert!(!stdout.contains("使わないモデル"), "{stdout}");
+
+    let dir = temp();
+    let input = dir.path().join("a.wav");
+    wav(&input);
+    let who = models.path().join("who.gguf");
+    let run = |speakers: &[&str]| {
+        let input = input.to_str().unwrap();
+        let args = [&[input, "--model-id", "asr", "--vad-id", "vad"], speakers].concat();
+        let (code, _, stderr) = umayado(models.path(), &args);
+        (code, stderr)
+    };
+    let (code, stderr) = run(&["--diarize-id", "vad"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("話者分離モデルが必要ですが"), "{stderr}");
+    let (code, stderr) = run(&["--diarize-id", "nobody"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("モデル nobody が見つかりません"),
+        "{stderr}"
+    );
+
+    for speakers in [
+        ["--diarize-id", "who"],
+        ["--diarize", who.to_str().unwrap()],
+    ] {
+        let (code, stderr) = run(&speakers);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains("speech.dll"), "{stderr}");
+    }
+}
+
+#[test]
 fn a_model_is_named_by_one_flag() {
     let models = temp();
     for (args, expected) in [
@@ -255,6 +306,28 @@ fn a_model_is_named_by_one_flag() {
         (
             &["a.wav", "--model-id", "x#12", "--vad", "v"],
             "--model-id の値が不正です",
+        ),
+        (
+            &[
+                "a.wav",
+                "--model",
+                "m",
+                "--vad",
+                "v",
+                "--diarize",
+                "d",
+                "--diarize-id",
+                "x",
+            ],
+            "--diarize と --diarize-id は同時に指定できません",
+        ),
+        (
+            &["a.wav", "--model", "m", "--vad", "v", "--diarize-id", "x#1"],
+            "--diarize-id の値が不正です",
+        ),
+        (
+            &["--list-models", "--diarize", "d"],
+            "--list-models と文字起こしの指定は併用できません",
         ),
     ] {
         let (code, _, stderr) = umayado(models.path(), args);

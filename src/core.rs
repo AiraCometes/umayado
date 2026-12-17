@@ -113,6 +113,39 @@ impl Span {
         self.start == self.end
     }
 
+    /// How many samples the span holds.
+    #[must_use]
+    pub fn samples(self) -> u64 {
+        self.end.since(self.start)
+    }
+
+    /// The shortest span that holds both.
+    #[must_use]
+    pub fn hull(self, other: Self) -> Self {
+        Self {
+            start: self.start.min(other.start),
+            end: self.end.max(other.end),
+        }
+    }
+
+    /// Whether the spans share a sample.
+    #[must_use]
+    pub fn overlaps(self, other: Self) -> bool {
+        self.start.max(other.start) < self.end.min(other.end)
+    }
+
+    /// The place in the file of a span counted from the start of `region`,
+    /// cut where the region ends.
+    #[must_use]
+    pub fn within(self, region: Self) -> Self {
+        let placed = |at: SamplePos| region.start.after(at.index());
+        Self {
+            start: placed(self.start),
+            end: placed(self.end),
+        }
+        .clamped(region.end)
+    }
+
     /// The part of the span before `available_end`, which is empty at
     /// `available_end` when the span starts after it.
     #[must_use]
@@ -607,6 +640,34 @@ mod verification {
         let clamped = span.clamped(available);
         assert!(clamped.start() <= clamped.end());
         assert!(clamped.end() <= available);
+    }
+
+    #[kani::proof]
+    fn spans_overlap_when_they_share_a_sample() {
+        let (a, b) = (any_span(), any_span());
+        let at = SamplePos::new(kani::any());
+        let holds = |span: Span| span.start() <= at && at < span.end();
+        if holds(a) && holds(b) {
+            assert!(a.overlaps(b) && b.overlaps(a));
+        }
+        if a.overlaps(b) {
+            assert!(holds_start(a, b) && !a.is_empty() && !b.is_empty());
+        }
+        let hull = a.hull(b);
+        assert!(hull.start() <= a.start() && b.end() <= hull.end());
+    }
+
+    fn holds_start(a: Span, b: Span) -> bool {
+        let at = a.start().max(b.start());
+        at < a.end() && at < b.end()
+    }
+
+    #[kani::proof]
+    fn a_placed_span_lies_inside_its_region() {
+        let region = any_span();
+        let placed = any_span().within(region);
+        assert!(region.start() <= placed.start());
+        assert!(placed.start() <= placed.end() && placed.end() <= region.end());
     }
 
     #[kani::proof]

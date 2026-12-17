@@ -13,10 +13,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use umayado::app;
+use umayado::app::{self, Models};
 use umayado::core::{SamplePos, Utterance};
 use umayado::decode::AudioSource;
-use umayado::engine::{Engine, Model, Task};
+use umayado::engine::{Diarization, Engine, Model, Task};
 use umayado::models::{ModelSource, Selector};
 use umayado::pipeline;
 use umayado::refuse::Refusal;
@@ -152,11 +152,61 @@ fn the_same_audio_gives_the_same_spans_and_text() {
 }
 
 #[test]
+#[ignore = "loads a real diarization model"]
+fn chunk_boundaries_do_not_change_the_diarization_segments() {
+    let var = |name: &str| {
+        let message = format!("環境変数 {name} を設定してください");
+        PathBuf::from(std::env::var_os(name).expect(&message))
+    };
+    let dll = var("UMAYADO_DLL");
+    let model_path = var("UMAYADO_DIARIZATION");
+    let media = var("UMAYADO_MEDIA");
+
+    let samples = samples_of(&media.join("a.opus"));
+    let engine = Engine::load_from(&dll).expect("speech.dll");
+    let threads = Engine::worker_threads();
+    let model =
+        Model::load(&engine, &model_path, Task::Diarization, threads).expect("話者分離モデル");
+    let segments = |chunk_size: usize| {
+        let mut diarization = Diarization::start(&model).expect("話者分離");
+        for chunk in samples.chunks(chunk_size) {
+            diarization.push(chunk).expect("音声の追加");
+        }
+        diarization.end().expect("話者分離の終了");
+        let count = diarization.segment_count().expect("区間数");
+        (0..count)
+            .map(|index| diarization.segment(index).expect("区間"))
+            .collect::<Vec<_>>()
+    };
+
+    let fine = segments(8_000);
+    let coarse = segments(50_000);
+    assert!(!fine.is_empty(), "話者の区間がありません");
+    assert_eq!(fine, coarse, "分割サイズで話者の区間が変わりました");
+}
+
+#[test]
 #[ignore = "loads the real models and runs the command line twice"]
 fn the_command_killed_midway_resumes_to_the_same_transcript() {
     let fixtures = Fixtures::from_env();
     let input = fixtures.media.join("a.opus");
-    check_cli_recovery(&fixtures, &input);
+    check_cli_recovery(&fixtures, &input, None);
+}
+
+#[test]
+#[ignore = "also needs UMAYADO_DIARIZATION, a diarization model"]
+fn the_command_killed_midway_resumes_to_the_same_speakers() {
+    let fixtures = Fixtures::from_env();
+    let input = fixtures.media.join("a.opus");
+    let model = PathBuf::from(std::env::var_os("UMAYADO_DIARIZATION").expect("モデル"));
+    let transcript = check_cli_recovery(&fixtures, &input, Some(&model));
+    let labelled = |line: &str| {
+        ["[話者", "[重複: 話者", "[不明] "]
+            .iter()
+            .any(|l| line.starts_with(l))
+    };
+    assert!(transcript.lines().all(labelled), "{transcript}");
+    assert!(transcript.contains("[話者1] "), "{transcript}");
 }
 
 #[test]
@@ -173,14 +223,20 @@ fn the_command_resumes_after_58_minutes_of_silence() {
         .status()
         .expect("ffmpeg");
     assert!(status.success());
-    check_cli_recovery(&fixtures, &input);
+    check_cli_recovery(&fixtures, &input, None);
 }
 
-fn check_cli_recovery(fixtures: &Fixtures, input: &Path) {
+fn check_cli_recovery(fixtures: &Fixtures, input: &Path, diarization: Option<&Path>) -> String {
     let dir = temp();
     let reference = dir.path().join("reference.txt");
     let started = Instant::now();
-    fixtures.transcribe(input, &reference).expect("reference");
+    let models = Models {
+        asr: ModelSource::from(&fixtures.asr),
+        vad: ModelSource::from(&fixtures.vad),
+        diarization: diarization.map(ModelSource::from),
+    };
+    app::transcribe_with(input, models, &reference, &fixtures.dll, &mut |_, _| {})
+        .expect("reference");
     let uninterrupted = started.elapsed().as_secs_f64();
 
     let bin = dir.path().join("bin");
@@ -202,12 +258,16 @@ fn check_cli_recovery(fixtures: &Fixtures, input: &Path) {
             .arg("-o")
             .arg(&output)
             .stdout(Stdio::null());
+        if let Some(model) = diarization {
+            command.arg("--diarize").arg(model);
+        }
         command
     };
 
     let mut child = command().stderr(Stdio::null()).spawn().expect("command");
     let started = Instant::now();
-    while fs::metadata(&state).map_or(0, |metadata| metadata.len()) < 500 {
+    let enough = if diarization.is_some() { 3_000 } else { 500 };
+    while fs::metadata(&state).map_or(0, |metadata| metadata.len()) < enough {
         assert!(
             child.try_wait().expect("wait").is_none(),
             "記録が溜まる前に終わりました"
@@ -244,6 +304,7 @@ fn check_cli_recovery(fixtures: &Fixtures, input: &Path) {
     );
     assert!(!state.exists(), "再開用ファイルが残っています");
     eprintln!("通し {uninterrupted:.1} 秒、記録 {kept} B から再開 {elapsed:.1} 秒");
+    fs::read_to_string(&reference).expect("reference")
 }
 
 #[test]

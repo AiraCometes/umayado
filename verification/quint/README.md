@@ -1,13 +1,13 @@
 # Model checking
 
-Three Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
+Four Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
 With no argument it runs every check in sequence. CI runs one named check per
 matrix job through the same script and keeps the aggregate `quint` check; the
 journal's fresh-start verification is split into four `journal-verify-0` through
 `journal-verify-3` jobs. The matrix narrows to `tests` only when a pull request
 or push changes neither `verification/quint/` nor `.github/workflows/ci.yml`;
-any other change, or a comparison that cannot be made, runs all eight checks.
-The entry also runs `--check-anchors` on the three mutation
+any other change, or a comparison that cannot be made, runs all nine checks.
+The entry also runs `--check-anchors` on the four mutation
 scripts, which only checks that every fault still finds its anchor; a fault that
 no longer matches would otherwise leave its model unchanged and its check
 passing. The injections themselves need one `quint verify` per fault and are run by hand.
@@ -166,3 +166,30 @@ cannot be read is tracked by the `usable` map during pin. The model lets a file
 become unreadable only while no active job uses it; changes to a fixed file are
 covered by `rewrite` and refusal. Names that fit several files are left to the
 Lean and Kani checks.
+
+## Diarization model
+
+`diarization.qnt` follows a run that names speakers: `ResumeSpeakers` and
+`Journal` in `src/resume.rs` save turns and regions in one ordered journal, and
+`Labels` in `src/speakers.rs` numbers the speakers when the transcript is
+written. A turn settles before or after the region it belongs to, a crash keeps
+any whole frames written since the last sync, and the model may number the two
+people the other way round in another run.
+
+| Invariant | What it says |
+| --- | --- |
+| `aJournalHoldsOneNumberingOfOneKey` | Every saved turn uses one numbering, and a journal holds turns only if it was started with speakers. |
+| `theTranscriptNamesTheSamePeople` | A published transcript numbers the people in the order it names them, whichever way the model numbered them. |
+| `theAsrRunsOnlyForUnsavedRegions` | A saved region is not recognised again. |
+| `durableEventsAreNeverLost` | A crash keeps every synced event. |
+
+`quint verify` checks every state within `DIARIZATION_MAX_STEPS`, 10 by default,
+for two people and three regions. A run publishes at step 8, and a journal that
+mixes two numberings would show at step 8. `quint test` replays six traces.
+`python verification/quint/diarization_faults.py` injects six regressions, each
+with the step bound that shows it.
+
+Overlapping and unknown sentences, and several sentences in one region, are left
+to the Rust property tests and `verification/lean/Diarization.lean`. Torn frames
+and settling after publication follow the journal model, since both kinds of
+event use the same frames.
