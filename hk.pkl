@@ -1,0 +1,302 @@
+amends "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Builtins.pkl"
+
+env {
+  ["HK_QUIET"] = "1"
+}
+
+local fastGate = new Mapping<String, Step> {
+  ["policy"] {
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/policy_check.py --mode local"
+        macos = "python3 scripts/verify/policy_check.py --mode local"
+        windows = "python scripts/verify/policy_check.py --mode local"
+        other = "python3 scripts/verify/policy_check.py --mode local"
+      }
+      effect = "read"
+    }
+  }
+
+  ["cargo-fmt"] {
+    glob = List("**/*.rs", "Cargo.toml")
+    check = new CommandSpec {
+      command = "cargo fmt --all -- --check"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "cargo fmt --all"
+      effect = "write"
+    }
+  }
+
+  ["taplo-fmt"] {
+    glob = List("**/*.toml", "*.toml", ".config/*.toml")
+    env {
+      ["RUST_LOG"] = "error"
+    }
+    check = new CommandSpec {
+      command = "taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .verification-policy.toml .config/nextest.toml"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "taplo fmt Cargo.toml clippy.toml deny.toml mise.toml .verification-policy.toml .config/nextest.toml"
+      effect = "write"
+    }
+  }
+
+  ["clippy"] {
+    depends = List("cargo-fmt")
+    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", "clippy.toml")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
+        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
+        windows = "python scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
+        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
+      }
+      effect = "read"
+    }
+  }
+
+  ["tests-fast"] {
+    depends = List("clippy")
+    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
+        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
+        windows = "python scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
+        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
+      }
+      effect = "read"
+    }
+  }
+
+  ["cargo-shear"] {
+    glob = List("Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs")
+    check = new CommandSpec {
+      command = "cargo shear"
+      effect = "read"
+    }
+  }
+
+  ["quint-typecheck"] {
+    glob = List("*.qnt")
+    dir = "verification/quint"
+    // hk 2.13.0 has no batch_size property; batch_min_files = 1 with one job
+    // per file keeps `quint typecheck <input>` to a single input.
+    batch = true
+    batch_min_files = 1
+    check = new CommandSpec {
+      command = "npx --no-install quint typecheck {{files}}"
+      effect = "read"
+    }
+  }
+}
+
+local pushGate = new Mapping<String, Step> {
+  ["policy-push"] {
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/policy_check.py --mode pre-push"
+        macos = "python3 scripts/verify/policy_check.py --mode pre-push"
+        windows = "python scripts/verify/policy_check.py --mode pre-push"
+        other = "python3 scripts/verify/policy_check.py --mode pre-push"
+      }
+      effect = "read"
+    }
+  }
+  ["cargo-fmt"] = fastGate["cargo-fmt"]
+  ["taplo-fmt"] = fastGate["taplo-fmt"]
+  ["clippy"] = fastGate["clippy"]
+  ["cargo-shear"] = fastGate["cargo-shear"]
+
+  ["tests-full"] {
+    depends = List("clippy")
+    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
+        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
+        windows = "python scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
+        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
+      }
+      effect = "read"
+    }
+  }
+
+  ["miri"] {
+    depends = List("tests-full")
+    glob = List("src/**/*.rs", "Cargo.toml", "Cargo.lock")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+        windows = "python scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+      }
+      effect = "read"
+    }
+  }
+
+  ["quint-tests"] {
+    glob = List("verification/quint/**")
+    check = new CommandSpec {
+      command = "sh verification/quint/verify.sh tests"
+      effect = "read"
+    }
+  }
+
+  ["lean-axioms"] {
+    glob = List("verification/lean/*.lean", ".verification-policy.toml")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/lean_axiom_check.py {{files}}"
+        macos = "python3 scripts/verify/lean_axiom_check.py {{files}}"
+        windows = "python scripts/verify/lean_axiom_check.py {{files}}"
+        other = "python3 scripts/verify/lean_axiom_check.py {{files}}"
+      }
+      effect = "read"
+    }
+  }
+
+  ["cargo-deny"] {
+    glob = List("Cargo.toml", "Cargo.lock", "deny.toml")
+    check = new CommandSpec {
+      command = "cargo deny check"
+      effect = "read"
+    }
+  }
+
+  ["kani"] {
+    glob = List("src/**/*.rs", "Cargo.toml")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "cargo kani -Z stubbing"
+        windows = "python -c \"import sys\""
+      }
+      effect = "read"
+    }
+  }
+
+  ["verus"] {
+    glob = List("verification/verus/*.rs")
+    check = new CommandSpec {
+      command = "verus --edition=2024 {{files}}"
+      effect = "read"
+    }
+  }
+}
+
+local formalGate = new Mapping<String, Step> {
+  ["lean-axioms"] {
+    profiles = List("formal")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/lean_axiom_check.py --all"
+        macos = "python3 scripts/verify/lean_axiom_check.py --all"
+        windows = "python scripts/verify/lean_axiom_check.py --all"
+        other = "python3 scripts/verify/lean_axiom_check.py --all"
+      }
+      effect = "read"
+    }
+  }
+
+  ["kani"] {
+    profiles = List("formal")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "cargo kani -Z stubbing"
+        windows = "python -c \"import sys\""
+      }
+      effect = "read"
+    }
+  }
+
+  ["miri"] {
+    profiles = List("formal")
+    check = new CommandSpec {
+      command = new Script {
+        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+        windows = "python scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
+      }
+      effect = "read"
+    }
+  }
+
+  ["quint-all"] {
+    profiles = List("formal")
+    check = new CommandSpec {
+      command = "sh verification/quint/verify.sh all"
+      effect = "read"
+    }
+  }
+
+  ["cargo-shear"] {
+    profiles = List("formal")
+    check = new CommandSpec {
+      command = "cargo shear"
+      effect = "read"
+    }
+  }
+
+  ["cargo-deny"] {
+    profiles = List("formal")
+    check = new CommandSpec {
+      command = "cargo deny check"
+      effect = "read"
+    }
+  }
+}
+
+local auditSteps = new Mapping<String, Step> {
+  ["cargo-deny"] {
+    check = new CommandSpec {
+      command = "cargo deny check"
+      effect = "read"
+    }
+  }
+
+  ["cargo-shear"] {
+    check = new CommandSpec {
+      command = "cargo shear"
+      effect = "read"
+    }
+  }
+}
+
+local fixGate = new Mapping<String, Step> {
+  ["cargo-fmt"] = fastGate["cargo-fmt"]
+  ["taplo-fmt"] = fastGate["taplo-fmt"]
+}
+
+hooks {
+  ["fix"] {
+    steps = fixGate
+  }
+
+  ["check"] {
+    steps = fastGate
+  }
+
+  ["pre-commit"] {
+    fix = false
+    stage = false
+    steps = fastGate
+  }
+
+  ["pre-push"] {
+    steps = pushGate
+  }
+
+  ["ci-formal"] {
+    steps = formalGate
+  }
+
+  ["audit"] {
+    steps = auditSteps
+  }
+}

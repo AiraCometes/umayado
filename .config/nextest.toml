@@ -1,0 +1,5 @@
+[profile.default]
+default-filter = "all()"
+
+[profile.fast]
+default-filter = "not test(=resume::speakers_tests::a_frame_torn_at_any_byte_or_zeroed_from_there_is_written_again)"
