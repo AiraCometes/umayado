@@ -132,6 +132,7 @@ impl Entry {
         match self.task_name()? {
             "recognition" => Some(Task::Recognition),
             "detection" => Some(Task::Detection),
+            "diarization" => Some(Task::Diarization),
             _ => None,
         }
     }

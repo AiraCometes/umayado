@@ -2,7 +2,8 @@ use std::io;
 
 use crate::core::{SamplePos, Span, Utterance, Window, WindowError, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
-use crate::engine::{Detection, EngineError, Model, VadOptions};
+use crate::engine::{Detection, Diarization, EngineError, Model, VadOptions};
+use crate::speakers::{Recognition, Turn};
 
 /// How long silence must last to end a region.
 pub const MIN_SILENCE_MS: i32 = 600;
@@ -129,7 +130,14 @@ pub(crate) struct Region<'a> {
 }
 
 pub(crate) trait Regions {
-    fn pushed(&mut self, _samples: &[f32]) {}
+    /// Sees every chunk, before the regions it completes.
+    fn pushed(&mut self, _samples: &[f32]) -> Result<(), PipelineError> {
+        Ok(())
+    }
+    /// The audio has ended, and only the regions the end completes are left.
+    fn ended(&mut self) -> Result<(), PipelineError> {
+        Ok(())
+    }
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError>;
     fn finish(&mut self) -> io::Result<()> {
         Ok(())
@@ -200,6 +208,34 @@ impl Detector for Detection<'_> {
     }
 }
 
+/// Gives turns as they settle, in an order that does not depend on how the
+/// audio was cut into chunks.
+pub(crate) trait Diarizer {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError>;
+    fn end(&mut self) -> Result<(), EngineError>;
+    fn turn_count(&self) -> Result<usize, EngineError>;
+    fn turn(&self, index: usize) -> Result<Turn, EngineError>;
+}
+
+impl Diarizer for Diarization<'_> {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        Diarization::push(self, samples)
+    }
+
+    fn end(&mut self) -> Result<(), EngineError> {
+        Diarization::end(self)
+    }
+
+    fn turn_count(&self) -> Result<usize, EngineError> {
+        self.segment_count()
+    }
+
+    fn turn(&self, index: usize) -> Result<Turn, EngineError> {
+        self.segment(index)
+            .map(|(span, speaker)| Turn { span, speaker })
+    }
+}
+
 pub(crate) fn run_detected(
     source: &mut AudioSource,
     detection: impl Detector,
@@ -225,7 +261,7 @@ pub(crate) fn run_detected(
             continue;
         }
         pass.push(&chunk)?;
-        regions.pushed(&chunk);
+        regions.pushed(&chunk)?;
         pass.emit(regions, false)?;
         pass.trim();
         progress(pass.pushed, source.duration());
@@ -237,6 +273,7 @@ pub(crate) fn run_detected(
         });
     }
     pass.detection.end()?;
+    regions.ended()?;
     // The end releases the last region, whose audio is still in the window.
     pass.emit(regions, true)?;
     regions.finish()?;
@@ -307,4 +344,19 @@ pub(crate) fn recognise(asr: &Model, samples: &[f32]) -> Result<String, Pipeline
     let request = asr.request()?;
     request.set_audio(samples)?;
     Ok(request.transcribe()?)
+}
+
+/// Recognizes a region and places the time of each part of its text on the
+/// file's timeline.
+pub(crate) fn recognise_timed(
+    asr: &Model,
+    region: &Region<'_>,
+) -> Result<Recognition, PipelineError> {
+    let request = asr.request()?;
+    request.set_audio(region.samples)?;
+    let (text, mut pieces) = request.transcribe_timed()?;
+    for (said, _) in &mut pieces {
+        *said = said.within(region.span);
+    }
+    Ok(Recognition::from_pieces(text, &pieces))
 }

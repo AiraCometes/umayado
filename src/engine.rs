@@ -34,6 +34,8 @@ pub enum Task {
     Recognition,
     /// Audio to the regions where someone speaks.
     Detection,
+    /// Audio to who speaks when.
+    Diarization,
 }
 
 impl Task {
@@ -41,6 +43,7 @@ impl Task {
         match self {
             Self::Recognition => 1,
             Self::Detection => 2,
+            Self::Diarization => 3,
         }
     }
 
@@ -48,14 +51,21 @@ impl Task {
         match self {
             Self::Recognition => "音声認識",
             Self::Detection => "音声区間検出",
+            Self::Diarization => "話者分離",
         }
     }
 }
 
 /// `speech_option` values from speech.h, C API 4.6.
+const OPT_TIMESTAMPS: i32 = 8;
 const OPT_MIN_SILENCE_DURATION_MS: i32 = 41;
 const OPT_SPEECH_PAD_MS: i32 = 42;
 const OPT_MAX_SPEECH_DURATION_S: i32 = 43;
+const OPT_STREAMING_MODE: i32 = 47;
+
+/// The most accurate way to stream a diarization. The library's own default,
+/// `low_latency`, is about twenty times slower on a CPU.
+pub(crate) const STREAMING_MODE: &CStr = c"offline";
 
 /// What libspeech or its use refused, in words a user can read.
 #[derive(Clone, Debug)]
@@ -121,6 +131,14 @@ ffi! {
     FnDetectionRegionCount: (*const c_void) -> usize;
     FnDetectionRegion: (*const c_void, usize, *mut f64, *mut f64) -> i32;
     FnDetectionSpeaking: (*const c_void, *mut f64, *mut c_int) -> c_int;
+    FnRequestSetBool: (*mut c_void, c_int, c_int) -> i32;
+    FnRequestSetString: (*mut c_void, c_int, *const c_char) -> i32;
+    FnResultTokenCount: (*const c_void) -> usize;
+    FnResultToken: (*const c_void, usize, *mut f64, *mut f64, *mut *const c_char) -> i32;
+    FnDiarizationStart: (*const c_void, c_int, *mut *mut c_void) -> i32;
+    FnDiarizationPush: (*mut c_void, *const f32, usize) -> i32;
+    FnDiarizationSegmentCount: (*const c_void) -> usize;
+    FnDiarizationSegment: (*const c_void, usize, *mut f64, *mut f64, *mut c_int) -> i32;
 }
 
 struct Fns {
@@ -152,9 +170,42 @@ struct Fns {
     detection_speaking: FnDetectionSpeaking,
 }
 
+/// What only a run that names the speakers calls.
+struct SpeakerFns {
+    request_set_bool: FnRequestSetBool,
+    request_set_string: FnRequestSetString,
+    result_token_count: FnResultTokenCount,
+    result_token: FnResultToken,
+    diarization_start: FnDiarizationStart,
+    diarization_free: FnPtr,
+    diarization_push: FnDiarizationPush,
+    diarization_end: FnStatusOn,
+    diarization_segment_count: FnDiarizationSegmentCount,
+    diarization_segment: FnDiarizationSegment,
+}
+
+impl SpeakerFns {
+    fn load(library: &Library) -> Result<Self, EngineError> {
+        Ok(Self {
+            request_set_bool: symbol(library, "speech_request_set_bool")?,
+            request_set_string: symbol(library, "speech_request_set_string")?,
+            result_token_count: symbol(library, "speech_result_token_count")?,
+            result_token: symbol(library, "speech_result_token")?,
+            diarization_start: symbol(library, "speech_diarization_start")?,
+            diarization_free: symbol(library, "speech_diarization_free")?,
+            diarization_push: symbol(library, "speech_diarization_push")?,
+            diarization_end: symbol(library, "speech_diarization_end")?,
+            diarization_segment_count: symbol(library, "speech_diarization_segment_count")?,
+            diarization_segment: symbol(library, "speech_diarization_segment")?,
+        })
+    }
+}
+
 /// The library, once it has proved it speaks this program's API version.
 pub struct Engine {
     fns: Fns,
+    /// Missing in an older library, which can still run without speakers.
+    speaker_fns: Result<SpeakerFns, EngineError>,
     _library: Library,
 }
 
@@ -229,8 +280,13 @@ impl Engine {
         }
         Ok(Arc::new(Self {
             fns,
+            speaker_fns: SpeakerFns::load(&library),
             _library: library,
         }))
+    }
+
+    fn speaker_fns(&self) -> Result<&SpeakerFns, EngineError> {
+        self.speaker_fns.as_ref().map_err(Clone::clone)
     }
 
     fn last_error(&self) -> String {
@@ -473,6 +529,52 @@ impl Request<'_> {
     ///
     /// Returns an error when the library cannot transcribe or reports no result.
     pub fn transcribe(&self) -> Result<String, EngineError> {
+        self.recognise().map(|(text, _)| text)
+    }
+
+    /// Runs the recognition and returns the text with the pieces it is made of
+    /// and when each was said, counted from the start of the audio given.
+    ///
+    /// There are no pieces when the model gives no times, or gives one that is
+    /// not a real place in the audio.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library cannot transcribe or reports no result.
+    pub fn transcribe_timed(&self) -> Result<(String, Vec<(Span, String)>), EngineError> {
+        let fns = self.model.engine.speaker_fns()?;
+        // SAFETY: `ptr` is a live request and the library copies the value.
+        let status = unsafe { (fns.request_set_bool)(self.ptr, OPT_TIMESTAMPS, 1) };
+        let (text, result) = self.recognise()?;
+        if status < 0 {
+            // The model has no times to give, and its text is still good.
+            return Ok((text, Vec::new()));
+        }
+        // SAFETY: `result` belongs to this live request, which nothing has run
+        // again since it was returned.
+        let count = unsafe { (fns.result_token_count)(result) };
+        let mut pieces = Vec::with_capacity(count);
+        for index in 0..count {
+            let (mut start, mut end) = (0.0_f64, 0.0_f64);
+            let mut piece: *const c_char = ptr::null();
+            // SAFETY: as above for `result`; `index` is below its count and the
+            // three values outlive the call, which only writes them.
+            let status =
+                unsafe { (fns.result_token)(result, index, &mut start, &mut end, &mut piece) };
+            self.model.engine.check(status, "単語の時刻の取り出し")?;
+            let Some(span) = Span::from_seconds(start, end).filter(|_| !piece.is_null()) else {
+                return Ok((text, Vec::new()));
+            };
+            // SAFETY: the pointer is non-NULL, NUL-terminated and lives as long
+            // as the result.
+            let piece = unsafe { CStr::from_ptr(piece) };
+            pieces.push((span, piece.to_string_lossy().into_owned()));
+        }
+        Ok((text, pieces))
+    }
+
+    /// The result stays alive until this request runs again or is dropped.
+    fn recognise(&self) -> Result<(String, *const c_void), EngineError> {
         // SAFETY: `ptr` is a live request with audio set.
         let status = unsafe { (self.model.engine.fns.transcribe)(self.ptr) };
         self.model.engine.check(status, "音声認識")?;
@@ -486,12 +588,11 @@ impl Request<'_> {
         // the next call copies before the result is freed.
         let text = unsafe { (self.model.engine.fns.result_text)(result) };
         if text.is_null() {
-            return Ok(String::new());
+            return Ok((String::new(), result));
         }
         // SAFETY: as above, the pointer is NUL-terminated and still alive.
-        Ok(unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned())
+        let text = unsafe { CStr::from_ptr(text) };
+        Ok((text.to_string_lossy().into_owned(), result))
     }
 }
 
@@ -621,5 +722,125 @@ impl<'m> Detection<'m> {
         (speaking > 0)
             .then_some(start)
             .and_then(SamplePos::from_seconds)
+    }
+}
+
+/// A streamed diarization against a diarization model.
+#[derive(Debug)]
+pub struct Diarization<'m> {
+    request: Request<'m>,
+    ptr: *mut c_void,
+}
+
+impl Drop for Diarization<'_> {
+    fn drop(&mut self) {
+        if let Ok(fns) = self.request.model.engine.speaker_fns() {
+            // SAFETY: `ptr` came from `speech_diarization_start` and is freed
+            // once, before the request and model it was started on.
+            unsafe { (fns.diarization_free)(self.ptr) };
+        }
+    }
+}
+
+impl<'m> Diarization<'m> {
+    /// Starts a diarization of mono samples at [`RATE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library cannot diarize, the model is not a
+    /// diarization model, or it does not take the streaming mode.
+    pub fn start(model: &'m Model) -> Result<Self, EngineError> {
+        let engine = &model.engine;
+        let fns = engine.speaker_fns()?;
+        let request = model.request()?;
+        // SAFETY: `request` is live and the library copies the string.
+        let status = unsafe {
+            (fns.request_set_string)(request.ptr, OPT_STREAMING_MODE, STREAMING_MODE.as_ptr())
+        };
+        engine.check(status, "話者分離の方式の設定")?;
+        let mut diarization: *mut c_void = ptr::null_mut();
+        // SAFETY: the request holds no audio and is alive for as long as the
+        // diarization; the library writes one owned pointer into
+        // `diarization`.
+        let status =
+            unsafe { (fns.diarization_start)(request.ptr, RATE as c_int, &mut diarization) };
+        engine.check(status, "話者分離の開始")?;
+        if diarization.is_null() {
+            return Err(EngineError::new("話者分離がありません"));
+        }
+        Ok(Self {
+            request,
+            ptr: diarization,
+        })
+    }
+
+    /// Gives the diarization the next mono samples at [`RATE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the diarization has ended or its push failed.
+    pub fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        let engine = &self.request.model.engine;
+        // SAFETY: `ptr` is a live diarization and `samples` is valid for
+        // `samples.len()` reads for the whole call.
+        let status = unsafe {
+            (engine.speaker_fns()?.diarization_push)(self.ptr, samples.as_ptr(), samples.len())
+        };
+        engine.check(status, "話者分離")
+    }
+
+    /// Ends the audio and settles the segments left.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the diarization already ended or failed.
+    pub fn end(&mut self) -> Result<(), EngineError> {
+        let engine = &self.request.model.engine;
+        // SAFETY: `ptr` is a live diarization that has not ended.
+        let status = unsafe { (engine.speaker_fns()?.diarization_end)(self.ptr) };
+        engine.check(status, "話者分離の終了")
+    }
+
+    /// The number of segments settled so far. A settled segment never changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library cannot diarize.
+    pub fn segment_count(&self) -> Result<usize, EngineError> {
+        let fns = self.request.model.engine.speaker_fns()?;
+        // SAFETY: `ptr` is a live diarization.
+        Ok(unsafe { (fns.diarization_segment_count)(self.ptr) })
+    }
+
+    /// The segment at `index`, in the order they settled, and the model's
+    /// number for its speaker. Its end can lie a little past the audio given.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library refuses the index, or gives a time or
+    /// speaker that a real segment cannot have.
+    pub fn segment(&self, index: usize) -> Result<(Span, u32), EngineError> {
+        let engine = &self.request.model.engine;
+        let (mut start, mut end) = (0.0_f64, 0.0_f64);
+        let mut speaker: c_int = -1;
+        // SAFETY: `ptr` is a live diarization and the three values outlive the
+        // call, which only writes them.
+        let status = unsafe {
+            (engine.speaker_fns()?.diarization_segment)(
+                self.ptr,
+                index,
+                &mut start,
+                &mut end,
+                &mut speaker,
+            )
+        };
+        engine.check(status, "話者の区間の取り出し")?;
+        Span::from_seconds(start, end)
+            .zip(u32::try_from(speaker).ok())
+            .ok_or_else(|| {
+                EngineError::new(format!(
+                    "話者の区間が不正です: {start}..{end}（話者 {speaker}）"
+                ))
+            })
     }
 }

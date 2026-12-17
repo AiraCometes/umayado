@@ -11,6 +11,7 @@ inductive Fit where
 inductive Task where
   | recognition
   | detection
+  | diarization
   | other
   deriving DecidableEq, Repr
 
@@ -383,7 +384,9 @@ theorem moving_keeps_the_content (models : List Model) (selector : Selector) (ta
       rw [same, hasUnreadable_map (first :: rest) to]
       cases (first :: rest).find? (fun m => m.readable && m.content == wanted) <;> rfl
 
-abbrev Contents := Nat × Nat
+/-- The recognizer, the detector, and the diarization model of a run that names
+the speakers. -/
+abbrev Contents := Nat × Nat × Option Nat
 
 structure Journal where
   identity : Option Nat
@@ -401,9 +404,9 @@ theorem refused_job_keeps_the_journal {identity : Contents → Nat} {made : Nat}
     attempt identity ⟨some made, records⟩ job = ⟨some made, records⟩ := by
   simp [attempt, other]
 
-theorem a_journal_has_one_pair_of_models {identity : Contents → Nat}
+theorem a_journal_has_one_choice_of_models {identity : Contents → Nat}
     (apart : ∀ a b, identity a = identity b → a = b) (jobs : List (Contents × Nat)) :
-    ∃ pair, ∀ record ∈ (jobs.foldl (attempt identity) ⟨none, []⟩).records, record = pair := by
+    ∃ made, ∀ record ∈ (jobs.foldl (attempt identity) ⟨none, []⟩).records, record = made := by
   have keep : ∀ (jobs : List (Contents × Nat)) (pair : Contents) (records : List Contents),
       (∀ record ∈ records, record = pair) →
       ∀ record ∈ (jobs.foldl (attempt identity) ⟨some (identity pair), records⟩).records,
@@ -428,7 +431,7 @@ theorem a_journal_has_one_pair_of_models {identity : Contents → Nat}
       · rw [refused_job_keeps_the_journal e]
         exact ih pair records h
   cases jobs with
-  | nil => exact ⟨(0, 0), by simp⟩
+  | nil => exact ⟨(0, 0, none), by simp⟩
   | cons job jobs =>
     exact ⟨job.1, keep jobs job.1 _ fun _ mem => List.eq_of_mem_replicate mem⟩
 

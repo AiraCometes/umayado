@@ -8,12 +8,16 @@ use sha2::{Digest, Sha256};
 use crate::app::move_without_replacing;
 use crate::core::{SamplePos, Span};
 use crate::decode::Damage;
-use crate::pipeline::{PipelineError, Region, Regions};
+use crate::engine::STREAMING_MODE;
+use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
+use crate::speakers::{Labels, Recognition, Token, Turn};
 
 type Hash = [u8; 32];
 const MAGIC: &[u8; 8] = b"UMAYADO1";
 const HEADER_LEN: u64 = 88;
 const RECORD_FIELDS: usize = 64;
+const TURN_FIELDS: usize = 28;
+const TOKEN_FIELDS: usize = 24;
 const MAX_TEXT: usize = 16 * 1024 * 1024;
 const ENDING_MARK: [u8; 8] = [0xff; 8];
 const ENDING_FIELDS: usize = size_of::<[u64; 5]>() + size_of::<u8>();
@@ -49,6 +53,47 @@ pub(crate) fn identity(output: &Path, files: [Hash; 5], threads: i32) -> io::Res
     }
     hash.update(threads.to_le_bytes());
     Ok(hash.finalize().into())
+}
+
+/// What a run must share with a journal to continue it, and how the journal's
+/// lines read. The two cannot disagree: lines that name speakers need the
+/// diarization model's hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Key {
+    identity: Hash,
+    layout: Layout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Plain,
+    Speakers,
+}
+
+impl From<Hash> for Key {
+    fn from(identity: Hash) -> Self {
+        Self {
+            identity,
+            layout: Layout::Plain,
+        }
+    }
+}
+
+impl Key {
+    /// The key of a run that also names the speakers `diarization` finds.
+    pub(crate) fn with_speakers(plain: Hash, diarization: Hash) -> Self {
+        let identity = Sha256::new()
+            .chain_update(b"speakers\0")
+            .chain_update(STREAMING_MODE.to_bytes_with_nul())
+            .chain_update(plain)
+            .chain_update(diarization)
+            .finalize()
+            .into();
+        Self {
+            identity,
+            layout: Layout::Speakers,
+        }
+    }
 }
 
 fn directory(path: &Path) -> &Path {
@@ -311,10 +356,115 @@ impl Boundary {
 struct Record {
     boundary: Boundary,
     text: String,
+    tokens: Vec<Token>,
+}
+
+impl Record {
+    fn decode_timed(boundary: Boundary, timed: &[u8]) -> Option<Self> {
+        let (count, rest) = timed.split_first_chunk()?;
+        let size = usize::try_from(u32::from_le_bytes(*count))
+            .ok()?
+            .checked_mul(TOKEN_FIELDS)?;
+        let (tokens, text) = rest.split_at_checked(size)?;
+        let tokens = tokens
+            .chunks_exact(TOKEN_FIELDS)
+            .map(|token| {
+                let number = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| token[at + i]));
+                let span = Span::new(SamplePos::new(number(0)), SamplePos::new(number(8)))?;
+                let region = boundary.span;
+                (region.start() <= span.start() && span.end() <= region.end()).then_some(Token {
+                    span,
+                    text_end: usize::try_from(number(16)).ok()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let text = std::str::from_utf8(text).ok()?.to_owned();
+        let (text, tokens) = Recognition::new(text, tokens)?.into_parts();
+        Some(Self {
+            boundary,
+            text,
+            tokens,
+        })
+    }
+}
+
+fn encode_timed(heard: &Recognition, bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(&(heard.tokens().len() as u32).to_le_bytes());
+    for token in heard.tokens() {
+        for number in [
+            token.span.start().index(),
+            token.span.end().index(),
+            token.text_end as u64,
+        ] {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(heard.text().as_bytes());
+}
+
+/// A turn the diarization settled, and its place among all it gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settled {
+    ordinal: u64,
+    turn: Turn,
+}
+
+impl Settled {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(TURN_FIELDS);
+        for number in [
+            self.ordinal,
+            self.turn.span.start().index(),
+            self.turn.span.end().index(),
+        ] {
+            bytes.extend_from_slice(&number.to_le_bytes());
+        }
+        bytes.extend_from_slice(&self.turn.speaker.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: [u8; TURN_FIELDS]) -> Option<Self> {
+        let [ordinal, start, end] =
+            std::array::from_fn(|i| u64::from_le_bytes(std::array::from_fn(|j| bytes[8 * i + j])));
+        let span = Span::new(SamplePos::new(start), SamplePos::new(end))
+            .filter(|span| !span.is_empty())?;
+        Some(Self {
+            ordinal,
+            turn: Turn {
+                span,
+                speaker: u32::from_le_bytes(std::array::from_fn(|i| bytes[24 + i])),
+            },
+        })
+    }
+}
+
+/// What a frame holds. Its code is mixed into the check on the frame's length,
+/// where 0 leaves the records of a plain run as they were before the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text = 0,
+    Timed = 1,
+    Turn = 2,
+}
+
+impl Kind {
+    fn read(code: u32) -> Option<Self> {
+        [Self::Text, Self::Timed, Self::Turn]
+            .into_iter()
+            .find(|kind| *kind as u32 == code)
+    }
+
+    fn fields(self) -> usize {
+        match self {
+            Self::Text | Self::Timed => RECORD_FIELDS,
+            Self::Turn => TURN_FIELDS,
+        }
+    }
 }
 
 enum Frame {
     Record(Record),
+    Turn(Settled),
     Ending(Ending),
     Torn,
     Eof,
@@ -324,6 +474,7 @@ pub(crate) struct Journal {
     file: File,
     path: PathBuf,
     nonce: [u8; 16],
+    layout: Layout,
     audio: Sha256,
     replaying: bool,
     replayed: usize,
@@ -332,17 +483,18 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(crate) fn open(path: PathBuf, identity: Hash) -> Result<Self, StateError> {
+    pub(crate) fn open(path: PathBuf, key: impl Into<Key>) -> Result<Self, StateError> {
+        let Key { identity, layout } = key.into();
         let mut file = open_file(&path, identity)?;
         lock(&file)?;
         let nonce = read_header(&mut file, identity)?;
         // A previous sync may have failed even though the bytes are readable.
         file.sync_all().map_err(StateError::Io)?;
         sync_directory(&path).map_err(StateError::Io)?;
-        Self::new(file, path, nonce).map_err(StateError::Io)
+        Self::new(file, path, nonce, layout).map_err(StateError::Io)
     }
 
-    pub(crate) fn probe(path: &Path, identity: Hash) -> Result<Option<Self>, StateError> {
+    fn probe(path: &Path, Key { identity, layout }: Key) -> Result<Option<Self>, StateError> {
         if !is_regular(path)? {
             return Ok(None);
         }
@@ -353,18 +505,19 @@ impl Journal {
             .map_err(StateError::Io)?;
         lock(&file)?;
         let nonce = read_header(&mut file, identity)?;
-        Self::new(file, path.to_path_buf(), nonce)
+        Self::new(file, path.to_path_buf(), nonce, layout)
             .map(Some)
             .map_err(StateError::Io)
     }
 
-    fn new(mut file: File, path: PathBuf, nonce: [u8; 16]) -> io::Result<Self> {
+    fn new(mut file: File, path: PathBuf, nonce: [u8; 16], layout: Layout) -> io::Result<Self> {
         let known_written_end = end_without_zero_padding(&mut file)?;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
         Ok(Self {
             file,
             path,
             nonce,
+            layout,
             audio: Sha256::new(),
             replaying: true,
             replayed: 0,
@@ -385,6 +538,19 @@ impl Journal {
             .into()
     }
 
+    /// Every frame but a plain record also authenticates its kind.
+    fn seal(&self, kind: Kind, body: &[u8]) -> Hash {
+        if kind == Kind::Text {
+            return self.checksum(body);
+        }
+        Sha256::new()
+            .chain_update(self.nonce)
+            .chain_update((kind as u32).to_le_bytes())
+            .chain_update(body)
+            .finalize()
+            .into()
+    }
+
     fn read_frame(&mut self) -> io::Result<Frame> {
         if self.file.stream_position()? >= self.known_written_end {
             return Ok(Frame::Eof);
@@ -397,21 +563,37 @@ impl Journal {
             }
             let len = u32::from_le_bytes(std::array::from_fn(|i| size[i]));
             let check = u32::from_le_bytes(std::array::from_fn(|i| size[4 + i]));
-            if check != !len || len as usize > MAX_TEXT {
-                return Err(mismatch("復旧ファイルのレコード長が不正です"));
-            }
-            let mut bytes = vec![0; RECORD_FIELDS + len as usize + 32];
+            let kind = Kind::read(check ^ !len)
+                .filter(|_| len as usize <= MAX_TEXT)
+                .ok_or_else(|| mismatch("復旧ファイルのレコード長が不正です"))?;
+            let mut bytes = vec![0; kind.fields() + len as usize + 32];
             self.file.read_exact(&mut bytes)?;
-            let (body, checksum) = bytes.split_at(RECORD_FIELDS + len as usize);
-            if self.checksum(body) != checksum {
+            let (body, checksum) = bytes.split_at(kind.fields() + len as usize);
+            if self.seal(kind, body) != checksum {
                 return Err(mismatch("復旧ファイルのレコードが破損しています"));
+            }
+            if kind == Kind::Turn {
+                return Settled::decode(std::array::from_fn(|i| body[i]))
+                    .filter(|_| len == 0)
+                    .map(Frame::Turn)
+                    .ok_or_else(|| mismatch("復旧ファイルの話者の区間が不正です"));
             }
             let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))
                 .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
-            let text = std::str::from_utf8(&body[RECORD_FIELDS..])
+            let heard = &body[RECORD_FIELDS..];
+            if kind == Kind::Timed {
+                return Record::decode_timed(boundary, heard)
+                    .map(Frame::Record)
+                    .ok_or_else(|| mismatch("復旧ファイルの単語の時刻が不正です"));
+            }
+            let text = std::str::from_utf8(heard)
                 .map_err(|_| mismatch("復旧ファイルの文字列が不正です"))?
                 .to_owned();
-            Ok(Frame::Record(Record { boundary, text }))
+            Ok(Frame::Record(Record {
+                boundary,
+                text,
+                tokens: Vec::new(),
+            }))
         })();
         match read {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Frame::Torn),
@@ -443,19 +625,28 @@ impl Journal {
         text: &str,
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
-        if text.len() > MAX_TEXT {
+        let mut body = Vec::with_capacity(RECORD_FIELDS + text.len());
+        boundary.encode(&mut body);
+        body.extend_from_slice(text.as_bytes());
+        self.write_frame(Kind::Text, &body)?;
+        sync(&self.file)
+    }
+
+    /// Writes a frame without making it durable.
+    fn write_frame(&mut self, kind: Kind, body: &[u8]) -> io::Result<()> {
+        let len = body.len() - kind.fields();
+        if len > MAX_TEXT {
             return Err(mismatch("認識結果が復旧ファイルの上限を超えています"));
         }
-        let len = text.len() as u32;
-        let mut bytes = Vec::with_capacity(8 + RECORD_FIELDS + text.len() + 32);
+        let len = len as u32;
+        let mut bytes = Vec::with_capacity(8 + body.len() + 32);
         bytes.extend_from_slice(&len.to_le_bytes());
-        bytes.extend_from_slice(&(!len).to_le_bytes());
-        boundary.encode(&mut bytes);
-        bytes.extend_from_slice(text.as_bytes());
-        bytes.extend_from_slice(&self.checksum(&bytes[8..]));
+        bytes.extend_from_slice(&(!len ^ kind as u32).to_le_bytes());
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&self.seal(kind, body));
         self.file.write_all(&bytes)?;
         self.known_written_end = self.file.stream_position()?;
-        sync(&self.file)
+        Ok(())
     }
 
     fn append_ending(
@@ -489,10 +680,41 @@ impl Journal {
         self.file.sync_all()
     }
 
+    /// The next frame an earlier run left, or `None` from where this run has
+    /// to write its own.
+    fn replay(&mut self) -> io::Result<Option<Frame>> {
+        if !self.replaying {
+            return Ok(None);
+        }
+        let offset = self.file.stream_position()?;
+        match self.read_frame()? {
+            Frame::Torn => self.cut(offset)?,
+            Frame::Eof => {}
+            Frame::Ending(_) => {
+                return Err(mismatch(
+                    "復旧ファイルは前回の実行で完了していますが、音声区間をもう一度検出しました",
+                ));
+            }
+            frame => return Ok(Some(frame)),
+        }
+        self.replaying = false;
+        Ok(None)
+    }
+
     fn text(
         &mut self,
         region: Region<'_>,
         recognise: impl FnOnce(&[f32]) -> Result<String, PipelineError>,
+    ) -> Result<bool, PipelineError> {
+        self.heard(&region, |region| {
+            recognise(region.samples).map(Recognition::from)
+        })
+    }
+
+    fn heard(
+        &mut self,
+        region: &Region<'_>,
+        recognise: impl FnOnce(&Region<'_>) -> Result<Recognition, PipelineError>,
     ) -> Result<bool, PipelineError> {
         let boundary = Boundary {
             ordinal: region.ordinal as u64,
@@ -505,30 +727,50 @@ impl Journal {
                 .finalize()
                 .into(),
         };
-        if self.replaying {
-            let offset = self.file.stream_position()?;
-            match self.read_frame()? {
-                Frame::Record(record) if record.boundary == boundary => {
-                    self.replayed += 1;
-                    return Ok(!record.text.trim().is_empty());
-                }
-                Frame::Record(_) => {
-                    return Err(mismatch("復旧ファイルと再検出した音声区間が一致しません").into());
-                }
-                Frame::Ending(_) => {
-                    return Err(mismatch(
-                        "復旧ファイルは前回の実行で完了していますが、音声区間をもう一度検出しました",
-                    )
-                    .into());
-                }
-                Frame::Torn => self.cut(offset)?,
-                Frame::Eof => {}
+        match self.replay()? {
+            Some(Frame::Record(record)) if record.boundary == boundary => {
+                self.replayed += 1;
+                return Ok(!record.text.trim().is_empty());
             }
-            self.replaying = false;
+            Some(_) => {
+                return Err(mismatch("復旧ファイルと再検出した音声区間が一致しません").into());
+            }
+            None => {}
         }
-        let text = recognise(region.samples)?;
-        self.append(&boundary, &text, File::sync_all)?;
-        Ok(!text.trim().is_empty())
+        let heard = recognise(region)?;
+        if heard.tokens().is_empty() {
+            self.append(&boundary, heard.text(), File::sync_all)?;
+        } else {
+            let mut body = Vec::new();
+            boundary.encode(&mut body);
+            encode_timed(&heard, &mut body);
+            self.write_frame(Kind::Timed, &body)?;
+            self.file.sync_all()?;
+        }
+        Ok(!heard.is_blank())
+    }
+
+    /// Saves turns that settled together, or checks them against the ones an
+    /// earlier run saved. Accepting another answer here could give one person's
+    /// number to someone else halfway through the transcript.
+    fn turns(&mut self, turns: &[Settled]) -> io::Result<()> {
+        let mut written = false;
+        for settled in turns {
+            match self.replay()? {
+                Some(Frame::Turn(saved)) if saved == *settled => {}
+                Some(_) => {
+                    return Err(mismatch("復旧ファイルと再計算した話者の区間が一致しません"));
+                }
+                None => {
+                    self.write_frame(Kind::Turn, &settled.encode())?;
+                    written = true;
+                }
+            }
+        }
+        if written {
+            self.file.sync_all()?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {
@@ -539,6 +781,9 @@ impl Journal {
         match self.read_frame()? {
             Frame::Record(_) => Err(mismatch(
                 "再検出した音声区間が復旧ファイルに記録された数より少なくなりました",
+            )),
+            Frame::Turn(_) => Err(mismatch(
+                "再計算した話者の区間が復旧ファイルに記録された数より少なくなりました",
             )),
             Frame::Ending(ending) => {
                 self.ending = Some(ending);
@@ -571,16 +816,30 @@ impl Journal {
         &mut self,
         mut write: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<usize> {
+        let mut labels = match self.layout {
+            Layout::Plain => None,
+            Layout::Speakers => Some(Labels::new(&self.saved_turns()?)),
+        };
         self.file.seek(SeekFrom::Start(HEADER_LEN))?;
         let mut count = 0;
         loop {
             match self.read_frame()? {
-                Frame::Record(record) => {
-                    if !record.text.trim().is_empty() {
+                Frame::Record(record) if record.text.trim().is_empty() => {}
+                Frame::Record(record) => match &mut labels {
+                    None => {
                         write(&record.text)?;
                         count += 1;
                     }
-                }
+                    Some(labels) => {
+                        let heard = Recognition::new(record.text, record.tokens)
+                            .ok_or_else(|| mismatch("復旧ファイルの単語の時刻が不正です"))?;
+                        for line in labels.lines(record.boundary.span, &heard) {
+                            write(&line)?;
+                            count += 1;
+                        }
+                    }
+                },
+                Frame::Turn(_) => {}
                 Frame::Ending(ending) => {
                     self.ending = Some(ending);
                     break;
@@ -592,6 +851,24 @@ impl Journal {
             }
         }
         Ok(count)
+    }
+
+    fn saved_turns(&mut self) -> io::Result<Vec<Turn>> {
+        self.file.seek(SeekFrom::Start(HEADER_LEN))?;
+        let mut turns = Vec::new();
+        loop {
+            match self.read_frame()? {
+                Frame::Turn(settled) => turns.push(settled.turn),
+                Frame::Record(_) => {}
+                Frame::Ending(_) | Frame::Eof | Frame::Torn => return Ok(turns),
+            }
+        }
+    }
+
+    /// How many lines the transcript has. A region can give several when they
+    /// name speakers, which is settled only after the last turn.
+    pub(crate) fn line_count(&mut self) -> io::Result<usize> {
+        self.transcript_lines(|_| Ok(()))
     }
 
     fn stage_path(&self, output: &Path) -> PathBuf {
@@ -648,10 +925,10 @@ impl Journal {
 
 pub(crate) fn settle(
     path: &Path,
-    identity: Hash,
+    key: impl Into<Key>,
     output: &Path,
 ) -> Result<Option<(Ending, usize)>, StateError> {
-    let Some(mut journal) = Journal::probe(path, identity)? else {
+    let Some(mut journal) = Journal::probe(path, key.into())? else {
         return Ok(None);
     };
     let Some(ending) = journal.scan_ending().map_err(state_read)? else {
@@ -684,10 +961,10 @@ impl Journal {
         let mut found = None;
         loop {
             match self.read_frame()? {
-                Frame::Record(_) if found.is_some() => {
+                Frame::Record(_) | Frame::Turn(_) if found.is_some() => {
                     return Err(mismatch("復旧ファイルの終了情報の後ろにデータがあります"));
                 }
-                Frame::Record(_) => {}
+                Frame::Record(_) | Frame::Turn(_) => {}
                 Frame::Ending(_) if found.is_some() => {
                     return Err(mismatch("復旧ファイルの終了情報が複数あります"));
                 }
@@ -719,12 +996,82 @@ impl<F> Regions for Resume<'_, F>
 where
     F: FnMut(&[f32]) -> Result<String, PipelineError>,
 {
-    fn pushed(&mut self, samples: &[f32]) {
+    fn pushed(&mut self, samples: &[f32]) -> Result<(), PipelineError> {
         self.journal.pushed(samples);
+        Ok(())
     }
 
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
         self.journal.text(region, &mut self.recognise)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.journal.finish()
+    }
+}
+
+/// A resumable run that also saves who speaks when.
+///
+/// Turns are saved before the regions the same chunk completes, so one ordered
+/// journal holds both and a later run meets them in the same order.
+pub(crate) struct ResumeSpeakers<'a, D, F> {
+    journal: &'a mut Journal,
+    diarizer: D,
+    recognise: F,
+    next_turn: usize,
+    pushed: SamplePos,
+}
+
+impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
+    pub(crate) fn new(journal: &'a mut Journal, diarizer: D, recognise: F) -> Self {
+        Self {
+            journal,
+            diarizer,
+            recognise,
+            next_turn: 0,
+            pushed: SamplePos::ZERO,
+        }
+    }
+
+    fn save_settled(&mut self) -> Result<(), PipelineError> {
+        let count = self.diarizer.turn_count()?;
+        let mut settled = Vec::new();
+        for index in self.next_turn..count {
+            let mut turn = self.diarizer.turn(index)?;
+            // The model works on frames, so the last one can end past the audio.
+            turn.span = turn.span.clamped(self.pushed);
+            if !turn.span.is_empty() {
+                settled.push(Settled {
+                    ordinal: index as u64,
+                    turn,
+                });
+            }
+        }
+        self.next_turn = count;
+        self.journal.turns(&settled)?;
+        Ok(())
+    }
+}
+
+impl<D, F> Regions for ResumeSpeakers<'_, D, F>
+where
+    D: Diarizer,
+    F: FnMut(&Region<'_>) -> Result<Recognition, PipelineError>,
+{
+    fn pushed(&mut self, samples: &[f32]) -> Result<(), PipelineError> {
+        self.journal.pushed(samples);
+        self.pushed = self.pushed.after(samples.len() as u64);
+        self.diarizer.push(samples)?;
+        self.save_settled()
+    }
+
+    fn ended(&mut self) -> Result<(), PipelineError> {
+        self.diarizer.end()?;
+        self.save_settled()
+    }
+
+    fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
+        self.journal.heard(&region, &mut self.recognise)
     }
 
     fn finish(&mut self) -> io::Result<()> {
@@ -750,6 +1097,22 @@ fn decoded_region_is_nonempty_and_already_read() {
     }
 }
 
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(29)]
+fn decoded_turn_is_nonempty_and_the_one_saved() {
+    let bytes: [u8; TURN_FIELDS] = kani::any();
+    let field = |offset: usize| u64::from_le_bytes(std::array::from_fn(|i| bytes[offset + i]));
+    let decoded = Settled::decode(bytes);
+    assert_eq!(decoded.is_some(), field(8) < field(16));
+    if let Some(settled) = decoded {
+        assert_eq!(settled.ordinal, field(0));
+        assert_eq!(settled.turn.span.start().index(), field(8));
+        assert_eq!(settled.turn.span.end().index(), field(16));
+        assert!(settled.turn.speaker.to_le_bytes() == bytes[24..]);
+    }
+}
+
 #[test]
 fn saved_boundary_preserves_sample_positions_and_rejects_unread_audio() -> Result<(), &'static str>
 {
@@ -771,3 +1134,7 @@ fn saved_boundary_preserves_sample_positions_and_rejects_unread_audio() -> Resul
 #[cfg(all(test, not(miri)))]
 #[path = "resume_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(miri)))]
+#[path = "resume_speakers_tests.rs"]
+mod speakers_tests;

@@ -4,16 +4,26 @@ use std::path::{Path, PathBuf};
 
 use crate::core::SamplePos;
 use crate::decode::{AudioSource, Damage};
-use crate::engine::{Engine, Model, Task};
+use crate::engine::{Diarization, Engine, Model, Task};
 use crate::models::{Catalog, ModelSource, PinnedModel};
-use crate::pipeline::{self, PipelineError};
+use crate::pipeline::{self, PipelineError, Region};
 use crate::refuse::Refusal;
-use crate::resume::{self, Ending, Journal, Resume, StateError};
+use crate::resume::{self, Ending, Journal, Key, Resume, ResumeSpeakers, StateError};
+
+/// The models a job uses.
+#[derive(Clone, Debug)]
+pub struct Models {
+    pub asr: ModelSource,
+    pub vad: ModelSource,
+    /// Names the speaker of every line when given.
+    pub diarization: Option<ModelSource>,
+}
 
 /// What a finished run wrote.
 #[derive(Debug)]
 pub struct Summary {
-    /// How many utterances the transcript holds.
+    /// How many lines the transcript holds. A line is an utterance, or the part
+    /// of one that a speaker said.
     pub count: usize,
     /// Where the audio read ended on the 16 kHz timeline, which is its length.
     pub length: SamplePos,
@@ -44,6 +54,27 @@ pub fn transcribe(
     dll: &Path,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Summary, Refusal> {
+    let models = Models {
+        asr: asr_model.into(),
+        vad: vad_model.into(),
+        diarization: None,
+    };
+    transcribe_with(input, models, output, dll, progress)
+}
+
+/// Transcribes `input` into `output` like [`transcribe`], and names the speaker
+/// of every line when `models` has a diarization model.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] for the same reasons as [`transcribe`].
+pub fn transcribe_with(
+    input: &Path,
+    models: Models,
+    output: &Path,
+    dll: &Path,
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
+) -> Result<Summary, Refusal> {
     let checkpoint = resume::journal_path(output);
     let output_taken = path_taken(output).map_err(|error| Refusal::output(output, error))?;
     let has_state = path_taken(&checkpoint).map_err(|error| Refusal::output(output, error))?;
@@ -65,7 +96,11 @@ pub fn transcribe(
         path: input.to_path_buf(),
         detail: error.to_string(),
     })?;
-    let (asr_model, vad_model) = pin_models(asr_model.into(), vad_model.into())?;
+    let Pinned {
+        asr: asr_model,
+        vad: vad_model,
+        diarization: diarization_model,
+    } = pin_models(models)?;
     let identity = resume::identity(
         output,
         [
@@ -78,9 +113,13 @@ pub fn transcribe(
         threads,
     )
     .map_err(|error| Refusal::output(output, error))?;
+    let key = match &diarization_model {
+        Some(model) => Key::with_speakers(identity, model.content().bytes()),
+        None => Key::from(identity),
+    };
 
     if output_taken {
-        return settle(&checkpoint, identity, output);
+        return settle(&checkpoint, key, output);
     }
 
     let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
@@ -91,21 +130,42 @@ pub fn transcribe(
     };
     let asr = load(&asr_model, Task::Recognition)?;
     let vad = load(&vad_model, Task::Detection)?;
+    let diarization = diarization_model
+        .as_ref()
+        .map(|model| load(model, Task::Diarization))
+        .transpose()?;
 
-    let mut journal = Journal::open(checkpoint.clone(), identity)
+    let mut journal = Journal::open(checkpoint.clone(), key)
         .map_err(|error| Refusal::state(&checkpoint, error))?;
     check_output(output)?;
 
-    let run = {
-        let mut target = Resume {
-            journal: &mut journal,
-            recognise: |samples: &[f32]| pipeline::recognise(&asr, samples),
-        };
-        pipeline::run_with(&mut source, &vad, &mut target, progress)
+    let run = match &diarization {
+        None => {
+            let mut target = Resume {
+                journal: &mut journal,
+                recognise: |samples: &[f32]| pipeline::recognise(&asr, samples),
+            };
+            pipeline::run_with(&mut source, &vad, &mut target, progress)
+        }
+        Some(model) => {
+            let mut target = ResumeSpeakers::new(
+                &mut journal,
+                Diarization::start(model).map_err(Refusal::engine)?,
+                |region: &Region<'_>| pipeline::recognise_timed(&asr, region),
+            );
+            pipeline::run_with(&mut source, &vad, &mut target, progress)
+        }
     };
     let (run, mut journal) = finish_pipeline(journal, input, output, run)?;
+    let count = if diarization.is_some() {
+        journal
+            .line_count()
+            .map_err(|error| Refusal::journal(&checkpoint, error))?
+    } else {
+        run.count
+    };
     let ending = Ending {
-        count: u64::try_from(run.count).unwrap_or(u64::MAX),
+        count: u64::try_from(count).unwrap_or(u64::MAX),
         length: run.length,
         max_window_samples: run.max_window_samples,
         damage: run.damage,
@@ -124,7 +184,7 @@ pub fn transcribe(
         }
     })?;
     Ok(Summary {
-        count: run.count,
+        count,
         length: run.length,
         output: output.to_path_buf(),
         damage: run.damage,
@@ -133,7 +193,13 @@ pub fn transcribe(
     })
 }
 
-fn pin_models(asr: ModelSource, vad: ModelSource) -> Result<(PinnedModel, PinnedModel), Refusal> {
+struct Pinned {
+    asr: PinnedModel,
+    vad: PinnedModel,
+    diarization: Option<PinnedModel>,
+}
+
+fn pin_models(models: Models) -> Result<Pinned, Refusal> {
     let mut catalog = None;
     let mut pin = |source: ModelSource, task| match source {
         ModelSource::File(path) => PinnedModel::open(&path).map_err(|error| asset(&path, error)),
@@ -147,7 +213,14 @@ fn pin_models(asr: ModelSource, vad: ModelSource) -> Result<(PinnedModel, Pinned
             Ok(pinned)
         }
     };
-    Ok((pin(asr, Task::Recognition)?, pin(vad, Task::Detection)?))
+    Ok(Pinned {
+        asr: pin(models.asr, Task::Recognition)?,
+        vad: pin(models.vad, Task::Detection)?,
+        diarization: models
+            .diarization
+            .map(|source| pin(source, Task::Diarization))
+            .transpose()?,
+    })
 }
 
 fn asset(path: &Path, error: io::Error) -> Refusal {
@@ -176,8 +249,8 @@ pub(crate) fn finish_pipeline(
     }
 }
 
-fn settle(checkpoint: &Path, identity: [u8; 32], output: &Path) -> Result<Summary, Refusal> {
-    match resume::settle(checkpoint, identity, output) {
+fn settle(checkpoint: &Path, key: impl Into<Key>, output: &Path) -> Result<Summary, Refusal> {
+    match resume::settle(checkpoint, key, output) {
         Ok(Some((ending, count))) => Ok(Summary {
             count,
             length: ending.length,

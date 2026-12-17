@@ -11,4 +11,5 @@ mod priming;
 pub mod refuse;
 mod resample;
 mod resume;
+mod speakers;
 mod timeline;

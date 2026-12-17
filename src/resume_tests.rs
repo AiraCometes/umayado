@@ -179,6 +179,7 @@ fn records(journal: &mut Journal) -> Vec<Record> {
     loop {
         match journal.read_frame().unwrap() {
             Frame::Record(record) => records.push(record),
+            Frame::Turn(_) => {}
             Frame::Ending(_) | Frame::Eof => break,
             Frame::Torn => panic!("復旧ファイルの末尾が途中です"),
         }
