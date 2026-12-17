@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use crate::core::{RATE, Span};
+use crate::core::{RATE, SamplePos, Span};
 use crate::pipeline::SPEECH_PAD_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +102,8 @@ impl Recognition {
 
 fn ends_sentence(text: &str, at: usize) -> bool {
     let stop = |c: char| matches!(c, '。' | '！' | '？' | '!' | '?');
-    let closing = |c: char| matches!(c, '」' | '』' | '）' | ')') || c.is_whitespace();
+    let closing =
+        |c: char| matches!(c, '」' | '』' | '）' | ')' | '】' | '》' | '〉') || c.is_whitespace();
     let (before, after) = text.split_at(at);
     before.trim_end_matches(closing).ends_with(stop)
         && after
@@ -249,13 +250,24 @@ fn renumber_by_turn_history(turns: &[Turn]) -> Vec<Turn> {
 
 pub(crate) struct Labels {
     turns: Vec<Turn>,
+    latest_ends: Vec<SamplePos>,
     named: Vec<u32>,
 }
 
 impl Labels {
     pub(crate) fn new(turns: &[Turn]) -> Self {
+        let turns = renumber_by_turn_history(turns);
+        let mut latest = SamplePos::ZERO;
+        let latest_ends = turns
+            .iter()
+            .map(|turn| {
+                latest = latest.max(turn.span.end());
+                latest
+            })
+            .collect();
         Self {
-            turns: renumber_by_turn_history(turns),
+            turns,
+            latest_ends,
             named: Vec::new(),
         }
     }
@@ -264,8 +276,11 @@ impl Labels {
         if heard.is_blank() {
             return Vec::new();
         }
-        let near: Vec<Turn> = self
+        let end = self
             .turns
+            .partition_point(|turn| turn.span.start() < region.end());
+        let begin = self.latest_ends[..end].partition_point(|&latest| latest <= region.start());
+        let near: Vec<Turn> = self.turns[begin..end]
             .iter()
             .filter(|turn| turn.span.overlaps(region))
             .copied()

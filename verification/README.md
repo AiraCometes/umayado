@@ -157,7 +157,10 @@ speaker and never changes. `one_voice_does_not_depend_on_the_order` shows that
 naming one speaker does not depend on the order candidates are looked at,
 `only_one_speaker_dominates` shows at most one speaker holds a sentence without
 an overlap, `an_overlap_names_at_least_two` shows an overlap names at least two,
-and `silence_names_nobody` shows silence names nobody.
+and `silence_names_nobody` shows silence names nobody. `Diarization.lean`'s
+`voice` takes a deduplicated active speaker list per sample, as Rust's
+`BTreeSet` produces for each cut, so a repeated turn for the same speaker adds
+no speaker to that sample.
 
 `Saved` models any sequence of writes and crashes keeping a prefix of the
 events in order. `another_diarization_is_refused` shows that another order of
@@ -177,7 +180,9 @@ covers a run that names speakers.
 `diarization.qnt` follows turns and regions saved in the order the run meets
 them, a turn settling before or after its region, the model numbering the two
 people the other way round in another run, and refusal of a journal written
-with another numbering. `python verification/quint/diarization_faults.py`
+with another numbering. It models whole-frame prefix crashes and conservatively
+treats unsynced turns as droppable; byte-level truncation and header bit flips
+are left to the Rust tests. `python verification/quint/diarization_faults.py`
 injects six regressions, each with the step bound that shows it; CI runs it
 with `--check-anchors`.
 

@@ -208,6 +208,22 @@ fn sentences_end_after_the_last_mark_and_the_bracket_that_closes_it() {
 }
 
 #[test]
+fn sentences_end_after_a_corner_bracket_too() {
+    let heard = heard(&[(0, 1, "【はい"), (1, 2, "！"), (2, 3, "】"), (3, 4, "次")]);
+    let texts: Vec<_> = heard
+        .sentences(span(0, 4))
+        .into_iter()
+        .map(|(part, said)| (&heard.text()[part], said))
+        .collect();
+    assert_eq!(texts, [("【はい！】", span(0, 3)), ("次", span(3, 4))]);
+    for bracket in ['】', '》', '〉'] {
+        let text = format!("はい！{bracket}次");
+        let at = text.find('次').unwrap();
+        assert!(ends_sentence(&text, at), "{bracket}");
+    }
+}
+
+#[test]
 fn pieces_that_do_not_spell_the_text_leave_it_without_times() {
     let pieces = |pieces: &[&str]| -> Vec<(Span, String)> {
         pieces

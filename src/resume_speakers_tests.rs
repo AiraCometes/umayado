@@ -287,7 +287,7 @@ impl Job {
                 Frame::Eof => return frames,
                 Frame::Torn => panic!("the journal is torn"),
                 Frame::Record(_) => frames.push((end, FrameKind::Region)),
-                Frame::Turn(_) | Frame::Ending(_) => frames.push((end, FrameKind::Turn)),
+                Frame::Turns(_) | Frame::Ending(_) => frames.push((end, FrameKind::Turn)),
             }
         }
     }
@@ -305,7 +305,7 @@ fn a_run_cut_at_any_frame_resumes_to_the_same_bytes_without_repeating_the_asr() 
             FrameKind::Turn => 't',
         })
         .collect();
-    assert_eq!(order, "rtrttrrttrt", "turns and regions did not interleave");
+    assert_eq!(order, "rtrtrrtrt", "turns and regions did not interleave");
 
     for (index, (at, _)) in frames.iter().enumerate() {
         let saved = frames[..=index]
@@ -417,6 +417,192 @@ fn a_changed_byte_in_any_frame_is_refused_and_left_alone() {
             assert!(fs::read(&job.state).unwrap() == damaged, "byte {at}");
         }
     }
+}
+
+fn batch_turns() -> Vec<Settled> {
+    [(0, 4), (2, 9), (5, 11)]
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, (start, end))| Settled {
+            ordinal: ordinal as u64,
+            turn: Turn {
+                span: span(start, end),
+                speaker: ordinal as u32,
+            },
+        })
+        .collect()
+}
+
+fn test_region() -> Region<'static> {
+    Region {
+        index: 0,
+        ordinal: 0,
+        span: span(0, 12_000),
+        pushed: SamplePos::new(12_000),
+        at_end: false,
+        samples: &[0.0],
+    }
+}
+
+fn journal_with_committed_region_and_turns(path: &Path) -> (Vec<Settled>, usize) {
+    let turns = batch_turns();
+    let mut journal = Journal::open(path.to_path_buf(), key()).unwrap();
+    assert!(
+        journal
+            .heard(&test_region(), |region| Ok(recognise(region)))
+            .unwrap()
+    );
+    let batch_start = journal.file.stream_position().unwrap() as usize;
+    journal.replay_or_append_turns(&turns).unwrap();
+    journal.finish().unwrap();
+    drop(journal);
+    (turns, batch_start)
+}
+
+#[test]
+fn a_single_bit_flip_in_a_committed_timed_frame_header_at_eof_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), key()).unwrap();
+    assert!(
+        journal
+            .heard(&test_region(), |region| Ok(recognise(region)))
+            .unwrap()
+    );
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+    let len = u32::from_le_bytes(std::array::from_fn(|i| complete[HEADER_LEN as usize + i]));
+    let check = u32::from_le_bytes(std::array::from_fn(|i| {
+        complete[HEADER_LEN as usize + 4 + i]
+    }));
+    assert_eq!(check ^ !len, Kind::Timed.tag());
+    for bit in 0..32_u32 {
+        for offset in [0_usize, 4] {
+            let mut damaged = complete.clone();
+            let byte = offset + (bit / 8) as usize;
+            damaged[HEADER_LEN as usize + byte] ^= 1 << (bit % 8);
+            fs::write(&path, &damaged).unwrap();
+            let mut journal = Journal::open(path.clone(), key()).unwrap();
+            let error = journal
+                .read_frame()
+                .err()
+                .expect("a flipped header bit was not refused");
+            assert!(
+                state_reason(&error).is_some(),
+                "bit {bit} at {offset} gave {error:?}"
+            );
+            drop(journal);
+            let mut journal = Journal::open(path.clone(), key()).unwrap();
+            assert!(journal.finish().is_err(), "bit {bit} at {offset} finished");
+            drop(journal);
+            assert_eq!(fs::read(&path).unwrap(), damaged, "bit {bit} at {offset}");
+        }
+    }
+}
+
+#[test]
+fn a_multi_turn_batch_truncated_at_every_byte_recovers_without_losing_committed_asr() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let (turns, batch_start) = journal_with_committed_region_and_turns(&path);
+    let complete = fs::read(&path).unwrap();
+    assert!(batch_start < complete.len());
+    for cut in batch_start..=complete.len() {
+        fs::write(&path, &complete[..cut]).unwrap();
+        let mut journal = Journal::open(path.clone(), key()).unwrap();
+        let calls = Cell::new(0);
+        assert!(
+            journal
+                .heard(&test_region(), |region| {
+                    calls.set(calls.get() + 1);
+                    Ok(recognise(region))
+                })
+                .unwrap()
+        );
+        assert_eq!(calls.get(), 0, "cut at {cut} ran the ASR again");
+        journal.replay_or_append_turns(&turns).unwrap();
+        assert_eq!(journal.replayed(), 1, "cut at {cut}");
+        journal.finish().unwrap();
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), complete, "cut at {cut}");
+    }
+}
+
+#[test]
+fn a_changed_byte_in_a_committed_turn_batch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let (turns, batch_start) = journal_with_committed_region_and_turns(&path);
+    let complete = fs::read(&path).unwrap();
+    for at in batch_start..complete.len() {
+        let mut damaged = complete.clone();
+        let flip = if damaged[at] == 1 { 2 } else { 1 };
+        damaged[at] ^= flip;
+        fs::write(&path, &damaged).unwrap();
+        let mut journal = Journal::open(path.clone(), key()).unwrap();
+        assert!(
+            journal.replay_or_append_turns(&turns).is_err(),
+            "byte {at} was accepted"
+        );
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), damaged, "byte {at}");
+    }
+}
+
+#[test]
+fn saved_turns_are_verified_in_order_and_leftovers_refuse_a_record_or_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let turns = batch_turns();
+    let mut journal = Journal::open(path.clone(), key()).unwrap();
+    journal.replay_or_append_turns(&turns).unwrap();
+    assert!(
+        journal
+            .heard(&test_region(), |region| Ok(recognise(region)))
+            .unwrap()
+    );
+    journal.finish().unwrap();
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+
+    let mut journal = Journal::open(path.clone(), key()).unwrap();
+    journal.replay_or_append_turns(&turns[..2]).unwrap();
+    journal.replay_or_append_turns(&turns[2..]).unwrap();
+    let calls = Cell::new(0);
+    assert!(
+        journal
+            .heard(&test_region(), |region| {
+                calls.set(calls.get() + 1);
+                Ok(recognise(region))
+            })
+            .unwrap()
+    );
+    assert_eq!(calls.get(), 0);
+    journal.finish().unwrap();
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), complete);
+
+    let mut journal = Journal::open(path.clone(), key()).unwrap();
+    journal.replay_or_append_turns(&turns[..1]).unwrap();
+    let calls = Cell::new(0);
+    assert!(
+        journal
+            .heard(&test_region(), |region| {
+                calls.set(calls.get() + 1);
+                Ok(recognise(region))
+            })
+            .is_err()
+    );
+    assert_eq!(calls.get(), 0);
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), complete);
+
+    let mut journal = Journal::open(path.clone(), key()).unwrap();
+    journal.replay_or_append_turns(&turns[..1]).unwrap();
+    let error = journal.finish().unwrap_err();
+    assert!(error.to_string().contains("話者の区間"), "{error}");
+    drop(journal);
+    assert_eq!(fs::read(&path).unwrap(), complete);
 }
 
 #[test]

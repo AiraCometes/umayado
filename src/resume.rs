@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -434,34 +435,56 @@ impl Settled {
     }
 }
 
-const LEGACY_TEXT_KIND: u8 = 0;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 enum Kind {
-    Text = LEGACY_TEXT_KIND,
-    Timed = 1,
-    Turn = 2,
+    Text,
+    Timed,
+    Turns,
 }
 
 impl Kind {
-    fn read(code: u32) -> Option<Self> {
-        [Self::Text, Self::Timed, Self::Turn]
-            .into_iter()
-            .find(|kind| *kind as u32 == code)
+    fn tag(self) -> u32 {
+        match self {
+            Self::Text => 0x0000_0000,
+            Self::Timed => 0x5A5A_5A5A,
+            Self::Turns => 0xA5A5_A5A5,
+        }
+    }
+
+    fn read(tag: u32) -> Option<Self> {
+        match tag {
+            0x0000_0000 => Some(Self::Text),
+            0x5A5A_5A5A => Some(Self::Timed),
+            0xA5A5_A5A5 => Some(Self::Turns),
+            _ => None,
+        }
     }
 
     fn fields(self) -> usize {
         match self {
             Self::Text | Self::Timed => RECORD_FIELDS,
-            Self::Turn => TURN_FIELDS,
+            Self::Turns => 0,
         }
     }
 }
 
+fn decode_turns(body: &[u8]) -> Option<Vec<Settled>> {
+    if body.is_empty() {
+        return None;
+    }
+    let mut turns = Vec::with_capacity(body.len() / TURN_FIELDS);
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_first_chunk::<TURN_FIELDS>()?;
+        turns.push(Settled::decode(*head)?);
+        rest = tail;
+    }
+    Some(turns)
+}
+
 enum Frame {
     Record(Record),
-    Turn(Settled),
+    Turns(Vec<Settled>),
     Ending(Ending),
     Torn,
     Eof,
@@ -475,6 +498,7 @@ pub(crate) struct Journal {
     audio: Sha256,
     replaying: bool,
     replayed: usize,
+    pending_turns: VecDeque<Settled>,
     ending: Option<Ending>,
     known_written_end: u64,
 }
@@ -518,6 +542,7 @@ impl Journal {
             audio: Sha256::new(),
             replaying: true,
             replayed: 0,
+            pending_turns: VecDeque::new(),
             ending: None,
             known_written_end,
         })
@@ -538,7 +563,7 @@ impl Journal {
     fn tagged_checksum(&self, kind: Kind, body: &[u8]) -> Hash {
         Sha256::new()
             .chain_update(self.nonce)
-            .chain_update((kind as u32).to_le_bytes())
+            .chain_update(kind.tag().to_le_bytes())
             .chain_update(body)
             .finalize()
             .into()
@@ -552,30 +577,49 @@ impl Journal {
     }
 
     fn read_frame(&mut self) -> io::Result<Frame> {
-        if self.file.stream_position()? >= self.known_written_end {
+        let offset = self.file.stream_position()?;
+        if offset >= self.known_written_end {
             return Ok(Frame::Eof);
         }
+        if offset.saturating_add(8) > self.known_written_end
+            && self.file.metadata()?.len() > offset.saturating_add(8)
+        {
+            return Ok(Frame::Torn);
+        }
+        let mut size = [0; 8];
+        match self.file.read_exact(&mut size) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Frame::Torn),
+            Err(error) => return Err(error),
+        }
+        if size == ENDING_MARK {
+            let read = self.read_ending();
+            return match read {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Frame::Torn),
+                Err(error)
+                    if error.kind() == io::ErrorKind::InvalidData
+                        && self.file.stream_position()? > self.known_written_end =>
+                {
+                    Ok(Frame::Torn)
+                }
+                result => result,
+            };
+        }
+        let len = u32::from_le_bytes(std::array::from_fn(|i| size[i]));
+        let check = u32::from_le_bytes(std::array::from_fn(|i| size[4 + i]));
+        let kind = Kind::read(check ^ !len)
+            .filter(|_| len as usize <= MAX_TEXT)
+            .ok_or_else(|| mismatch("復旧ファイルのレコード長が不正です"))?;
         let read = (|| {
-            let mut size = [0; 8];
-            self.file.read_exact(&mut size)?;
-            if size == ENDING_MARK {
-                return self.read_ending();
-            }
-            let len = u32::from_le_bytes(std::array::from_fn(|i| size[i]));
-            let check = u32::from_le_bytes(std::array::from_fn(|i| size[4 + i]));
-            let kind = Kind::read(check ^ !len)
-                .filter(|_| len as usize <= MAX_TEXT)
-                .ok_or_else(|| mismatch("復旧ファイルのレコード長が不正です"))?;
             let mut bytes = vec![0; kind.fields() + len as usize + 32];
             self.file.read_exact(&mut bytes)?;
             let (body, checksum) = bytes.split_at(kind.fields() + len as usize);
             if self.seal(kind, body) != checksum {
                 return Err(mismatch("復旧ファイルのレコードが破損しています"));
             }
-            if kind == Kind::Turn {
-                return Settled::decode(std::array::from_fn(|i| body[i]))
-                    .filter(|_| len == 0)
-                    .map(Frame::Turn)
+            if kind == Kind::Turns {
+                return decode_turns(body)
+                    .map(Frame::Turns)
                     .ok_or_else(|| mismatch("復旧ファイルの話者の区間が不正です"));
             }
             let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))
@@ -639,7 +683,7 @@ impl Journal {
         let len = len as u32;
         let mut bytes = Vec::with_capacity(8 + body.len() + 32);
         bytes.extend_from_slice(&len.to_le_bytes());
-        bytes.extend_from_slice(&(!len ^ kind as u32).to_le_bytes());
+        bytes.extend_from_slice(&(!len ^ kind.tag()).to_le_bytes());
         bytes.extend_from_slice(body);
         bytes.extend_from_slice(&self.seal(kind, body));
         self.file.write_all(&bytes)?;
@@ -690,6 +734,9 @@ impl Journal {
                 return Err(mismatch(
                     "復旧ファイルは前回の実行で完了していますが、音声区間をもう一度検出しました",
                 ));
+            }
+            Frame::Record(_) if !self.pending_turns.is_empty() => {
+                return Err(mismatch("復旧ファイルと再計算した話者の区間が一致しません"));
             }
             frame => return Ok(Some(frame)),
         }
@@ -747,26 +794,43 @@ impl Journal {
     }
 
     fn replay_or_append_turns(&mut self, turns: &[Settled]) -> io::Result<()> {
-        let mut written = false;
-        for settled in turns {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        let mut next = 0;
+        while next < turns.len() {
+            if let Some(saved) = self.pending_turns.pop_front() {
+                if saved != turns[next] {
+                    return Err(mismatch("復旧ファイルと再計算した話者の区間が一致しません"));
+                }
+                next += 1;
+                continue;
+            }
             match self.replay()? {
-                Some(Frame::Turn(saved)) if saved == *settled => {}
+                Some(Frame::Turns(batch)) => self.pending_turns.extend(batch),
                 Some(_) => {
                     return Err(mismatch("復旧ファイルと再計算した話者の区間が一致しません"));
                 }
-                None => {
-                    self.write_frame(Kind::Turn, &settled.encode())?;
-                    written = true;
-                }
+                None => break,
             }
         }
-        if written {
+        if next < turns.len() {
+            let mut body = Vec::with_capacity((turns.len() - next) * TURN_FIELDS);
+            for settled in &turns[next..] {
+                body.extend_from_slice(&settled.encode());
+            }
+            self.write_frame(Kind::Turns, &body)?;
             self.file.sync_all()?;
         }
         Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {
+        if !self.pending_turns.is_empty() {
+            return Err(mismatch(
+                "再計算した話者の区間が復旧ファイルに記録された数より少なくなりました",
+            ));
+        }
         if !self.replaying {
             return Ok(());
         }
@@ -775,7 +839,7 @@ impl Journal {
             Frame::Record(_) => Err(mismatch(
                 "再検出した音声区間が復旧ファイルに記録された数より少なくなりました",
             )),
-            Frame::Turn(_) => Err(mismatch(
+            Frame::Turns(_) => Err(mismatch(
                 "再計算した話者の区間が復旧ファイルに記録された数より少なくなりました",
             )),
             Frame::Ending(ending) => {
@@ -830,7 +894,7 @@ impl Journal {
                         }
                     }
                 },
-                Frame::Turn(_) => {}
+                Frame::Turns(_) => {}
                 Frame::Ending(ending) => {
                     self.ending = Some(ending);
                     break;
@@ -849,7 +913,9 @@ impl Journal {
         let mut turns = Vec::new();
         loop {
             match self.read_frame()? {
-                Frame::Turn(settled) => turns.push(settled.turn),
+                Frame::Turns(batch) => {
+                    turns.extend(batch.into_iter().map(|settled| settled.turn));
+                }
                 Frame::Record(_) => {}
                 Frame::Ending(_) | Frame::Eof | Frame::Torn => return Ok(turns),
             }
@@ -950,10 +1016,10 @@ impl Journal {
         let mut found = None;
         loop {
             match self.read_frame()? {
-                Frame::Record(_) | Frame::Turn(_) if found.is_some() => {
+                Frame::Record(_) | Frame::Turns(_) if found.is_some() => {
                     return Err(mismatch("復旧ファイルの終了情報の後ろにデータがあります"));
                 }
-                Frame::Record(_) | Frame::Turn(_) => {}
+                Frame::Record(_) | Frame::Turns(_) => {}
                 Frame::Ending(_) if found.is_some() => {
                     return Err(mismatch("復旧ファイルの終了情報が複数あります"));
                 }
@@ -1101,6 +1167,25 @@ fn decoded_turn_is_nonempty_and_the_one_saved() {
         assert_eq!(settled.turn.span.end().index(), field(16));
         assert!(settled.turn.speaker.to_le_bytes() == bytes[24..]);
     }
+}
+
+#[cfg(kani)]
+fn flipped_header_has_no_kind(kind: Kind, len: u32, flip: u32) {
+    let check = !len ^ kind.tag();
+    assert!(Kind::read(check ^ !(len ^ flip)).is_none());
+    assert!(Kind::read((check ^ flip) ^ !len).is_none());
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn no_single_bit_flip_in_header_aliases_another_frame_kind() {
+    let len: u32 = kani::any();
+    let bit: u32 = kani::any();
+    kani::assume(bit < 32);
+    let flip = 1_u32 << bit;
+    flipped_header_has_no_kind(Kind::Text, len, flip);
+    flipped_header_has_no_kind(Kind::Timed, len, flip);
+    flipped_header_has_no_kind(Kind::Turns, len, flip);
 }
 
 #[test]
