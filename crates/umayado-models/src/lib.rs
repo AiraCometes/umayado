@@ -1,14 +1,19 @@
 //! The GGUF models kept in a folder, and the choice of one for a job.
 
+#![forbid(unsafe_code)]
+
+mod gguf;
+
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::engine::Task;
-use crate::gguf::{self, Header};
-use crate::resume;
+use sha2::{Digest, Sha256};
+use umayado_core::Task;
+
+use crate::gguf::Header;
 
 /// The SHA-256 of a whole model file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +31,7 @@ impl ContentHash {
         })))
     }
 
-    pub(crate) fn bytes(self) -> [u8; 32] {
+    pub fn bytes(self) -> [u8; 32] {
         self.0
     }
 }
@@ -337,7 +342,7 @@ impl Catalog {
         Ok((model.path, model.content))
     }
 
-    pub(crate) fn pin(&self, selector: &Selector, task: Task) -> Result<PinnedModel, SelectError> {
+    pub fn pin(&self, selector: &Selector, task: Task) -> Result<PinnedModel, SelectError> {
         let fits: Vec<_> = self
             .models
             .iter()
@@ -523,7 +528,7 @@ fn content_choices(
 /// open. Other systems allow it, so [`PinnedModel::check`] runs once the engine
 /// has read the path.
 #[derive(Debug)]
-pub(crate) struct PinnedModel {
+pub struct PinnedModel {
     file: File,
     path: PathBuf,
     content: ContentHash,
@@ -531,7 +536,7 @@ pub(crate) struct PinnedModel {
 }
 
 impl PinnedModel {
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path) -> io::Result<Self> {
         let path = if path.is_symlink() {
             path.canonicalize()?
         } else {
@@ -539,7 +544,7 @@ impl PinnedModel {
         };
         let file = open_held(&path)?;
         let stamp = stamp(&file.metadata()?)?;
-        let content = ContentHash(resume::hash_file(&file)?);
+        let content = ContentHash(hash_file(&file)?);
         Ok(Self {
             file,
             path,
@@ -563,21 +568,27 @@ impl PinnedModel {
             })
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub(crate) fn content(&self) -> ContentHash {
+    pub fn content(&self) -> ContentHash {
         self.content
     }
 
-    pub(crate) fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> io::Result<()> {
         if stamp(&fs::metadata(&self.path)?)? == self.stamp {
             Ok(())
         } else {
             Err(io::Error::other("読み込み中にモデルが置き換わりました"))
         }
     }
+}
+
+fn hash_file(mut file: &File) -> io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(hash.finalize().into())
 }
 
 #[cfg(windows)]

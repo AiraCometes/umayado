@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use symphonia::core::units::TimeBase;
 
-use crate::core::{RATE, SamplePos, WINDOW_LIMIT};
+use umayado_core::{RATE, SamplePos, WINDOW_LIMIT};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {

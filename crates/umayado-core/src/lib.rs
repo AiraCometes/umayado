@@ -1,4 +1,27 @@
+#![forbid(unsafe_code)]
+
 use std::collections::VecDeque;
+
+/// What a model must be able to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// Audio to text, through `speech_transcribe`.
+    Recognition,
+    /// Audio to the regions where someone speaks.
+    Detection,
+    /// Audio to who speaks when.
+    Diarization,
+}
+
+impl Task {
+    pub fn japanese(self) -> &'static str {
+        match self {
+            Self::Recognition => "音声認識",
+            Self::Detection => "音声区間検出",
+            Self::Diarization => "話者分離",
+        }
+    }
+}
 
 /// The one rate every stage after the decoder works at, in Hz.
 pub const RATE: u32 = 16_000;

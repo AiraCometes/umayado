@@ -1,7 +1,7 @@
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
-use crate::core::{RATE, SamplePos};
+use umayado_core::{RATE, SamplePos};
 
 /// Input frames the resampler takes per block.
 ///

@@ -1218,3 +1218,75 @@ fn dropping_a_journal_releases_its_lock_even_while_a_cloned_handle_exists() {
     drop(duplicated);
     reopened.expect("dropping a journal must release its file lock immediately");
 }
+
+fn model_text(bytes: &mut Vec<u8>, text: &str) {
+    bytes.extend((text.len() as u64).to_le_bytes());
+    bytes.extend(text.as_bytes());
+}
+
+fn put_model(folder: &Path, file: &str, name: &str, task: &str, file_type: u32) {
+    let mut bytes = b"GGUF\x03\0\0\0".to_vec();
+    bytes.extend(0_u64.to_le_bytes());
+    bytes.extend(5_u64.to_le_bytes());
+    for (key, value) in [
+        ("general.organization", "org"),
+        ("general.name", name),
+        ("general.version", "v1"),
+        ("speech.task", task),
+    ] {
+        model_text(&mut bytes, key);
+        bytes.extend(8_u32.to_le_bytes());
+        model_text(&mut bytes, value);
+    }
+    model_text(&mut bytes, "general.file_type");
+    bytes.extend(4_u32.to_le_bytes());
+    bytes.extend(file_type.to_le_bytes());
+    fs::write(folder.join(file), bytes).unwrap();
+}
+
+#[test]
+fn an_unfinished_job_resumes_only_with_the_same_contents() {
+    use crate::engine::Task;
+    use crate::models::{Catalog, Selector};
+
+    let models = tempfile::tempdir().unwrap();
+    put_model(models.path(), "a.gguf", "asr", "recognition", 7);
+    put_model(models.path(), "b.gguf", "asr2", "recognition", 7);
+    put_model(models.path(), "v.gguf", "vad", "detection", 0);
+    put_model(models.path(), "v2.gguf", "vad2", "detection", 0);
+    let job = tempfile::tempdir().unwrap();
+    let output = job.path().join("out.txt");
+    let state = job.path().join("out.txt.rsm");
+    let open = |asr: &str, vad: &str| {
+        let content = |name: &str, task| {
+            Catalog::scan(models.path())
+                .unwrap()
+                .pin(&Selector::parse(name).unwrap(), task)
+                .unwrap()
+                .content()
+        };
+        let asr = content(asr, Task::Recognition);
+        let vad = content(vad, Task::Detection);
+        let files = [[0; 32], asr.bytes(), vad.bytes(), [0; 32], [0; 32]];
+        Journal::open(
+            state.clone(),
+            crate::resume::identity(&output, files, 1).unwrap(),
+        )
+        .map(drop)
+    };
+
+    open("asr", "vad").unwrap();
+    let saved = fs::read(&state).unwrap();
+    for (asr, vad) in [("asr2", "vad"), ("asr", "vad2")] {
+        assert!(matches!(open(asr, vad), Err(StateError::Unusable(_))));
+        assert_eq!(fs::read(&state).unwrap(), saved);
+    }
+    fs::create_dir(models.path().join("moved")).unwrap();
+    fs::rename(
+        models.path().join("a.gguf"),
+        models.path().join("moved/renamed.gguf"),
+    )
+    .unwrap();
+    open("asr", "vad").unwrap();
+    assert_eq!(fs::read(&state).unwrap(), saved);
+}
