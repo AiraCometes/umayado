@@ -152,10 +152,10 @@ local pushGate = new Mapping<String, Step> {
     glob = List("verification/lean/*.lean", ".verification-policy.toml")
     check = new CommandSpec {
       command = new Script {
-        linux = "python3 scripts/verify/lean_axiom_check.py {{files}}"
-        macos = "python3 scripts/verify/lean_axiom_check.py {{files}}"
-        windows = "python scripts/verify/lean_axiom_check.py {{files}}"
-        other = "python3 scripts/verify/lean_axiom_check.py {{files}}"
+        linux = "python3 verification/lean/check_axioms.py {{files}}"
+        macos = "python3 verification/lean/check_axioms.py {{files}}"
+        windows = "python verification/lean/check_axioms.py {{files}}"
+        other = "python3 verification/lean/check_axioms.py {{files}}"
       }
       effect = "read"
     }
@@ -194,10 +194,10 @@ local formalGate = new Mapping<String, Step> {
     profiles = List("formal")
     check = new CommandSpec {
       command = new Script {
-        linux = "python3 scripts/verify/lean_axiom_check.py --all"
-        macos = "python3 scripts/verify/lean_axiom_check.py --all"
-        windows = "python scripts/verify/lean_axiom_check.py --all"
-        other = "python3 scripts/verify/lean_axiom_check.py --all"
+        linux = "python3 verification/lean/check_axioms.py --all"
+        macos = "python3 verification/lean/check_axioms.py --all"
+        windows = "python verification/lean/check_axioms.py --all"
+        other = "python3 verification/lean/check_axioms.py --all"
       }
       effect = "read"
     }
