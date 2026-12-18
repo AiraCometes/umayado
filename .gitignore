@@ -5,3 +5,5 @@ speech.dll
 .ohmyrust/
 mutants.out*/
 __pycache__/
+/.audit
+/.pstack-state
