@@ -10,8 +10,8 @@ check:
   mise exec -- hk check --all
 
 test:
-  cargo nextest run --lib
-  @if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then cargo test --doc; fi
+  cargo nextest run --workspace --lib
+  cargo test --workspace --doc
 
 verify:
   mise exec -- hk check --all
@@ -26,7 +26,7 @@ kani:
     mise exec -- hk --profile formal run ci-formal --step kani; \
   else \
     echo "Kani is Linux-only; it runs in CI (HK_PROFILE=formal). Harnesses:"; \
-    awk '/#\[kani::proof\]/{found=1; next} found && /fn /{name=$2; sub(/\(.*/, "", name); print "  " FILENAME ": " name; found=0}' src/*.rs; \
+    awk '/#\[kani::proof\]/{found=1; next} found && /fn /{name=$2; sub(/\(.*/, "", name); print "  " FILENAME ": " name; found=0}' crates/*/src/*.rs; \
   fi
 
 audit:

@@ -10,12 +10,12 @@ cd "$repo"
 
 response=$out.json
 "$toolchain/bin/anneal-rustc-capture" capture \
-  --crate-root src/core.rs \
+  --crate-root crates/umayado-core/src/lib.rs \
   --crate-name umayado_core \
   --edition 2024 \
   --target x86_64-unknown-linux-gnu \
-  --source-root src \
-  --source-file src/core.rs \
+  --source-root crates/umayado-core/src \
+  --source-file crates/umayado-core/src/lib.rs \
   --select SamplePos::new \
   --out-dir "$out" > "$response"
 

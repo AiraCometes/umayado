@@ -7,7 +7,7 @@ env {
 
 local fastGate = new Mapping<String, Step> {
   ["cargo-fmt"] {
-    glob = List("**/*.rs", "Cargo.toml")
+    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml")
     check = new CommandSpec {
       command = "cargo fmt --all -- --check"
       effect = "read"
@@ -24,35 +24,35 @@ local fastGate = new Mapping<String, Step> {
       ["RUST_LOG"] = "error"
     }
     check = new CommandSpec {
-      command = "taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
+      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
       effect = "read"
     }
     fix = new CommandSpec {
-      command = "taplo fmt Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
+      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
       effect = "write"
     }
   }
 
   ["clippy"] {
     depends = List("cargo-fmt")
-    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", "clippy.toml")
+    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml")
     check = new CommandSpec {
-      command = "cargo clippy --all-targets --all-features -- -D warnings"
+      command = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
       effect = "read"
     }
   }
 
   ["tests-fast"] {
     depends = List("clippy")
-    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
     check = new CommandSpec {
-      command = "cargo nextest run --profile fast --lib"
+      command = "cargo nextest run --profile fast --workspace --lib"
       effect = "read"
     }
   }
 
   ["cargo-shear"] {
-    glob = List("Cargo.toml", "Cargo.lock", "src/**/*.rs", "tests/**/*.rs")
+    glob = List("Cargo.toml", "**/Cargo.toml", "Cargo.lock", "crates/**/*.rs")
     check = new CommandSpec {
       command = "cargo shear"
       effect = "read"
@@ -87,18 +87,18 @@ local pushGate = new Mapping<String, Step> {
 
   ["tests-full"] {
     depends = List("clippy")
-    glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
     check = new CommandSpec {
-      command = "cargo nextest run --lib"
+      command = "cargo nextest run --workspace --lib"
       effect = "read"
     }
   }
 
   ["miri"] {
     depends = List("tests-full")
-    glob = List("src/**/*.rs", "Cargo.toml", "Cargo.lock")
+    glob = List("crates/**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock")
     check = new CommandSpec {
-      command = "cargo +nightly miri test --lib"
+      command = "cargo +nightly miri test --workspace --lib"
       effect = "read"
     }
   }
@@ -125,7 +125,7 @@ local pushGate = new Mapping<String, Step> {
   }
 
   ["cargo-deny"] {
-    glob = List("Cargo.toml", "Cargo.lock", "deny.toml")
+    glob = List("Cargo.toml", "**/Cargo.toml", "Cargo.lock", "deny.toml")
     check = new CommandSpec {
       command = "cargo deny check"
       effect = "read"
@@ -133,10 +133,10 @@ local pushGate = new Mapping<String, Step> {
   }
 
   ["kani"] {
-    glob = List("src/**/*.rs", "Cargo.toml")
+    glob = List("crates/**/*.rs", "**/Cargo.toml", "Cargo.toml")
     check = new CommandSpec {
       command = new Script {
-        linux = "cargo kani -Z stubbing"
+        linux = "cargo kani --workspace -Z stubbing"
         windows = "python -c \"import sys\""
       }
       effect = "read"
@@ -170,7 +170,7 @@ local formalGate = new Mapping<String, Step> {
     profiles = List("formal")
     check = new CommandSpec {
       command = new Script {
-        linux = "cargo kani -Z stubbing"
+        linux = "cargo kani --workspace -Z stubbing"
         windows = "python -c \"import sys\""
       }
       effect = "read"
@@ -180,7 +180,7 @@ local formalGate = new Mapping<String, Step> {
   ["miri"] {
     profiles = List("formal")
     check = new CommandSpec {
-      command = "cargo +nightly miri test --lib"
+      command = "cargo +nightly miri test --workspace --lib"
       effect = "read"
     }
   }

@@ -4,6 +4,10 @@
 //! takes whatever it leaves, which includes WMA. Every path downmixes to mono
 //! by averaging the channels and uses the file's default audio track.
 
+mod priming;
+mod resample;
+mod timeline;
+
 use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -23,11 +27,11 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::TimeBase;
 
-use crate::core::SamplePos;
 use crate::priming::{Edits, Priming, dops_pre_skip, mp4_edits, opus_pre_skip};
 use crate::resample::To16k;
 pub use crate::timeline::Damage;
 use crate::timeline::{Declared, Exactness, Origin, Step, Timeline, frames_to_ticks};
+use umayado_core::SamplePos;
 #[cfg(windows)]
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 #[cfg(windows)]

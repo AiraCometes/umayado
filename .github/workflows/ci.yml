@@ -59,7 +59,7 @@ jobs:
           tar -xzf "$shear_archive" -C "$RUNNER_TEMP/cargo-shear"
           find "$RUNNER_TEMP/cargo-shear" -type f -name cargo-shear -exec chmod +x {} \; -exec cp {} "$RUNNER_TEMP/cargo-deny/cargo-shear" \;
       - name: Check TOML formatting
-        run: taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml
+        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml
       - name: Audit dependencies
         run: |
           cargo shear
@@ -93,13 +93,13 @@ jobs:
         with:
           version: "2.5.1"
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo test --all-targets
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-targets
       - name: Doc tests (when lib or workspace exists)
         shell: bash
         run: |
           if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then
-            cargo test --doc
+            cargo test --workspace --doc
           fi
 
   miri:
@@ -124,7 +124,7 @@ jobs:
         with:
           version: "2.5.1"
       - name: Miri on the pure tests
-        run: cargo +nightly miri test --lib
+        run: cargo +nightly miri test --workspace --lib
 
   quint_inputs:
     runs-on: ubuntu-latest
@@ -228,7 +228,7 @@ jobs:
           kani-version: "0.68.0"
           # Three harnesses replace a conversion with `#[kani::stub]`, which
           # Kani 0.68.0 refuses unless its unstable stubbing feature is on.
-          args: -Z stubbing
+          args: --workspace -Z stubbing
 
   # The Media Foundation reader is Windows-only, and no other job builds it.
   windows:
@@ -252,8 +252,9 @@ jobs:
       - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           version: "2.5.1"
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --lib --test managed_models
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --lib
+      - run: cargo test -p umayado --test managed_models
 
   actionlint:
     runs-on: ubuntu-latest
@@ -336,5 +337,5 @@ jobs:
           mkdir -p "$RUNNER_TEMP/anneal"
           tar --zstd -xf "$file" -C "$RUNNER_TEMP/anneal"
           rm -f "$file"
-      - name: Capture MIR for SamplePos::new in src/core.rs
+      - name: Capture MIR for SamplePos::new in crates/umayado-core/src/lib.rs
         run: sh verification/anneal/capture.sh "$RUNNER_TEMP/anneal" "$RUNNER_TEMP/anneal-capture"

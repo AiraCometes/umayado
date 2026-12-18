@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use libloading::Library;
 
-use crate::core::{RATE, SamplePos, Span};
+pub use umayado_core::Task;
+use umayado_core::{RATE, SamplePos, Span};
 
 /// The API major version this build speaks.
 pub const API_MAJOR: i32 = 4;
@@ -27,32 +28,11 @@ pub struct VadOptions {
     pub max_speech_s: f64,
 }
 
-/// What a model must be able to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Task {
-    /// Audio to text, through `speech_transcribe`.
-    Recognition,
-    /// Audio to the regions where someone speaks.
-    Detection,
-    /// Audio to who speaks when.
-    Diarization,
-}
-
-impl Task {
-    fn code(self) -> i32 {
-        match self {
-            Self::Recognition => 1,
-            Self::Detection => 2,
-            Self::Diarization => 3,
-        }
-    }
-
-    pub(crate) fn japanese(self) -> &'static str {
-        match self {
-            Self::Recognition => "音声認識",
-            Self::Detection => "音声区間検出",
-            Self::Diarization => "話者分離",
-        }
+fn task_code(task: Task) -> i32 {
+    match task {
+        Task::Recognition => 1,
+        Task::Detection => 2,
+        Task::Diarization => 3,
     }
 }
 
@@ -65,7 +45,7 @@ const OPT_STREAMING_MODE: i32 = 47;
 
 /// The most accurate way to stream a diarization. The library's own default,
 /// `low_latency`, is about twenty times slower on a CPU.
-pub(crate) const STREAMING_MODE: &CStr = c"offline";
+pub const STREAMING_MODE: &CStr = c"offline";
 
 /// What libspeech or its use refused, in words a user can read.
 #[derive(Clone, Debug)]
@@ -327,7 +307,7 @@ impl Engine {
         let actual = unsafe { (self.fns.model_info_task)(info) };
         // SAFETY: `info` is freed exactly once here and is not used after.
         unsafe { (self.fns.model_info_free)(info) };
-        if actual != task.code() {
+        if actual != task_code(task) {
             return Err(EngineError::new(format!(
                 "{}モデルが必要ですが、このファイルは別の種類です（{}）",
                 task.japanese(),

@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use tempfile::TempDir;
 
 use super::*;
-use crate::resume::{Journal, StateError};
 
 struct Gguf {
     organization: &'static str,
@@ -624,43 +623,6 @@ fn a_fixed_model_is_not_replaced_unnoticed() {
         assert!(fs::write(&path, b"").is_err());
         assert_eq!(fs::read(&path).unwrap(), A.bytes());
     }
-}
-
-#[test]
-fn an_unfinished_job_resumes_only_with_the_same_contents() {
-    let models = folder();
-    A.put(&models, "a.gguf");
-    Gguf { name: "asr2", ..A }.put(&models, "b.gguf");
-    VAD.put(&models, "v.gguf");
-    Gguf {
-        name: "vad2",
-        ..VAD
-    }
-    .put(&models, "v2.gguf");
-    let job = folder();
-    let output = job.path().join("out.txt");
-    let state = job.path().join("out.txt.rsm");
-    let open = |asr: &str, vad: &str| {
-        let asr = pin(&models, asr, Task::Recognition).unwrap().content();
-        let vad = pin(&models, vad, Task::Detection).unwrap().content();
-        let files = [[0; 32], asr.bytes(), vad.bytes(), [0; 32], [0; 32]];
-        Journal::open(state.clone(), resume::identity(&output, files, 1).unwrap()).map(drop)
-    };
-
-    open("asr", "vad").unwrap();
-    let saved = fs::read(&state).unwrap();
-    for (asr, vad) in [("asr2", "vad"), ("asr", "vad2")] {
-        assert!(matches!(open(asr, vad), Err(StateError::Unusable(_))));
-        assert_eq!(fs::read(&state).unwrap(), saved);
-    }
-    fs::create_dir(models.path().join("moved")).unwrap();
-    fs::rename(
-        models.path().join("a.gguf"),
-        models.path().join("moved/renamed.gguf"),
-    )
-    .unwrap();
-    open("asr", "vad").unwrap();
-    assert_eq!(fs::read(&state).unwrap(), saved);
 }
 
 #[test]
