@@ -4,8 +4,8 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| Rust | `cargo test --lib` | Checks the conversions, the speaker lines and the saved turns, and replays five timeline traces and four journal recovery traces from Quint. The Windows job also runs `cargo test --test managed_models`. |
-| Kani 0.68.0 on Linux | `cargo kani -Z stubbing` | Checks sample ranges and span overlap and placement in `src/core.rs`, the clock and gap policy in `src/timeline.rs`, and `Boundary::decode` and `Settled::decode` in `src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash, and a decoded turn is accepted exactly when `start < end`, preserving its ordinal, span and speaker. Also checks in `src/speakers.rs` that a whole is a large enough share at any length, two speakers are never both the only one without an overlap, and removing padding leaves a non-empty span inside its region. Checks the model-choice decisions in `src/models.rs`: the fit for three files, and the content chosen for three candidates when any of them cannot be read, plus whether a tensor starts inside its file in `src/gguf.rs`. |
+| Rust | `cargo test --workspace --lib` | Checks the conversions, the speaker lines and the saved turns, and replays five timeline traces and four journal recovery traces from Quint. The Windows job also runs `cargo test -p umayado --test managed_models`. |
+| Kani 0.68.0 on Linux | `cargo kani --workspace -Z stubbing` | Checks sample ranges and span overlap and placement in `crates/umayado-core/src/lib.rs`, the clock and gap policy in `crates/umayado-decode/src/timeline.rs`, and `Boundary::decode` and `Settled::decode` in `crates/umayado/src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash, and a decoded turn is accepted exactly when `start < end`, preserving its ordinal, span and speaker. Also checks in `crates/umayado/src/speakers.rs` that a whole is a large enough share at any length, two speakers are never both the only one without an overlap, and removing padding leaves a non-empty span inside its region. Checks the model-choice decisions in `crates/umayado-models/src/lib.rs`: the fit for three files, and the content chosen for three candidates when any of them cannot be read, plus whether a tensor starts inside its file in `crates/umayado-models/src/gguf.rs`. |
 | Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean && lean -DwarningAsError=true ModelSelection.lean && lean -DwarningAsError=true Diarization.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model, the model choice (including `Task.diarization`) and the speaker lines and journal below. |
 | Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, the models a job fixes, loads and records with, and a journal with speakers that keeps one numbering of its turns, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
 
@@ -161,7 +161,7 @@ A hashless choice must point to a readable candidate even when all three
 candidates have the same read result.
 
 `models.qnt` covers files that change and a selected candidate that cannot be
-read. The unit tests in `src/models_tests.rs` cover the GGUF reader, the held
+read. The unit tests in `crates/umayado-models/src/models_tests.rs` cover the GGUF reader, the held
 file, unreadable candidates, a failed directory entry fetch and a failed file
 type fetch during `Catalog::scan`, and the real journal. Directory enumeration
 failures during `Catalog::scan` are outside the Lean, Kani and Quint models. No
@@ -171,8 +171,8 @@ its last tensor is listed too, and the engine refuses it.
 
 ## Diarization
 
-`lean/Diarization.lean` models the ranking and numbering in `src/speakers.rs`
-and the turn-and-region journal in `src/resume.rs`. `ranked_rename` and
+`lean/Diarization.lean` models the ranking and numbering in `crates/umayado/src/speakers.rs`
+and the turn-and-region journal in `crates/umayado/src/resume.rs`. `ranked_rename` and
 `renumbering_the_speakers_changes_no_transcript` show that renumbering the
 model's speakers changes no line, while `different_speakers_keep_different_ranks`
 shows that two speakers who ever speak apart get different ranks.
@@ -201,10 +201,10 @@ and regions are produced again and does not model frame bytes, checksums or the
 nonce; the Rust tests cover torn frames and the persisted bytes. Kani checks
 `a_whole_is_a_large_enough_share_at_any_length`,
 `two_speakers_are_never_both_the_only_one` and
-`padding_is_removed_only_from_a_region_that_keeps_speech` in `src/speakers.rs`,
+`padding_is_removed_only_from_a_region_that_keeps_speech` in `crates/umayado/src/speakers.rs`,
 and `decoded_turn_is_nonempty_and_the_one_saved` checks `Settled::decode` and
 `no_single_bit_flip_in_header_aliases_another_frame_kind` checks the frame kind
-tags in `src/resume.rs`. `ModelSelection.lean` adds `Task.diarization` so model
+tags in `crates/umayado/src/resume.rs`. `ModelSelection.lean` adds `Task.diarization` so model
 choice covers a run that names speakers.
 
 `diarization.qnt` follows turns and regions saved in the order the run meets
@@ -230,7 +230,7 @@ Run these commands from the repository root. CI runs each one in a separate Linu
 
 ## Capturing MIR with Anneal
 
-The `anneal` job compiles `src/core.rs` as a standalone library and checks that Anneal 0.2.0-alpha.18 can translate `SamplePos::new` into its model of Rust's mid-level intermediate representation (MIR). This checks compatibility with the capture driver. Proving a behavioral property would also require a Lean specification and proof.
+The `anneal` job compiles `crates/umayado-core/src/lib.rs` as a standalone library and checks that Anneal 0.2.0-alpha.18 can translate `SamplePos::new` into its model of Rust's mid-level intermediate representation (MIR). This checks compatibility with the capture driver. Proving a behavioral property would also require a Lean specification and proof.
 
 To reproduce the job on x86-64 Linux with glibc, `zstd`, and `jq`, run the following from the repository root. The driver requires a fresh output directory.
 
@@ -257,7 +257,7 @@ set UMAYADO_MODELS=...\models
 set UMAYADO_ASR_ID=dena-ai/Haas-ja-v1.0-dialogue@v1.0:Q8_0
 set UMAYADO_ASR_ID_B=third-intelligence/Haas-ja-v1.0@v1.0:Q8_0
 set UMAYADO_VAD_ID=snakers4/silero-vad@v6.2:F32
-cargo test --release --test real_models -- --ignored --nocapture
+cargo test --release -p umayado --test real_models -- --ignored --nocapture
 ```
 
 The four fixture variables are required by tests that use the fixtures.
@@ -284,4 +284,4 @@ Use a disposable copy for checks 1 to 3, 7 and 8. Run each original command succ
 5. Run `python verification/quint/journal_faults.py`. Each of the 17 journal mutations must violate its named invariant within its step bound. CI runs both scripts with `--check-anchors` to check that each mutation still matches the model.
 6. Run `python verification/quint/models_faults.py`. Each of the eight mutations must violate its named invariant within its step bound.
 7. In `lean/ModelSelection.lean`'s `oneContent`, replace `.error .ambiguous` with `.ok first`. Lean should reject `chosen_is_the_only_content`. Then replace the `m.readable` test in the `find?` predicate with `true`: Lean should reject the proofs that depend on readability, including `wanted_match_is_chosen`.
-8. In `src/models.rs`'s `best_fit`, try `Fit::Short` before `Fit::Whole`. Kani and the unit test named above should fail.
+8. In `crates/umayado-models/src/lib.rs`'s `best_fit`, try `Fit::Short` before `Fit::Whole`. Kani and the unit test named above should fail.
