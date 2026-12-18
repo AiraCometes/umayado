@@ -1,6 +1,7 @@
 [tools]
 hk = "2.13.0"
 taplo = "0.10.0"
+gitleaks = "8.30.1"
 lean = "4.34.1"
 node = "24.22.1"
 "cargo:cargo-nextest" = "0.9.152"

@@ -17,7 +17,7 @@ pinned in `mise.toml`.
 | Stage | Hook | Checks |
 | --- | --- | --- |
 | Fix | `fix` | `cargo fmt --all` and `taplo fmt` |
-| Commit and check | `check`, `pre-commit` | `cargo fmt`, `taplo fmt`, `cargo clippy`, `cargo nextest --profile fast --lib`, `cargo shear`, `quint typecheck` |
+| Commit and check | `check`, `pre-commit` | `cargo fmt`, `taplo fmt`, `gitleaks` (whole-tree dir scan on `check`, staged scan on `pre-commit`), `cargo clippy`, `cargo nextest --profile fast --lib`, `cargo shear`, `quint typecheck` |
 | Push | `pre-push` | Format checks, Clippy, full `cargo nextest --lib`, Miri, Quint tests + anchor checks, Lean axiom audit, `cargo deny`, Linux Kani, Verus |
 | Formal | `ci-formal` / `HK_PROFILE=formal` | Lean axiom audit (`--all`), Linux Kani, Miri, Quint full suite, `cargo shear`, `cargo deny` |
 
@@ -34,7 +34,9 @@ comment stripping and rejects any axiom outside `propext`, `Classical.choice`,
 and `Quot.sound`.
 
 The `repo_lint` job in `ci.yml` runs TOML formatting, `cargo shear`,
-`cargo deny check`, and `hk validate` on pull requests and pushes.
+`cargo deny check`, `hk validate`, and a secret scan (`gitleaks git --redact
+--verbose --no-banner` followed by `hk check --all --step gitleaks --safe`, the
+same whole-tree dir scan as `check`) on pull requests and pushes.
 
 ## Recovery model
 
