@@ -2,8 +2,5 @@
 *.gguf
 speech.dll
 *.part
-.ohmyrust/
 mutants.out*/
 __pycache__/
-/.audit
-/.pstack-state

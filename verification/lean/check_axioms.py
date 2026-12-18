@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit Lean modules for axioms outside the policy allowlist.
+"""Audit Lean modules for axioms outside the allowed list.
 
 Each input file is compiled with ``lean -DwarningAsError=true`` from a
 temporary copy with an appended ``#eval`` metaprogram that calls
@@ -14,13 +14,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
-from policy_check import strip_lean_comments
-
-DEFAULT_POLICY = ".verification-policy.toml"
-NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.']*$")
+ALLOWED_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 FORBIDDEN_LEAN_PATTERNS = (
     ("debug.skipKernelTC", re.compile(r"debug\s*\.\s*skipKernelTC\b")),
     ("@[extern", re.compile(r"@\s*\[[^\]]*\bextern\b")),
@@ -48,12 +44,96 @@ def find_repo_root() -> Path:
     return Path.cwd().resolve()
 
 
-def load_policy(root: Path, policy_arg: str) -> dict:
-    policy_path = Path(policy_arg)
-    if not policy_path.is_absolute():
-        policy_path = root / policy_path
-    with policy_path.open("rb") as handle:
-        return tomllib.load(handle)
+def _blank_span(chars: list[str], start: int, end: int) -> None:
+    for index in range(start, end):
+        if chars[index] not in ("\n", "\r"):
+            chars[index] = " "
+
+
+def _scan_quoted(text: str, start: int, quote: str) -> int:
+    n = len(text)
+    index = start + 1
+    while index < n:
+        ch = text[index]
+        if ch == "\\":
+            index += 2
+            continue
+        if ch == quote:
+            return index + 1
+        index += 1
+    return n
+
+
+def _rust_char_literal_end(text: str, start: int) -> int | None:
+    n = len(text)
+    if start + 1 >= n:
+        return None
+    nxt = text[start + 1]
+    if nxt == "\\":
+        limit = min(n, start + 14)
+        index = start + 2
+        while index < limit:
+            if text[index] == "'":
+                return index + 1
+            if text[index] == "\n":
+                return None
+            index += 1
+        return None
+    if nxt in ("'", "\n", "\r"):
+        return None
+    if start + 2 < n and text[start + 2] == "'":
+        return start + 3
+    return None
+
+
+def strip_lean_comments(text: str) -> str:
+    out = list(text)
+    n = len(text)
+    index = 0
+    while index < n:
+        ch = text[index]
+        if ch == "-" and index + 1 < n and text[index + 1] == "-":
+            end = index
+            while end < n and text[end] != "\n":
+                end += 1
+            _blank_span(out, index, end)
+            index = end
+            continue
+        if ch == "/" and index + 1 < n and text[index + 1] == "-":
+            start = index
+            index += 2
+            depth = 1
+            while index < n and depth > 0:
+                if (
+                    text[index] == "/"
+                    and index + 1 < n
+                    and text[index + 1] == "-"
+                ):
+                    depth += 1
+                    index += 2
+                elif (
+                    text[index] == "-"
+                    and index + 1 < n
+                    and text[index + 1] == "/"
+                ):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            _blank_span(out, start, index)
+            continue
+        if ch == '"':
+            index = _scan_quoted(text, index, '"')
+            continue
+        if ch == "'":
+            char_end = _rust_char_literal_end(text, index)
+            if char_end is not None:
+                index = char_end
+            else:
+                index += 1
+            continue
+        index += 1
+    return "".join(out)
 
 
 def lean_working_dir(root: Path) -> Path:
@@ -171,31 +251,14 @@ def audit_one(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", help="Lean files to audit")
-    parser.add_argument("--all", action="store_true", help="audit policy lean.files")
     parser.add_argument(
-        "--policy",
-        default=DEFAULT_POLICY,
-        help=f"policy path relative to the repository root (default: {DEFAULT_POLICY})",
+        "--all",
+        action="store_true",
+        help="audit every Lean file under verification/lean",
     )
     args = parser.parse_args(argv)
 
     root = find_repo_root()
-    try:
-        policy = load_policy(root, args.policy)
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        print(f"lean_axiom_check: cannot read policy: {error}", file=sys.stderr)
-        return 2
-
-    allowed_axioms = policy.get("lean", {}).get("allowed_axioms", [])
-    if not isinstance(allowed_axioms, list) or not all(
-        isinstance(item, str) and NAME_RE.match(item) for item in allowed_axioms
-    ):
-        print(
-            "lean_axiom_check: lean.allowed_axioms must be a list of Lean names",
-            file=sys.stderr,
-        )
-        return 2
-
     targets: list[tuple[Path, str]] = []
     seen: set[Path] = set()
     audit_all = bool(args.all)
@@ -211,12 +274,13 @@ def main(argv: list[str] | None = None) -> int:
             seen.add(resolved)
             targets.append((path, raw))
     if audit_all:
-        for relative in policy.get("lean", {}).get("files", []):
-            full = root / relative
+        for full in sorted((root / "verification" / "lean").glob("*.lean")):
             resolved = full.resolve()
             if resolved not in seen:
                 seen.add(resolved)
-                targets.append((full, relative))
+                targets.append(
+                    (full, full.relative_to(root).as_posix())
+                )
     if not targets:
         parser.error("pass one or more Lean files, or --all")
 
@@ -232,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
                 source,
                 display,
                 lean_cmd,
-                allowed_axioms,
+                ALLOWED_AXIOMS,
                 item_dir,
                 lean_cwd,
             )
