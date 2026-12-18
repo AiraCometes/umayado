@@ -605,6 +605,22 @@ impl Journal {
         self.tagged_checksum(kind, body)
     }
 
+    fn checksum_matches_written_tail(
+        &self,
+        checksum_start: u64,
+        expected: &Hash,
+        stored: &[u8],
+    ) -> bool {
+        let Some(frame_end) = checksum_start.checked_add(expected.len() as u64) else {
+            return false;
+        };
+        if frame_end <= self.known_written_end {
+            return false;
+        }
+        let written = self.known_written_end.saturating_sub(checksum_start) as usize;
+        written <= stored.len() && expected[..written] == stored[..written]
+    }
+
     fn read_frame(&mut self) -> io::Result<Frame> {
         let offset = self.file.stream_position()?;
         if offset >= self.known_written_end {
@@ -620,70 +636,70 @@ impl Journal {
             Err(error) => return Err(error),
         }
         if size == ENDING_MARK {
-            let read = self.read_ending();
-            return match read {
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Frame::Torn),
-                Err(error)
-                    if error.kind() == io::ErrorKind::InvalidData
-                        && self.file.stream_position()? > self.known_written_end =>
-                {
-                    Ok(Frame::Torn)
-                }
-                result => result,
-            };
+            return self.read_ending(offset);
         }
         let len = u32::from_le_bytes(std::array::from_fn(|i| size[i]));
         let check = u32::from_le_bytes(std::array::from_fn(|i| size[4 + i]));
         let kind = Kind::read(check ^ !len)
             .filter(|_| len as usize <= MAX_TEXT)
             .ok_or_else(|| mismatch("復旧ファイルのレコード長が不正です"))?;
-        let read = (|| {
-            let mut bytes = vec![0; kind.fields() + len as usize + 32];
-            self.file.read_exact(&mut bytes)?;
-            let (body, checksum) = bytes.split_at(kind.fields() + len as usize);
-            if self.seal(kind, body) != checksum {
-                return Err(mismatch("復旧ファイルのレコードが破損しています"));
-            }
-            if kind == Kind::Turns {
-                return decode_turns(body)
-                    .map(Frame::Turns)
-                    .ok_or_else(|| mismatch("復旧ファイルの話者の区間が不正です"));
-            }
-            let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))
-                .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
-            let heard = &body[RECORD_FIELDS..];
-            if kind == Kind::Timed {
-                return Record::decode_timed(boundary, heard)
-                    .map(Frame::Record)
-                    .ok_or_else(|| mismatch("復旧ファイルの単語の時刻が不正です"));
-            }
-            let text = std::str::from_utf8(heard)
-                .map_err(|_| mismatch("復旧ファイルの文字列が不正です"))?
-                .to_owned();
-            Ok(Frame::Record(Record {
-                boundary,
-                heard: Recognition::from(text),
-            }))
-        })();
-        match read {
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Frame::Torn),
-            Err(error)
-                if error.kind() == io::ErrorKind::InvalidData
-                    && self.file.stream_position()? > self.known_written_end =>
-            {
-                Ok(Frame::Torn)
-            }
-            result => result,
+        let body_len = kind.fields() + len as usize;
+        let mut bytes = vec![0; body_len + 32];
+        match self.file.read_exact(&mut bytes) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Frame::Torn),
+            Err(error) => return Err(error),
         }
+        let (body, checksum) = bytes.split_at(body_len);
+        let expected = self.seal(kind, body);
+        if expected.as_slice() != checksum {
+            if self.checksum_matches_written_tail(offset + 8 + body_len as u64, &expected, checksum)
+            {
+                return Ok(Frame::Torn);
+            }
+            return Err(mismatch("復旧ファイルのレコードが破損しています"));
+        }
+        if kind == Kind::Turns {
+            return decode_turns(body)
+                .map(Frame::Turns)
+                .ok_or_else(|| mismatch("復旧ファイルの話者の区間が不正です"));
+        }
+        let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))
+            .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
+        let heard = &body[RECORD_FIELDS..];
+        if kind == Kind::Timed {
+            return Record::decode_timed(boundary, heard)
+                .map(Frame::Record)
+                .ok_or_else(|| mismatch("復旧ファイルの単語の時刻が不正です"));
+        }
+        let text = std::str::from_utf8(heard)
+            .map_err(|_| mismatch("復旧ファイルの文字列が不正です"))?
+            .to_owned();
+        Ok(Frame::Record(Record {
+            boundary,
+            heard: Recognition::from(text),
+        }))
     }
 
-    fn read_ending(&mut self) -> io::Result<Frame> {
+    fn read_ending(&mut self, offset: u64) -> io::Result<Frame> {
         let mut bytes = [0_u8; ENDING_FIELDS + 32];
-        self.file.read_exact(&mut bytes)?;
+        match self.file.read_exact(&mut bytes) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Frame::Torn),
+            Err(error) => return Err(error),
+        }
         let (body, checksum) = bytes.split_at(ENDING_FIELDS);
         let mut authenticated = ENDING_MARK.to_vec();
         authenticated.extend_from_slice(body);
-        if self.plain_checksum(&authenticated) != checksum {
+        let expected = self.plain_checksum(&authenticated);
+        if expected.as_slice() != checksum {
+            if self.checksum_matches_written_tail(
+                offset + 8 + ENDING_FIELDS as u64,
+                &expected,
+                checksum,
+            ) {
+                return Ok(Frame::Torn);
+            }
             return Err(mismatch("復旧ファイルの終了情報が破損しています"));
         }
         Ok(Frame::Ending(Ending::decode(body)?))
@@ -1231,6 +1247,11 @@ fn saved_boundary_preserves_sample_positions_and_rejects_unread_audio() -> Resul
     encoded[24..32].copy_from_slice(&23_999_u64.to_le_bytes());
     assert!(Boundary::decode(encoded).is_none());
     Ok(())
+}
+
+#[cfg(all(test, not(miri)))]
+fn corrupt_byte_nonzero(byte: &mut u8) {
+    *byte ^= if *byte == 1 { 2 } else { 1 };
 }
 
 #[cfg(all(test, not(miri)))]

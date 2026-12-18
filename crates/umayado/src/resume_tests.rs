@@ -670,7 +670,7 @@ fn every_incomplete_frame_can_be_replaced_but_corruption_is_refused() {
         assert_eq!(fs::read(&path).unwrap(), complete, "cut at {end}");
     }
     let mut corrupt = complete;
-    *corrupt.last_mut().unwrap() ^= 1;
+    corrupt_byte_nonzero(corrupt.last_mut().unwrap());
     fs::write(&path, &corrupt).unwrap();
     let mut journal = Journal::open(path.clone(), ID).unwrap();
     assert!(
@@ -687,16 +687,7 @@ fn a_valid_checksum_can_end_in_zero() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audio.rsm");
     let mut journal = Journal::open(path.clone(), ID).unwrap();
-    let mut body = Vec::new();
-    boundary().encode(&mut body);
-    let text = (0..100_000)
-        .map(|i| i.to_string())
-        .find(|text| {
-            body.truncate(RECORD_FIELDS);
-            body.extend_from_slice(text.as_bytes());
-            journal.plain_checksum(&body).last() == Some(&0)
-        })
-        .unwrap();
+    let text = text_with_zero_checksum(&journal);
     journal.text(first_region(), |_| Ok(text)).unwrap();
     drop(journal);
     assert_eq!(fs::read(&path).unwrap().last(), Some(&0));
@@ -705,6 +696,120 @@ fn a_valid_checksum_can_end_in_zero() {
         .text(first_region(), |_| panic!("committed ASR was repeated"))
         .unwrap();
     assert_eq!(journal.replayed(), 1);
+}
+
+fn text_with_zero_checksum(journal: &Journal) -> String {
+    let mut body = Vec::new();
+    boundary().encode(&mut body);
+    (0..100_000)
+        .map(|i| i.to_string())
+        .find(|text| {
+            body.truncate(RECORD_FIELDS);
+            body.extend_from_slice(text.as_bytes());
+            journal.plain_checksum(&body).last() == Some(&0)
+        })
+        .unwrap()
+}
+
+fn turn_with_zero_checksum(journal: &Journal) -> Settled {
+    (0..100_000)
+        .map(|ordinal| Settled {
+            ordinal,
+            turn: Turn {
+                span: Span::new(SamplePos::new(1), SamplePos::new(2)).unwrap(),
+                speaker: 0,
+            },
+        })
+        .find(|settled| {
+            journal
+                .tagged_checksum(Kind::Turns, &settled.encode())
+                .last()
+                == Some(&0)
+        })
+        .unwrap()
+}
+
+fn ending_with_zero_checksum(journal: &Journal) -> Ending {
+    (0..100_000)
+        .map(|max_window_samples| Ending {
+            count: 1,
+            length: SamplePos::new(2),
+            max_window_samples,
+            damage: None,
+        })
+        .find(|ending| journal.plain_checksum(&ending.encode()).last() == Some(&0))
+        .unwrap()
+}
+
+#[test]
+fn a_corrupted_record_whose_checksum_ends_in_zero_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let text = text_with_zero_checksum(&journal);
+    journal.text(first_region(), |_| Ok(text.clone())).unwrap();
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+    assert_eq!(complete.last(), Some(&0));
+    for at in [HEADER_LEN as usize + 8, complete.len() - 32] {
+        let mut damaged = complete.clone();
+        corrupt_byte_nonzero(&mut damaged[at]);
+        fs::write(&path, &damaged).unwrap();
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let calls = Cell::new(0);
+        let result = journal.text(first_region(), |_| {
+            calls.set(calls.get() + 1);
+            Ok(String::new())
+        });
+        assert!(result.is_err(), "byte {at} was accepted");
+        assert_eq!(calls.get(), 0, "byte {at} ran the ASR");
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), damaged, "byte {at}");
+    }
+}
+
+#[test]
+fn a_corrupted_turns_frame_whose_checksum_ends_in_zero_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let turns = [turn_with_zero_checksum(&journal)];
+    journal.replay_or_append_turns(&turns).unwrap();
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+    assert_eq!(complete.last(), Some(&0));
+    for at in [HEADER_LEN as usize + 8, complete.len() - 32] {
+        let mut damaged = complete.clone();
+        corrupt_byte_nonzero(&mut damaged[at]);
+        fs::write(&path, &damaged).unwrap();
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let result = journal.replay_or_append_turns(&turns);
+        assert!(result.is_err(), "byte {at} was accepted");
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), damaged, "byte {at}");
+    }
+}
+
+#[test]
+fn a_corrupted_ending_frame_whose_checksum_ends_in_zero_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let ending = ending_with_zero_checksum(&journal);
+    journal.end(ending).unwrap();
+    drop(journal);
+    let complete = fs::read(&path).unwrap();
+    assert_eq!(complete.last(), Some(&0));
+    for at in [HEADER_LEN as usize + 8, complete.len() - 32] {
+        let mut damaged = complete.clone();
+        corrupt_byte_nonzero(&mut damaged[at]);
+        fs::write(&path, &damaged).unwrap();
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let result = journal.finish();
+        assert!(result.is_err(), "byte {at} was accepted");
+        drop(journal);
+        assert_eq!(fs::read(&path).unwrap(), damaged, "byte {at}");
+    }
 }
 
 #[test]
