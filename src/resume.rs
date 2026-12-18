@@ -210,16 +210,41 @@ fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
         .map_err(StateError::Io)
 }
 
-fn lock(file: &File) -> Result<(), StateError> {
-    fs2::FileExt::try_lock_exclusive(file).map_err(|error| {
-        let contended = error.kind() == io::ErrorKind::WouldBlock
-            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error();
-        if contended {
-            StateError::Busy
-        } else {
-            StateError::Io(error)
-        }
-    })
+struct LockedFile(File);
+
+impl LockedFile {
+    fn lock(file: File) -> Result<Self, StateError> {
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+            let contended = error.kind() == io::ErrorKind::WouldBlock
+                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error();
+            if contended {
+                StateError::Busy
+            } else {
+                StateError::Io(error)
+            }
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl std::ops::Deref for LockedFile {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
 }
 
 fn read_header(file: &mut File, identity: Hash) -> Result<[u8; 16], StateError> {
@@ -491,7 +516,7 @@ enum Frame {
 }
 
 pub(crate) struct Journal {
-    file: File,
+    file: LockedFile,
     path: PathBuf,
     nonce: [u8; 16],
     layout: Layout,
@@ -506,8 +531,7 @@ pub(crate) struct Journal {
 impl Journal {
     pub(crate) fn open(path: PathBuf, key: impl Into<Key>) -> Result<Self, StateError> {
         let Key { identity, layout } = key.into();
-        let mut file = open_file(&path, identity)?;
-        lock(&file)?;
+        let mut file = LockedFile::lock(open_file(&path, identity)?)?;
         let nonce = read_header(&mut file, identity)?;
         // A previous sync may have failed even though the bytes are readable.
         file.sync_all().map_err(StateError::Io)?;
@@ -519,19 +543,24 @@ impl Journal {
         if !is_regular(path)? {
             return Ok(None);
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
             .map_err(StateError::Io)?;
-        lock(&file)?;
+        let mut file = LockedFile::lock(file)?;
         let nonce = read_header(&mut file, identity)?;
         Self::new(file, path.to_path_buf(), nonce, layout)
             .map(Some)
             .map_err(StateError::Io)
     }
 
-    fn new(mut file: File, path: PathBuf, nonce: [u8; 16], layout: Layout) -> io::Result<Self> {
+    fn new(
+        mut file: LockedFile,
+        path: PathBuf,
+        nonce: [u8; 16],
+        layout: Layout,
+    ) -> io::Result<Self> {
         let known_written_end = end_without_zero_padding(&mut file)?;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
         Ok(Self {
