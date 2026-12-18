@@ -406,7 +406,7 @@ fn a_changed_byte_in_any_frame_is_refused_and_left_alone() {
             end - CHECKSUM_LAST_OFFSET,
         ] {
             let mut damaged = complete.clone();
-            damaged[at] ^= 1;
+            corrupt_byte_nonzero(&mut damaged[at]);
             fs::write(&job.state, &damaged).unwrap();
             let mut journal = job.open();
             let calls = Cell::new(0);
@@ -536,8 +536,7 @@ fn a_changed_byte_in_a_committed_turn_batch_is_refused() {
     let complete = fs::read(&path).unwrap();
     for at in batch_start..complete.len() {
         let mut damaged = complete.clone();
-        let flip = if damaged[at] == 1 { 2 } else { 1 };
-        damaged[at] ^= flip;
+        corrupt_byte_nonzero(&mut damaged[at]);
         fs::write(&path, &damaged).unwrap();
         let mut journal = Journal::open(path.clone(), key()).unwrap();
         assert!(
