@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: "hk taplo"
+          install_args: "hk taplo gitleaks"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
@@ -59,13 +59,17 @@ jobs:
           tar -xzf "$shear_archive" -C "$RUNNER_TEMP/cargo-shear"
           find "$RUNNER_TEMP/cargo-shear" -type f -name cargo-shear -exec chmod +x {} \; -exec cp {} "$RUNNER_TEMP/cargo-deny/cargo-shear" \;
       - name: Check TOML formatting
-        run: taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml
+        run: taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml
       - name: Audit dependencies
         run: |
           cargo shear
           cargo deny check
       - name: Validate hk configuration
         run: hk validate
+      - name: Scan for secrets
+        run: |
+          gitleaks git --redact --verbose --no-banner
+          hk check --all --step gitleaks --safe
 
   check:
     runs-on: ubuntu-latest
