@@ -1,0 +1,18 @@
+minVersion = "8.30.0"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Skip build and tool output directories and binary model artifacts"
+paths = [
+  '''(^|/)target(/|$)''',
+  '''(^|/)node_modules(/|$)''',
+  '''(^|/)mutants\.out[^/]*(/|$)''',
+  '''(^|/)__pycache__(/|$)''',
+  '''(^|/)\.audit(/|$)''',
+  '''(^|/)\.pstack-state(/|$)''',
+  '''\.gguf$''',
+  '''\.part$''',
+  '''(^|/)speech\.dll$''',
+]
