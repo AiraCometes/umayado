@@ -1,0 +1,3 @@
+# Keep TOML and gitattributes files LF across platforms so taplo fmt --check matches on Windows and Linux.
+*.toml text eol=lf
+.gitattributes text eol=lf
