@@ -12,6 +12,72 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  repo_lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+      KACHE_OCI_USERNAME: ${{ github.actor }}
+      KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: "hk taplo"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
+        with:
+          version: "2.5.1"
+      - name: Install cargo-deny and cargo-shear
+        env:
+          CARGO_DENY_VERSION: 0.22.3
+          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          CARGO_SHEAR_VERSION: 1.14.1
+          CARGO_SHEAR_SHA256: 7b4cec5ec12e22717670721ace1edbd97a65cb9e08864466d292a3009bb85d1a
+        run: |
+          set -euo pipefail
+          deny_archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$deny_archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_DENY_SHA256}  ${deny_archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/cargo-deny" "$RUNNER_TEMP/cargo-shear"
+          tar -xzf "$deny_archive" -C "$RUNNER_TEMP/cargo-deny" --strip-components=1
+          echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
+          shear_archive="$RUNNER_TEMP/cargo-shear.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$shear_archive" \
+            "https://github.com/Boshen/cargo-shear/releases/download/v${CARGO_SHEAR_VERSION}/cargo-shear-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_SHEAR_SHA256}  ${shear_archive}" | sha256sum --check --strict
+          tar -xzf "$shear_archive" -C "$RUNNER_TEMP/cargo-shear"
+          find "$RUNNER_TEMP/cargo-shear" -type f -name cargo-shear -exec chmod +x {} \; -exec cp {} "$RUNNER_TEMP/cargo-deny/cargo-shear" \;
+      - name: Check TCB lock, escape hatches, ledger, and spec sync on main
+        if: github.event_name == 'push'
+        env:
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          base="$PUSH_BEFORE_SHA"
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+            base="HEAD~1"
+          fi
+          /usr/bin/python3 -I scripts/verify/policy_check.py --mode ci --base "$base" --head "$HEAD_SHA" --check-sync --tcb-approved
+      - name: Check TOML formatting
+        run: taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .verification-policy.toml .config/nextest.toml
+      - name: Audit dependencies
+        run: |
+          cargo shear
+          cargo deny check
+      - name: Validate hk configuration
+        run: hk validate
+
   check:
     runs-on: ubuntu-latest
     permissions:
@@ -29,7 +95,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           version: "2.5.1"
       - run: cargo fmt --all -- --check
@@ -59,7 +125,7 @@ jobs:
         with:
           toolchain: nightly
           components: miri
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           version: "2.5.1"
       - name: Miri on the pure tests
@@ -136,18 +202,12 @@ jobs:
 
   lean:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: verification/lean
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y elan
-      - run: lean -DwarningAsError=true TickRounding.lean
-      - run: lean -DwarningAsError=true Recovery.lean
-      - run: lean -DwarningAsError=true ModelSelection.lean
-      - run: lean -DwarningAsError=true Diarization.lean
+      - run: python3 scripts/verify/lean_axiom_check.py --all
 
   kani:
     runs-on: ubuntu-latest
@@ -163,7 +223,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           version: "2.5.1"
       - name: Verify the 16 kHz clock, sample ranges, recovery boundaries, model choice and speakers
@@ -192,7 +252,7 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
+      - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           version: "2.5.1"
       - run: cargo clippy --all-targets -- -D warnings

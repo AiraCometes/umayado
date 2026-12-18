@@ -9,6 +9,85 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 | Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean && lean -DwarningAsError=true ModelSelection.lean && lean -DwarningAsError=true Diarization.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model, the model choice (including `Task.diarization`) and the speaker lines and journal below. |
 | Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, the models a job fixes, loads and records with, and a journal with speakers that keeps one numbering of its turns, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
 
+## Verification pipeline and trusted computing base
+
+`hk.pkl` in the repository root defines the hook stages, with tool versions
+pinned in `mise.toml`.
+
+| Stage | Hook | Checks |
+| --- | --- | --- |
+| Fix | `fix` | `cargo fmt --all` and `taplo fmt` |
+| Agent loop & commit | `check`, `pre-commit` | `policy_check.py --mode local`, `cargo fmt`, `taplo fmt`, `cargo clippy`, `cargo nextest --profile fast --lib`, `cargo shear`, `quint typecheck` |
+| Push | `pre-push` | `policy_check.py --mode pre-push`, format checks, Clippy, full `cargo nextest --lib`, Miri, Quint tests + anchor checks, Lean axiom audit, `cargo deny`, Linux Kani, Verus |
+| Formal | `ci-formal` / `HK_PROFILE=formal` | Lean axiom audit (`--all`), Linux Kani, Miri, Quint full suite, `cargo shear`, `cargo deny` |
+
+Cargo steps in secondary worktrees run through `scripts/verify/cargo_worktree_env.py`
+so Windows builds use a short target directory.
+
+### Escalation ladder
+
+Use the smallest tool that proves the property: Kani for bounded, executable
+Rust properties; Verus when functional correctness needs inductive invariants
+over unbounded inputs; Lean 4 as the last resort for models and proofs that
+must be audited independently of Rust. Each Lean module is compiled with
+warnings treated as errors and audited with `Lean.collectAxioms`;
+`scripts/verify/lean_axiom_check.py` rejects forbidden constructs
+(`debug.skipKernelTC`, `extern`, `implemented_by`, `unsafe`, `#exit`) after
+comment stripping and rejects any axiom outside the policy allowlist.
+
+### Semantic verification scope (`pstack`)
+
+`pstack` semantic verification covers the formal models and their bindings,
+not the whole binary: the Quint specs for timeline loss, the recovery journal,
+model selection, and diarization; the Lean models for tick rounding, recovery,
+model selection, and diarization; and the Rust source files bound in
+`.verification-policy.toml` `[[spec_sync]]`. Each binding records a
+CRLF-normalized `content_sha256` digest across the spec and its bound sources
+(recomputable via `python scripts/verify/policy_check.py --print-sync-digests`),
+which remains stable across squash merges and shallow fetches. Unrelated
+application code, the Windows Media Foundation glue, and test fixtures outside
+TCB paths are not part of `pstack` semantic verification.
+
+### Trusted computing base and human unlock
+
+TCB paths (`tcb.paths` in `.verification-policy.toml`) and changes to the
+`Cargo.toml` `[lints]` table require human approval. Locally, a short-lived
+unlock lease at `~/.config/agent-hooks/state/tcb-unlocks/<repo_hash>.json` with
+`repo_root`, `paths`, `reason`, `issued_at`, and `expires_at` allows only the
+listed paths; escape-hatch, ledger, test/proof count, and `spec_sync` checks
+still run. `policy_check.py --mode pre-push` applies the same lease rules from
+the merge-base with `origin/main` to the working tree. The policy gate scans
+comment-stripped, whitespace-normalized full files against the base revision,
+so reformatting an existing site does not fail while multiline attributes,
+comment-free code, and form-feeds cannot hide a new one. The
+`[assumption_ledger]` caps `kani::assume`, `kani::stub`, and ignored
+tests, and pins the minimum test and Kani proof counts.
+
+On GitHub, `.github/workflows/tcb-guard.yml` runs on `pull_request_target`
+(`opened`, `synchronize`, `reopened`, `edited`) and `/approve-tcb`
+`issue_comment` events. It checks out only the default branch and never
+executes PR head files; it fetches `refs/pull/<N>/head`, verifies the fetched
+SHA matches the PR head from the API, computes `base_sha` via
+`git merge-base HEAD "$HEAD_SHA"` against the default branch, and runs the
+base branch's `/usr/bin/python3 -I scripts/verify/policy_check.py --mode ci
+--strict-sync` with `--tcb-approved` only when that exact `HEAD_SHA` is
+approved. Approval is either a `/approve-tcb <head-sha>` comment (12 to 40 hex
+chars) by an owner, member, or collaborator (which automatically re-triggers
+`tcb_guard` for that `HEAD_SHA` via the `retrigger_on_approve` job once the
+prior run finishes), or an `APPROVED` PR review on that exact commit followed
+by a manual re-run or `/approve-tcb` comment. Every push changes `HEAD_SHA`
+and invalidates earlier approval; solo-owner repositories use `/approve-tcb`
+because GitHub forbids self-approval. When `--tcb-approved` is set, the ledger
+and `spec_sync` entries come from the approved head `.verification-policy.toml`.
+
+Configure a GitHub `main` ruleset (or branch protection) to require the
+`tcb_guard` status check before merging and block direct pushes to `main`. The
+`repo_lint` job in `ci.yml` runs TOML formatting, `cargo shear`, `cargo deny
+check`, and `hk validate` on pull requests and pushes, and runs the policy
+check with `--check-sync --tcb-approved` only on pushes to `main`.
+`scripts/verify/adversarial_gate_test.py` exercises these gates in disposable
+worktrees.
+
 ## Recovery model
 
 `lean/Recovery.lean` models an arbitrary finite list of regions (`Region` carries

@@ -4,32 +4,44 @@ default:
   @just --list
 
 fmt:
-  cargo fmt --all
+  mise exec -- hk run check --fix --all --step cargo-fmt --step taplo-fmt
 
 check:
-  cargo fmt --check
-  cargo clippy --all-targets --all-features -- -D warnings
+  mise exec -- hk check --all
 
 test:
-  cargo nextest run || cargo test
+  @if command -v python3 >/dev/null 2>&1 && python3 -V >/dev/null 2>&1; then \
+    python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib; \
+  else \
+    python scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib; \
+  fi
   @if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then cargo test --doc; fi
 
-# Runs every proof harness where Kani is installed (Linux only), and lists
-# the harnesses otherwise. The CI `kani` job runs the same set. Both pass
-# `-Z stubbing`: three harnesses replace a conversion with `#[kani::stub]`,
-# which Kani 0.68.0 refuses unless that unstable feature is on.
+verify:
+  mise exec -- hk check --all
+  mise exec -- hk --profile formal run ci-formal --step lean-axioms
+  sh verification/quint/verify.sh
+
+formal:
+  mise exec -- hk --profile formal run ci-formal
+
 kani:
-  @if command -v cargo-kani >/dev/null 2>&1; then \
-    cargo kani -Z stubbing; \
+  @if [ "{{os()}}" = "linux" ]; then \
+    mise exec -- hk --profile formal run ci-formal --step kani; \
   else \
-    echo "Kani is not installed here. The harnesses the CI kani job proves:"; \
+    echo "Kani is Linux-only; it runs in CI (HK_PROFILE=formal). Harnesses:"; \
     awk '/#\[kani::proof\]/{found=1; next} found && /fn /{name=$2; sub(/\(.*/, "", name); print "  " FILENAME ": " name; found=0}' src/*.rs; \
   fi
 
-cov:
-  cargo llvm-cov --all-features --workspace
+gate-test:
+  @if command -v python3 >/dev/null 2>&1 && python3 -V >/dev/null 2>&1; then \
+    python3 scripts/verify/adversarial_gate_test.py; \
+  else \
+    python scripts/verify/adversarial_gate_test.py; \
+  fi
 
 audit:
-  cargo deny check
-  cargo audit
-  cargo machete
+  mise exec -- hk run audit
+
+cov:
+  cargo llvm-cov --all-features --workspace
