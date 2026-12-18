@@ -60,7 +60,7 @@ the merge-base with `origin/main` to the working tree. The policy gate scans
 comment-stripped, whitespace-normalized full files against the base revision,
 so reformatting an existing site does not fail while multiline attributes,
 comment-free code, and form-feeds cannot hide a new one. The
-`[trusted_assumptions]` ledger caps `kani::assume`, `kani::stub`, and ignored
+`[assumption_ledger]` caps `kani::assume`, `kani::stub`, and ignored
 tests, and pins the minimum test and Kani proof counts.
 
 On GitHub, `.github/workflows/tcb-guard.yml` runs on `pull_request_target`

@@ -39,7 +39,7 @@ files = [
 timeout_seconds = 45
 max_retries = 3
 
-[trusted_assumptions]
+[assumption_ledger]
 kani_assume_sites = 9
 kani_stub_sites = 3
 ignored_tests = 32

@@ -51,9 +51,9 @@ ESCAPE_RULES = (
     "unsafe",
 )
 
-# Escape rules tracked by [trusted_assumptions]:
-# rule -> (ledger key, totals key)
-RULE_LEDGER_KEYS = {
+# Escape rules tracked by [assumption_ledger]:
+# rule -> (ledger field, totals metric)
+RULE_LEDGER_FIELDS = {
     "kani_assume": ("kani_assume_sites", "kani_assume"),
     "kani_stub": ("kani_stub_sites", "kani_stub"),
     "ignore_attr": ("ignored_tests", "ignore_direct"),
@@ -820,17 +820,17 @@ def check_tcb(
 def ledger_limit_ok(
     rule: str, ledger_policy: dict, head_totals: dict[str, int]
 ) -> bool:
-    keys = RULE_LEDGER_KEYS.get(rule)
-    if keys is None:
+    pair = RULE_LEDGER_FIELDS.get(rule)
+    if pair is None:
         return False
-    limit_key, total_key = keys
-    limits = ledger_policy.get("trusted_assumptions", {})
+    limit_field, total_metric = pair
+    limits = ledger_policy.get("assumption_ledger", {})
     if not isinstance(limits, dict):
         return False
-    limit = limits.get(limit_key)
+    limit = limits.get(limit_field)
     if not isinstance(limit, int):
         return False
-    return head_totals.get(total_key, 0) <= limit
+    return head_totals.get(total_metric, 0) <= limit
 
 
 def check_escape_hatches(
@@ -863,7 +863,7 @@ def check_escape_hatches(
             if delta <= 0:
                 continue
             if (
-                rule in RULE_LEDGER_KEYS
+                rule in RULE_LEDGER_FIELDS
                 and approved_for_path(
                     path, mode, lease_paths, tcb_approved
                 )
@@ -924,45 +924,45 @@ def check_ratchet(
     return findings
 
 
-def check_trusted_ledger(
+def check_assumption_ledger(
     policy_label: str, ledger_policy: dict, head_totals: dict[str, int]
 ) -> list[str]:
     findings: list[str] = []
-    assumptions = ledger_policy.get("trusted_assumptions", {})
-    if not isinstance(assumptions, dict):
-        return [f"{policy_label}:1: trusted_assumptions must be a table"]
-    for key, total_key in (
+    ledger = ledger_policy.get("assumption_ledger", {})
+    if not isinstance(ledger, dict):
+        return [f"{policy_label}:1: assumption_ledger must be a table"]
+    for field_name, metric in (
         ("kani_assume_sites", "kani_assume"),
         ("kani_stub_sites", "kani_stub"),
         ("ignored_tests", "ignore_direct"),
     ):
-        limit = assumptions.get(key)
+        limit = ledger.get(field_name)
         if not isinstance(limit, int):
             findings.append(
-                f"{policy_label}:1: trusted_assumptions.{key} must be an integer"
+                f"{policy_label}:1: assumption_ledger.{field_name} must be an integer"
             )
             continue
-        actual = head_totals.get(total_key, 0)
+        actual = head_totals.get(metric, 0)
         if actual > limit:
             findings.append(
-                f"{policy_label}:1: trusted_assumptions.{key} exceeded: "
+                f"{policy_label}:1: assumption_ledger.{field_name} exceeded: "
                 f"{actual} > {limit}"
             )
-    for key, total_key, noun in (
+    for field_name, metric, noun in (
         ("min_test_count", "test", "test count"),
         ("min_kani_proof_count", "kani_proof", "Kani proof count"),
     ):
-        minimum = assumptions.get(key)
+        minimum = ledger.get(field_name)
         if not isinstance(minimum, int):
             findings.append(
-                f"{policy_label}:1: trusted_assumptions.{key} must be an integer"
+                f"{policy_label}:1: assumption_ledger.{field_name} must be an integer"
             )
             continue
-        actual = head_totals.get(total_key, 0)
+        actual = head_totals.get(metric, 0)
         if actual < minimum:
             findings.append(
                 f"{policy_label}:1: {noun} {actual} is below "
-                f"trusted_assumptions.{key} {minimum}"
+                f"assumption_ledger.{field_name} {minimum}"
             )
     return findings
 
@@ -1035,15 +1035,15 @@ def soundness_notice(policy: dict) -> str:
     boundary = ", ".join(
         str(item) for item in unsafe.get("soundness_boundary_files", [])
     )
-    assumptions = policy.get("trusted_assumptions", {})
-    assume_sites = assumptions.get("kani_assume_sites", "?")
-    stub_sites = assumptions.get("kani_stub_sites", "?")
-    ignored = assumptions.get("ignored_tests", "?")
+    ledger = policy.get("assumption_ledger", {})
+    assume_sites = ledger.get("kani_assume_sites", "?")
+    stub_sites = ledger.get("kani_stub_sites", "?")
+    ignored = ledger.get("ignored_tests", "?")
     axioms = ", ".join(
         str(item) for item in policy.get("lean", {}).get("allowed_axioms", [])
     )
     return (
-        "Soundness Boundary: trusted unsafe files: "
+        "Soundness Boundary: allowed unsafe files: "
         f"{boundary or 'none'}; Kani assumptions: {assume_sites} assume, {stub_sites} stub; "
         f"ignored tests: {ignored}; allowed Lean axioms: {axioms or 'none'}. "
         "TCB changes need a human unlock lease locally or exact-SHA approval in CI."
@@ -1201,7 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
         else normalize_rel(args.policy)
     )
     failures.extend(
-        check_trusted_ledger(policy_label, ledger_policy, head_totals)
+        check_assumption_ledger(policy_label, ledger_policy, head_totals)
     )
 
     advisories: list[str] = []
