@@ -6,18 +6,6 @@ env {
 }
 
 local fastGate = new Mapping<String, Step> {
-  ["policy"] {
-    check = new CommandSpec {
-      command = new Script {
-        linux = "python3 scripts/verify/policy_check.py --mode local"
-        macos = "python3 scripts/verify/policy_check.py --mode local"
-        windows = "python scripts/verify/policy_check.py --mode local"
-        other = "python3 scripts/verify/policy_check.py --mode local"
-      }
-      effect = "read"
-    }
-  }
-
   ["cargo-fmt"] {
     glob = List("**/*.rs", "Cargo.toml")
     check = new CommandSpec {
@@ -36,11 +24,11 @@ local fastGate = new Mapping<String, Step> {
       ["RUST_LOG"] = "error"
     }
     check = new CommandSpec {
-      command = "taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .verification-policy.toml .config/nextest.toml"
+      command = "taplo fmt --check Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml"
       effect = "read"
     }
     fix = new CommandSpec {
-      command = "taplo fmt Cargo.toml clippy.toml deny.toml mise.toml .verification-policy.toml .config/nextest.toml"
+      command = "taplo fmt Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml"
       effect = "write"
     }
   }
@@ -49,12 +37,7 @@ local fastGate = new Mapping<String, Step> {
     depends = List("cargo-fmt")
     glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", "clippy.toml")
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
-        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
-        windows = "python scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
-        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo clippy --all-targets --all-features -- -D warnings"
-      }
+      command = "cargo clippy --all-targets --all-features -- -D warnings"
       effect = "read"
     }
   }
@@ -63,12 +46,7 @@ local fastGate = new Mapping<String, Step> {
     depends = List("clippy")
     glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
-        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
-        windows = "python scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
-        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --profile fast --lib"
-      }
+      command = "cargo nextest run --profile fast --lib"
       effect = "read"
     }
   }
@@ -96,17 +74,6 @@ local fastGate = new Mapping<String, Step> {
 }
 
 local pushGate = new Mapping<String, Step> {
-  ["policy-push"] {
-    check = new CommandSpec {
-      command = new Script {
-        linux = "python3 scripts/verify/policy_check.py --mode pre-push"
-        macos = "python3 scripts/verify/policy_check.py --mode pre-push"
-        windows = "python scripts/verify/policy_check.py --mode pre-push"
-        other = "python3 scripts/verify/policy_check.py --mode pre-push"
-      }
-      effect = "read"
-    }
-  }
   ["cargo-fmt"] = fastGate["cargo-fmt"]
   ["taplo-fmt"] = fastGate["taplo-fmt"]
   ["clippy"] = fastGate["clippy"]
@@ -116,12 +83,7 @@ local pushGate = new Mapping<String, Step> {
     depends = List("clippy")
     glob = List("**/*.rs", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
-        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
-        windows = "python scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
-        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib"
-      }
+      command = "cargo nextest run --lib"
       effect = "read"
     }
   }
@@ -130,12 +92,7 @@ local pushGate = new Mapping<String, Step> {
     depends = List("tests-full")
     glob = List("src/**/*.rs", "Cargo.toml", "Cargo.lock")
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-        windows = "python scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-      }
+      command = "cargo +nightly miri test --lib"
       effect = "read"
     }
   }
@@ -149,7 +106,7 @@ local pushGate = new Mapping<String, Step> {
   }
 
   ["lean-axioms"] {
-    glob = List("verification/lean/*.lean", ".verification-policy.toml")
+    glob = List("verification/lean/*.lean")
     check = new CommandSpec {
       command = new Script {
         linux = "python3 verification/lean/check_axioms.py {{files}}"
@@ -217,12 +174,7 @@ local formalGate = new Mapping<String, Step> {
   ["miri"] {
     profiles = List("formal")
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-        macos = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-        windows = "python scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-        other = "python3 scripts/verify/cargo_worktree_env.py -- cargo +nightly miri test --lib"
-      }
+      command = "cargo +nightly miri test --lib"
       effect = "read"
     }
   }

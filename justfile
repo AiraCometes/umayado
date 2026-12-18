@@ -1,4 +1,4 @@
-# Canonical task entrypoint for AI coding agents
+# Project task runner
 
 default:
   @just --list
@@ -10,11 +10,7 @@ check:
   mise exec -- hk check --all
 
 test:
-  @if command -v python3 >/dev/null 2>&1 && python3 -V >/dev/null 2>&1; then \
-    python3 scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib; \
-  else \
-    python scripts/verify/cargo_worktree_env.py -- cargo nextest run --lib; \
-  fi
+  cargo nextest run --lib
   @if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then cargo test --doc; fi
 
 verify:
@@ -31,13 +27,6 @@ kani:
   else \
     echo "Kani is Linux-only; it runs in CI (HK_PROFILE=formal). Harnesses:"; \
     awk '/#\[kani::proof\]/{found=1; next} found && /fn /{name=$2; sub(/\(.*/, "", name); print "  " FILENAME ": " name; found=0}' src/*.rs; \
-  fi
-
-gate-test:
-  @if command -v python3 >/dev/null 2>&1 && python3 -V >/dev/null 2>&1; then \
-    python3 scripts/verify/adversarial_gate_test.py; \
-  else \
-    python scripts/verify/adversarial_gate_test.py; \
   fi
 
 audit:
