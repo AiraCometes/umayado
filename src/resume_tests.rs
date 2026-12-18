@@ -1202,3 +1202,19 @@ fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
         fs::read(baseline_output).unwrap()
     );
 }
+
+#[test]
+fn dropping_a_journal_releases_its_lock_even_while_a_cloned_handle_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("cloned.rsm");
+    let journal = Journal::open(state.clone(), ID).unwrap();
+    let duplicated = journal.file.try_clone().unwrap();
+    assert!(matches!(
+        Journal::open(state.clone(), ID),
+        Err(StateError::Busy)
+    ));
+    drop(journal);
+    let reopened = Journal::open(state, ID);
+    drop(duplicated);
+    reopened.expect("dropping a journal must release its file lock immediately");
+}
