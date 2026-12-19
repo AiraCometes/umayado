@@ -468,6 +468,46 @@ fn a_failed_discard_keeps_the_job_resumable_with_the_reason() {
     );
 }
 
+#[test]
+fn unexpected_cancelled_event_while_running_respects_journal_presence() {
+    let mut session = running();
+    session.handle(says(WorkerEvent::Cancelled));
+    assert_eq!(
+        session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: false,
+        }),
+        [MAY_SLEEP]
+    );
+    assert_eq!(session.state(), &SessionState::Idle);
+
+    let mut session = running();
+    session.handle(says(WorkerEvent::Cancelled));
+    assert_eq!(
+        session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: true,
+        }),
+        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
+    );
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+}
+
+#[test]
+fn spurious_worker_exit_while_discarding_keeps_busy_banner() {
+    let mut session = running();
+    session.handle(says(WorkerEvent::Paused));
+    session.handle(exited(0));
+    session.handle(UiAction::Cancel);
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+
+    session.handle(drop_files(&["別.wav"]));
+    assert_eq!(session.banner(), Some(Banner::Busy));
+
+    assert!(session.handle(exited(0)).is_empty());
+    assert_eq!(session.banner(), Some(Banner::Busy));
+}
+
 fn action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
         Just(drop_files(&["会議.wav"])),
