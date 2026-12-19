@@ -18,14 +18,12 @@ pub(crate) struct Header {
 }
 
 pub(crate) fn read_header(file: &File) -> io::Result<Header> {
-    let mut bytes = BufReader::new(file);
+    header_from(BufReader::new(file), file.metadata()?.len())
+}
+
+fn header_from<R: Read + Seek>(mut bytes: BufReader<R>, len: u64) -> io::Result<Header> {
     bytes.rewind()?;
-    Reader {
-        bytes,
-        at: 0,
-        len: file.metadata()?.len(),
-    }
-    .header()
+    Reader { bytes, at: 0, len }.header()
 }
 
 fn damaged(reason: &str) -> io::Error {
@@ -36,13 +34,13 @@ fn cut_short() -> io::Error {
     damaged("ファイルが途中で切れています")
 }
 
-struct Reader<'a> {
-    bytes: BufReader<&'a File>,
+struct Reader<R> {
+    bytes: BufReader<R>,
     at: u64,
     len: u64,
 }
 
-impl Reader<'_> {
+impl<R: Read + Seek> Reader<R> {
     fn header(&mut self) -> io::Result<Header> {
         if self.len < 4 || &self.array::<4>()? != b"GGUF" {
             return Err(damaged("GGUF ファイルではありません"));
@@ -197,4 +195,259 @@ fn a_tensor_starts_inside_the_file_exactly_when_its_offset_does() {
     let inside = starts_inside(header_end, 1 << shift, offset, len);
     assert!(data >= u128::from(header_end) && data & mask == 0);
     assert_eq!(inside, data + u128::from(offset) < u128::from(len));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            cases: if cfg!(miri) { 4 } else { 256 },
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+
+    fn read_bytes(bytes: &[u8]) -> io::Result<Header> {
+        header_from(BufReader::new(Cursor::new(bytes)), bytes.len() as u64)
+    }
+
+    fn push_text(bytes: &mut Vec<u8>, text: &str) {
+        bytes.extend((text.len() as u64).to_le_bytes());
+        bytes.extend(text.as_bytes());
+    }
+
+    fn push_kv_string(bytes: &mut Vec<u8>, key: &str, value: &str) {
+        push_text(bytes, key);
+        bytes.extend(STRING.to_le_bytes());
+        push_text(bytes, value);
+    }
+
+    fn expected_header() -> Header {
+        Header {
+            name: Some(String::from("asr")),
+            organization: Some(String::from("org")),
+            version: Some(String::from("v1")),
+            file_type: Some(7),
+            task: Some(String::from("recognition")),
+        }
+    }
+
+    /// A valid GGUF header with one tensor, plus the byte offset the aligned
+    /// tensor data starts at.
+    fn valid_header_bytes() -> (Vec<u8>, usize) {
+        let mut bytes = b"GGUF\x03\0\0\0".to_vec();
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(8_u64.to_le_bytes());
+        for (key, value) in [
+            ("general.organization", "org"),
+            ("general.name", "asr"),
+            ("general.version", "v1"),
+            ("speech.task", "recognition"),
+        ] {
+            push_kv_string(&mut bytes, key, value);
+        }
+        push_text(&mut bytes, "general.file_type");
+        bytes.extend(UINT32.to_le_bytes());
+        bytes.extend(7_u32.to_le_bytes());
+        push_text(&mut bytes, "general.alignment");
+        bytes.extend(UINT32.to_le_bytes());
+        bytes.extend(DEFAULT_ALIGNMENT.to_le_bytes());
+        push_text(&mut bytes, "skip.scalar");
+        bytes.extend(10_u32.to_le_bytes());
+        bytes.extend(42_u64.to_le_bytes());
+        push_text(&mut bytes, "skip.array");
+        bytes.extend(ARRAY.to_le_bytes());
+        bytes.extend(5_u32.to_le_bytes());
+        bytes.extend(2_u64.to_le_bytes());
+        bytes.extend([1_u32, 2].map(u32::to_le_bytes).concat());
+
+        push_text(&mut bytes, "tensor");
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(8_u64.to_le_bytes());
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(0_u64.to_le_bytes());
+
+        let data_start = bytes.len().next_multiple_of(DEFAULT_ALIGNMENT as usize);
+        bytes.resize(data_start, 0);
+        bytes.extend([0xAB; 16]);
+        (bytes, data_start)
+    }
+
+    fn header_with_huge_field(variant: usize, huge: u64) -> Vec<u8> {
+        let mut bytes = b"GGUF\x03\0\0\0".to_vec();
+        match variant {
+            0 => {
+                bytes.extend(huge.to_le_bytes());
+                bytes.extend(0_u64.to_le_bytes());
+            }
+            1 => {
+                bytes.extend(0_u64.to_le_bytes());
+                bytes.extend(huge.to_le_bytes());
+            }
+            2 => {
+                bytes.extend(0_u64.to_le_bytes());
+                bytes.extend(1_u64.to_le_bytes());
+                bytes.extend(huge.to_le_bytes());
+            }
+            3 => {
+                bytes.extend(0_u64.to_le_bytes());
+                bytes.extend(1_u64.to_le_bytes());
+                push_text(&mut bytes, "general.name");
+                bytes.extend(STRING.to_le_bytes());
+                bytes.extend(huge.to_le_bytes());
+            }
+            4 => {
+                bytes.extend(0_u64.to_le_bytes());
+                bytes.extend(1_u64.to_le_bytes());
+                push_text(&mut bytes, "skip.array");
+                bytes.extend(ARRAY.to_le_bytes());
+                bytes.extend(5_u32.to_le_bytes());
+                bytes.extend(huge.to_le_bytes());
+            }
+            5 => {
+                bytes.extend(1_u64.to_le_bytes());
+                bytes.extend(0_u64.to_le_bytes());
+                push_text(&mut bytes, "t");
+                bytes.extend(u32::MAX.to_le_bytes());
+            }
+            _ => {
+                bytes.extend(1_u64.to_le_bytes());
+                bytes.extend(0_u64.to_le_bytes());
+                push_text(&mut bytes, "t");
+                bytes.extend(1_u32.to_le_bytes());
+                bytes.extend(8_u64.to_le_bytes());
+                bytes.extend(0_u32.to_le_bytes());
+                bytes.extend(huge.to_le_bytes());
+                let aligned = bytes.len().next_multiple_of(DEFAULT_ALIGNMENT as usize);
+                bytes.resize(aligned + 1, 0);
+            }
+        }
+        bytes
+    }
+
+    fn header_is_well_formed(header: &Header) -> bool {
+        [
+            header.name.as_deref(),
+            header.organization.as_deref(),
+            header.version.as_deref(),
+            header.task.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|text| {
+            !text.is_empty()
+                && text.len() <= MAX_KEPT_TEXT as usize
+                && !text.chars().any(char::is_control)
+                && !text.trim().is_empty()
+        })
+    }
+
+    #[test]
+    fn the_base_header_parses_as_written() {
+        let (bytes, _) = valid_header_bytes();
+        let Ok(header) = read_bytes(&bytes) else {
+            unreachable!("the base header was refused");
+        };
+        assert_eq!(header, expected_header());
+        assert!(header_is_well_formed(&header));
+    }
+
+    #[test]
+    fn every_truncation_of_the_base_header_is_refused_until_the_weights() {
+        let (bytes, data_start) = valid_header_bytes();
+        for cut in 0..=bytes.len() {
+            let parsed = read_bytes(&bytes[..cut]);
+            if cut <= data_start {
+                assert!(parsed.is_err(), "cut at {cut} parsed");
+            } else {
+                let Ok(header) = parsed else {
+                    unreachable!("cut at {cut} was refused");
+                };
+                assert_eq!(header, expected_header(), "cut at {cut}");
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn arbitrary_bytes_never_panic_and_keep_header_invariants(
+            bytes in proptest::collection::vec(any::<u8>(), 0..512),
+        ) {
+            if let Ok(header) = read_bytes(&bytes) {
+                prop_assert!(header_is_well_formed(&header));
+                if let Some(code) = header.file_type {
+                    prop_assert!(!crate::llama_ftype_name(code).is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn arbitrary_body_behind_valid_magic_never_panics(
+            body in proptest::collection::vec(any::<u8>(), 0..512),
+            version in prop_oneof![Just(2_u32), Just(3_u32)],
+        ) {
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend(version.to_le_bytes());
+            bytes.extend(body);
+            if let Ok(header) = read_bytes(&bytes) {
+                prop_assert!(header_is_well_formed(&header));
+            }
+        }
+
+        #[test]
+        fn mutated_valid_magic_headers_never_panic(
+            mutations in proptest::collection::vec((0_usize..1024, any::<u8>()), 1..8),
+        ) {
+            let (mut bytes, _) = valid_header_bytes();
+            let body_len = bytes.len() - 4;
+            for (at, byte) in mutations {
+                bytes[4 + at % body_len] = byte;
+            }
+            if let Ok(header) = read_bytes(&bytes) {
+                prop_assert!(header_is_well_formed(&header));
+            }
+        }
+
+        #[test]
+        fn truncated_valid_magic_headers_never_panic_and_keep_invariants(
+            cut in 0_usize..1024,
+        ) {
+            let (base, data_start) = valid_header_bytes();
+            let cut = cut % (base.len() + 1);
+            match read_bytes(&base[..cut]) {
+                Ok(header) => {
+                    prop_assert!(cut > data_start, "cut at {cut} parsed");
+                    prop_assert_eq!(header, expected_header());
+                }
+                Err(_) => {
+                    prop_assert!(cut <= data_start, "cut at {cut} was refused");
+                }
+            }
+        }
+
+        #[test]
+        fn huge_counts_and_lengths_are_refused(
+            variant in 0_usize..7,
+            huge in prop_oneof![
+                Just(u64::MAX),
+                Just(i64::MAX as u64),
+                Just(1_u64 << 40),
+            ],
+        ) {
+            let bytes = header_with_huge_field(variant, huge);
+            prop_assert!(
+                read_bytes(&bytes).is_err(),
+                "variant {variant} with huge {huge} parsed"
+            );
+        }
+    }
 }
