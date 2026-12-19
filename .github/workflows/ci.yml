@@ -59,7 +59,7 @@ jobs:
           tar -xzf "$shear_archive" -C "$RUNNER_TEMP/cargo-shear"
           find "$RUNNER_TEMP/cargo-shear" -type f -name cargo-shear -exec chmod +x {} \; -exec cp {} "$RUNNER_TEMP/cargo-deny/cargo-shear" \;
       - name: Check TOML formatting
-        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml
+        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml
       - name: Audit dependencies
         run: |
           cargo shear

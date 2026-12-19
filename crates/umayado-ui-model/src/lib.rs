@@ -1,0 +1,22 @@
+//! What umayado's desktop UI shows and decides, without a window, a clock, a
+//! process or a file. The GUI shell and the worker supervisor feed it events
+//! and carry out what it returns.
+
+#![forbid(unsafe_code)]
+
+pub mod eta;
+pub mod layout;
+pub mod projection;
+pub mod protocol;
+pub mod session;
+pub mod theme;
+
+/// Miri's isolation refuses proptest's on-disk failure file.
+#[cfg(test)]
+fn test_config() -> proptest::test_runner::Config {
+    proptest::test_runner::Config {
+        cases: if cfg!(miri) { 4 } else { 256 },
+        failure_persistence: None,
+        ..Default::default()
+    }
+}

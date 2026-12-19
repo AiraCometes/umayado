@@ -5,6 +5,7 @@ members = [
   "crates/umayado-decode",
   "crates/umayado-engine",
   "crates/umayado-models",
+  "crates/umayado-ui-model",
   "crates/umayado",
 ]
 
@@ -42,3 +43,8 @@ umayado-core = { path = "crates/umayado-core" }
 umayado-decode = { path = "crates/umayado-decode" }
 umayado-engine = { path = "crates/umayado-engine" }
 umayado-models = { path = "crates/umayado-models" }
+umayado-ui-model = { path = "crates/umayado-ui-model" }
+
+# The desktop shell and the worker supervisor that will use it come next.
+[workspace.metadata.cargo-shear]
+ignored = ["umayado-ui-model"]
