@@ -4,6 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 
+: "${QUINT_MAX_STEPS:=8}"
 : "${JOURNAL_MAX_STEPS:=10}"
 : "${DAMAGED_MAX_STEPS:=6}"
 : "${MODELS_MAX_STEPS:=10}"
@@ -29,7 +30,7 @@ journal() {
     --init="$1" \
     --invariant=inv \
     journal.qnt
-  echo "verified: journal $1 within $JOURNAL_MAX_STEPS"
+  echo "verified: journal $1 within $JOURNAL_MAX_STEPS steps"
 }
 
 damaged() {
@@ -64,6 +65,17 @@ diarization() {
     --invariant=inv \
     diarization.qnt
   echo "verified: no speaker changes place within $DIARIZATION_MAX_STEPS steps"
+}
+
+verify_model() {
+  echo "verifying $1 within $QUINT_MAX_STEPS steps"
+  npx --no-install quint verify \
+    --verbosity=0 \
+    --max-steps="$QUINT_MAX_STEPS" \
+    --apalache-version="$APALACHE_VERSION" \
+    --invariant=inv \
+    "$1"
+  echo "verified: $1 within $QUINT_MAX_STEPS steps"
 }
 
 tests() {
@@ -113,6 +125,13 @@ case "${1:-all}" in
     damaged
     models
     diarization
+    for model in *.qnt; do
+      [ -f "$model" ] || continue
+      case "$model" in
+        journal.qnt|models.qnt|diarization.qnt) ;;
+        *) verify_model "$model" ;;
+      esac
+    done
     ;;
   tests) tests ;;
   models) models ;;
@@ -120,7 +139,11 @@ case "${1:-all}" in
   journal-verify-[0-3]) journal "initPart${1#journal-verify-}" ;;
   journal-damaged) damaged ;;
   *)
-    echo "unknown check: $1" >&2
-    exit 2
+    if [ -f "${1}.qnt" ]; then
+      verify_model "${1}.qnt"
+    else
+      echo "unknown check: $1" >&2
+      exit 2
+    fi
     ;;
 esac

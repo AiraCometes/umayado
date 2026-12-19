@@ -59,7 +59,7 @@ jobs:
           tar -xzf "$shear_archive" -C "$RUNNER_TEMP/cargo-shear"
           find "$RUNNER_TEMP/cargo-shear" -type f -name cargo-shear -exec chmod +x {} \; -exec cp {} "$RUNNER_TEMP/cargo-deny/cargo-shear" \;
       - name: Check TOML formatting
-        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml
+        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml
       - name: Audit dependencies
         run: |
           cargo shear
@@ -205,9 +205,8 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install_args: "lean"
-      - name: Check TickRounding.lean and its axioms
-        working-directory: verification/lean
-        run: lean -DwarningAsError=true TickRounding.lean
+      - name: Check every Lean file and its axioms
+        run: python3 verification/lean/check_axioms.py --all
 
   kani:
     runs-on: ubuntu-latest

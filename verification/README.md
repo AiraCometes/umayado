@@ -4,20 +4,23 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| Rust and `proptest` | `cargo test --workspace --lib` | Deterministic tests for the conversions, speaker lines and saved turns, plus `proptest` properties on the real Rust code: the `Timeline` state machine against a reference oracle, parser fuzz-style checks on GGUF headers and journal frames, records and arbitrary journal bodies, window and span invariants, and speaker numbering and transcript properties. Replays four journal recovery traces from Quint. The Windows job also runs `cargo test -p umayado --test managed_models`. |
+| Rust and `proptest` | `cargo test --workspace --lib` | Deterministic tests for the conversions, speaker lines and saved turns, plus `proptest` properties on the real Rust code: the `Timeline` state machine against an independent reference oracle over 1 kHz/1/1000, 16 kHz/1/16000, 48 kHz/1/90000 and 44.1 kHz/1/10_000_000 clocks, parser fuzz-style checks on GGUF headers and journal frames, records and arbitrary journal bodies, window and span invariants, and speaker numbering and transcript properties. Replays four journal recovery traces from Quint. The Windows job also runs `cargo test -p umayado --test managed_models`. |
 | Miri (nightly) | `cargo +nightly miri test --workspace --lib` | Checks undefined behaviour and `unsafe` code across the workspace library tests under Miri. |
-| Kani 0.68.0 on Linux | `cargo kani --workspace -Z stubbing` | Checks the full-domain bit, integer and decoder proofs: sample ranges and span overlap and placement in `crates/umayado-core/src/lib.rs`; the clock and gap policy in `crates/umayado-decode/src/timeline.rs`; `Boundary::decode` and `Settled::decode` in `crates/umayado/src/resume.rs` (a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash; a decoded turn is accepted exactly when `start < end`, preserving its ordinal, span and speaker) and that no single bit flip in a header aliases another frame kind; in `crates/umayado/src/speakers.rs` that a whole is a large enough share at any length, two speakers are never both the only one without an overlap, and removing padding leaves a non-empty span inside its region; and whether a tensor starts inside its file in `crates/umayado-models/src/gguf.rs`. |
-| Lean 4.34.1 | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean)` | Proves unbounded `u128` integer rounding and `i64` saturation for `frames_to_ticks` in `TickRounding.lean`. The file ends with a built-in `run_cmd` audit that walks every constant defined in the module with `Lean.collectAxioms` and rejects any axiom outside `propext`, `Classical.choice`, and `Quot.sound`. |
-| Quint | `sh verification/quint/verify.sh` | Checks the three nondeterministic state-machine models within the [model bounds](quint/README.md): the recovery journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left; the models a job fixes, loads and records with under file replacement (TOCTOU); and a journal with speakers that keeps one numbering of its turns. The same entry checks that every mutation still finds its anchor. |
-| `cargo-mutants` | `cargo mutants --workspace` | Real-code mutation testing on the Rust workspace. CI runs `cargo mutants --workspace --no-shuffle --timeout 120` on demand and weekly in `.github/workflows/mutants.yml`. |
+| Kani 0.68.0 on Linux | `cargo kani --workspace -Z stubbing` | Checks the 16 full-domain bit, integer and decoder proofs. `crates/umayado-core/src/lib.rs` has four (`sample_range_bounds`, `spans_overlap_when_they_share_a_sample`, `a_placed_span_lies_inside_its_region`, `sample_range_monotonic`); `crates/umayado-decode/src/timeline.rs` has five (`the_clock_never_moves_backwards`, `the_clock_follows_the_length_the_container_states`, `silence_never_exceeds_the_room_the_file_gives_it`, `a_jump_the_container_rounded_away_owes_no_silence`, `a_known_lost_stretch_is_paid_in_full`); `crates/umayado-models/src/gguf.rs` has one (`a_tensor_starts_inside_the_file_exactly_when_its_offset_does`); `crates/umayado/src/resume.rs` has three (`decoded_region_is_nonempty_and_already_read`, `decoded_turn_is_nonempty_and_the_one_saved`, `no_single_bit_flip_in_header_aliases_another_frame_kind`); and `crates/umayado/src/speakers.rs` has three (`a_whole_is_a_large_enough_share_at_any_length`, `two_speakers_are_never_both_the_only_one`, `padding_is_removed_only_from_a_region_that_keeps_speech`). A decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash; a decoded turn is accepted exactly when `start < end`, preserving its ordinal, span and speaker. |
+| Lean 4.34.1 | `python3 verification/lean/check_axioms.py --all` (Windows: `python verification/lean/check_axioms.py --all`) | Proves two unbounded Lean modules. `TickRounding.lean` covers `u128` integer rounding and `i64` saturation for `frames_to_ticks`; `Recovery.lean` proves the inductive recovery state machine, including records as a prefix of detected regions, replay without recognition, ASR only for uncommitted regions, ending counts, completion, publication, `NoSpeech` discard, refusal of mismatched or surplus records, crash cuts and whitespace/line-break rendering. For every `.lean` file, `check_axioms.py` rejects `debug.skipKernelTC`, `@[extern]`, `@[implemented_by]`, `unsafe` and `#exit`, compiles a temporary copy with `lean -DwarningAsError=true`, and appends a module-wide `Lean.collectAxioms` audit that rejects any axiom outside `propext`, `Classical.choice`, and `Quot.sound`. |
+| Quint | `sh verification/quint/verify.sh` | Checks the three nondeterministic state-machine models within the [model bounds](quint/README.md): the recovery journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left; the models a job fixes, loads and records with under file replacement (TOCTOU); and a journal with speakers that keeps one numbering of its turns. The bounds and damaged starting sets cover bounded crash, damaged, settle and refusal behaviour; `Recovery.lean` covers the unbounded inductive recovery proof of the same rules. The same entry checks that every mutation still finds its anchor. |
+| `cargo-mutants` | `cargo mutants --workspace` | Real-code mutation testing on the eight pure algorithm and protocol modules selected by `.cargo/mutants.toml` (`umayado-core/src/lib.rs`, `umayado-decode/src/timeline.rs`, `priming.rs`, `resample.rs`, `umayado-models/src/gguf.rs`, `lib.rs`, `umayado/src/speakers.rs`, `resume.rs`). Windows-only FFI and CLI glue, test modules and `#[cfg(kani)]`/test-only helpers are excluded. CI runs four shards with `cargo mutants --workspace --no-shuffle --timeout 120 --shard i/4 -- --lib` on demand and weekly in `.github/workflows/mutants.yml`, with a 60-minute timeout per shard. |
 
-The three finite-domain Kani harnesses moved to Rust unit tests: the
-model-choice proofs now exhaust the three-model and three-candidate cases in
-`crates/umayado-models/src/models_tests.rs`, and the six-packet lost-stretch
-count proof became an exhaustive Rust test in
-`crates/umayado-decode/src/timeline.rs`. `timeline.qnt` and `faults.py` were
-removed; the timeline is covered by the real-code `proptest` state machine in
-`crates/umayado-decode/src/timeline.rs` against a separate reference oracle.
+The three finite-domain Kani harnesses moved to Rust exhaustive tests:
+`a_chosen_model_does_the_task_and_has_the_closest_name` and
+`a_chosen_content_is_the_one_asked_for_or_the_only_one` now exhaust all 216
+model cases and 320 content cases in
+`crates/umayado-models/src/models_tests.rs`, and
+`a_lost_stretch_is_counted_once_however_many_packets_it_swallows` became the
+exhaustive six-packet test in `crates/umayado-decode/src/timeline.rs`.
+`timeline.qnt` and its `faults.py` were removed; the timeline is covered by the
+real-code `proptest` state machine in `crates/umayado-decode/src/timeline.rs`
+against a separate reference oracle.
 
 ## Verification pipeline
 
@@ -28,8 +31,8 @@ pinned in `mise.toml`.
 | --- | --- | --- |
 | Fix | `fix` | `cargo fmt --all` and `taplo fmt` |
 | Commit and check | `check`, `pre-commit` | `cargo fmt`, `taplo fmt`, `gitleaks` (whole-tree dir scan on `check`, staged scan on `pre-commit`), `cargo clippy`, `cargo nextest --profile fast --lib`, `cargo shear`, `quint typecheck` |
-| Push | `pre-push` | Format checks, Clippy, full `cargo nextest --lib`, Miri, Quint tests + anchor checks, Lean check with built-in axiom audit, `cargo deny`, Linux Kani |
-| Formal | `ci-formal` / `HK_PROFILE=formal` | Lean check with built-in axiom audit, Linux Kani, Miri, Quint full suite, `cargo shear`, `cargo deny` |
+| Push | `pre-push` | Format checks, Clippy, full `cargo nextest --lib`, Miri, Quint tests + anchor checks, `check_axioms.py {{files}}` over every matched `.lean` file, `cargo deny`, Linux Kani |
+| Formal | `ci-formal` / `HK_PROFILE=formal` | `check_axioms.py --all`, Linux Kani, Miri, Quint full suite, `cargo shear`, `cargo deny` |
 
 ### Escalation ladder
 
@@ -38,23 +41,26 @@ and `unsafe` misuse in the Rust tests. Kani checks full-domain bit, integer and
 decoder properties that finite test inputs cannot cover. `proptest` checks
 state-machine and parser properties on the real Rust code over generated
 inputs. Quint model-checks the three nondeterministic crash, TOCTOU and
-diarization state machines and their fault anchors. Lean 4 is reserved for
-unbounded `u128` arithmetic in `TickRounding.lean`; its built-in
-`Lean.collectAxioms` audit rejects any axiom outside `propext`,
-`Classical.choice`, and `Quot.sound`. `cargo-mutants` mutates the real Rust code
-to check that the tests detect behavioural regressions.
+diarization state machines and their fault anchors. Lean 4 is reserved for the
+unbounded proofs: `TickRounding.lean` for `u128` rounding and saturation, and
+`Recovery.lean` for inductive recovery. `check_axioms.py` rejects forbidden TCB
+constructs in both files, compiles each with `-DwarningAsError=true`, and
+appends a module-wide `Lean.collectAxioms` audit that rejects any axiom outside
+`propext`, `Classical.choice`, and `Quot.sound`. `cargo-mutants` mutates the
+real Rust code to check that the tests detect behavioural regressions.
 
-Removed verifiers: Anneal MIR capture, the unused Verus hook, `Recovery.lean`
-(its journal properties live in `quint/journal.qnt` and the Rust tests),
-`check_axioms.py` (replaced by the built-in Lean module audit), and
+Removed verifiers: Anneal MIR capture, the unused Verus hook, and
 `timeline.qnt` with `faults.py` (replaced by the real-code `proptest` timeline
-state machine).
+state machine). `Recovery.lean` and `check_axioms.py` remain: `Recovery.lean`
+proves unbounded inductive recovery, `journal.qnt` model-checks bounded crash,
+damaged and settle behaviour, and `check_axioms.py` guards both Lean modules.
 
 The `repo_lint` job in `ci.yml` runs TOML formatting, `cargo shear`,
 `cargo deny check`, `hk validate`, and a secret scan (`gitleaks git --redact
 --verbose --no-banner` followed by `hk check --all --step gitleaks --safe`, the
 same whole-tree dir scan as `check`) on pull requests and pushes. The
-`workflow_lint` job runs actionlint, pinact and zizmor on every workflow.
+consolidated `workflow_lint` job runs actionlint, pinact and zizmor on every
+workflow, including the sharded `.github/workflows/mutants.yml`.
 
 ## Recovery and publication
 
@@ -62,9 +68,18 @@ same whole-tree dir scan as `check`) on pull requests and pushes. The
 the publication and settle decisions in `crates/umayado/src/app.rs`, and the
 `NoSpeech` refusal in `crates/umayado/src/pipeline.rs`. See
 [quint/README.md](quint/README.md) for its invariants, damaged starting
-journals, step bounds and assumptions. The Rust tests in
+journals, step bounds and assumptions. `verification/lean/Recovery.lean`
+proves the unbounded inductive version of the same recovery rules over any
+number of detected regions: every reachable state preserves the invariant
+`records_are_prefix`, `replay_skips_recognition`,
+`asr_calls_only_for_uncommitted`, `ending_counts_lines`,
+`completed_transcript_matches_continuous`, `recovery_completes`,
+`recovery_publishes_nonempty` and `recovery_discards_no_speech`. Quint checks
+the bounded crash, damaged-journal, settle and refusal state machine; Lean
+checks the unbounded inductive recovery. The Rust tests in
 `crates/umayado/src/resume_tests.rs` truncate a frame at every offset, corrupt
-its last byte, kill real processes and replay `quint_journal_recovery_traces`.
+its last byte, kill real processes, replay `quint_journal_recovery_traces` and
+run parser proptests over records, frames and arbitrary journal bodies.
 
 ## Choosing a model
 
@@ -156,8 +171,8 @@ optionally names a one-hour recording for the memory test.
 
 - When `frames_to_ticks` changes, compare the Rust expression with `nearestTick` and `framesToTicks` in `lean/TickRounding.lean`. The half-tick bound applies before saturation. The Rust test `a_frame_length_is_rounded_to_the_nearest_tick` checks every frame count from 0 through 2,000,000 for 12 time-base and rate pairs. The bound alone permits either direction at a tie.
 - Kani substitutes a nonnegative length for `frames_to_ticks` in the clock monotonicity check. Two gap checks substitute an arbitrary sample count for `ticks_to_samples`. Review the stubs if either conversion changes its range.
-- When `arrive`, `note_lost` or `drain` changes, update the reference oracle, the `TimelineEvent` state-machine proptest, and the exhaustive six-packet test in `crates/umayado-decode/src/timeline.rs`.
-- When a record, the ending frame, `render_stage`, `settle`, the `NoSpeech` refusal or `transcribe`'s output checks change, update `journal.qnt`, `journal_faults.py`, `quint_journal_recovery_traces`, and the journal parser proptests in `crates/umayado/src/resume_tests.rs`. The journal model assumes the ASR gives the same text for the same audio, which the identity hash pins, and treats one record as one step. Keep `render` compared with the separately written `referenceLines`, keep whitespace trimming on the Rust Unicode `White_Space` set (U+200B is not whitespace) and line breaks rendered as spaces, keep the detected-region boundaries aligned with `Pass::emit` clamping each span to `pushed` and skipping the empty results, keep `Boundary::Valid` aligned with the Kani check on `Boundary::decode`, keep terminal transitions requiring every record consumed, and keep the `NoSpeech` discard flags on the state before the discard clears the journal.
+- When `arrive`, `note_lost` or `drain` changes, update the independent reference oracle (which covers 1 kHz/1/1000, 16 kHz/1/16000, 48 kHz/1/90000 and 44.1 kHz/1/10_000_000 clocks without calling production conversion helpers), the `TimelineEvent` state-machine proptest, and the exhaustive six-packet test in `crates/umayado-decode/src/timeline.rs`.
+- When a record, the ending frame, `render_stage`, `settle`, the `NoSpeech` refusal or `transcribe`'s output checks change, update `Recovery.lean`, `journal.qnt`, `journal_faults.py`, `quint_journal_recovery_traces`, and the journal parser proptests in `crates/umayado/src/resume_tests.rs`. The journal model assumes the ASR gives the same text for the same audio, which the identity hash pins, and treats one record as one step. Keep `render` compared with the separately written `referenceLines`, keep whitespace trimming on the Rust Unicode `White_Space` set (U+200B is not whitespace) and line breaks rendered as spaces, keep the detected-region boundaries aligned with `Pass::emit` clamping each span to `pushed` and skipping the empty results, keep `Boundary::Valid` aligned with the Kani check on `Boundary::decode`, keep terminal transitions requiring every record consumed, and keep the `NoSpeech` discard flags on the state before the discard clears the journal.
 - When `Catalog::pin`, `best_fit`, `one_content`, or the order of fixing, loading and opening the journal in `transcribe` changes, update `quint/models.qnt`, `models_faults.py`, the GGUF header proptests in `crates/umayado-models/src/gguf.rs`, and the Rust unit tests in `crates/umayado-models/src/models_tests.rs`.
 - When speaker ranking, numbering, or turn persistence in `crates/umayado/src/speakers.rs` or `crates/umayado/src/resume.rs` changes, update `quint/diarization.qnt`, `diarization_faults.py`, Kani checks, and the speaker test suites.
 
@@ -167,7 +182,7 @@ Use a disposable copy for checks 1 to 3 and 7. Run each original command success
 
 1. In `next_start`, replace `pts.saturating_add(length)` with `pts + length`. Kani should report addition overflow in `the_clock_never_moves_backwards`.
 2. In `nearestTick`, replace `(n + p / 2) / p` with `n / p`. Lean should reject `roundedTicks_error`.
-3. In `TickRounding.lean`, add an axiom or a theorem proved by `sorry` before the final `run_cmd`. `lean -DwarningAsError=true TickRounding.lean` should fail the module axiom audit because `Lean.collectAxioms` reports the new axiom (or `sorryAx`) outside the three allowed axioms.
+3. In `TickRounding.lean` or `Recovery.lean`, add an axiom or a theorem proved by `sorry`. `python verification/lean/check_axioms.py --all` should fail because the appended module-wide `Lean.collectAxioms` audit reports the new axiom (or `sorryAx`) outside the three allowed axioms. Adding `@[implemented_by]`, `@[extern]`, `unsafe`, `debug.skipKernelTC` or `#exit` should also be rejected by the static scan.
 4. Run `python verification/quint/journal_faults.py`. Each of the 17 journal mutations must violate its named invariant within its step bound. CI runs the script with `--check-anchors` to check that each mutation still matches the model.
 5. Run `python verification/quint/models_faults.py`. Each of the eight mutations must violate its named invariant within its step bound.
 6. Run `python verification/quint/diarization_faults.py`. Each of the six mutations must violate its named invariant within its step bound.

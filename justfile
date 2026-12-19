@@ -15,7 +15,7 @@ test:
 
 verify:
   mise exec -- hk check --all
-  cd verification/lean && mise exec -- lean -DwarningAsError=true TickRounding.lean
+  mise exec -- hk --profile formal run ci-formal --step lean-axioms
   sh verification/quint/verify.sh
 
 formal:

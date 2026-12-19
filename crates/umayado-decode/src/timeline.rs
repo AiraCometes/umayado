@@ -1162,10 +1162,15 @@ mod tests {
         }
     }
 
-    /// A 1 kHz clock where one tick is one sample, so the reference oracle
-    /// computes gaps in plain integer samples without the production
-    /// conversions.
-    const ORACLE_RATE: u32 = 1_000;
+    /// Sample rates and container time bases the reference oracle models.
+    /// Each pair exercises a different tick-to-sample ratio, from an identity
+    /// clock to Media Foundation's 100 ns ticks.
+    #[derive(Clone, Copy, Debug)]
+    struct OracleCase {
+        numer: u32,
+        denom: u32,
+        rate: u32,
+    }
 
     #[derive(Clone, Copy, Debug)]
     struct Owed {
@@ -1174,6 +1179,7 @@ mod tests {
     }
 
     struct Oracle {
+        case: OracleCase,
         declared: Option<Declared>,
         origin: Origin,
         clock_next: Option<i64>,
@@ -1187,8 +1193,9 @@ mod tests {
     }
 
     impl Oracle {
-        fn new(declared: Option<Declared>, origin: Origin) -> Self {
+        fn new(case: OracleCase, declared: Option<Declared>, origin: Origin) -> Self {
             Self {
+                case,
                 declared,
                 origin,
                 clock_next: None,
@@ -1202,12 +1209,40 @@ mod tests {
             }
         }
 
-        fn longest_hole(&self) -> u64 {
-            60 * u64::from(ORACLE_RATE)
+        /// Rounds `frames * denom / (numer * rate)` to the nearest tick, ties
+        /// up, without calling the production conversion.
+        fn frames_to_ticks(&self, frames: u64) -> i64 {
+            let per_frame = u128::from(self.case.numer) * u128::from(self.case.rate);
+            let ticks =
+                (u128::from(frames) * u128::from(self.case.denom) + per_frame / 2) / per_frame;
+            i64::try_from(ticks).unwrap_or(i64::MAX)
         }
 
+        /// Converts ticks to samples at the input rate, rounding to nearest,
+        /// without calling the production conversion.
+        fn ticks_to_samples(&self, ticks: i64) -> u64 {
+            let numerator = u128::from(u64::try_from(ticks).unwrap_or(0))
+                * u128::from(self.case.numer)
+                * u128::from(self.case.rate);
+            let denom = u128::from(self.case.denom);
+            let samples = (numerator * 2 + denom) / (denom * 2);
+            u64::try_from(samples).unwrap_or(u64::MAX)
+        }
+
+        fn sample_position(&self, produced: u64) -> SamplePos {
+            let rate = u128::from(self.case.rate);
+            let samples = (u128::from(produced) * 16_000 + rate / 2) / rate;
+            SamplePos::new(u64::try_from(samples).unwrap_or(u64::MAX))
+        }
+
+        fn longest_hole(&self) -> u64 {
+            60 * u64::from(self.case.rate)
+        }
+
+        /// A jump shorter than one hundredth of a second (10 ms) is container
+        /// rounding rather than audio that went missing.
         fn is_rounding(&self, samples: u64) -> bool {
-            samples * MILLIS_PER_SECOND < u64::from(ORACLE_RATE) * ROUNDING_MS
+            samples.saturating_mul(100) < u64::from(self.case.rate)
         }
 
         fn left(&self) -> Option<u64> {
@@ -1241,7 +1276,7 @@ mod tests {
                     corrupt: false,
                 };
             }
-            let samples = u64::try_from(ahead).unwrap_or(u64::MAX);
+            let samples = self.ticks_to_samples(ahead);
             let rounded = !self.lost && self.is_rounding(samples);
             if let Some(left) = self.room() {
                 let silence = if rounded { 0 } else { samples.min(left) };
@@ -1272,7 +1307,7 @@ mod tests {
                 return;
             }
             self.lost = true;
-            let at = SamplePos::from_frames(self.produced, ORACLE_RATE);
+            let at = self.sample_position(self.produced);
             match &mut self.damage {
                 Some(damage) => damage.count += 1,
                 None => {
@@ -1295,7 +1330,7 @@ mod tests {
             }
             let length = match duration.and_then(|duration| i64::try_from(duration.get()).ok()) {
                 Some(stated) => stated,
-                None => i64::try_from(frames.len()).unwrap_or(i64::MAX),
+                None => self.frames_to_ticks(u64::try_from(frames.len()).unwrap_or(u64::MAX)),
             };
             let next = pts.saturating_add(length);
             assert!(next >= pts, "clock moved backwards from {pts} to {next}");
@@ -1305,7 +1340,7 @@ mod tests {
         }
 
         fn audio(&mut self, pts: i64, duration: Option<NonZeroU64>, rate: u32, frames: &[f32]) {
-            if rate != ORACLE_RATE {
+            if rate != self.case.rate {
                 self.note_lost();
                 return;
             }
@@ -1321,7 +1356,7 @@ mod tests {
 
         fn drain_once(&mut self) -> bool {
             if self.silence_owed > 0 {
-                let piece = self.silence_owed.min(u64::from(ORACLE_RATE));
+                let piece = self.silence_owed.min(u64::from(self.case.rate));
                 self.out
                     .resize(self.out.len() + usize::try_from(piece).unwrap_or(0), 0.0);
                 self.silence_owed -= piece;
@@ -1352,7 +1387,7 @@ mod tests {
                 }) => {
                     let given = (self.produced + self.silence_owed + self.held.len() as u64)
                         .saturating_sub(self.origin.silence);
-                    let slack = u64::from(slack_ms) * u64::from(ORACLE_RATE) / MILLIS_PER_SECOND;
+                    let slack = u64::from(slack_ms) * u64::from(self.case.rate) / 1_000;
                     given < frames.saturating_sub(slack)
                 }
                 _ => false,
@@ -1409,13 +1444,38 @@ mod tests {
         ]
     }
 
-    fn audio_rate() -> impl Strategy<Value = u32> {
+    fn cases() -> impl Strategy<Value = OracleCase> {
         prop_oneof![
-            Just(ORACLE_RATE),
-            Just(ORACLE_RATE),
-            Just(ORACLE_RATE),
+            Just(OracleCase {
+                numer: 1,
+                denom: 1_000,
+                rate: 1_000,
+            }),
+            Just(OracleCase {
+                numer: 1,
+                denom: 16_000,
+                rate: 16_000,
+            }),
+            Just(OracleCase {
+                numer: 1,
+                denom: 90_000,
+                rate: 48_000,
+            }),
+            Just(OracleCase {
+                numer: 1,
+                denom: 10_000_000,
+                rate: 44_100,
+            }),
+        ]
+    }
+
+    fn audio_rate(case: OracleCase) -> impl Strategy<Value = u32> {
+        prop_oneof![
+            Just(case.rate),
+            Just(case.rate),
+            Just(case.rate),
             Just(0_u32),
-            Just(ORACLE_RATE + 1),
+            Just(case.rate + 1),
         ]
     }
 
@@ -1437,9 +1497,9 @@ mod tests {
         (-1_000_i64..5_000, 0_u64..3_000).prop_map(|(at, silence)| Origin { at, silence })
     }
 
-    fn event() -> impl Strategy<Value = TimelineEvent> {
+    fn event(case: OracleCase) -> impl Strategy<Value = TimelineEvent> {
         prop_oneof![
-            4 => (advance(), duration(), 0_usize..64, audio_rate()).prop_map(
+            4 => (advance(), duration(), 0_usize..64, audio_rate(case)).prop_map(
                 |(advance, duration, frames, rate)| TimelineEvent::Audio {
                     advance,
                     duration,
@@ -1456,6 +1516,10 @@ mod tests {
         ]
     }
 
+    fn scenario() -> impl Strategy<Value = (OracleCase, Vec<TimelineEvent>)> {
+        cases().prop_flat_map(|case| (Just(case), proptest::collection::vec(event(case), 0..12)))
+    }
+
     proptest! {
         #![proptest_config(config())]
 
@@ -1463,15 +1527,18 @@ mod tests {
         fn timeline_matches_the_reference_oracle_for_arbitrary_events(
             declared in declared(),
             origin in origin(),
-            events in proptest::collection::vec(event(), 0..12),
+            scenario in scenario(),
         ) {
+            let (case, events) = scenario;
+            let time_base = TimeBase::try_new(case.numer, case.denom)
+                .unwrap_or_else(|| unreachable!());
             let mut line = Timeline::new(
-                Some(samples_of(ORACLE_RATE)),
-                Some(ORACLE_RATE),
+                Some(time_base),
+                Some(case.rate),
                 declared,
                 origin,
             );
-            let mut oracle = Oracle::new(declared, origin);
+            let mut oracle = Oracle::new(case, declared, origin);
             let mut out = Vec::new();
             let mut cursor = 0_i64;
             for event in &events {
@@ -1519,15 +1586,15 @@ mod tests {
                         prop_assert_eq!(pieces, oracle.drain_all());
                     }
                 }
-                prop_assert_eq!(line.rate(), Some(ORACLE_RATE));
-                prop_assert_eq!(line.damage(), oracle.damage, "event {:?}", event);
-                prop_assert_eq!(line.ended(), oracle.ended, "event {:?}", event);
-                prop_assert_eq!(line.produced, oracle.produced, "event {:?}", event);
-                prop_assert_eq!(out.len() as u64, oracle.produced, "event {:?}", event);
-                prop_assert_eq!(line.silence_owed, oracle.silence_owed, "event {:?}", event);
-                prop_assert_eq!(line.clock.next, oracle.clock_next, "event {:?}", event);
-                prop_assert_eq!(line.clock.lost, oracle.lost, "event {:?}", event);
-                prop_assert_eq!(line.held.len(), oracle.held.len(), "event {:?}", event);
+                prop_assert_eq!(line.rate(), Some(case.rate));
+                prop_assert_eq!(line.damage(), oracle.damage, "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(line.ended(), oracle.ended, "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(line.produced, oracle.produced, "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(out.len() as u64, oracle.produced, "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(line.silence_owed, oracle.silence_owed, "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(line.clock.next, oracle.clock_next, "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(line.clock.lost, oracle.lost, "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(line.held.len(), oracle.held.len(), "case {:?}, event {:?}", case, event);
             }
             while line.drain(&mut out) {}
             oracle.drain_all();

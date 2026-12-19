@@ -24,11 +24,11 @@ local fastGate = new Mapping<String, Step> {
       ["RUST_LOG"] = "error"
     }
     check = new CommandSpec {
-      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
+      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
       effect = "read"
     }
     fix = new CommandSpec {
-      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
+      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
       effect = "write"
     }
   }
@@ -113,9 +113,13 @@ local pushGate = new Mapping<String, Step> {
 
   ["lean-axioms"] {
     glob = List("verification/lean/*.lean")
-    dir = "verification/lean"
     check = new CommandSpec {
-      command = "lean -DwarningAsError=true TickRounding.lean"
+      command = new Script {
+        linux = "python3 verification/lean/check_axioms.py {{files}}"
+        macos = "python3 verification/lean/check_axioms.py {{files}}"
+        windows = "python verification/lean/check_axioms.py {{files}}"
+        other = "python3 verification/lean/check_axioms.py {{files}}"
+      }
       effect = "read"
     }
   }
@@ -143,9 +147,13 @@ local pushGate = new Mapping<String, Step> {
 local formalGate = new Mapping<String, Step> {
   ["lean-axioms"] {
     profiles = List("formal")
-    dir = "verification/lean"
     check = new CommandSpec {
-      command = "lean -DwarningAsError=true TickRounding.lean"
+      command = new Script {
+        linux = "python3 verification/lean/check_axioms.py --all"
+        macos = "python3 verification/lean/check_axioms.py --all"
+        windows = "python verification/lean/check_axioms.py --all"
+        other = "python3 verification/lean/check_axioms.py --all"
+      }
       effect = "read"
     }
   }

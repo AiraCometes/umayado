@@ -1497,12 +1497,26 @@ proptest! {
     }
 
     #[test]
-    fn frame_kind_tags_round_trip_and_unknown_tags_have_no_kind(tag in any::<u32>()) {
-        let known_tags = [Kind::Text.tag(), Kind::Timed.tag(), Kind::Turns.tag()];
+    fn frame_kind_tags_match_the_wire_format_and_unknown_tags_have_no_kind(tag in any::<u32>()) {
+        const WIRE: [(Kind, u32); 3] = [
+            (Kind::Text, 0x0000_0000),
+            (Kind::Timed, 0x5A5A_5A5A),
+            (Kind::Turns, 0xA5A5_A5A5),
+        ];
+        for (index, (kind, literal)) in WIRE.iter().enumerate() {
+            prop_assert!(Kind::read(*literal) == Some(*kind));
+            prop_assert_eq!((*kind).tag(), *literal);
+            for (other_kind, other_literal) in WIRE[index + 1..].iter() {
+                prop_assert!(kind != other_kind);
+                prop_assert!(literal != other_literal);
+            }
+        }
+        let known = WIRE.iter().any(|(_, literal)| *literal == tag);
         let kind = Kind::read(tag);
-        prop_assert_eq!(kind.is_some(), known_tags.contains(&tag));
+        prop_assert_eq!(kind.is_some(), known);
         if let Some(kind) = kind {
-            prop_assert_eq!(kind.tag(), tag);
+            let expected = WIRE.iter().find(|(_, literal)| *literal == tag);
+            prop_assert!(expected.is_some_and(|(expected, _)| *expected == kind));
         }
     }
 
