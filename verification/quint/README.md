@@ -2,25 +2,30 @@
 
 Three Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
 Run it with Node 24 and Java 21; the script installs the locked dependencies and
-downloads Apalache on first use. With no argument it runs every check in
-sequence. CI runs one named check per matrix job through the same script and
-keeps the aggregate `quint` check; the journal's fresh-start verification is
-split into four `journal-verify-0` through `journal-verify-3` jobs. The matrix
-narrows to `tests` only when a pull request or push changes neither
-`verification/quint/` nor `.github/workflows/ci.yml`; any other change, or a
-comparison that cannot be made, runs all eight checks. The entry also runs
-`--check-anchors` on the three mutation scripts, which only checks that every
-fault still finds its anchor; a fault that no longer matches would otherwise
-leave its model unchanged and its check passing. The injections themselves need
-one `quint verify` per fault and are run by hand. Exit 0 from a fault script
-means each counterexample named the expected invariant; exit 1 means a mutation
+downloads Apalache on first use. `sh verification/quint/verify.sh tests` runs
+with Node 24 and `--backend=rust` without Java; the Apalache checks require
+Java 21. `models` and `journal-damaged` pass `apalache-invariant-after.json`
+(`search.invariant.mode=after`), which still checks every state from depth 0
+through `--max-steps` once per step after the transition disjunction.
+With no argument it runs every check in sequence. CI runs one named check per
+matrix job through `.github/workflows/quint.yml` and keeps the aggregate
+`quint` check; the journal's fresh-start verification is split into four
+`journal-verify-0` through `journal-verify-3` jobs. The matrix narrows to
+`tests` only when a pull request or push changes neither `verification/quint/`
+nor `.github/workflows/quint.yml`; any other change, or a comparison that
+cannot be made, runs all eight checks. The entry also runs `--check-anchors` on
+the three mutation scripts, which only checks that every fault still finds its
+anchor; a fault that no longer matches would otherwise leave its model
+unchanged and its check passing. The injections themselves need one
+`quint verify` per fault and are run by hand. Exit 0 from a fault script means
+each counterexample named the expected invariant; exit 1 means a mutation
 passed; exit 2 means injection or verification failed. Check the diagnostic
 before interpreting the result.
 
 The timeline is no longer modelled in Quint; the real-code `proptest`
-state-machine against a reference oracle and parser fuzz-style properties in
-`crates/umayado-decode/src/timeline.rs` own it, and `cargo-mutants` checks that
-the Rust tests catch mutations there.
+state-machine against a reference oracle in
+`crates/umayado-decode/src/timeline.rs` owns it, and `cargo-mutants` checks
+that the Rust tests catch mutations there.
 
 ## Journal model
 
