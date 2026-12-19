@@ -7,10 +7,15 @@
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping the supervisor kills any
 //! worker that is still alive.
 
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use umayado_ui_model::protocol::{HostCommand, WorkerEvent};
+
+static INHERITED_PIPES_ADOPTED: AtomicBool = AtomicBool::new(false);
 
 pub struct WorkerSupervisor {
     #[cfg(windows)]
@@ -88,20 +93,56 @@ impl Drop for WorkerSupervisor {
     }
 }
 
-/// Takes ownership of the two pipe handles the worker inherited.
-pub fn adopt_worker_pipes(
-    command_handle: usize,
-    event_handle: usize,
-) -> io::Result<(std::fs::File, std::fs::File)> {
+/// Takes ownership of the worker pipe handles named on this process's command
+/// line, at most once per process.
+///
+/// Returns `Ok(None)` when the process was not started with `--worker-pipes`.
+///
+/// # Errors
+///
+/// Returns an error when the arguments are malformed, the handles are not
+/// distinct inheritable pipes, or worker pipes are unsupported on this
+/// platform.
+pub fn adopt_inherited_worker_pipes() -> io::Result<Option<(File, File)>> {
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().as_deref() != Some(OsStr::new("--worker-pipes")) {
+        return Ok(None);
+    }
+    if INHERITED_PIPES_ADOPTED.swap(true, Ordering::SeqCst) {
+        return Err(io::Error::other("worker pipes were already adopted"));
+    }
+    let (Some(command), Some(event)) = (arguments.next(), arguments.next()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--worker-pipes requires two handle values",
+        ));
+    };
+    if arguments.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--worker-pipes takes exactly two handle values",
+        ));
+    }
+    let parse = |value: &OsStr| {
+        value
+            .to_str()
+            .and_then(|text| text.parse::<usize>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--worker-pipes handle value is invalid",
+                )
+            })
+    };
+    let command = parse(&command)?;
+    let event = parse(&event)?;
     #[cfg(windows)]
     {
-        let commands = win::adopt_handle(command_handle)?;
-        let events = win::adopt_handle(event_handle)?;
-        Ok((commands, events))
+        win::adopt_pipes(command, event).map(Some)
     }
     #[cfg(not(windows))]
     {
-        let _ = (command_handle, event_handle);
+        let _ = (command, event);
         Err(unsupported())
     }
 }
@@ -123,17 +164,18 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     use umayado_ui_model::protocol::{FrameDecoder, HostCommand, WorkerEvent, encode_frame};
     use windows::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
-        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE,
+        HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_PIPE,
+        GetFileType, OPEN_EXISTING,
     };
     use windows::Win32::System::JobObjects::{
         CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -154,7 +196,7 @@ mod win {
 
     pub(super) struct Supervisor {
         commands: Mutex<File>,
-        job: Option<OwnedHandle>,
+        job: Arc<Mutex<Option<OwnedHandle>>>,
     }
 
     impl Supervisor {
@@ -169,14 +211,16 @@ mod win {
                 process,
                 job,
             } = spawn_process(worker_exe)?;
+            let job = Arc::new(Mutex::new(Some(job)));
+            let reader_job = Arc::clone(&job);
             thread::Builder::new()
                 .name(String::from("umayado-worker-events"))
                 .spawn(move || {
-                    read_loop(events, process, &*on_event, &*on_exit);
+                    read_loop(events, process, &*on_event, &*on_exit, &reader_job);
                 })?;
             Ok(Self {
                 commands: Mutex::new(commands.into_file()),
-                job: Some(job),
+                job,
             })
         }
 
@@ -196,34 +240,89 @@ mod win {
         }
 
         pub(super) fn force_kill(&self) -> io::Result<()> {
-            let job = self
-                .job
-                .as_ref()
-                .ok_or_else(|| io::Error::other("worker job is already closed"))?;
-            unsafe { TerminateJobObject(job.raw(), FORCE_KILL_CODE) }.map_err(io::Error::from)
+            terminate(&self.job)
         }
 
         pub(super) fn close(&mut self) {
-            drop(self.job.take());
+            if let Ok(mut job) = self.job.lock() {
+                drop(job.take());
+            }
         }
     }
 
-    pub(super) fn adopt_handle(handle: usize) -> io::Result<File> {
-        let raw = handle as *mut c_void;
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE.0 {
+    fn terminate(job: &Mutex<Option<OwnedHandle>>) -> io::Result<()> {
+        let job = job
+            .lock()
+            .map_err(|_| io::Error::other("worker job lock is poisoned"))?;
+        let job = job
+            .as_ref()
+            .ok_or_else(|| io::Error::other("worker job is already closed"))?;
+        // SAFETY: `job` is a live job object handle held by the guard; terminating
+        // it signals every process in the job and does not consume the handle.
+        unsafe { TerminateJobObject(job.raw(), FORCE_KILL_CODE) }.map_err(io::Error::from)
+    }
+
+    pub(super) fn adopt_pipes(command: usize, event: usize) -> io::Result<(File, File)> {
+        if command == event {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker pipe handles must be distinct",
+            ));
+        }
+        let command = validate_pipe(command)?;
+        let event = validate_pipe(event)?;
+        // SAFETY: both handles were validated as distinct live inheritable pipe
+        // handles received from the parent process, and no other owner closes
+        // them; each `File` takes ownership once.
+        Ok(unsafe {
+            (
+                File::from_raw_handle(command.0),
+                File::from_raw_handle(event.0),
+            )
+        })
+    }
+
+    fn validate_pipe(raw: usize) -> io::Result<HANDLE> {
+        let handle = HANDLE(raw as *mut c_void);
+        if handle.is_invalid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "worker pipe handle is invalid",
             ));
         }
-        Ok(unsafe { File::from_raw_handle(raw) })
+        let mut flags = 0_u32;
+        // SAFETY: `GetHandleInformation` only queries flags for the given handle
+        // value; it does not dereference it or transfer ownership.
+        unsafe { GetHandleInformation(handle, &mut flags) }.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker pipe handle is not open",
+            )
+        })?;
+        if flags & HANDLE_FLAG_INHERIT.0 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker pipe handle is not inheritable",
+            ));
+        }
+        // SAFETY: `GetFileType` only queries the object kind for this handle and
+        // consumes no ownership.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker pipe handle is not a pipe",
+            ));
+        }
+        Ok(handle)
     }
 
     struct OwnedHandle(HANDLE);
 
-    // The handle is a kernel object handle. Closing it once is serialized by
-    // ownership, and signalling or waiting on it is safe from any thread.
+    // SAFETY: the handle is a kernel object handle; ownership serializes its
+    // single close and Win32 handle operations are safe from any thread.
     unsafe impl Send for OwnedHandle {}
+    // SAFETY: `OwnedHandle` exposes no interior mutation, and the Win32
+    // operations called on a shared handle are thread-safe.
     unsafe impl Sync for OwnedHandle {}
 
     impl OwnedHandle {
@@ -241,6 +340,8 @@ mod win {
         fn into_file(self) -> File {
             let raw = self.0;
             std::mem::forget(self);
+            // SAFETY: `self` is forgotten so the handle is transferred to `File`
+            // and closed exactly once by its new owner.
             unsafe { File::from_raw_handle(raw.0) }
         }
     }
@@ -248,6 +349,8 @@ mod win {
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: this owns the only close of a live handle; the check
+                // keeps invalid handles from being passed to `CloseHandle`.
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
@@ -296,8 +399,8 @@ mod win {
         let mut command_line: Vec<u16> = format!(
             "{} --worker-pipes {} {}",
             quote_arg(&worker_exe.to_string_lossy()),
-            handle_card(cmd_read.raw()),
-            handle_card(evt_write.raw()),
+            raw_handle_value(cmd_read.raw()),
+            raw_handle_value(evt_write.raw()),
         )
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -312,6 +415,9 @@ mod win {
         startup.lpAttributeList = attributes.pointer;
 
         let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: all pointers passed to `CreateProcessW` refer to live,
+        // NUL-terminated buffers or structures for the duration of the call,
+        // and the attribute list owns the handles it references.
         unsafe {
             CreateProcessW(
                 PCWSTR(application.as_ptr()),
@@ -344,40 +450,23 @@ mod win {
         process: OwnedHandle,
         on_event: &(dyn Fn(WorkerEvent) + Send),
         on_exit: &(dyn Fn(Option<i32>) + Send),
+        job: &Mutex<Option<OwnedHandle>>,
     ) {
         let mut reader = events.into_file();
-        let mut decoder = FrameDecoder::<WorkerEvent>::new();
-        let mut buffer = [0_u8; 8192];
-        let mut corrupt = false;
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if corrupt {
-                        continue;
-                    }
-                    decoder.push(&buffer[..count]);
-                    loop {
-                        match decoder.next_message() {
-                            Ok(Some(event)) => on_event(event),
-                            Ok(None) => break,
-                            Err(_) => {
-                                corrupt = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
+        let terminate_on_corrupt = || {
+            let _ = terminate(job);
+        };
+        read_events(&mut reader, on_event, &terminate_on_corrupt);
         drop(reader);
 
         let mut exit_code = None;
+        // SAFETY: `process` is a live process handle owned by this thread, and
+        // waiting on it does not consume or invalidate the handle.
         let wait = unsafe { WaitForSingleObject(process.raw(), INFINITE) };
         if wait == WAIT_OBJECT_0 {
             let mut code = 0_u32;
+            // SAFETY: `process` is a live process handle and `code` is a writable
+            // local that the call only writes.
             if unsafe { GetExitCodeProcess(process.raw(), &mut code) }.is_ok() {
                 exit_code = Some(code as i32);
             }
@@ -386,12 +475,45 @@ mod win {
         on_exit(exit_code);
     }
 
+    fn read_events(
+        reader: &mut File,
+        on_event: &(dyn Fn(WorkerEvent) + Send),
+        on_corrupt: &dyn Fn(),
+    ) {
+        let mut decoder = FrameDecoder::<WorkerEvent>::new();
+        let mut buffer = [0_u8; 8192];
+        'read: loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    decoder.push(&buffer[..count]);
+                    loop {
+                        match decoder.next_message() {
+                            Ok(Some(event)) => on_event(event),
+                            Ok(None) => break,
+                            Err(_) => {
+                                on_corrupt();
+                                break 'read;
+                            }
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+
     fn create_job() -> io::Result<OwnedHandle> {
         let job =
+            // SAFETY: `CreateJobObjectW` receives no security descriptor or name and
+            // returns a fresh handle that is checked before being stored.
             unsafe { CreateJobObjectW(None, PCWSTR(std::ptr::null())) }.map_err(io::Error::from)?;
         let job = OwnedHandle::new(job)?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `job` is live and the limits structure is valid for the call;
+        // the extended limit info class matches the structure passed.
         unsafe {
             SetInformationJobObject(
                 job.raw(),
@@ -416,6 +538,8 @@ mod win {
         let attributes = security_attributes();
         let mut read = HANDLE::default();
         let mut write = HANDLE::default();
+        // SAFETY: the output handles are writable locals and the attributes
+        // structure is valid for the call; handles are checked once returned.
         unsafe {
             CreatePipe(
                 &raw mut read,
@@ -431,11 +555,15 @@ mod win {
     }
 
     fn clear_inherit(handle: &OwnedHandle) -> io::Result<()> {
+        // SAFETY: `handle` is a live handle owned by the caller, and this only
+        // clears its inheritance flag.
         unsafe { SetHandleInformation(handle.raw(), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
             .map_err(io::Error::from)
     }
 
     fn mark_inherit(handle: &OwnedHandle) -> io::Result<()> {
+        // SAFETY: `handle` is a live handle owned by the caller, and this only
+        // sets its inheritance flag.
         unsafe { SetHandleInformation(handle.raw(), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
             .map_err(io::Error::from)
     }
@@ -443,6 +571,8 @@ mod win {
     fn open_nul(access: u32) -> io::Result<OwnedHandle> {
         let name: Vec<u16> = "NUL".encode_utf16().chain(std::iter::once(0)).collect();
         let attributes = security_attributes();
+        // SAFETY: `name` is a live NUL-terminated buffer and `attributes` is
+        // valid for the call; the returned handle is checked by `OwnedHandle`.
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(name.as_ptr()),
@@ -467,6 +597,8 @@ mod win {
         fn new(handles: &[HANDLE], jobs: &[HANDLE]) -> io::Result<Self> {
             let count = 2_u32;
             let mut bytes = 0_usize;
+            // SAFETY: a null attribute-list pointer asks the API for the needed
+            // size and only writes into `bytes`.
             unsafe {
                 let _ = InitializeProcThreadAttributeList(None, count, None, &mut bytes);
             }
@@ -478,12 +610,16 @@ mod win {
             let words = bytes.div_ceil(size_of::<usize>());
             let mut buffer = vec![0_usize; words];
             let pointer = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
+            // SAFETY: `buffer` holds at least `bytes` bytes, aligned for the
+            // attribute list, and stays alive alongside the returned value.
             unsafe { InitializeProcThreadAttributeList(Some(pointer), count, None, &mut bytes) }
                 .map_err(io::Error::from)?;
             let list = Self {
                 _buffer: buffer,
                 pointer,
             };
+            // SAFETY: `list` owns an initialized attribute list and the handle
+            // slice stays alive through the call.
             unsafe {
                 UpdateProcThreadAttribute(
                     list.pointer,
@@ -496,6 +632,8 @@ mod win {
                 )
             }
             .map_err(io::Error::from)?;
+            // SAFETY: `list` owns an initialized attribute list and the job
+            // slice stays alive through the call.
             unsafe {
                 UpdateProcThreadAttribute(
                     list.pointer,
@@ -514,11 +652,13 @@ mod win {
 
     impl Drop for AttrList {
         fn drop(&mut self) {
+            // SAFETY: `self.pointer` was initialized by this value and is
+            // deleted exactly once here before its backing buffer drops.
             unsafe { DeleteProcThreadAttributeList(self.pointer) };
         }
     }
 
-    fn handle_card(handle: HANDLE) -> usize {
+    fn raw_handle_value(handle: HANDLE) -> usize {
         handle.0 as usize
     }
 
@@ -548,5 +688,51 @@ mod win {
         quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
         quoted.push('"');
         quoted
+    }
+
+    #[cfg(all(test, not(miri)))]
+    mod tests {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::*;
+
+        #[test]
+        fn a_corrupt_event_frame_asks_to_terminate_and_returns_promptly() {
+            let (read, write) = create_pipe().expect("pipe");
+            let mut reader = read.into_file();
+            let mut writer = write.into_file();
+            writer
+                .write_all(&0_u32.to_le_bytes())
+                .expect("corrupt frame");
+            writer.flush().expect("flush");
+            let corrupt = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&corrupt);
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let on_event = |_: WorkerEvent| {};
+                let on_corrupt = || seen.store(true, Ordering::SeqCst);
+                read_events(&mut reader, &on_event, &on_corrupt);
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("read loop did not stop on a corrupt frame");
+            assert!(corrupt.load(Ordering::SeqCst));
+            drop(writer);
+        }
+
+        #[test]
+        fn adopted_pipe_handles_must_be_distinct_inheritable_pipes() {
+            let (read, write) = create_pipe().expect("pipe");
+            let read_value = raw_handle_value(read.raw());
+            assert!(validate_pipe(read_value).is_ok());
+            assert!(validate_pipe(raw_handle_value(write.raw())).is_ok());
+            assert!(adopt_pipes(read_value, read_value).is_err());
+            assert!(validate_pipe(0).is_err());
+            let nul = open_nul(GENERIC_READ.0).expect("nul");
+            assert!(validate_pipe(raw_handle_value(nul.raw())).is_err());
+        }
     }
 }

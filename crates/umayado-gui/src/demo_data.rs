@@ -6,8 +6,8 @@ use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, Summary, WorkerEvent};
 
-pub(crate) const FIXTURE_OFFSET_S: u64 = 2_172;
-pub(crate) const FIXTURE_TOTAL_S: u64 = 5_538;
+pub(crate) const FIXTURE_OFFSET_S: u64 = 36 * 60 + 12;
+pub(crate) const FIXTURE_TOTAL_S: u64 = 60 * 60 + 32 * 60 + 18;
 pub(crate) const DEMO_INPUT: &str = "demo/2026-12-08_座談会_街の本屋.m4a";
 
 pub(crate) fn demo_input_path() -> PathBuf {

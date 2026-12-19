@@ -2,9 +2,9 @@
 
 use umayado_core::SamplePos;
 
-const FOLD_MS: u64 = 1_000;
-const DECAY: u64 = 8;
-const STRETCH_LIMIT: u64 = u32::MAX as u64;
+const MIN_SAMPLE_WINDOW_MS: u64 = 1_000;
+const EWMA_DECAY_DENOM: u64 = 8;
+const MAX_FOLD_CONTRIBUTION: u64 = u32::MAX as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
@@ -31,10 +31,10 @@ struct Pace {
 
 impl Pace {
     fn fold(self, samples: u64, ms: u64) -> Self {
-        let keep = |sum: u64| sum - sum / DECAY;
+        let keep = |sum: u64| sum - sum / EWMA_DECAY_DENOM;
         Self {
-            samples: keep(self.samples) + samples.min(STRETCH_LIMIT),
-            ms: keep(self.ms) + ms.min(STRETCH_LIMIT),
+            samples: keep(self.samples) + samples.min(MAX_FOLD_CONTRIBUTION),
+            ms: keep(self.ms) + ms.min(MAX_FOLD_CONTRIBUTION),
         }
     }
 
@@ -73,7 +73,7 @@ impl WorkClock {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Mark {
+struct WindowStart {
     at_ms: u64,
     decoded: SamplePos,
 }
@@ -88,7 +88,7 @@ pub struct EtaEstimator {
     decoded: SamplePos,
     total: Option<SamplePos>,
     clock: WorkClock,
-    mark: Option<Mark>,
+    window_start: Option<WindowStart>,
     pace: Pace,
 }
 
@@ -103,19 +103,19 @@ impl EtaEstimator {
     pub fn update(&mut self, now_ms: u64, progress: Progress) -> ProgressSnapshot {
         self.decoded = progress.decoded;
         self.total = progress.total;
-        let here = Mark {
+        let here = WindowStart {
             at_ms: self.clock.at(now_ms),
             decoded: progress.decoded,
         };
-        match self.mark {
-            Some(mark) if !progress.replayed && mark.decoded <= here.decoded => {
-                let ms = here.at_ms.saturating_sub(mark.at_ms);
-                if ms >= FOLD_MS {
-                    self.pace = self.pace.fold(here.decoded.since(mark.decoded), ms);
-                    self.mark = Some(here);
+        match self.window_start {
+            Some(start) if !progress.replayed && start.decoded <= here.decoded => {
+                let ms = here.at_ms.saturating_sub(start.at_ms);
+                if ms >= MIN_SAMPLE_WINDOW_MS {
+                    self.pace = self.pace.fold(here.decoded.since(start.decoded), ms);
+                    self.window_start = Some(here);
                 }
             }
-            _ => self.mark = Some(here),
+            _ => self.window_start = Some(here),
         }
         self.snapshot()
     }
@@ -161,7 +161,7 @@ mod proofs {
 
     #[kani::proof]
     fn a_pace_stays_bounded_however_long_a_job_runs() {
-        let bound = DECAY * STRETCH_LIMIT + DECAY;
+        let bound = EWMA_DECAY_DENOM * MAX_FOLD_CONTRIBUTION + EWMA_DECAY_DENOM;
         let pace = Pace {
             samples: kani::any(),
             ms: kani::any(),

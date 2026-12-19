@@ -617,7 +617,7 @@ impl Request<'_> {
     ///
     /// Returns an error when the library cannot transcribe or reports no result.
     pub fn transcribe(&self) -> Result<String, EngineError> {
-        self.transcribe_cancellable_or_not(None)
+        self.recognise(None).map(|(text, _)| text)
     }
 
     /// Runs the recognition and returns the text, stopping cooperatively when
@@ -629,14 +629,7 @@ impl Request<'_> {
     /// result, or an error whose [`EngineError::is_cancelled`] is true when
     /// the request was cancelled.
     pub fn transcribe_cancellable(&self, cancel: &CancelFlag) -> Result<String, EngineError> {
-        self.transcribe_cancellable_or_not(Some(cancel))
-    }
-
-    fn transcribe_cancellable_or_not(
-        &self,
-        cancel: Option<&CancelFlag>,
-    ) -> Result<String, EngineError> {
-        self.recognise(cancel).map(|(text, _)| text)
+        self.recognise(Some(cancel)).map(|(text, _)| text)
     }
 
     /// Runs the recognition and returns the text with the pieces it is made of
@@ -649,7 +642,7 @@ impl Request<'_> {
     ///
     /// Returns an error when the library cannot transcribe or reports no result.
     pub fn transcribe_timed(&self) -> Result<(String, Vec<(Span, String)>), EngineError> {
-        self.transcribe_timed_or_not(None)
+        self.transcribe_timed_with_cancel(None)
     }
 
     /// Runs the recognition with timestamps, stopping cooperatively when
@@ -664,10 +657,10 @@ impl Request<'_> {
         &self,
         cancel: &CancelFlag,
     ) -> Result<(String, Vec<(Span, String)>), EngineError> {
-        self.transcribe_timed_or_not(Some(cancel))
+        self.transcribe_timed_with_cancel(Some(cancel))
     }
 
-    fn transcribe_timed_or_not(
+    fn transcribe_timed_with_cancel(
         &self,
         cancel: Option<&CancelFlag>,
     ) -> Result<(String, Vec<(Span, String)>), EngineError> {

@@ -65,13 +65,21 @@ impl ProcessWorkerHost {
     }
 }
 
-fn report_failure(actions: &ActionSink, error: &io::Error) {
+fn journal_exists(output: &Mutex<Option<PathBuf>>) -> bool {
+    output
+        .lock()
+        .ok()
+        .and_then(|path| path.clone())
+        .is_some_and(|path| umayado::app::state_path(&path).exists())
+}
+
+fn report_spawn_failure(actions: &ActionSink, error: &io::Error, journal_exists: bool) {
     actions(UiAction::WorkerEvent(WorkerEvent::Refused(
         error.to_string(),
     )));
     actions(UiAction::WorkerExited {
         code: None,
-        journal_exists: false,
+        journal_exists,
     });
 }
 
@@ -92,21 +100,17 @@ impl WorkerHost for ProcessWorkerHost {
             if exited.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let journal_exists = output
-                .lock()
-                .ok()
-                .and_then(|path| path.clone())
-                .is_some_and(|path| umayado::app::state_path(&path).exists());
             exit_actions(UiAction::WorkerExited {
                 code,
-                journal_exists,
+                journal_exists: journal_exists(&output),
             });
         };
         match WorkerSupervisor::spawn(&self.program, on_event, on_exit) {
             Ok(supervisor) => self.supervisor = Some(supervisor),
             Err(error) => {
                 self.exited.store(true, Ordering::Release);
-                report_failure(&actions, &error);
+                let journal_exists = journal_exists(&self.output);
+                report_spawn_failure(&actions, &error, journal_exists);
             }
         }
     }
@@ -121,11 +125,9 @@ impl WorkerHost for ProcessWorkerHost {
             Some(supervisor) => supervisor.send(&command),
             None => return,
         };
-        if let Err(error) = sent {
-            self.exited.store(true, Ordering::Release);
-            self.supervisor = None;
-            if let Some(actions) = self.actions.as_ref() {
-                report_failure(actions, &error);
+        if sent.is_err() {
+            if let Some(supervisor) = self.supervisor.take() {
+                let _ = supervisor.force_kill();
             }
             return;
         }
@@ -360,6 +362,48 @@ mod tests {
     }
 
     #[test]
+    fn journal_exists_checks_the_state_file_beside_the_output() {
+        let dir = std::env::temp_dir().join(format!("umayado-gui-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("audio.txt");
+        let state = umayado::app::state_path(&output);
+        let _ = std::fs::remove_file(&state);
+        let slot = Mutex::new(Some(output));
+        assert!(!journal_exists(&slot));
+        std::fs::write(&state, b"state").unwrap();
+        assert!(journal_exists(&slot));
+        assert!(!journal_exists(&Mutex::new(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_spawn_failure_reports_the_refusal_then_one_exit_with_the_journal_flag() {
+        let (sender, receiver) = mpsc::channel();
+        let sink: ActionSink = Arc::new(move |action| {
+            let _ = sender.send(action);
+        });
+        report_spawn_failure(&sink, &io::Error::other("no worker"), true);
+        let refusal = receiver.recv_timeout(Duration::from_secs(5)).ok();
+        assert!(
+            matches!(
+                refusal,
+                Some(UiAction::WorkerEvent(WorkerEvent::Refused(ref reason)))
+                    if reason.contains("no worker")
+            ),
+            "expected a refusal, got {refusal:?}"
+        );
+        let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
+        assert_eq!(
+            exit,
+            Some(UiAction::WorkerExited {
+                code: None,
+                journal_exists: true,
+            })
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn a_missing_worker_reports_a_refusal_and_its_exit_once() {
         let (sender, receiver) = mpsc::channel();
         let sink: ActionSink = Arc::new(move |action| {
@@ -387,6 +431,64 @@ mod tests {
 
         host.send(HostCommand::Cancel);
         host.force_kill();
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_send_failure_on_a_started_worker_does_not_emit_its_own_exit() {
+        use umayado_ui_model::protocol::{
+            JobPath, JobSpec, MAX_FRAME_BYTES, ModelChoice, ModelSelection,
+        };
+
+        let (sender, receiver) = mpsc::channel();
+        let sink: ActionSink = Arc::new(move |action| {
+            let _ = sender.send(action);
+        });
+        let mut host = ProcessWorkerHost::new(std::env::current_exe().unwrap());
+        host.spawn(sink);
+        let model = ModelChoice::File(JobPath::from("model.gguf".to_owned()));
+        let spec = JobSpec {
+            input: JobPath::from("input.wav".to_owned()),
+            output: JobPath::from("output.txt".to_owned()),
+            models: ModelSelection {
+                asr: ModelChoice::Managed {
+                    folder: JobPath::from("models".to_owned()),
+                    selector: "a".repeat(MAX_FRAME_BYTES + 1),
+                },
+                vad: model.clone(),
+                diarization: Some(model),
+            },
+        };
+        host.send(HostCommand::Start(spec));
+        assert!(
+            host.supervisor.is_none(),
+            "send failure left the supervisor active"
+        );
+
+        let mut exited = false;
+        loop {
+            let wait = if exited {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(10)
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(UiAction::WorkerExited { .. }) => {
+                    assert!(!exited, "a second exit was reported");
+                    exited = true;
+                }
+                Ok(UiAction::WorkerEvent(WorkerEvent::Refused(reason))) => {
+                    assert!(
+                        !reason.contains("worker command exceeds a frame"),
+                        "send failure emitted its own refusal: {reason}"
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(exited, "the worker exit was never reported");
         assert!(receiver.try_recv().is_err());
     }
 

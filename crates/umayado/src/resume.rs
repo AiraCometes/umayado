@@ -1108,7 +1108,7 @@ pub(crate) trait StreamObserver {
 
     fn turns_settled(&self, turns: Vec<Turn>, watermark: SamplePos);
 
-    fn replay_state(&self, replayed: bool);
+    fn set_replaying(&self, replayed: bool);
 }
 
 pub(crate) struct Resume<'a, F> {
@@ -1158,7 +1158,7 @@ where
 impl<F> Resume<'_, F> {
     fn note_replay(&self) {
         if let Some(observer) = self.observer {
-            observer.replay_state(self.journal.is_replaying());
+            observer.set_replaying(self.journal.is_replaying());
         }
     }
 }
@@ -1201,7 +1201,7 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
 
     fn note_replay(&self) {
         if let Some(observer) = self.observer {
-            observer.replay_state(self.journal.is_replaying());
+            observer.set_replaying(self.journal.is_replaying());
         }
     }
 

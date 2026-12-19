@@ -15,18 +15,19 @@ impl Rgb {
 
     /// This color with `percent` of `other` over it.
     #[must_use]
-    pub fn mix(self, other: Self, percent: u8) -> Self {
-        let over = u32::from(percent.min(100));
-        let channel = |from: u8, to: u8| {
-            let sum = u32::from(from) * (100 - over) + u32::from(to) * over;
-            ((sum + 50) / 100) as u8
-        };
+    pub const fn mix(self, other: Self, percent: u8) -> Self {
+        let over = if percent > 100 { 100 } else { percent } as u32;
         Self {
-            r: channel(self.r, other.r),
-            g: channel(self.g, other.g),
-            b: channel(self.b, other.b),
+            r: mix_channel(self.r, other.r, over),
+            g: mix_channel(self.g, other.g, over),
+            b: mix_channel(self.b, other.b, over),
         }
     }
+}
+
+const fn mix_channel(from: u8, to: u8, over: u32) -> u8 {
+    let sum = (from as u32) * (100 - over) + (to as u32) * over;
+    ((sum + 50) / 100) as u8
 }
 
 const WHITE: Rgb = Rgb::hex(0xff_ff_ff);
@@ -126,14 +127,18 @@ pub const CATPPUCCIN_LATTE: Primitives = Primitives {
     green: Rgb::hex(0x40_a0_2b),
 };
 
+const CATPPUCCIN_MOCHA_BASE: Rgb = Rgb::hex(0x1e_1e_2e);
+const CATPPUCCIN_MOCHA_SURFACE_0: Rgb = Rgb::hex(0x31_32_44);
+const CATPPUCCIN_MOCHA_SURFACE_1: Rgb = Rgb::hex(0x45_47_5a);
+
 /// Base, halfway to Surface 0, Surface 0, Surface 1, Text, Subtext 0, Overlay 1,
 /// Mauve, Red, Yellow and Green. Mocha's Mantle and Crust are darker than its
 /// Base, so its raised layers are the Surface colors.
 pub const CATPPUCCIN_MOCHA: Primitives = Primitives {
-    base: Rgb::hex(0x1e_1e_2e),
-    surface: Rgb::hex(0x28_28_39),
-    chrome: Rgb::hex(0x31_32_44),
-    elevated: Rgb::hex(0x45_47_5a),
+    base: CATPPUCCIN_MOCHA_BASE,
+    surface: CATPPUCCIN_MOCHA_BASE.mix(CATPPUCCIN_MOCHA_SURFACE_0, 50),
+    chrome: CATPPUCCIN_MOCHA_SURFACE_0,
+    elevated: CATPPUCCIN_MOCHA_SURFACE_1,
     text: Rgb::hex(0xcd_d6_f4),
     subtext: Rgb::hex(0xa6_ad_c8),
     faint: Rgb::hex(0x7f_84_9c),
@@ -143,14 +148,18 @@ pub const CATPPUCCIN_MOCHA: Primitives = Primitives {
     green: Rgb::hex(0xa6_e3_a1),
 };
 
+const ROSE_PINE_DAWN_BASE: Rgb = Rgb::hex(0xfa_f4_ed);
+const ROSE_PINE_DAWN_OVERLAY: Rgb = Rgb::hex(0xf2_e9_e1);
+const ROSE_PINE_DAWN_HIGHLIGHT_MED: Rgb = Rgb::hex(0xdf_da_d9);
+
 /// Base, halfway to Overlay, Overlay, Highlight Med, Text, Subtle, Muted, Pine,
 /// Love, Gold and Foam. Dawn's Surface is lighter than its Base, so it cannot
 /// be a step in this order.
 pub const ROSE_PINE_DAWN: Primitives = Primitives {
-    base: Rgb::hex(0xfa_f4_ed),
-    surface: Rgb::hex(0xf6_ef_e7),
-    chrome: Rgb::hex(0xf2_e9_e1),
-    elevated: Rgb::hex(0xdf_da_d9),
+    base: ROSE_PINE_DAWN_BASE,
+    surface: ROSE_PINE_DAWN_BASE.mix(ROSE_PINE_DAWN_OVERLAY, 50),
+    chrome: ROSE_PINE_DAWN_OVERLAY,
+    elevated: ROSE_PINE_DAWN_HIGHLIGHT_MED,
     text: Rgb::hex(0x46_42_61),
     subtext: Rgb::hex(0x79_75_93),
     faint: Rgb::hex(0x98_93_a5),
@@ -176,14 +185,18 @@ pub const ROSE_PINE_MAIN: Primitives = Primitives {
     green: Rgb::hex(0x9c_cf_d8),
 };
 
+const DRACULA_BACKGROUND: Rgb = Rgb::hex(0x28_2a_36);
+const DRACULA_LIGHTER: Rgb = Rgb::hex(0x34_37_46);
+const DRACULA_SELECTION: Rgb = Rgb::hex(0x44_47_5a);
+
 /// Background, halfway to its Lighter variant, Lighter, Selection, Foreground,
 /// Comment, Purple, Red, Yellow and Green. Dracula has one gray, so `subtext` and
 /// `faint` both start from Comment.
 pub const DRACULA: Primitives = Primitives {
-    base: Rgb::hex(0x28_2a_36),
-    surface: Rgb::hex(0x2e_31_3e),
-    chrome: Rgb::hex(0x34_37_46),
-    elevated: Rgb::hex(0x44_47_5a),
+    base: DRACULA_BACKGROUND,
+    surface: DRACULA_BACKGROUND.mix(DRACULA_LIGHTER, 50),
+    chrome: DRACULA_LIGHTER,
+    elevated: DRACULA_SELECTION,
     text: Rgb::hex(0xf8_f8_f2),
     subtext: Rgb::hex(0x62_72_a4),
     faint: Rgb::hex(0x62_72_a4),

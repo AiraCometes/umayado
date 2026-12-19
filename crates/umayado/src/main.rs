@@ -42,10 +42,19 @@ const USAGE: &str = "\
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if args.first().and_then(|arg| arg.to_str()) == Some("--worker-pipes") {
-        return worker_pipes(&args[1..]);
+    match umayado::supervisor::adopt_inherited_worker_pipes() {
+        Ok(Some((commands, events))) => return worker_pipes(commands, events),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("worker のパイプを使えません: {error}");
+            return if error.kind() == std::io::ErrorKind::InvalidInput {
+                ExitCode::from(2)
+            } else {
+                ExitCode::from(1)
+            };
+        }
     }
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut args = args.into_iter();
     match parse(&mut args) {
         Ok(Command::Help) => {
@@ -61,31 +70,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn worker_pipes(args: &[OsString]) -> ExitCode {
-    let [command_handle, event_handle] = args else {
-        eprintln!("--worker-pipes には 2 つのハンドル番号が必要です");
-        return ExitCode::from(2);
-    };
-    let handles = command_handle
-        .to_str()
-        .and_then(|text| text.parse::<usize>().ok())
-        .zip(
-            event_handle
-                .to_str()
-                .and_then(|text| text.parse::<usize>().ok()),
-        );
-    let Some((command_handle, event_handle)) = handles else {
-        eprintln!("--worker-pipes のハンドル番号が不正です");
-        return ExitCode::from(2);
-    };
-    let (commands, events) =
-        match umayado::supervisor::adopt_worker_pipes(command_handle, event_handle) {
-            Ok(pipes) => pipes,
-            Err(error) => {
-                eprintln!("worker のパイプを使えません: {error}");
-                return ExitCode::from(1);
-            }
-        };
+fn worker_pipes(commands: std::fs::File, events: std::fs::File) -> ExitCode {
     let dll = match program_folder() {
         Ok(folder) => folder.join("speech.dll"),
         Err(refusal) => return fail(&refusal),

@@ -202,6 +202,14 @@ fn a_message_fills_a_frame_to_the_limit_and_no_further() {
 }
 
 #[test]
+fn a_length_beyond_u32_is_refused_without_truncation() {
+    assert_eq!(
+        super::wire::write_length(usize::MAX, &mut Vec::new()),
+        Err(TooLong)
+    );
+}
+
+#[test]
 fn a_corrupt_payload_says_what_is_wrong() {
     assert_eq!(refused(&framed(&[0])), Invalid::Tag(0));
     assert_eq!(refused(&framed(&[9])), Invalid::Tag(9));

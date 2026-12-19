@@ -164,7 +164,7 @@ impl Message for WorkerEvent {}
 /// Returns [`TooLong`] when the payload would pass [`MAX_FRAME_BYTES`].
 pub fn encode_frame<M: Message>(message: &M) -> Result<Vec<u8>, TooLong> {
     let mut frame = vec![0; PREFIX_BYTES];
-    message.write(&mut frame);
+    message.write(&mut frame)?;
     let length = frame.len() - PREFIX_BYTES;
     if length > MAX_FRAME_BYTES {
         return Err(TooLong);
@@ -270,12 +270,12 @@ impl<M: Message> FrameDecoder<M> {
 mod wire {
     use super::{
         HeardRegion, HostCommand, Invalid, JobPath, JobSpec, ModelChoice, ModelSelection, Progress,
-        Recognition, SamplePos, SettledTurns, SkippedAudio, Span, Summary, Token, Turn,
+        Recognition, SamplePos, SettledTurns, SkippedAudio, Span, Summary, Token, TooLong, Turn,
         WorkerEvent,
     };
 
     pub trait Wire: Sized {
-        fn write(&self, out: &mut Vec<u8>);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong>;
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid>;
     }
 
@@ -290,8 +290,9 @@ mod wire {
     macro_rules! integers {
         ($($integer:ty),*) => {$(
             impl Wire for $integer {
-                fn write(&self, out: &mut Vec<u8>) {
+                fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
                     out.extend_from_slice(&self.to_le_bytes());
+                    Ok(())
                 }
 
                 fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -309,8 +310,9 @@ mod wire {
     macro_rules! fields {
         ($($name:ident { $($field:ident),* })*) => {$(
             impl Wire for $name {
-                fn write(&self, out: &mut Vec<u8>) {
-                    $(self.$field.write(out);)*
+                fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+                    $(self.$field.write(out)?;)*
+                    Ok(())
                 }
 
                 fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -330,8 +332,9 @@ mod wire {
     }
 
     impl Wire for bool {
-        fn write(&self, out: &mut Vec<u8>) {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
             out.push(u8::from(*self));
+            Ok(())
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -344,11 +347,12 @@ mod wire {
     }
 
     impl<T: Wire> Wire for Option<T> {
-        fn write(&self, out: &mut Vec<u8>) {
-            self.is_some().write(out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.is_some().write(out)?;
             if let Some(value) = self {
-                value.write(out);
+                value.write(out)?;
             }
+            Ok(())
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -356,8 +360,9 @@ mod wire {
         }
     }
 
-    fn write_length(length: usize, out: &mut Vec<u8>) {
-        (length as u32).write(out);
+    pub(super) fn write_length(length: usize, out: &mut Vec<u8>) -> Result<(), TooLong> {
+        let length = u32::try_from(length).map_err(|_| TooLong)?;
+        length.write(out)
     }
 
     fn read_length(bytes: &mut &[u8]) -> Result<usize, Invalid> {
@@ -365,23 +370,29 @@ mod wire {
     }
 
     impl<T: Wire> Wire for Vec<T> {
-        fn write(&self, out: &mut Vec<u8>) {
-            write_length(self.len(), out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            write_length(self.len(), out)?;
             for value in self {
-                value.write(out);
+                value.write(out)?;
             }
+            Ok(())
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
             let count = read_length(bytes)?;
-            (0..count).map(|_| T::read(bytes)).collect()
+            let mut values = Vec::new();
+            for _ in 0..count {
+                values.push(T::read(bytes)?);
+            }
+            Ok(values)
         }
     }
 
     impl Wire for String {
-        fn write(&self, out: &mut Vec<u8>) {
-            write_length(self.len(), out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            write_length(self.len(), out)?;
             out.extend_from_slice(self.as_bytes());
+            Ok(())
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -393,8 +404,8 @@ mod wire {
     }
 
     impl Wire for JobPath {
-        fn write(&self, out: &mut Vec<u8>) {
-            self.0.write(out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.0.write(out)
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -403,8 +414,8 @@ mod wire {
     }
 
     impl Wire for SamplePos {
-        fn write(&self, out: &mut Vec<u8>) {
-            self.index().write(out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.index().write(out)
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -413,9 +424,9 @@ mod wire {
     }
 
     impl Wire for Span {
-        fn write(&self, out: &mut Vec<u8>) {
-            self.start().write(out);
-            self.end().write(out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.start().write(out)?;
+            self.end().write(out)
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -425,9 +436,9 @@ mod wire {
     }
 
     impl Wire for Turn {
-        fn write(&self, out: &mut Vec<u8>) {
-            self.span.write(out);
-            self.speaker.write(out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.span.write(out)?;
+            self.speaker.write(out)
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -439,9 +450,9 @@ mod wire {
     }
 
     impl Wire for Token {
-        fn write(&self, out: &mut Vec<u8>) {
-            self.span.write(out);
-            (self.text_end as u64).write(out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.span.write(out)?;
+            (self.text_end as u64).write(out)
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -453,13 +464,14 @@ mod wire {
     }
 
     impl Wire for Recognition {
-        fn write(&self, out: &mut Vec<u8>) {
-            write_length(self.text().len(), out);
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            write_length(self.text().len(), out)?;
             out.extend_from_slice(self.text().as_bytes());
-            write_length(self.tokens().len(), out);
+            write_length(self.tokens().len(), out)?;
             for token in self.tokens() {
-                token.write(out);
+                token.write(out)?;
             }
+            Ok(())
         }
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
@@ -469,16 +481,16 @@ mod wire {
     }
 
     impl Wire for ModelChoice {
-        fn write(&self, out: &mut Vec<u8>) {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
             match self {
                 Self::File(path) => {
                     out.push(0);
-                    path.write(out);
+                    path.write(out)
                 }
                 Self::Managed { folder, selector } => {
                     out.push(1);
-                    folder.write(out);
-                    selector.write(out);
+                    folder.write(out)?;
+                    selector.write(out)
                 }
             }
         }
@@ -496,14 +508,20 @@ mod wire {
     }
 
     impl Wire for HostCommand {
-        fn write(&self, out: &mut Vec<u8>) {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
             match self {
                 Self::Start(job) => {
                     out.push(1);
-                    job.write(out);
+                    job.write(out)
                 }
-                Self::Pause => out.push(2),
-                Self::Cancel => out.push(3),
+                Self::Pause => {
+                    out.push(2);
+                    Ok(())
+                }
+                Self::Cancel => {
+                    out.push(3);
+                    Ok(())
+                }
             }
         }
 
@@ -518,30 +536,39 @@ mod wire {
     }
 
     impl Wire for WorkerEvent {
-        fn write(&self, out: &mut Vec<u8>) {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
             match self {
-                Self::Ready => out.push(1),
+                Self::Ready => {
+                    out.push(1);
+                    Ok(())
+                }
                 Self::Progress(progress) => {
                     out.push(2);
-                    progress.write(out);
+                    progress.write(out)
                 }
                 Self::RegionHeard(region) => {
                     out.push(3);
-                    region.write(out);
+                    region.write(out)
                 }
                 Self::TurnsSettled(settled) => {
                     out.push(4);
-                    settled.write(out);
+                    settled.write(out)
                 }
-                Self::Paused => out.push(5),
-                Self::Cancelled => out.push(6),
+                Self::Paused => {
+                    out.push(5);
+                    Ok(())
+                }
+                Self::Cancelled => {
+                    out.push(6);
+                    Ok(())
+                }
                 Self::Finished(summary) => {
                     out.push(7);
-                    summary.write(out);
+                    summary.write(out)
                 }
                 Self::Refused(reason) => {
                     out.push(8);
-                    reason.write(out);
+                    reason.write(out)
                 }
             }
         }
@@ -588,7 +615,7 @@ mod proofs {
             replayed: kani::any(),
         };
         let mut payload = Vec::with_capacity(19);
-        sent.write(&mut payload);
+        assert!(sent.write(&mut payload).is_ok());
         assert!(decode_payload::<Progress>(&payload) == Ok(sent));
     }
 

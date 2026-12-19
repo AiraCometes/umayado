@@ -227,7 +227,7 @@ impl StreamObserver for Reporter<'_> {
         self.emit(WorkerEvent::TurnsSettled(SettledTurns { turns, watermark }));
     }
 
-    fn replay_state(&self, replayed: bool) {
+    fn set_replaying(&self, replayed: bool) {
         self.replayed.set(replayed);
     }
 }
@@ -248,6 +248,27 @@ fn stop_outcome(control: Option<&JobControl>) -> Option<StreamOutcome> {
     match control?.requested()? {
         StopKind::Pause => Some(StreamOutcome::Paused),
         StopKind::Cancel => Some(StreamOutcome::Cancelled),
+    }
+}
+
+fn discard_state(output: &Path) -> io::Result<()> {
+    match fs::remove_file(state_path(output)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn stop_before_ready(
+    control: Option<&JobControl>,
+    output: &Path,
+) -> Result<Option<StreamOutcome>, Refusal> {
+    match stop_outcome(control) {
+        Some(StreamOutcome::Cancelled) => {
+            discard_state(output).map_err(|error| Refusal::journal(&state_path(output), error))?;
+            Ok(Some(StreamOutcome::Cancelled))
+        }
+        outcome => Ok(outcome),
     }
 }
 
@@ -316,7 +337,7 @@ fn run_job(
     if output_taken {
         return settle(&checkpoint, key, output).map(StreamOutcome::Finished);
     }
-    if let Some(outcome) = stop_outcome(control) {
+    if let Some(outcome) = stop_before_ready(control, output)? {
         return Ok(outcome);
     }
 
@@ -332,7 +353,7 @@ fn run_job(
         .as_ref()
         .map(|model| load(model, Task::Diarization))
         .transpose()?;
-    if let Some(outcome) = stop_outcome(control) {
+    if let Some(outcome) = stop_before_ready(control, output)? {
         return Ok(outcome);
     }
 
@@ -340,7 +361,7 @@ fn run_job(
         .map_err(|error| Refusal::state(&checkpoint, error))?;
     check_output(output)?;
     if let Some(observer) = observer {
-        observer.replay_state(journal.is_replaying());
+        observer.set_replaying(journal.is_replaying());
     }
     if let Some(outcome) = stop_outcome(control) {
         if matches!(outcome, StreamOutcome::Cancelled) {
@@ -700,5 +721,41 @@ mod state_tests {
         assert_eq!(refusal.exit_code(), 2);
         assert_eq!(fs::read(&output).unwrap(), b"edited\n");
         assert!(state.exists());
+    }
+
+    fn write_wav(path: &Path) -> io::Result<()> {
+        let mut bytes = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        bytes.extend(16_000_u32.to_le_bytes());
+        bytes.extend(32_000_u32.to_le_bytes());
+        bytes.extend(b"\x02\0\x10\0data\0\x7d\0\0");
+        bytes.resize(44 + 32_000, 0);
+        fs::write(path, bytes)
+    }
+
+    #[test]
+    fn cancelling_before_the_journal_opens_discards_an_existing_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("audio.wav");
+        write_wav(&input).unwrap();
+        let output = dir.path().join("audio.txt");
+        let state = state_path(&output);
+        fs::write(&state, b"stale state").unwrap();
+        let model = dir.path().join("model.gguf");
+        fs::write(&model, b"model").unwrap();
+        let dll = dir.path().join("speech.dll");
+        fs::write(&dll, b"engine").unwrap();
+        let control = JobControl::new();
+        control.cancel();
+        let models = Models {
+            asr: ModelSource::File(model.clone()),
+            vad: ModelSource::File(model),
+            diarization: None,
+        };
+
+        let outcome = transcribe_streaming(&input, models, &output, &dll, &control, &mut |_| {})
+            .expect("cancellation is not an error");
+
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(!state.exists());
     }
 }

@@ -29,6 +29,15 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
+    serve_with(commands, events, dll, run_job)
+}
+
+fn serve_with<R, W, F>(commands: R, events: W, dll: &Path, run: F) -> io::Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+    F: FnOnce(JobSpec, &JobControl, &Mutex<W>, &Path) -> io::Result<()> + Send + 'static,
+{
     let writer = Arc::new(Mutex::new(events));
     let (sender, inbox) = mpsc::channel();
     let reader_sender = sender.clone();
@@ -37,6 +46,7 @@ where
     let control = JobControl::new();
     let mut job: Option<JoinHandle<()>> = None;
     let mut started = false;
+    let mut run = Some(run);
     while let Ok(message) = inbox.recv() {
         match message {
             Message::Command(HostCommand::Start(spec)) => {
@@ -44,13 +54,19 @@ where
                     continue;
                 }
                 started = true;
+                let Some(run) = run.take() else {
+                    continue;
+                };
                 let control = control.clone();
                 let writer = Arc::clone(&writer);
                 let sender = sender.clone();
                 let dll = dll.to_path_buf();
                 job = Some(thread::spawn(move || {
-                    let result = run_job(spec, &control, &writer, &dll);
-                    let _ = sender.send(Message::JobFinished(result));
+                    let completion = JobCompletion {
+                        sender: Some(sender),
+                    };
+                    let result = run(spec, &control, &writer, &dll);
+                    completion.finish(result);
                 }));
             }
             Message::Command(HostCommand::Pause) => control.pause(),
@@ -89,6 +105,28 @@ enum Message {
     CommandsClosed,
     ProtocolError,
     JobFinished(io::Result<()>),
+}
+
+struct JobCompletion {
+    sender: Option<Sender<Message>>,
+}
+
+impl JobCompletion {
+    fn finish(mut self, result: io::Result<()>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Message::JobFinished(result));
+        }
+    }
+}
+
+impl Drop for JobCompletion {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Message::JobFinished(Err(io::Error::other(
+                "worker job thread stopped unexpectedly",
+            ))));
+        }
+    }
 }
 
 fn read_commands<R: Read>(mut commands: R, sender: Sender<Message>) {
@@ -326,6 +364,29 @@ mod tests {
             writer.clone(),
         );
         assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn a_panicking_job_does_not_hang_the_worker_loop() {
+        let writer = SharedWriter::default();
+        let (done_tx, done_rx) = mpsc::channel();
+        let commands = input_with(&[HostCommand::Start(missing_job("anything.wav"))]);
+        let serve_writer = writer.clone();
+        let spawned = thread::spawn(move || {
+            let result = serve_with(
+                commands,
+                serve_writer,
+                Path::new("speech.dll"),
+                |_, _, _, _| -> io::Result<()> { std::panic::resume_unwind(Box::new("job panic")) },
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("serve did not return after a panicking job");
+        assert!(result.is_err(), "{result:?}");
+        spawned.join().expect("serve thread");
+        assert!(events(&writer).is_empty());
     }
 
     #[test]

@@ -394,11 +394,6 @@ impl UiState {
         {
             self.eta.on_paused(self.clock_ms());
         }
-        if let UiAction::Resume = &action
-            && self.session.state().resumable_job().is_some()
-        {
-            self.eta.on_resumed(self.clock_ms());
-        }
         let effects = self.session.handle(action);
         self.apply_effects(effects);
     }
