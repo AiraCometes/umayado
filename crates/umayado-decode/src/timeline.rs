@@ -492,8 +492,11 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "large audio buffers for the 60-second cutoff")]
     fn loss_recovery_traces() {
-        const TICK: u64 = 30_000;
-        const TICK_SAMPLES: u64 = 480_000;
+        const MODEL_TICK_SECONDS: u64 = 30;
+        const INPUT_RATE_HZ: u64 = 1_000;
+        const OUTPUT_RATE_HZ: u64 = 16_000;
+        const TICK: u64 = MODEL_TICK_SECONDS * INPUT_RATE_HZ;
+        const TICK_SAMPLES: u64 = MODEL_TICK_SECONDS * OUTPUT_RATE_HZ;
         const LENGTH: u64 = 2;
         let file_frame = |ticks: u64| i64::try_from(ticks * TICK).unwrap_or(i64::MAX);
         let packet = |ticks: u64| audio(file_frame(ticks), LENGTH * TICK);
@@ -1160,10 +1163,10 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug)]
-    struct OracleCase {
-        numer: u32,
-        denom: u32,
-        rate: u32,
+    struct ClockSpec {
+        time_base_numer: u32,
+        time_base_denom: u32,
+        sample_rate_hz: u32,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1172,8 +1175,11 @@ mod tests {
         corrupt: bool,
     }
 
+    const ORACLE_ROUNDING_THRESHOLD_MS: u128 = 10;
+    const ORACLE_MS_PER_SECOND: u128 = 1_000;
+
     struct Oracle {
-        case: OracleCase,
+        spec: ClockSpec,
         declared: Option<Declared>,
         origin: Origin,
         clock_next: Option<i64>,
@@ -1187,9 +1193,9 @@ mod tests {
     }
 
     impl Oracle {
-        fn new(case: OracleCase, declared: Option<Declared>, origin: Origin) -> Self {
+        fn new(spec: ClockSpec, declared: Option<Declared>, origin: Origin) -> Self {
             Self {
-                case,
+                spec,
                 declared,
                 origin,
                 clock_next: None,
@@ -1203,34 +1209,37 @@ mod tests {
             }
         }
 
-        fn frames_to_ticks(&self, frames: u64) -> i64 {
-            let per_frame = u128::from(self.case.numer) * u128::from(self.case.rate);
-            let ticks =
-                (u128::from(frames) * u128::from(self.case.denom) + per_frame / 2) / per_frame;
+        fn frames_to_ticks_nearest_ties_up(&self, frames: u64) -> i64 {
+            let per_frame =
+                u128::from(self.spec.time_base_numer) * u128::from(self.spec.sample_rate_hz);
+            let ticks = (u128::from(frames) * u128::from(self.spec.time_base_denom)
+                + per_frame / 2)
+                / per_frame;
             i64::try_from(ticks).unwrap_or(i64::MAX)
         }
 
-        fn ticks_to_samples(&self, ticks: i64) -> u64 {
+        fn ticks_to_samples_nearest_ties_up(&self, ticks: i64) -> u64 {
             let numerator = u128::from(u64::try_from(ticks).unwrap_or(0))
-                * u128::from(self.case.numer)
-                * u128::from(self.case.rate);
-            let denom = u128::from(self.case.denom);
+                * u128::from(self.spec.time_base_numer)
+                * u128::from(self.spec.sample_rate_hz);
+            let denom = u128::from(self.spec.time_base_denom);
             let samples = (numerator * 2 + denom) / (denom * 2);
             u64::try_from(samples).unwrap_or(u64::MAX)
         }
 
         fn sample_position(&self, produced: u64) -> SamplePos {
-            let rate = u128::from(self.case.rate);
+            let rate = u128::from(self.spec.sample_rate_hz);
             let samples = (u128::from(produced) * 16_000 + rate / 2) / rate;
             SamplePos::new(u64::try_from(samples).unwrap_or(u64::MAX))
         }
 
         fn longest_hole(&self) -> u64 {
-            60 * u64::from(self.case.rate)
+            60 * u64::from(self.spec.sample_rate_hz)
         }
 
         fn is_rounding(&self, samples: u64) -> bool {
-            samples.saturating_mul(100) < u64::from(self.case.rate)
+            u128::from(samples) * ORACLE_MS_PER_SECOND
+                < u128::from(self.spec.sample_rate_hz) * ORACLE_ROUNDING_THRESHOLD_MS
         }
 
         fn left(&self) -> Option<u64> {
@@ -1264,7 +1273,7 @@ mod tests {
                     corrupt: false,
                 };
             }
-            let samples = self.ticks_to_samples(ahead);
+            let samples = self.ticks_to_samples_nearest_ties_up(ahead);
             let rounded = !self.lost && self.is_rounding(samples);
             if let Some(left) = self.room() {
                 let silence = if rounded { 0 } else { samples.min(left) };
@@ -1318,7 +1327,9 @@ mod tests {
             }
             let length = match duration.and_then(|duration| i64::try_from(duration.get()).ok()) {
                 Some(stated) => stated,
-                None => self.frames_to_ticks(u64::try_from(frames.len()).unwrap_or(u64::MAX)),
+                None => self.frames_to_ticks_nearest_ties_up(
+                    u64::try_from(frames.len()).unwrap_or(u64::MAX),
+                ),
             };
             let next = pts.saturating_add(length);
             assert!(next >= pts, "clock moved backwards from {pts} to {next}");
@@ -1328,7 +1339,7 @@ mod tests {
         }
 
         fn audio(&mut self, pts: i64, duration: Option<NonZeroU64>, rate: u32, frames: &[f32]) {
-            if rate != self.case.rate {
+            if rate != self.spec.sample_rate_hz {
                 self.note_lost();
                 return;
             }
@@ -1344,7 +1355,7 @@ mod tests {
 
         fn drain_once(&mut self) -> bool {
             if self.silence_owed > 0 {
-                let piece = self.silence_owed.min(u64::from(self.case.rate));
+                let piece = self.silence_owed.min(u64::from(self.spec.sample_rate_hz));
                 self.out
                     .resize(self.out.len() + usize::try_from(piece).unwrap_or(0), 0.0);
                 self.silence_owed -= piece;
@@ -1375,7 +1386,7 @@ mod tests {
                 }) => {
                     let given = (self.produced + self.silence_owed + self.held.len() as u64)
                         .saturating_sub(self.origin.silence);
-                    let slack = u64::from(slack_ms) * u64::from(self.case.rate) / 1_000;
+                    let slack = u64::from(slack_ms) * u64::from(self.spec.sample_rate_hz) / 1_000;
                     given < frames.saturating_sub(slack)
                 }
                 _ => false,
@@ -1432,38 +1443,38 @@ mod tests {
         ]
     }
 
-    fn cases() -> impl Strategy<Value = OracleCase> {
+    fn cases() -> impl Strategy<Value = ClockSpec> {
         prop_oneof![
-            Just(OracleCase {
-                numer: 1,
-                denom: 1_000,
-                rate: 1_000,
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 1_000,
+                sample_rate_hz: 1_000,
             }),
-            Just(OracleCase {
-                numer: 1,
-                denom: 16_000,
-                rate: 16_000,
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 16_000,
+                sample_rate_hz: 16_000,
             }),
-            Just(OracleCase {
-                numer: 1,
-                denom: 90_000,
-                rate: 48_000,
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 90_000,
+                sample_rate_hz: 48_000,
             }),
-            Just(OracleCase {
-                numer: 1,
-                denom: 10_000_000,
-                rate: 44_100,
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 10_000_000,
+                sample_rate_hz: 44_100,
             }),
         ]
     }
 
-    fn audio_rate(case: OracleCase) -> impl Strategy<Value = u32> {
+    fn audio_rate(spec: ClockSpec) -> impl Strategy<Value = u32> {
         prop_oneof![
-            Just(case.rate),
-            Just(case.rate),
-            Just(case.rate),
+            Just(spec.sample_rate_hz),
+            Just(spec.sample_rate_hz),
+            Just(spec.sample_rate_hz),
             Just(0_u32),
-            Just(case.rate + 1),
+            Just(spec.sample_rate_hz + 1),
         ]
     }
 
@@ -1485,9 +1496,9 @@ mod tests {
         (-1_000_i64..5_000, 0_u64..3_000).prop_map(|(at, silence)| Origin { at, silence })
     }
 
-    fn event(case: OracleCase) -> impl Strategy<Value = TimelineEvent> {
+    fn event(spec: ClockSpec) -> impl Strategy<Value = TimelineEvent> {
         prop_oneof![
-            4 => (advance(), duration(), 0_usize..64, audio_rate(case)).prop_map(
+            4 => (advance(), duration(), 0_usize..64, audio_rate(spec)).prop_map(
                 |(advance, duration, frames, rate)| TimelineEvent::Audio {
                     advance,
                     duration,
@@ -1504,8 +1515,8 @@ mod tests {
         ]
     }
 
-    fn scenario() -> impl Strategy<Value = (OracleCase, Vec<TimelineEvent>)> {
-        cases().prop_flat_map(|case| (Just(case), proptest::collection::vec(event(case), 0..12)))
+    fn scenario() -> impl Strategy<Value = (ClockSpec, Vec<TimelineEvent>)> {
+        cases().prop_flat_map(|spec| (Just(spec), proptest::collection::vec(event(spec), 0..12)))
     }
 
     proptest! {
@@ -1517,16 +1528,16 @@ mod tests {
             origin in origin(),
             scenario in scenario(),
         ) {
-            let (case, events) = scenario;
-            let time_base = TimeBase::try_new(case.numer, case.denom)
+            let (spec, events) = scenario;
+            let time_base = TimeBase::try_new(spec.time_base_numer, spec.time_base_denom)
                 .unwrap_or_else(|| unreachable!());
             let mut line = Timeline::new(
                 Some(time_base),
-                Some(case.rate),
+                Some(spec.sample_rate_hz),
                 declared,
                 origin,
             );
-            let mut oracle = Oracle::new(case, declared, origin);
+            let mut oracle = Oracle::new(spec, declared, origin);
             let mut out = Vec::new();
             let mut cursor = 0_i64;
             for event in &events {
@@ -1574,15 +1585,15 @@ mod tests {
                         prop_assert_eq!(pieces, oracle.drain_all());
                     }
                 }
-                prop_assert_eq!(line.rate(), Some(case.rate));
-                prop_assert_eq!(line.damage(), oracle.damage, "case {:?}, event {:?}", case, event);
-                prop_assert_eq!(line.ended(), oracle.ended, "case {:?}, event {:?}", case, event);
-                prop_assert_eq!(line.produced, oracle.produced, "case {:?}, event {:?}", case, event);
-                prop_assert_eq!(out.len() as u64, oracle.produced, "case {:?}, event {:?}", case, event);
-                prop_assert_eq!(line.silence_owed, oracle.silence_owed, "case {:?}, event {:?}", case, event);
-                prop_assert_eq!(line.clock.next, oracle.clock_next, "case {:?}, event {:?}", case, event);
-                prop_assert_eq!(line.clock.lost, oracle.lost, "case {:?}, event {:?}", case, event);
-                prop_assert_eq!(line.held.len(), oracle.held.len(), "case {:?}, event {:?}", case, event);
+                prop_assert_eq!(line.rate(), Some(spec.sample_rate_hz));
+                prop_assert_eq!(line.damage(), oracle.damage, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.ended(), oracle.ended, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.produced, oracle.produced, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(out.len() as u64, oracle.produced, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.silence_owed, oracle.silence_owed, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.clock.next, oracle.clock_next, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.clock.lost, oracle.lost, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.held.len(), oracle.held.len(), "spec {:?}, event {:?}", spec, event);
             }
             while line.drain(&mut out) {}
             oracle.drain_all();

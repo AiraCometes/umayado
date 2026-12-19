@@ -239,7 +239,12 @@ mod tests {
         }
     }
 
-    fn valid_header_bytes() -> (Vec<u8>, usize) {
+    struct ValidHeader {
+        bytes: Vec<u8>,
+        data_offset: usize,
+    }
+
+    fn valid_header_bytes() -> ValidHeader {
         let mut bytes = b"GGUF\x03\0\0\0".to_vec();
         bytes.extend(1_u64.to_le_bytes());
         bytes.extend(8_u64.to_le_bytes());
@@ -272,10 +277,10 @@ mod tests {
         bytes.extend(0_u32.to_le_bytes());
         bytes.extend(0_u64.to_le_bytes());
 
-        let data_start = bytes.len().next_multiple_of(DEFAULT_ALIGNMENT as usize);
-        bytes.resize(data_start, 0);
+        let data_offset = bytes.len().next_multiple_of(DEFAULT_ALIGNMENT as usize);
+        bytes.resize(data_offset, 0);
         bytes.extend([0xAB; 16]);
-        (bytes, data_start)
+        ValidHeader { bytes, data_offset }
     }
 
     fn header_with_huge_field(variant: usize, huge: u64) -> Vec<u8> {
@@ -349,8 +354,8 @@ mod tests {
 
     #[test]
     fn the_base_header_parses_as_written() {
-        let (bytes, _) = valid_header_bytes();
-        let Ok(header) = read_bytes(&bytes) else {
+        let base = valid_header_bytes();
+        let Ok(header) = read_bytes(&base.bytes) else {
             unreachable!("the base header was refused");
         };
         assert_eq!(header, expected_header());
@@ -359,10 +364,10 @@ mod tests {
 
     #[test]
     fn every_truncation_of_the_base_header_is_refused_until_the_weights() {
-        let (bytes, data_start) = valid_header_bytes();
-        for cut in 0..=bytes.len() {
-            let parsed = read_bytes(&bytes[..cut]);
-            if cut <= data_start {
+        let base = valid_header_bytes();
+        for cut in 0..=base.bytes.len() {
+            let parsed = read_bytes(&base.bytes[..cut]);
+            if cut <= base.data_offset {
                 assert!(parsed.is_err(), "cut at {cut} parsed");
             } else {
                 let Ok(header) = parsed else {
@@ -405,12 +410,12 @@ mod tests {
         fn mutated_valid_magic_headers_never_panic(
             mutations in proptest::collection::vec((0_usize..1024, any::<u8>()), 1..8),
         ) {
-            let (mut bytes, _) = valid_header_bytes();
-            let body_len = bytes.len() - 4;
+            let mut base = valid_header_bytes();
+            let body_len = base.bytes.len() - 4;
             for (at, byte) in mutations {
-                bytes[4 + at % body_len] = byte;
+                base.bytes[4 + at % body_len] = byte;
             }
-            if let Ok(header) = read_bytes(&bytes) {
+            if let Ok(header) = read_bytes(&base.bytes) {
                 prop_assert!(header_is_well_formed(&header));
             }
         }
@@ -419,15 +424,15 @@ mod tests {
         fn truncated_valid_magic_headers_never_panic_and_keep_invariants(
             cut in 0_usize..1024,
         ) {
-            let (base, data_start) = valid_header_bytes();
-            let cut = cut % (base.len() + 1);
-            match read_bytes(&base[..cut]) {
+            let base = valid_header_bytes();
+            let cut = cut % (base.bytes.len() + 1);
+            match read_bytes(&base.bytes[..cut]) {
                 Ok(header) => {
-                    prop_assert!(cut > data_start, "cut at {cut} parsed");
+                    prop_assert!(cut > base.data_offset, "cut at {cut} parsed");
                     prop_assert_eq!(header, expected_header());
                 }
                 Err(_) => {
-                    prop_assert!(cut <= data_start, "cut at {cut} was refused");
+                    prop_assert!(cut <= base.data_offset, "cut at {cut} was refused");
                 }
             }
         }
