@@ -309,6 +309,19 @@ impl ReplayBatch {
         ready
     }
 
+    fn flush_if_due(&mut self, now: Instant) -> Vec<WorkerEvent> {
+        if self.expired(now) {
+            self.drain()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn delay_until_due(&self, now: Instant) -> Option<Duration> {
+        self.since
+            .map(|since| REPLAY_BATCH_DELAY.saturating_sub(now.duration_since(since)))
+    }
+
     fn finish(&mut self) -> Vec<WorkerEvent> {
         self.replaying = false;
         self.drain()
@@ -427,8 +440,9 @@ impl UiState {
             if let Ok(mut actions) = queued.lock() {
                 actions.push(action);
             }
-            handle.update(move |state, _tx| {
+            handle.update(move |state, tx| {
                 state.drain_actions();
+                state.arm_replay_wake(tx);
             });
         })
     }
@@ -458,6 +472,32 @@ impl UiState {
                 ActionGroup::Other(action) => self.dispatch_other(action),
             }
         }
+        self.flush_replay_if_due(Instant::now());
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let changed = self.flush_replay_if_due(now);
+        self.arm_replay_wake_at(tx, now);
+        changed
+    }
+
+    fn arm_replay_wake(&self, tx: &mut Tx) {
+        self.arm_replay_wake_at(tx, Instant::now());
+    }
+
+    fn arm_replay_wake_at(&self, tx: &mut Tx, now: Instant) {
+        if let Some(delay) = self.replay_batch.delay_until_due(now) {
+            tx.wake_after(delay);
+        }
+    }
+
+    fn flush_replay_if_due(&mut self, now: Instant) -> bool {
+        let flushed = self.replay_batch.flush_if_due(now);
+        if flushed.is_empty() {
+            return false;
+        }
+        self.ingest_events(flushed);
+        true
     }
 
     fn dispatch_worker_events(&mut self, events: Vec<WorkerEvent>) {
@@ -831,6 +871,10 @@ fn progress_times(snapshot: &ProgressSnapshot) -> String {
 
 fn text_style((size, weight): (f32, f32)) -> TextStyle {
     TextStyle::new(size, weight)
+}
+
+pub(crate) fn poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
+    s.poll(Instant::now(), tx)
 }
 
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
@@ -2520,5 +2564,47 @@ mod tests {
         assert!(batch.accept(heard(60), start).is_empty());
         let flushed = batch.accept(heard(61), start + Duration::from_millis(50));
         assert_eq!(flushed.len(), 2);
+    }
+
+    #[test]
+    fn buffered_replay_events_flush_after_deadline_without_new_events() {
+        use umayado_core::speakers::Recognition;
+        use umayado_ui_model::eta::Progress;
+        use umayado_ui_model::projection::HeardRegion;
+
+        let start = Instant::now();
+        let mut batch = ReplayBatch::default();
+        let progress = WorkerEvent::Progress(Progress {
+            decoded: SamplePos::ZERO,
+            total: Some(SamplePos::new(16_000)),
+            replayed: true,
+        });
+        assert_eq!(batch.accept(progress, start).len(), 1);
+        let heard = WorkerEvent::RegionHeard(HeardRegion {
+            span: Span::new(SamplePos::ZERO, SamplePos::new(8_000)).unwrap(),
+            heard: Recognition::from("発話0".to_owned()),
+        });
+        assert!(batch.accept(heard, start).is_empty());
+        assert_eq!(
+            batch.delay_until_due(start),
+            Some(Duration::from_millis(50))
+        );
+        assert!(
+            batch
+                .flush_if_due(start + Duration::from_millis(49))
+                .is_empty()
+        );
+        assert_eq!(
+            batch.delay_until_due(start + Duration::from_millis(49)),
+            Some(Duration::from_millis(1))
+        );
+        let flushed = batch.flush_if_due(start + Duration::from_millis(50));
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed.first(), Some(WorkerEvent::RegionHeard(_))));
+        assert!(!batch.expired(start + Duration::from_millis(50)));
+        assert_eq!(
+            batch.delay_until_due(start + Duration::from_millis(50)),
+            None
+        );
     }
 }

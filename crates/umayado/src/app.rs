@@ -223,6 +223,14 @@ impl StreamObserver for Reporter<'_> {
         self.emit(WorkerEvent::Ready);
     }
 
+    fn progress(&self, decoded: SamplePos, total: Option<SamplePos>) {
+        self.emit(WorkerEvent::Progress(Progress {
+            decoded,
+            total,
+            replayed: self.replayed.get(),
+        }));
+    }
+
     fn region_heard(&self, span: Span, heard: Recognition) {
         self.emit(WorkerEvent::RegionHeard(HeardRegion { span, heard }));
     }
@@ -281,14 +289,14 @@ fn stopped_outcome(
     journal: Journal,
 ) -> Result<StreamOutcome, Refusal> {
     match control.and_then(JobControl::requested) {
-        Some(StopKind::Pause) => Ok(StreamOutcome::Paused),
-        _ => {
+        Some(StopKind::Cancel) => {
             let path = journal.path().to_path_buf();
             journal
                 .discard()
                 .map_err(|error| Refusal::journal(&path, error))?;
             Ok(StreamOutcome::Cancelled)
         }
+        Some(StopKind::Pause) | None => Ok(StreamOutcome::Paused),
     }
 }
 
@@ -327,7 +335,7 @@ fn run_job(
     } = pinned;
 
     if output_taken {
-        return settle(&checkpoint, key, output, observer);
+        return settle(&checkpoint, key, output, control, observer);
     }
     if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
         return Ok(outcome);
@@ -583,6 +591,7 @@ fn settle(
     checkpoint: &Path,
     key: impl Into<Key>,
     output: &Path,
+    control: Option<&JobControl>,
     observer: Option<&dyn StreamObserver>,
 ) -> Result<StreamOutcome, Refusal> {
     match resume::settle(checkpoint, key, output, observer) {
@@ -597,7 +606,15 @@ fn settle(
         Ok(SettleOutcome::NotReady) | Err(StateError::Unusable(_)) => Err(Refusal::OutputExists {
             path: output.to_path_buf(),
         }),
-        Ok(SettleOutcome::Stopped) => Ok(StreamOutcome::Paused),
+        Ok(SettleOutcome::Stopped(journal)) => {
+            if control.and_then(JobControl::requested) == Some(StopKind::Cancel) {
+                journal
+                    .discard()
+                    .map_err(|error| Refusal::journal(checkpoint, error))?;
+                return Ok(StreamOutcome::Cancelled);
+            }
+            Ok(StreamOutcome::Paused)
+        }
         Err(StateError::Busy) => Err(Refusal::StateBusy {
             path: checkpoint.to_path_buf(),
         }),
@@ -784,7 +801,7 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"").unwrap();
 
-        let outcome = settle(&state, ID, &output, None).unwrap();
+        let outcome = settle(&state, ID, &output, None, None).unwrap();
         assert!(matches!(outcome, StreamOutcome::Finished(_)));
         let StreamOutcome::Finished(summary) = outcome else {
             return;
@@ -802,7 +819,8 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"edited\n").unwrap();
 
-        let refusal = settle(&state, ID, &output, None).expect_err("mismatched output settled");
+        let refusal =
+            settle(&state, ID, &output, None, None).expect_err("mismatched output settled");
         assert!(
             matches!(refusal, Refusal::OutputExists { .. }),
             "{refusal:?}"
@@ -956,33 +974,34 @@ mod state_tests {
         assert!(state.is_dir());
     }
 
-    #[test]
-    fn a_paused_settle_replay_keeps_the_journal_for_a_clean_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let (input, output, dll, models) = prepare_job(dir.path());
+    fn settle_ready_job(
+        dir: &Path,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, Models, PathBuf), String> {
+        let (input, output, dll, models) = prepare_job(dir);
         let state = state_path(&output);
-        let exe = std::env::current_exe().unwrap();
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
         let key = job_key(&input, &models, &output, &dll, &exe);
         {
-            let mut journal = Journal::open(state.clone(), key).unwrap();
-            let region = |index: usize| Region {
-                index,
-                ordinal: index,
-                span: Span::new(
-                    SamplePos::new(index as u64 * 16_000 + 1),
-                    SamplePos::new(index as u64 * 16_000 + 3),
-                )
-                .unwrap(),
-                pushed: SamplePos::new((index as u64 + 1) * 16_000),
-                at_end: false,
-                samples: &[],
-            };
+            let mut journal =
+                Journal::open(state.clone(), key).map_err(|error| format!("{error:?}"))?;
             for (index, text) in ["前", "後"].into_iter().enumerate() {
-                assert!(
-                    journal
-                        .text(region(index), |_| Ok(text.to_owned()))
-                        .unwrap()
-                );
+                let start = SamplePos::new(index as u64 * 16_000 + 1);
+                let end = SamplePos::new(index as u64 * 16_000 + 3);
+                let span = Span::new(start, end).ok_or_else(|| String::from("invalid span"))?;
+                let region = Region {
+                    index,
+                    ordinal: index,
+                    span,
+                    pushed: SamplePos::new((index as u64 + 1) * 16_000),
+                    at_end: false,
+                    samples: &[],
+                };
+                if !journal
+                    .text(region, |_| Ok(text.to_owned()))
+                    .map_err(|error| format!("{error:?}"))?
+                {
+                    return Err(String::from("blank region"));
+                }
             }
             journal
                 .end(Ending {
@@ -991,9 +1010,63 @@ mod state_tests {
                     max_window_samples: 0,
                     damage: None,
                 })
-                .unwrap();
+                .map_err(|error| error.to_string())?;
         }
-        fs::write(&output, "前\n後\n").unwrap();
+        fs::write(&output, "前\n後\n").map_err(|error| error.to_string())?;
+        Ok((input, output, dll, models, state))
+    }
+
+    #[test]
+    fn a_cancelled_settle_replay_discards_the_journal_and_reports_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models, state) = settle_ready_job(dir.path()).unwrap();
+
+        let control = JobControl::new();
+        let cancel = control.clone();
+        let mut events = Vec::new();
+        let outcome = transcribe_streaming(&input, models, &output, &dll, &control, &mut |event| {
+            if matches!(event, WorkerEvent::RegionHeard(_)) {
+                cancel.cancel();
+            }
+            events.push(event);
+        })
+        .expect("cancelling during settle replay is not an error");
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(!state.exists(), "cancelled settle replay kept the journal");
+        let replay_progress = events.iter().position(|event| {
+            matches!(
+                event,
+                WorkerEvent::Progress(progress)
+                    if progress.replayed
+                        && progress.decoded == SamplePos::ZERO
+                        && progress.total == Some(SamplePos::new(32_000))
+            )
+        });
+        let first_region = events
+            .iter()
+            .position(|event| matches!(event, WorkerEvent::RegionHeard(_)));
+        assert!(
+            replay_progress.is_some(),
+            "settle replay did not announce replaying: {events:?}"
+        );
+        assert!(
+            replay_progress < first_region,
+            "settle replay progress came after its first region: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, WorkerEvent::RegionHeard(_)))
+                .count(),
+            1,
+            "cancelled replay kept going: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_settle_replay_keeps_the_journal_for_a_clean_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models, state) = settle_ready_job(dir.path()).unwrap();
 
         let control = JobControl::new();
         let pause = control.clone();

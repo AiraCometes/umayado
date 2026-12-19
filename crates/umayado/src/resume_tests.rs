@@ -1319,7 +1319,7 @@ fn a_stopped_settle_replay_keeps_the_journal_and_stage_until_retry() {
     let at_ready = RecordingObserver::new(true, None);
     assert!(matches!(
         settle(&path, ID, &output, Some(&at_ready)).unwrap(),
-        SettleOutcome::Stopped
+        SettleOutcome::Stopped(_)
     ));
     assert!(at_ready.ready.get());
     assert_eq!(at_ready.regions.get(), 0);
@@ -1329,7 +1329,7 @@ fn a_stopped_settle_replay_keeps_the_journal_and_stage_until_retry() {
     let on_region = RecordingObserver::new(false, Some(1));
     assert!(matches!(
         settle(&path, ID, &output, Some(&on_region)).unwrap(),
-        SettleOutcome::Stopped
+        SettleOutcome::Stopped(_)
     ));
     assert_eq!(on_region.regions.get(), 1);
     assert_eq!(on_region.turns.get(), 0);

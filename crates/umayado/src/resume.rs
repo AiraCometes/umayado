@@ -1063,6 +1063,15 @@ impl Journal {
     }
 }
 
+impl fmt::Debug for Journal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Journal")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) fn discard_matching(path: &Path, key: Key) -> Result<(), StateError> {
     match Journal::probe(path, key)? {
         Some(journal) => journal.discard().map_err(StateError::Io),
@@ -1074,7 +1083,7 @@ pub(crate) fn discard_matching(path: &Path, key: Key) -> Result<(), StateError> 
 pub(crate) enum SettleOutcome {
     Settled(Ending, usize),
     NotReady,
-    Stopped,
+    Stopped(Box<Journal>),
 }
 
 pub(crate) fn settle(
@@ -1102,18 +1111,19 @@ pub(crate) fn settle(
     }
     if let Some(observer) = observer {
         if observer.stopped() {
-            return Ok(SettleOutcome::Stopped);
+            return Ok(SettleOutcome::Stopped(Box::new(journal)));
         }
         observer.ready();
         if observer.stopped() {
-            return Ok(SettleOutcome::Stopped);
+            return Ok(SettleOutcome::Stopped(Box::new(journal)));
         }
         observer.set_replaying(true);
+        observer.progress(SamplePos::ZERO, Some(ending.length));
         let replayed = journal.replay_observer(observer, &ending);
         observer.set_replaying(false);
         match replayed.map_err(state_read)? {
             ReplayOutcome::Completed => {}
-            ReplayOutcome::Stopped => return Ok(SettleOutcome::Stopped),
+            ReplayOutcome::Stopped => return Ok(SettleOutcome::Stopped(Box::new(journal))),
         }
     }
     let _ = fs::remove_file(journal.stage_path(output));
@@ -1199,6 +1209,8 @@ enum ReplayOutcome {
 
 pub(crate) trait StreamObserver {
     fn ready(&self) {}
+
+    fn progress(&self, _decoded: SamplePos, _total: Option<SamplePos>) {}
 
     fn region_heard(&self, span: Span, heard: Recognition);
 

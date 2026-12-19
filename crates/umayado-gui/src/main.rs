@@ -34,6 +34,7 @@ fn main() {
         "umayado"
     };
     let spec = AppSpec {
+        poll: Some(app::poll),
         on_key: Some(app::on_key),
         ..AppSpec::without_init(title, (1000.0, 700.0), app::view)
     };
