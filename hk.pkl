@@ -24,11 +24,11 @@ local fastGate = new Mapping<String, Step> {
       ["RUST_LOG"] = "error"
     }
     check = new CommandSpec {
-      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
+      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-gui/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
       effect = "read"
     }
     fix = new CommandSpec {
-      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
+      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-gui/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
       effect = "write"
     }
   }

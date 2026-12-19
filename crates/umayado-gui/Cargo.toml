@@ -6,7 +6,10 @@ edition = "2024"
 [workspace]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "2955c02222", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "2955c02222", features = [
+  "native-file-dialog",
+] }
+umayado = { path = "../umayado" }
 umayado-core = { path = "../umayado-core" }
 umayado-models = { path = "../umayado-models" }
 umayado-ui-model = { path = "../umayado-ui-model" }

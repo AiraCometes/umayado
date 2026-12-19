@@ -1,13 +1,16 @@
 //! The worker-process boundary. The GUI drives a [`WorkerHost`] from
 //! `SessionEffect`s and hears back through the action sink.
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use umayado::supervisor::WorkerSupervisor;
 use umayado_core::SamplePos;
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::SettledTurns;
@@ -31,37 +34,124 @@ pub(crate) trait WorkerHost {
     fn force_kill(&mut self);
 }
 
-/// Placeholder for the real process supervisor. Once the engine supervisor
-/// lands, replace the body of [`Self::spawn`] with `WorkerSupervisor::spawn`
-/// and forward `send` / `force_kill`; the trait and the UI side need no
-/// changes.
+/// How long a cooperative cancel waits for the worker to exit before the UI
+/// asks the session to force-kill it.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs one job per spawned worker process under [`WorkerSupervisor`].
 pub(crate) struct ProcessWorkerHost {
     program: PathBuf,
+    actions: Option<ActionSink>,
+    supervisor: Option<WorkerSupervisor>,
+    output: Arc<Mutex<Option<PathBuf>>>,
+    exited: Arc<AtomicBool>,
 }
 
 impl ProcessWorkerHost {
     pub(crate) fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            actions: None,
+            supervisor: None,
+            output: Arc::new(Mutex::new(None)),
+            exited: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn arm_cancel_timeout(&self) {
+        let Some(actions) = self.actions.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let fallback = Arc::clone(&actions);
+        let exited = Arc::clone(&self.exited);
+        let spawned = thread::Builder::new()
+            .name("umayado-cancel-deadline".to_owned())
+            .spawn(move || {
+                thread::sleep(CANCEL_TIMEOUT);
+                if !exited.load(Ordering::Acquire) {
+                    actions(UiAction::CancelTimedOut);
+                }
+            });
+        if spawned.is_err() && !self.exited.load(Ordering::Acquire) {
+            fallback(UiAction::CancelTimedOut);
         }
     }
 }
 
+fn report_failure(actions: &ActionSink, error: &io::Error) {
+    actions(UiAction::WorkerEvent(WorkerEvent::Refused(
+        error.to_string(),
+    )));
+    actions(UiAction::WorkerExited {
+        code: None,
+        journal_exists: false,
+    });
+}
+
 impl WorkerHost for ProcessWorkerHost {
     fn spawn(&mut self, actions: ActionSink) {
-        actions(UiAction::WorkerEvent(WorkerEvent::Refused(format!(
-            "ワーカー（{}）はまだ画面に接続されていません。--demo で動作を確認できます。",
-            self.program.display()
-        ))));
-        actions(UiAction::WorkerExited {
-            code: Some(0),
-            journal_exists: false,
-        });
+        self.supervisor = None;
+        self.actions = Some(Arc::clone(&actions));
+
+        let output = Arc::new(Mutex::new(None));
+        self.output = Arc::clone(&output);
+        let exited = Arc::new(AtomicBool::new(false));
+        self.exited = Arc::clone(&exited);
+
+        let event_actions = Arc::clone(&actions);
+        let exit_actions = Arc::clone(&actions);
+        let on_event = move |event| event_actions(UiAction::WorkerEvent(event));
+        let on_exit = move |code| {
+            if exited.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let journal_exists = output
+                .lock()
+                .ok()
+                .and_then(|path| path.clone())
+                .is_some_and(|path| umayado::app::state_path(&path).exists());
+            exit_actions(UiAction::WorkerExited {
+                code,
+                journal_exists,
+            });
+        };
+        match WorkerSupervisor::spawn(&self.program, on_event, on_exit) {
+            Ok(supervisor) => self.supervisor = Some(supervisor),
+            Err(error) => {
+                self.exited.store(true, Ordering::Release);
+                report_failure(&actions, &error);
+            }
+        }
     }
 
-    fn send(&mut self, _command: HostCommand) {}
+    fn send(&mut self, command: HostCommand) {
+        if let HostCommand::Start(spec) = &command
+            && let Ok(mut output) = self.output.lock()
+        {
+            *output = Some(spec.output.as_path().to_path_buf());
+        }
+        let sent = match self.supervisor.as_ref() {
+            Some(supervisor) => supervisor.send(&command),
+            None => return,
+        };
+        if let Err(error) = sent {
+            self.exited.store(true, Ordering::Release);
+            self.supervisor = None;
+            if let Some(actions) = self.actions.as_ref() {
+                report_failure(actions, &error);
+            }
+            return;
+        }
+        if matches!(&command, HostCommand::Cancel) {
+            self.arm_cancel_timeout();
+        }
+    }
 
-    fn force_kill(&mut self) {}
+    fn force_kill(&mut self) {
+        if let Some(supervisor) = self.supervisor.as_ref() {
+            let _ = supervisor.force_kill();
+        }
+    }
 }
 
 /// In-process worker that plays the roundtable script at streaming pace.
@@ -267,4 +357,83 @@ fn run_demo_worker(
         emit(WorkerEvent::Cancelled);
     }
     exit(Some(0), true);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn missing_program() -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "umayado-gui-missing-worker-{}.exe",
+            std::process::id()
+        ));
+        path
+    }
+
+    #[test]
+    fn a_missing_worker_reports_a_refusal_and_its_exit_once() {
+        let (sender, receiver) = mpsc::channel();
+        let sink: ActionSink = Arc::new(move |action| {
+            let _ = sender.send(action);
+        });
+        let mut host = ProcessWorkerHost::new(missing_program());
+        host.spawn(sink);
+
+        let refusal = receiver.recv_timeout(Duration::from_secs(5)).ok();
+        assert!(
+            matches!(
+                refusal,
+                Some(UiAction::WorkerEvent(WorkerEvent::Refused(ref reason))) if !reason.is_empty()
+            ),
+            "expected a nonempty worker refusal"
+        );
+        let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
+        assert_eq!(
+            exit,
+            Some(UiAction::WorkerExited {
+                code: None,
+                journal_exists: false,
+            })
+        );
+
+        host.send(HostCommand::Cancel);
+        host.force_kill();
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_exiting_process_reports_its_exit_once() {
+        let (sender, receiver) = mpsc::channel();
+        let sink: ActionSink = Arc::new(move |action| {
+            let _ = sender.send(action);
+        });
+        let program = std::env::current_exe();
+        assert!(
+            program.is_ok(),
+            "current test executable path is unavailable"
+        );
+        let Ok(program) = program else {
+            return;
+        };
+        let mut host = ProcessWorkerHost::new(program);
+        host.spawn(sink);
+
+        let action = receiver.recv_timeout(Duration::from_secs(10)).ok();
+        assert!(
+            matches!(
+                action,
+                Some(UiAction::WorkerExited {
+                    code: Some(_),
+                    journal_exists: false,
+                })
+            ),
+            "expected a process exit, got {action:?}"
+        );
+        assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
+    }
 }

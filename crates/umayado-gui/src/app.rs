@@ -2155,14 +2155,26 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+/// Resolves the worker executable: `UMAYADO_WORKER_EXE` when set, otherwise
+/// `umayado.exe` beside this executable.
+fn worker_program() -> PathBuf {
+    if let Some(path) = std::env::var_os("UMAYADO_WORKER_EXE").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let name = format!("umayado{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| folder.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
 /// Builds the host the GUI runs on: `--demo` and the capture suite use the
-/// in-process scripted worker; a plain launch uses the supervisor hook.
+/// in-process scripted worker; a plain launch uses the process supervisor.
 pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
     if demo {
         Box::new(DemoWorkerHost::new())
     } else {
-        let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umayado"));
-        Box::new(ProcessWorkerHost::new(program))
+        Box::new(ProcessWorkerHost::new(worker_program()))
     }
 }
 
