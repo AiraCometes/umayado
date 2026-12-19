@@ -742,6 +742,7 @@ dependencies = [
  "umayado-decode",
  "umayado-engine",
  "umayado-models",
+ "umayado-ui-model",
  "windows",
 ]
 

@@ -3,6 +3,7 @@
 use std::cell::Cell;
 
 use proptest::prelude::*;
+use umayado_ui_model::projection::{Fact, HeardRegion, Mode, SettledTurns, TranscriptProjection};
 
 use super::*;
 use crate::decode::AudioSource;
@@ -291,6 +292,35 @@ impl Job {
             }
         }
     }
+}
+
+#[test]
+fn a_finished_projection_matches_the_published_journal_bytes() {
+    let job = Job::new();
+    job.complete();
+    let mut journal = job.open();
+    let mut facts = Vec::new();
+    loop {
+        match journal.read_frame().unwrap() {
+            Frame::Record(record) => facts.push(Fact::RegionHeard(HeardRegion {
+                span: record.boundary.span,
+                heard: record.heard,
+            })),
+            Frame::Turns(batch) => facts.push(Fact::TurnsSettled(SettledTurns {
+                turns: batch.into_iter().map(|settled| settled.turn).collect(),
+                watermark: SamplePos::ZERO,
+            })),
+            Frame::Ending(_) => break,
+            Frame::Eof | Frame::Torn => panic!("journal lost its ending"),
+        }
+    }
+    facts.push(Fact::Finished);
+    let mut projection = TranscriptProjection::new(Mode::Diarized);
+    projection.ingest(facts);
+    journal.publish(&job.output).unwrap();
+    let published = fs::read_to_string(&job.output).unwrap();
+    assert_eq!(published, TRANSCRIPT);
+    assert_eq!(projection.render_final_txt(), Some(published));
 }
 
 #[test]

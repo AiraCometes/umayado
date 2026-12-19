@@ -238,18 +238,57 @@ fn a_finished_job_is_complete_even_when_it_was_being_stopped() {
 
 #[test]
 fn a_cancel_is_asked_for_once_and_then_forced_once() {
+    for code in [0, 1] {
+        let mut session = running();
+        assert_eq!(
+            session.handle(UiAction::Cancel),
+            [SessionEffect::SendCommand(HostCommand::Cancel)]
+        );
+        assert_eq!(
+            session.handle(UiAction::Cancel),
+            [SessionEffect::ForceKillWorker]
+        );
+        assert_eq!(session.handle(UiAction::Cancel), []);
+        assert_eq!(session.handle(exited(code)), [MAY_SLEEP]);
+        assert_eq!(session.state(), &SessionState::Idle);
+    }
+}
+
+#[test]
+fn a_cancel_timeout_force_kills_once_and_its_exit_is_idle() {
+    for code in [0, 1] {
+        let mut session = running();
+        assert_eq!(
+            session.handle(UiAction::Cancel),
+            [SessionEffect::SendCommand(HostCommand::Cancel)]
+        );
+        assert_eq!(
+            session.handle(UiAction::CancelTimedOut),
+            [SessionEffect::ForceKillWorker]
+        );
+        assert_eq!(session.handle(UiAction::CancelTimedOut), []);
+        assert_eq!(session.handle(UiAction::Cancel), []);
+        assert_eq!(session.handle(exited(code)), [MAY_SLEEP]);
+        assert_eq!(session.state(), &SessionState::Idle);
+    }
+}
+
+#[test]
+fn a_cancel_timeout_before_any_cancel_changes_nothing() {
     let mut session = running();
-    assert_eq!(
-        session.handle(UiAction::Cancel),
-        [SessionEffect::SendCommand(HostCommand::Cancel)]
-    );
-    assert_eq!(
-        session.handle(UiAction::Cancel),
-        [SessionEffect::ForceKillWorker]
-    );
-    assert_eq!(session.handle(UiAction::Cancel), []);
-    assert_eq!(session.handle(exited(1)), [MAY_SLEEP]);
-    assert_eq!(session.state(), &SessionState::Idle);
+    assert_eq!(session.handle(UiAction::CancelTimedOut), []);
+    assert!(matches!(session.state(), SessionState::Running(_)));
+}
+
+#[test]
+fn a_busy_banner_clears_when_the_worker_exits() {
+    for mut session in active() {
+        session.handle(drop_files(&["次.wav"]));
+        assert_eq!(session.banner(), Some(Banner::Busy));
+        session.handle(exited(0));
+        assert_eq!(session.banner(), None);
+        assert!(session.state().active_job().is_none());
+    }
 }
 
 #[test]
@@ -281,6 +320,7 @@ fn action() -> impl Strategy<Value = UiAction> {
         Just(UiAction::Pause),
         Just(UiAction::Resume),
         Just(UiAction::Cancel),
+        Just(UiAction::CancelTimedOut),
         Just(UiAction::DismissBanner),
         Just(says(WorkerEvent::Ready)),
         Just(says(WorkerEvent::Paused)),

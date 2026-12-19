@@ -19,6 +19,9 @@ pub enum UiAction {
     Resume,
     /// A second one, while the worker is still stopping, kills it.
     Cancel,
+    /// The host's deadline for a cooperative cancel passed. Kills the worker
+    /// if it is still stopping.
+    CancelTimedOut,
     WorkerEvent(WorkerEvent),
     /// The worker is gone, or could not be started. The supervisor sends this
     /// after the last event it could read from the pipe.
@@ -79,7 +82,15 @@ pub enum Ending {
 pub enum Stage {
     LoadingModels,
     Transcribing,
-    Killed,
+}
+
+/// Where cancelling the job is in stopping its worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cancellation {
+    /// The worker has been asked to stop and may still say how it ended.
+    Waiting,
+    /// The worker is being killed.
+    Killing,
 }
 
 /// A job whose worker has not exited.
@@ -107,7 +118,10 @@ pub enum SessionState {
     Running(ActiveJob),
     Pausing(ActiveJob),
     Paused(JobSpec),
-    Cancelling(ActiveJob),
+    Cancelling {
+        job: ActiveJob,
+        cancellation: Cancellation,
+    },
     Completed {
         spec: JobSpec,
         summary: Summary,
@@ -124,14 +138,14 @@ impl SessionState {
     #[must_use]
     pub fn active_job(&self) -> Option<&ActiveJob> {
         match self {
-            Self::Running(job) | Self::Pausing(job) | Self::Cancelling(job) => Some(job),
+            Self::Running(job) | Self::Pausing(job) | Self::Cancelling { job, .. } => Some(job),
             Self::Idle | Self::Paused(_) | Self::Completed { .. } | Self::Failed { .. } => None,
         }
     }
 
     fn active_job_mut(&mut self) -> Option<&mut ActiveJob> {
         match self {
-            Self::Running(job) | Self::Pausing(job) | Self::Cancelling(job) => Some(job),
+            Self::Running(job) | Self::Pausing(job) | Self::Cancelling { job, .. } => Some(job),
             Self::Idle | Self::Paused(_) | Self::Completed { .. } | Self::Failed { .. } => None,
         }
     }
@@ -152,22 +166,18 @@ impl SessionState {
 
     /// Where the job goes when its worker exits.
     fn after_exit(self, code: Option<i32>, resumable: bool) -> Self {
-        let (job, cancelling) = match self {
-            Self::Running(job) | Self::Pausing(job) => (job, false),
-            Self::Cancelling(job) => (job, true),
+        let (job, cancellation) = match self {
+            Self::Running(job) | Self::Pausing(job) => (job, None),
+            Self::Cancelling { job, cancellation } => (job, Some(cancellation)),
             other => return other,
         };
-        let ActiveJob {
-            spec,
-            stage,
-            ending,
-        } = job;
+        let ActiveJob { spec, ending, .. } = job;
         let failure = match ending {
             // The transcript is in place even when a cancel came too late.
             Some(Ending::Finished(summary)) => return Self::Completed { spec, summary },
             Some(Ending::Cancelled) => return Self::Idle,
-            Some(_) if cancelling => return Self::Idle,
-            None if stage == Stage::Killed => return Self::Idle,
+            Some(_) if cancellation.is_some() => return Self::Idle,
+            None if cancellation == Some(Cancellation::Killing) => return Self::Idle,
             Some(Ending::Paused) => return Self::Paused(spec),
             Some(Ending::Refused(reason)) => Failure::Refused(reason),
             None => Failure::Crashed { code },
@@ -255,6 +265,7 @@ impl Session {
                 other => self.stay(other),
             },
             UiAction::Cancel => self.cancel(),
+            UiAction::CancelTimedOut => self.cancel_timed_out(),
             UiAction::WorkerEvent(event) => {
                 if let Some(job) = self.state.active_job_mut() {
                     hear(job, event);
@@ -265,7 +276,11 @@ impl Session {
                 code,
                 journal_exists,
             } => {
+                let was_active = self.state.active_job().is_some();
                 self.state = mem::take(&mut self.state).after_exit(code, journal_exists);
+                if was_active && self.banner == Some(Banner::Busy) {
+                    self.banner = None;
+                }
                 Vec::new()
             }
             UiAction::DismissBanner => {
@@ -336,18 +351,37 @@ impl Session {
     fn cancel(&mut self) -> Vec<SessionEffect> {
         match mem::take(&mut self.state) {
             SessionState::Running(job) | SessionState::Pausing(job) => {
-                self.state = SessionState::Cancelling(job);
+                self.state = SessionState::Cancelling {
+                    job,
+                    cancellation: Cancellation::Waiting,
+                };
                 vec![SessionEffect::SendCommand(HostCommand::Cancel)]
             }
-            SessionState::Cancelling(job) if job.stage != Stage::Killed => {
-                self.state = SessionState::Cancelling(ActiveJob {
-                    stage: Stage::Killed,
-                    ..job
-                });
-                vec![SessionEffect::ForceKillWorker]
-            }
+            SessionState::Cancelling { job, cancellation } => self.kill(job, cancellation),
             SessionState::Paused(_) => self.stay(SessionState::Idle),
             other => self.stay(other),
+        }
+    }
+
+    fn cancel_timed_out(&mut self) -> Vec<SessionEffect> {
+        match mem::take(&mut self.state) {
+            SessionState::Cancelling { job, cancellation } => self.kill(job, cancellation),
+            other => self.stay(other),
+        }
+    }
+
+    /// Force-kills the worker once, whether a second cancel or the host's
+    /// timeout asked for it.
+    fn kill(&mut self, job: ActiveJob, cancellation: Cancellation) -> Vec<SessionEffect> {
+        match cancellation {
+            Cancellation::Waiting => {
+                self.state = SessionState::Cancelling {
+                    job,
+                    cancellation: Cancellation::Killing,
+                };
+                vec![SessionEffect::ForceKillWorker]
+            }
+            Cancellation::Killing => self.stay(SessionState::Cancelling { job, cancellation }),
         }
     }
 }

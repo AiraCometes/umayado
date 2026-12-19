@@ -139,6 +139,10 @@ struct Prefix {
 /// because a later turn can tell apart two people who were first named
 /// together, which swaps their numbers. [`Self::ingest`] does that once per
 /// batch, so a replayed journal should come in batches.
+///
+/// A resumed worker replays the journal from the start, so one projection
+/// must not follow a worker across a restart or it would repeat every row.
+/// Make a fresh projection for each worker spawn.
 #[derive(Clone, Debug)]
 pub struct TranscriptProjection {
     heard_regions: Vec<HeardRegion>,
@@ -280,13 +284,19 @@ impl TranscriptProjection {
         if heard.is_blank() {
             return;
         }
+        let text = single_line(heard.text());
+        let text = if speaker == RowSpeaker::Pending {
+            text.trim().to_owned()
+        } else {
+            text
+        };
         self.rows.push(DisplayRow {
             id: RowKey { region, line: 0 },
             ordinal_index: self.rows.len(),
             span: *span,
             provisional: speaker == RowSpeaker::Pending,
             speaker,
-            text: single_line(heard.text()),
+            text,
         });
     }
 }
@@ -381,6 +391,21 @@ mod tests {
             plain.render_final_txt().as_deref(),
             Some(" 一つ  目 \n二つ目\n")
         );
+    }
+
+    #[test]
+    fn pending_rows_trim_their_text_but_plain_rows_keep_it() {
+        let mut live = TranscriptProjection::new(Mode::Diarized);
+        live.apply(region(0, 100, " はい\n "));
+        assert_eq!(shown(&live), [(String::from("判定中"), "はい", true)]);
+        live.apply(settled(&[(0, 100, 3)], 100));
+        assert_eq!(shown(&live), [(String::from("話者1"), "はい", false)]);
+
+        let mut plain = TranscriptProjection::new(Mode::Plain);
+        plain.apply(region(0, 100, " はい\n "));
+        assert_eq!(shown(&plain), [(String::new(), " はい  ", false)]);
+        plain.apply(Fact::Finished);
+        assert_eq!(plain.render_final_txt().as_deref(), Some(" はい  \n"));
     }
 
     #[test]

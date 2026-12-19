@@ -161,7 +161,7 @@ pub const ROSE_PINE_DAWN: Primitives = Primitives {
     surface: Rgb::hex(0xf6_ef_e7),
     chrome: Rgb::hex(0xf2_e9_e1),
     elevated: Rgb::hex(0xdf_da_d9),
-    text: Rgb::hex(0x57_52_79),
+    text: Rgb::hex(0x46_42_61),
     subtext: Rgb::hex(0x79_75_93),
     faint: Rgb::hex(0x98_93_a5),
     accent: Rgb::hex(0x28_69_83),
@@ -324,8 +324,8 @@ pub struct SemanticTokens {
     // 25%: ink and lines.
     pub ink_primary: Rgb,
     pub ink_secondary: Rgb,
-    /// Timestamps and repeated names, on `bg_base` and `bg_surface`. Elsewhere
-    /// only for large text.
+    /// Timestamps and repeated names, on `bg_base`, `bg_surface`, a selected
+    /// row and hovered or pressed flat rows. Elsewhere only for large text.
     pub ink_muted: Rgb,
     /// Row dividers, which carry no meaning of their own.
     pub border_subtle: Rgb,
@@ -364,6 +364,15 @@ impl SemanticTokens {
 
         let accent = hue(p.accent, &layers, NON_TEXT_CONTRAST);
         let danger_surface = p.base.mix(p.red, 12);
+        let accent_surface = p.base.mix(accent, 14);
+        let [hover, active] = FLAT_FILL_PERCENT;
+        let quiet_surfaces = [
+            accent_surface,
+            p.base.mix(p.text, hover),
+            p.base.mix(p.text, active),
+            p.surface.mix(p.text, hover),
+            p.surface.mix(p.text, active),
+        ];
         Self {
             bg_base: p.base,
             bg_surface: p.surface,
@@ -382,7 +391,11 @@ impl SemanticTokens {
             ink_primary: p.text,
             ink_secondary: ink(p.subtext, &layers, TEXT_CONTRAST),
             ink_muted: ink(
-                ink(p.faint, &quiet, TEXT_CONTRAST),
+                ink(
+                    ink(p.faint, &quiet, TEXT_CONTRAST),
+                    &quiet_surfaces,
+                    TEXT_CONTRAST,
+                ),
                 &layers,
                 NON_TEXT_CONTRAST,
             ),
@@ -391,7 +404,7 @@ impl SemanticTokens {
             speaker_lane: p.base.mix(p.text, 30),
             accent_primary: accent,
             accent_on_primary: clearer_on(accent, p.base, p.text),
-            accent_surface: p.base.mix(accent, 14),
+            accent_surface,
             focus_ring: accent,
             danger: hue(
                 p.red,
@@ -404,6 +417,9 @@ impl SemanticTokens {
         }
     }
 }
+
+/// How far a flat row's fill moves toward its ink when hovered and pressed.
+const FLAT_FILL_PERCENT: [u8; 2] = [5, 9];
 
 /// `color`, moved toward `pole` only as far as it needs to reach `least` on
 /// every one of `on`.
@@ -463,7 +479,7 @@ impl ResolvedTheme {
     #[must_use]
     pub fn flat(&self, surface: Rgb, state: Interaction) -> ControlColors {
         let ink = self.tokens.ink_primary;
-        self.control(surface, ink, ink, state, [5, 9])
+        self.control(surface, ink, ink, state, FLAT_FILL_PERCENT)
     }
 
     fn control(
@@ -547,6 +563,7 @@ mod tests {
 
     #[test]
     fn all_text_is_readable_on_every_surface_it_lies_on() {
+        use Interaction::{Active, Hover};
         for theme in themes() {
             let t = theme.tokens;
             for bg in layers(&t) {
@@ -554,7 +571,16 @@ mod tests {
                 clear(&theme, "secondary", t.ink_secondary, bg, TEXT_CONTRAST);
                 clear(&theme, "muted", t.ink_muted, bg, NON_TEXT_CONTRAST);
             }
-            for bg in [t.bg_base, t.bg_surface] {
+            let flat = |surface, state| theme.flat(surface, state).fill;
+            for bg in [
+                t.bg_base,
+                t.bg_surface,
+                t.accent_surface,
+                flat(t.bg_base, Hover),
+                flat(t.bg_base, Active),
+                flat(t.bg_surface, Hover),
+                flat(t.bg_surface, Active),
+            ] {
                 clear(&theme, "timestamp", t.ink_muted, bg, TEXT_CONTRAST);
             }
             for bg in [t.bg_base, t.bg_surface, t.bg_chrome] {
