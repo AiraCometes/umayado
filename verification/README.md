@@ -6,7 +6,7 @@ Run the commands from the repository root. CI runs each verifier in a separate j
 | --- | --- | --- |
 | Rust | `cargo test --workspace --lib` | Checks the conversions, the speaker lines and the saved turns, and replays five timeline traces and four journal recovery traces from Quint. The Windows job also runs `cargo test -p umayado --test managed_models`. |
 | Kani 0.68.0 on Linux | `cargo kani --workspace -Z stubbing` | Checks sample ranges and span overlap and placement in `crates/umayado-core/src/lib.rs`, the clock and gap policy in `crates/umayado-decode/src/timeline.rs`, and `Boundary::decode` and `Settled::decode` in `crates/umayado/src/resume.rs`: a decoded boundary is accepted exactly when `start < end && end <= pushed`, preserving the ordinal, span, pushed sample count and audio hash, and a decoded turn is accepted exactly when `start < end`, preserving its ordinal, span and speaker. Also checks in `crates/umayado/src/speakers.rs` that a whole is a large enough share at any length, two speakers are never both the only one without an overlap, and removing padding leaves a non-empty span inside its region. Checks the model-choice decisions in `crates/umayado-models/src/lib.rs`: the fit for three files, and the content chosen for three candidates when any of them cannot be read, plus whether a tensor starts inside its file in `crates/umayado-models/src/gguf.rs`. |
-| Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean && lean -DwarningAsError=true ModelSelection.lean && lean -DwarningAsError=true Diarization.lean)` | Checks the integer model of `frames_to_ticks`, including the u128 intermediates and i64 saturation, and proves the recovery model, the model choice (including `Task.diarization`) and the speaker lines and journal below. |
+| Lean 4.34.1 with elan | `(cd verification/lean && lean -DwarningAsError=true TickRounding.lean && lean -DwarningAsError=true Recovery.lean)` | Proves unbounded `u128` integer rounding and `i64` saturation for `frames_to_ticks` in `TickRounding.lean` and unbounded inductive recovery over arbitrary region lists in `Recovery.lean`. |
 | Quint | `sh verification/quint/verify.sh` | Checks loss reporting and silence accounting in the timeline model, the journal's durable prefix, replay without the ASR, accumulated line count, `NoSpeech` discard, publication, settle and refusals, both from a fresh run and from a journal another version of the program left, the models a job fixes, loads and records with, and a journal with speakers that keeps one numbering of its turns, within the [model bounds](quint/README.md). The same entry checks that every mutation still finds its anchor. |
 
 ## Verification pipeline
@@ -23,15 +23,17 @@ pinned in `mise.toml`.
 
 ### Escalation ladder
 
-Use the smallest tool that proves the property: Kani for bounded, executable
-Rust properties; Verus when functional correctness needs inductive invariants
-over unbounded inputs; Lean 4 as the last resort for models and proofs that
-must be audited independently of Rust. Each Lean module is compiled with
-warnings treated as errors and audited with `Lean.collectAxioms`;
-`verification/lean/check_axioms.py` rejects forbidden constructs
-(`debug.skipKernelTC`, `extern`, `implemented_by`, `unsafe`, `#exit`) after
-comment stripping and rejects any axiom outside `propext`, `Classical.choice`,
-and `Quot.sound`.
+Use the smallest tool that proves the property. Kani checks bounded,
+executable Rust properties, Quint checks bounded protocol state machines, Verus
+covers inductive invariants over unbounded Rust inputs when needed, and Lean 4
+is reserved for unbounded arithmetic (`TickRounding.lean`) and unbounded
+induction (`Recovery.lean`) that Kani and Quint cannot cover. Model selection
+and diarization are verified by Quint, Kani, and Rust tests. Each Lean module
+is compiled with warnings treated as errors and audited with
+`Lean.collectAxioms`. `verification/lean/check_axioms.py` rejects forbidden
+constructs (`debug.skipKernelTC`, `extern`, `implemented_by`, `unsafe`, `#exit`)
+after comment stripping and rejects any axiom outside `propext`,
+`Classical.choice`, and `Quot.sound`.
 
 The `repo_lint` job in `ci.yml` runs TOML formatting, `cargo shear`,
 `cargo deny check`, `hk validate`, and a secret scan (`gitleaks git --redact
@@ -119,104 +121,53 @@ same `start < stop && stop <= pushed` condition that the Kani harness
 
 ## Choosing a model
 
-`lean/ModelSelection.lean` models selection from a catalog of any size and the
-journal for any number of jobs. `closest` is `best_fit` with the filter after
-it. `Task` covers recognition, detection and diarization. `Model.readable`
-records whether a candidate can be opened and read during that choice, and
-`oneContent` is `one_content` with each candidate's content or unreadability.
+The Kani harnesses in `crates/umayado-models/src/lib.rs` and the unit test
+`the_decisions_keep_their_promises_for_every_three_models` in
+`crates/umayado-models/src/models_tests.rs` share `promises::of_best_fit` and
+`promises::of_one_content`. They check `best_fit` for three files,
+`one_content` for three candidates when any candidate cannot be read, and
+tensor bounds in `crates/umayado-models/src/gguf.rs`. A hashless choice must
+point to a readable candidate even when all three candidates have the same read
+result.
 
-| Theorem | Property |
-| --- | --- |
-| `chosen_fits` | A chosen model is in the folder, does the task and has the name. |
-| `chosen_is_readable` | A chosen model can be read. |
-| `chosen_has_wanted_content` | A selector with a hash never gives another content. |
-| `wanted_match_is_chosen` | When a readable file has the wanted content, the selector chooses a readable matching file even if another candidate cannot be read. |
-| `wanted_absent_reports_unreadable` | When no readable file has the wanted content and a candidate cannot be read, the selector reports the unreadable candidate. |
-| `hashless_refuses_unreadable` | Without a hash, a candidate that cannot be read refuses the choice. |
-| `chosen_is_the_only_content` | Without a hash, every file the name leads to can be read and has the chosen content, so different files under one name are refused. |
-| `order_does_not_matter` | If a lookup without a hash succeeds in both orders of the same catalog, both results have the same content. |
-| `listed_id_is_choosable` | If all files with the same ID and task can be read and have identical content, the full ID selects that content even when it also abbreviates another ID. |
-| `moving_keeps_the_content` | Changing only the paths in a catalog, keeping the models in the same order, preserves the refusal or the selected content. |
-| `refused_job_keeps_the_journal`, `a_journal_has_one_choice_of_models` | After any jobs with any recognizer, detector and optional diarization model, one choice of models made every record, and a job with another choice leaves the journal as it was. |
+`models.qnt` covers files that change between pinning and loading, a selected
+candidate that cannot be read, and keeping one model pair per journal.
+`python verification/quint/models_faults.py` injects eight regressions, each
+with the step bound that shows it. CI runs it with `--check-anchors`.
 
-The proofs assume that the identity hash tells contents apart and that no file
-changes during selection. Lean starts with the entries in the catalog. On
+The unit tests in `crates/umayado-models/src/models_tests.rs` cover the GGUF
+reader, the held file, unreadable candidates, a failed directory entry fetch
+and a failed file type fetch during `Catalog::scan`, and the real journal. On
 Windows, an exclusive lock can prevent `Catalog::scan` from reading a header.
 The scan records the path in `Catalog::unusable` and excludes the file from ID
-matching. Without a hash, another file with the same ID but different content
-can then be selected without warning.
-
-If an entry becomes unreadable after the scan, it remains a candidate.
-For a single matching ID, a hashless lookup then returns `Changed`. With a
-hash, Rust selects a readable match if one exists.
-
-Lean compares contents directly. It omits Rust's separate check for multiple
-full IDs and the list of candidates in error messages. For example, suppose a
-short name matches two distinct full IDs, each with one file. If one file
-becomes unreadable, a hashless lookup returns `Ambiguous` in Rust and
-`unreadable` in Lean. Both reject the choice.
-
-Kani and the Rust unit tests share the checks in `promises::of_one_content`.
-A hashless choice must point to a readable candidate even when all three
-candidates have the same read result.
-
-`models.qnt` covers files that change and a selected candidate that cannot be
-read. The unit tests in `crates/umayado-models/src/models_tests.rs` cover the GGUF reader, the held
-file, unreadable candidates, a failed directory entry fetch and a failed file
-type fetch during `Catalog::scan`, and the real journal. Directory enumeration
-failures during `Catalog::scan` are outside the Lean, Kani and Quint models. No
-check here reads the weights: a file whose weights are damaged is listed like
-any other, and only a selector with its SHA-256 refuses it. A file cut inside
-its last tensor is listed too, and the engine refuses it.
+matching, so without a hash another file with the same ID and different content
+can be selected without warning. Directory enumeration failures during
+`Catalog::scan` are outside the Kani and Quint models. No check here reads the
+weights. A file whose weights are damaged is listed like any other, and only a
+selector with its SHA-256 refuses it. A file cut inside its last tensor is
+listed too, and the engine refuses it.
 
 ## Diarization
 
-`lean/Diarization.lean` models the ranking and numbering in `crates/umayado/src/speakers.rs`
-and the turn-and-region journal in `crates/umayado/src/resume.rs`. `ranked_rename` and
-`renumbering_the_speakers_changes_no_transcript` show that renumbering the
-model's speakers changes no line, while `different_speakers_keep_different_ranks`
-shows that two speakers who ever speak apart get different ranks.
-`Diarization.lean`'s `rank` gives speakers with identical turn histories the same
-rank, while Rust gives them neighbouring ranks and sorts turns again;
-`renumbering_the_models_speakers_changes_no_line` covers that this changes no
-line.
-`a_number_never_changes_in_any_later_line` and `two_speakers_never_share_a_number`
-show that a line's number follows the order the transcript first names that
-speaker and never changes. `one_voice_does_not_depend_on_the_order` shows that
-naming one speaker does not depend on the order candidates are looked at,
-`only_one_speaker_dominates` shows at most one speaker holds a sentence without
-an overlap, `an_overlap_names_at_least_two` shows an overlap names at least two,
-and `silence_names_nobody` shows silence names nobody. `Diarization.lean`'s
-`voice` takes a deduplicated active speaker list per sample, as Rust's
-`BTreeSet` produces for each cut, so a repeated turn for the same speaker adds
-no speaker to that sample.
-
-`Saved` models any sequence of writes and crashes keeping a prefix of the
-events in order. `another_diarization_is_refused` shows that another order of
-turns and regions is refused, `the_asr_runs_only_for_unsaved_regions` shows that
-replayed regions are not recognised again, and
-`a_finished_journal_gives_the_uninterrupted_transcript` shows that a finished
-journal gives the uninterrupted transcript. The model assumes the same turns
-and regions are produced again and does not model frame bytes, checksums or the
-nonce; the Rust tests cover torn frames and the persisted bytes. Kani checks
-`a_whole_is_a_large_enough_share_at_any_length`,
-`two_speakers_are_never_both_the_only_one` and
-`padding_is_removed_only_from_a_region_that_keeps_speech` in `crates/umayado/src/speakers.rs`,
-and `decoded_turn_is_nonempty_and_the_one_saved` checks `Settled::decode` and
-`no_single_bit_flip_in_header_aliases_another_frame_kind` checks the frame kind
-tags in `crates/umayado/src/resume.rs`. `ModelSelection.lean` adds `Task.diarization` so model
-choice covers a run that names speakers.
+Kani checks `a_whole_is_a_large_enough_share_at_any_length`,
+`two_speakers_are_never_both_the_only_one`, and
+`padding_is_removed_only_from_a_region_that_keeps_speech` in
+`crates/umayado/src/speakers.rs`. In `crates/umayado/src/resume.rs`, Kani
+checks `decoded_turn_is_nonempty_and_the_one_saved` for `Settled::decode` and
+`no_single_bit_flip_in_header_aliases_another_frame_kind` for the frame kind
+tags.
 
 `diarization.qnt` follows turns and regions saved in the order the run meets
 them, a turn settling before or after its region, the model numbering the two
 people the other way round in another run, and refusal of a journal written
 with another numbering. It models whole-frame prefix crashes and conservatively
-treats unsynced turns as droppable; `Kind::Turns` writes one batch frame synced
+treats unsynced turns as droppable. `Kind::Turns` writes one batch frame synced
 with `File::sync_all` under the same single-frame crash assumption as plain
-records above, while byte-level truncation and header bit flips are covered by
-the Rust tests. `python verification/quint/diarization_faults.py`
-injects six regressions, each with the step bound that shows it; CI runs it
-with `--check-anchors`.
+records above. Byte-level truncation and header bit flips are covered by
+`crates/umayado/src/resume_speakers_tests.rs`, and speaker ranking, overlap,
+and numbering properties are covered by `crates/umayado/src/speakers_tests.rs`.
+`python verification/quint/diarization_faults.py` injects six regressions, each
+with the step bound that shows it. CI runs it with `--check-anchors`.
 
 ## Checking the workflows
 
@@ -271,11 +222,12 @@ optionally names a one-hour recording for the memory test.
 - Kani substitutes a nonnegative length for `frames_to_ticks` in the clock monotonicity check. Two gap checks substitute an arbitrary sample count for `ticks_to_samples`. Review the stubs if either conversion changes its range.
 - When `arrive`, `note_lost` or `drain` changes, update the corresponding Quint transitions and replay the same events in `quint_loss_traces`. Compare output length, damage count and the first damage position. The models and Rust are maintained separately.
 - When a record, the ending frame, `render_stage`, `settle`, the `NoSpeech` refusal or `transcribe`'s output checks change, update `journal.qnt`, `journal_faults.py`, `quint_journal_recovery_traces` and `lean/Recovery.lean`. The journal model assumes the ASR gives the same text for the same audio, which the identity hash pins, and treats one record as one step. Keep `renderRecords` compared with the separately written `referenceLines`, keep `trimBlank` on the Rust Unicode `White_Space` set (U+200B is not whitespace) and `renderedLine` on CR/LF replacement, keep `detected` aligned with `Pass::emit` clamping each span to `pushed` and skipping the empty results (the Lean input regions are already clamped), keep `Boundary::Valid` aligned with the Kani check on `Boundary::decode`, keep `TerminalStep` requiring `cursor = records.length`, and keep the `NoSpeech` discard flags on the state before the discard clears the journal.
-- When `Catalog::pin`, `best_fit`, `one_content`, or the order of fixing, loading and opening the journal in `transcribe` changes, update `lean/ModelSelection.lean`, `quint/models.qnt` and `models_faults.py`. Kani and the unit test `the_decisions_keep_their_promises_for_every_three_models` share their assertions, so one edit changes both.
+- When `Catalog::pin`, `best_fit`, `one_content`, or the order of fixing, loading and opening the journal in `transcribe` changes, update `quint/models.qnt` and `models_faults.py`. Kani and the unit test `the_decisions_keep_their_promises_for_every_three_models` share their assertions, so one edit changes both.
+- When speaker ranking, numbering, or turn persistence in `crates/umayado/src/speakers.rs` or `crates/umayado/src/resume.rs` changes, update `quint/diarization.qnt`, `diarization_faults.py`, Kani checks, and the speaker test suites.
 
 ## Checking that failures are detected
 
-Use a disposable copy for checks 1 to 3, 7 and 8. Run each original command successfully before changing the copy.
+Use a disposable copy for checks 1 to 3 and 7. Run each original command successfully before changing the copy.
 
 1. In `next_start`, replace `pts.saturating_add(length)` with `pts + length`. Kani should report addition overflow in `the_clock_never_moves_backwards`.
 2. In `nearestTick`, replace `(n + p / 2) / p` with `n / p`. Lean should reject `roundedTicks_error`.
@@ -283,5 +235,4 @@ Use a disposable copy for checks 1 to 3, 7 and 8. Run each original command succ
 4. After the Quint job, run `python verification/quint/faults.py`. Each of the five mutations must violate its expected invariant within four transitions.
 5. Run `python verification/quint/journal_faults.py`. Each of the 17 journal mutations must violate its named invariant within its step bound. CI runs both scripts with `--check-anchors` to check that each mutation still matches the model.
 6. Run `python verification/quint/models_faults.py`. Each of the eight mutations must violate its named invariant within its step bound.
-7. In `lean/ModelSelection.lean`'s `oneContent`, replace `.error .ambiguous` with `.ok first`. Lean should reject `chosen_is_the_only_content`. Then replace the `m.readable` test in the `find?` predicate with `true`: Lean should reject the proofs that depend on readability, including `wanted_match_is_chosen`.
-8. In `crates/umayado-models/src/lib.rs`'s `best_fit`, try `Fit::Short` before `Fit::Whole`. Kani and the unit test named above should fail.
+7. In `crates/umayado-models/src/lib.rs`'s `best_fit`, try `Fit::Short` before `Fit::Whole`. Kani and the unit test named above should fail.
