@@ -1,6 +1,5 @@
 #!/bin/sh
 #   ./verification/quint/verify.sh
-#   JOURNAL_MAX_STEPS=12 ./verification/quint/verify.sh
 set -eu
 cd "$(dirname "$0")"
 

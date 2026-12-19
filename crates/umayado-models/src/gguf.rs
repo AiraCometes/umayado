@@ -239,8 +239,6 @@ mod tests {
         }
     }
 
-    /// A valid GGUF header with one tensor, plus the byte offset the aligned
-    /// tensor data starts at.
     fn valid_header_bytes() -> (Vec<u8>, usize) {
         let mut bytes = b"GGUF\x03\0\0\0".to_vec();
         bytes.extend(1_u64.to_le_bytes());

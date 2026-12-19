@@ -492,9 +492,6 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "large audio buffers for the 60-second cutoff")]
     fn loss_recovery_traces() {
-        // Each packet runs for two stretches of 30 seconds: `TICK` frames at
-        // the 1 kHz rate the file and the reader share, which is
-        // `TICK_SAMPLES` of the 16 kHz samples `SamplePos` counts.
         const TICK: u64 = 30_000;
         const TICK_SAMPLES: u64 = 480_000;
         const LENGTH: u64 = 2;
@@ -1162,9 +1159,6 @@ mod tests {
         }
     }
 
-    /// Sample rates and container time bases the reference oracle models.
-    /// Each pair exercises a different tick-to-sample ratio, from an identity
-    /// clock to Media Foundation's 100 ns ticks.
     #[derive(Clone, Copy, Debug)]
     struct OracleCase {
         numer: u32,
@@ -1209,8 +1203,6 @@ mod tests {
             }
         }
 
-        /// Rounds `frames * denom / (numer * rate)` to the nearest tick, ties
-        /// up, without calling the production conversion.
         fn frames_to_ticks(&self, frames: u64) -> i64 {
             let per_frame = u128::from(self.case.numer) * u128::from(self.case.rate);
             let ticks =
@@ -1218,8 +1210,6 @@ mod tests {
             i64::try_from(ticks).unwrap_or(i64::MAX)
         }
 
-        /// Converts ticks to samples at the input rate, rounding to nearest,
-        /// without calling the production conversion.
         fn ticks_to_samples(&self, ticks: i64) -> u64 {
             let numerator = u128::from(u64::try_from(ticks).unwrap_or(0))
                 * u128::from(self.case.numer)
@@ -1239,8 +1229,6 @@ mod tests {
             60 * u64::from(self.case.rate)
         }
 
-        /// A jump shorter than one hundredth of a second (10 ms) is container
-        /// rounding rather than audio that went missing.
         fn is_rounding(&self, samples: u64) -> bool {
             samples.saturating_mul(100) < u64::from(self.case.rate)
         }
