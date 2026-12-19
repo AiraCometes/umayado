@@ -166,7 +166,7 @@ and the Rust unit tests.
 
 `diarization.qnt` follows a run that names speakers: `ResumeSpeakers` and
 `Journal` in `src/resume.rs` save turns and regions in one ordered journal, and
-`Labels` in `src/speakers.rs` numbers the speakers when the transcript is
+`Labels` in `crates/umayado-core/src/speakers.rs` numbers the speakers when the transcript is
 written. A turn settles before or after the region it belongs to, a crash keeps
 any whole frames written since the last sync, and the model may number the two
 people the other way round in another run.

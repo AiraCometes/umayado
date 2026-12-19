@@ -1,5 +1,6 @@
 use std::io;
 
+pub use crate::core::SPEECH_PAD_MS;
 use crate::core::{SamplePos, Span, Utterance, Window, WindowError, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
 use crate::engine::{Detection, Diarization, EngineError, Model, VadOptions};
@@ -7,8 +8,6 @@ use crate::speakers::{Recognition, Turn};
 
 /// How long silence must last to end a region.
 pub const MIN_SILENCE_MS: i32 = 600;
-/// Padding added before and after each region.
-pub const SPEECH_PAD_MS: i32 = 200;
 /// The longest a region may be, which bounds the window.
 pub const MAX_SPEECH_S: f64 = 25.0;
 /// Samples gathered before each push to the VAD: half a second.

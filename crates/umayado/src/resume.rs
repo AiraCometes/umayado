@@ -11,7 +11,7 @@ use crate::core::{SamplePos, Span};
 use crate::decode::Damage;
 use crate::engine::STREAMING_MODE;
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
-use crate::speakers::{Labels, Recognition, Token, Turn};
+use crate::speakers::{Labels, Recognition, Token, Turn, single_line};
 
 type Hash = [u8; 32];
 const MAGIC: &[u8; 8] = b"UMAYADO1";
@@ -992,7 +992,7 @@ impl Journal {
                 .open(&stage)?,
         );
         let count = self.transcript_lines(|text| {
-            writer.write_all(text.replace(['\n', '\r'], " ").as_bytes())?;
+            writer.write_all(single_line(text).as_bytes())?;
             writer.write_all(b"\n")
         })?;
         if let Some(ending) = self.ending {
@@ -1077,7 +1077,7 @@ impl Journal {
     fn render_digest(&mut self) -> io::Result<(usize, Hash)> {
         let mut hash = Sha256::new();
         let count = self.transcript_lines(|text| {
-            hash.update(text.replace(['\n', '\r'], " ").as_bytes());
+            hash.update(single_line(text).as_bytes());
             hash.update(b"\n");
             Ok(())
         })?;

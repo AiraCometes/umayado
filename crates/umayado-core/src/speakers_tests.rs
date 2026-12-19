@@ -1,10 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use proptest::prelude::*;
 use proptest::test_runner::Config;
 
 use super::*;
-use crate::core::SamplePos;
+use crate::SamplePos;
 
 /// Miri's isolation refuses proptest's on-disk failure file.
 fn config() -> Config {
@@ -54,6 +52,31 @@ fn speakers_taking_turns_in_one_region_get_their_own_lines() {
     assert_eq!(
         Labels::new(&turns).lines(span(0, 3_000), &heard),
         ["[話者1] はい。ええ。", "[話者2] 次！？"]
+    );
+}
+
+#[test]
+fn a_line_keeps_when_it_was_said_and_who_said_it() {
+    let turns = [turn(0, 1_000, 7), turn(1_200, 3_000, 2)];
+    let heard = heard(&[
+        (100, 500, "はい。"),
+        (600, 900, "ええ。"),
+        (1_200, 2_900, "次"),
+    ]);
+    assert_eq!(
+        Labels::new(&turns).attribute(span(0, 3_000), &heard),
+        [
+            AttributedLine {
+                span: span(100, 900),
+                speaker: SpeakerLabel::Single(1),
+                text: "はい。ええ。".to_owned(),
+            },
+            AttributedLine {
+                span: span(1_200, 2_900),
+                speaker: SpeakerLabel::Single(2),
+                text: "次".to_owned(),
+            },
+        ]
     );
 }
 

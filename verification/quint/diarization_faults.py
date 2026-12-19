@@ -2,7 +2,7 @@
 """Runs the diarization model against mutations that break what it claims.
 
 Each fault is a change to `diarization.qnt` that a regression in
-`src/speakers.rs`, `src/resume.rs` or `src/app.rs` could make too. See
+`umayado-core/src/speakers.rs`, `src/resume.rs` or `src/app.rs` could make too. See
 `mutations.py` for the flags and exit codes.
 
     python verification/quint/diarization_faults.py [--check-anchors] [--max-steps N]
