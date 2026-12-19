@@ -29,6 +29,7 @@ pub enum UiAction {
         code: Option<i32>,
         journal_exists: bool,
     },
+    JournalDiscarded(Result<(), String>),
     DismissBanner,
 }
 
@@ -38,6 +39,7 @@ pub enum SessionEffect {
     SpawnWorker,
     SendCommand(HostCommand),
     ForceKillWorker,
+    DiscardJournal(JobSpec),
     SetSleepInhibit(bool),
 }
 
@@ -110,6 +112,7 @@ pub enum SessionState {
     Running(ActiveJob),
     Pausing(ActiveJob),
     Paused(JobSpec),
+    Discarding(JobSpec),
     Cancelling {
         job: ActiveJob,
         cancellation: Cancellation,
@@ -130,14 +133,22 @@ impl SessionState {
     pub fn active_job(&self) -> Option<&ActiveJob> {
         match self {
             Self::Running(job) | Self::Pausing(job) | Self::Cancelling { job, .. } => Some(job),
-            Self::Idle | Self::Paused(_) | Self::Completed { .. } | Self::Failed { .. } => None,
+            Self::Idle
+            | Self::Paused(_)
+            | Self::Discarding(_)
+            | Self::Completed { .. }
+            | Self::Failed { .. } => None,
         }
     }
 
     fn active_job_mut(&mut self) -> Option<&mut ActiveJob> {
         match self {
             Self::Running(job) | Self::Pausing(job) | Self::Cancelling { job, .. } => Some(job),
-            Self::Idle | Self::Paused(_) | Self::Completed { .. } | Self::Failed { .. } => None,
+            Self::Idle
+            | Self::Paused(_)
+            | Self::Discarding(_)
+            | Self::Completed { .. }
+            | Self::Failed { .. } => None,
         }
     }
 
@@ -154,26 +165,55 @@ impl SessionState {
         }
     }
 
-    fn after_exit(self, code: Option<i32>, resumable: bool) -> Self {
-        let (job, cancellation) = match self {
-            Self::Running(job) | Self::Pausing(job) => (job, None),
-            Self::Cancelling { job, cancellation } => (job, Some(cancellation)),
-            other => return other,
+    fn after_exit(self, code: Option<i32>, journal_exists: bool) -> (Self, Vec<SessionEffect>) {
+        let (job, cancelled) = match self {
+            Self::Running(job) | Self::Pausing(job) => (job, false),
+            Self::Cancelling { job, .. } => (job, true),
+            other => return (other, Vec::new()),
         };
         let ActiveJob { spec, ending, .. } = job;
-        let failure = match ending {
-            Some(Ending::Finished(summary)) => return Self::Completed { spec, summary },
-            Some(Ending::Cancelled) => return Self::Idle,
-            Some(_) if cancellation.is_some() => return Self::Idle,
-            None if cancellation == Some(Cancellation::Killing) => return Self::Idle,
-            Some(Ending::Paused) => return Self::Paused(spec),
-            Some(Ending::Refused(reason)) => Failure::Refused(reason),
-            None => Failure::Crashed { code },
-        };
-        Self::Failed {
-            spec,
-            failure,
-            resumable,
+        if cancelled {
+            return match ending {
+                Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
+                _ if !journal_exists => (Self::Idle, Vec::new()),
+                Some(Ending::Refused(reason)) => (
+                    Self::Failed {
+                        spec,
+                        failure: Failure::Refused(reason),
+                        resumable: true,
+                    },
+                    Vec::new(),
+                ),
+                _ => {
+                    let discard = SessionEffect::DiscardJournal(spec.clone());
+                    (Self::Discarding(spec), vec![discard])
+                }
+            };
+        }
+        match ending {
+            Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
+            Some(Ending::Cancelled) if !journal_exists => (Self::Idle, Vec::new()),
+            Some(Ending::Cancelled) => {
+                let discard = SessionEffect::DiscardJournal(spec.clone());
+                (Self::Discarding(spec), vec![discard])
+            }
+            Some(Ending::Paused) => (Self::Paused(spec), Vec::new()),
+            Some(Ending::Refused(reason)) => (
+                Self::Failed {
+                    spec,
+                    failure: Failure::Refused(reason),
+                    resumable: journal_exists,
+                },
+                Vec::new(),
+            ),
+            None => (
+                Self::Failed {
+                    spec,
+                    failure: Failure::Crashed { code },
+                    resumable: journal_exists,
+                },
+                Vec::new(),
+            ),
         }
     }
 }
@@ -229,7 +269,7 @@ impl Session {
             UiAction::DropFiles(mut paths) => match (paths.pop(), paths.is_empty()) {
                 (None, _) => Vec::new(),
                 (Some(path), true) => self.choose(path),
-                (Some(_), false) if self.state.active_job().is_some() => self.refuse(Banner::Busy),
+                (Some(_), false) if self.is_busy() => self.refuse(Banner::Busy),
                 (Some(_), false) => self.refuse(Banner::ManyFiles),
             },
             UiAction::PickFile(path) => self.choose(path),
@@ -263,12 +303,34 @@ impl Session {
                 journal_exists,
             } => {
                 let was_active = self.state.active_job().is_some();
-                self.state = mem::take(&mut self.state).after_exit(code, journal_exists);
+                let (state, effects) = mem::take(&mut self.state).after_exit(code, journal_exists);
+                self.state = state;
                 if was_active && self.banner == Some(Banner::Busy) {
                     self.banner = None;
                 }
-                Vec::new()
+                effects
             }
+            UiAction::JournalDiscarded(result) => match mem::take(&mut self.state) {
+                SessionState::Discarding(spec) => {
+                    if self.banner == Some(Banner::Busy) {
+                        self.banner = None;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.state = SessionState::Idle;
+                        }
+                        Err(reason) => {
+                            self.state = SessionState::Failed {
+                                spec,
+                                failure: Failure::Refused(reason),
+                                resumable: true,
+                            };
+                        }
+                    }
+                    Vec::new()
+                }
+                other => self.stay(other),
+            },
             UiAction::DismissBanner => {
                 self.banner = None;
                 Vec::new()
@@ -286,8 +348,12 @@ impl Session {
         Vec::new()
     }
 
+    fn is_busy(&self) -> bool {
+        self.state.active_job().is_some() || matches!(self.state, SessionState::Discarding(_))
+    }
+
     fn choose(&mut self, path: PathBuf) -> Vec<SessionEffect> {
-        if self.state.active_job().is_some() {
+        if self.is_busy() {
             return self.refuse(Banner::Busy);
         }
         match JobPath::try_from(path) {
@@ -301,7 +367,7 @@ impl Session {
     }
 
     fn start(&mut self) -> Vec<SessionEffect> {
-        if self.state.active_job().is_some() {
+        if self.is_busy() {
             return Vec::new();
         }
         let Some(input) = self.input.clone() else {
@@ -340,7 +406,10 @@ impl Session {
                 vec![SessionEffect::SendCommand(HostCommand::Cancel)]
             }
             SessionState::Cancelling { job, cancellation } => self.kill(job, cancellation),
-            SessionState::Paused(_) => self.stay(SessionState::Idle),
+            SessionState::Paused(spec) => {
+                self.state = SessionState::Discarding(spec.clone());
+                vec![SessionEffect::DiscardJournal(spec)]
+            }
             other => self.stay(other),
         }
     }

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rune::text::installed_families;
@@ -280,6 +280,7 @@ pub(crate) struct UiState {
     sleep_guard: Option<KeepAwakeGuard>,
     failure_hidden: bool,
     local_error: Option<String>,
+    queued_actions: Arc<Mutex<Vec<UiAction>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,6 +335,7 @@ impl UiState {
             sleep_guard: None,
             failure_hidden: false,
             local_error: None,
+            queued_actions: Arc::new(Mutex::new(Vec::new())),
         };
         if prepare_demo {
             state.prepare_demo_inputs();
@@ -352,9 +354,13 @@ impl UiState {
 
     fn action_sink(&self) -> ActionSink {
         let handle = self.handle.clone();
+        let queued = Arc::clone(&self.queued_actions);
         Arc::new(move |action| {
+            if let Ok(mut actions) = queued.lock() {
+                actions.push(action);
+            }
             handle.update(move |state, _tx| {
-                state.dispatch(action);
+                state.drain_actions();
             });
         })
     }
@@ -364,18 +370,56 @@ impl UiState {
     }
 
     pub(crate) fn dispatch(&mut self, action: UiAction) {
-        match &action {
-            UiAction::WorkerEvent(WorkerEvent::Progress(progress)) => {
+        match action {
+            UiAction::WorkerEvent(event) => self.dispatch_worker_events(vec![event]),
+            action => self.dispatch_other(action),
+        }
+    }
+
+    pub(crate) fn drain_actions(&mut self) {
+        let actions = {
+            let mut queued = match self.queued_actions.lock() {
+                Ok(queued) => queued,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *queued)
+        };
+        for group in group_actions(actions) {
+            match group {
+                ActionGroup::WorkerEvents(events) => self.dispatch_worker_events(events),
+                ActionGroup::Other(action) => self.dispatch_other(action),
+            }
+        }
+    }
+
+    fn dispatch_worker_events(&mut self, events: Vec<WorkerEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        self.local_error = None;
+        let mut facts = Vec::with_capacity(events.len());
+        let mut relayout = false;
+        for event in events {
+            if let WorkerEvent::Progress(progress) = &event {
                 let now = self.clock_ms();
                 self.progress = self.eta.update(now, *progress);
             }
-            UiAction::WorkerEvent(event) => {
-                if let Some(fact) = event.clone().into_fact() {
-                    self.apply_fact(fact);
-                }
+            if let Some(fact) = event.clone().into_fact() {
+                relayout |= !matches!(&fact, Fact::RegionHeard(_));
+                facts.push(fact);
             }
-            _ => {}
+            let effects = self.session.handle(UiAction::WorkerEvent(event));
+            self.apply_effects(effects);
         }
+        if !facts.is_empty() {
+            self.projection.ingest(facts);
+            if relayout {
+                self.rows_version = self.rows_version.wrapping_add(1);
+            }
+        }
+    }
+
+    fn dispatch_other(&mut self, action: UiAction) {
         if !matches!(&action, UiAction::DismissBanner) {
             self.local_error = None;
         }
@@ -398,14 +442,6 @@ impl UiState {
         self.apply_effects(effects);
     }
 
-    fn apply_fact(&mut self, fact: Fact) {
-        let relayout = !matches!(&fact, Fact::RegionHeard(_));
-        self.projection.apply(fact);
-        if relayout {
-            self.rows_version = self.rows_version.wrapping_add(1);
-        }
-    }
-
     fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
         for effect in effects {
             match effect {
@@ -419,17 +455,17 @@ impl UiState {
                     }
                 }
                 SessionEffect::SpawnWorker => {
-                    let mode = self
-                        .session
-                        .state()
-                        .active_job()
-                        .map_or(Mode::Plain, |job| {
+                    let (mode, output) = match self.session.state().active_job() {
+                        Some(job) => (
                             if job.spec.models.diarization.is_some() {
                                 Mode::Diarized
                             } else {
                                 Mode::Plain
-                            }
-                        });
+                            },
+                            job.spec.output.as_path().to_path_buf(),
+                        ),
+                        None => (Mode::Plain, PathBuf::new()),
+                    };
                     self.projection = TranscriptProjection::new(mode);
                     self.eta = EtaEstimator::new();
                     self.progress = ProgressSnapshot::default();
@@ -437,10 +473,11 @@ impl UiState {
                     self.selected = None;
                     self.visible = 0..0;
                     let sink = self.action_sink();
-                    self.host.spawn(sink);
+                    self.host.spawn(output, sink);
                 }
                 SessionEffect::SendCommand(command) => self.host.send(command),
                 SessionEffect::ForceKillWorker => self.host.force_kill(),
+                SessionEffect::DiscardJournal(spec) => self.host.discard_journal(spec),
             }
         }
     }
@@ -617,6 +654,30 @@ impl UiState {
         self.failure_hidden = false;
         self.local_error = None;
     }
+}
+
+enum ActionGroup {
+    WorkerEvents(Vec<WorkerEvent>),
+    Other(UiAction),
+}
+
+fn group_actions(actions: impl IntoIterator<Item = UiAction>) -> Vec<ActionGroup> {
+    let mut groups = Vec::new();
+    let mut events = Vec::new();
+    for action in actions {
+        if let UiAction::WorkerEvent(event) = action {
+            events.push(event);
+        } else {
+            if !events.is_empty() {
+                groups.push(ActionGroup::WorkerEvents(std::mem::take(&mut events)));
+            }
+            groups.push(ActionGroup::Other(action));
+        }
+    }
+    if !events.is_empty() {
+        groups.push(ActionGroup::WorkerEvents(events));
+    }
+    groups
 }
 
 fn row_widget_key(id: RowKey) -> String {
@@ -852,6 +913,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         SessionState::Running(_) => ("一時停止", Some(UiAction::Pause)),
         SessionState::Pausing(_) => ("一時停止中…", None),
         SessionState::Paused(_) => ("再開", Some(UiAction::Resume)),
+        SessionState::Discarding(_) => ("一時データを破棄中…", None),
         SessionState::Cancelling { .. } => ("中止しています…", None),
         SessionState::Completed { .. } => ("もう一度", Some(UiAction::Start)),
         SessionState::Failed { resumable, .. } => {
@@ -1116,6 +1178,13 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         ),
         SessionState::Paused(_) => (
             "一時停止中",
+            t.warning,
+            Some((fraction, t.ink_muted)),
+            times,
+            eta,
+        ),
+        SessionState::Discarding(_) => (
+            "一時データを破棄中…",
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
@@ -2216,6 +2285,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn consecutive_worker_events_share_one_projection_batch() {
+        let actions = [
+            UiAction::WorkerEvent(WorkerEvent::Ready),
+            UiAction::WorkerEvent(WorkerEvent::Progress(umayado_ui_model::eta::Progress {
+                decoded: SamplePos::new(16_000),
+                total: None,
+                replayed: false,
+            })),
+            UiAction::Pause,
+            UiAction::WorkerEvent(WorkerEvent::Refused("理由".to_owned())),
+            UiAction::WorkerEvent(WorkerEvent::Paused),
+            UiAction::DismissBanner,
+        ];
+        let groups = group_actions(actions);
+        assert_eq!(groups.len(), 4);
+        assert!(matches!(&groups[0], ActionGroup::WorkerEvents(events) if events.len() == 2));
+        assert!(matches!(&groups[1], ActionGroup::Other(UiAction::Pause)));
+        assert!(matches!(&groups[2], ActionGroup::WorkerEvents(events) if events.len() == 2));
+        assert!(matches!(
+            &groups[3],
+            ActionGroup::Other(UiAction::DismissBanner)
+        ));
     }
 
     #[test]

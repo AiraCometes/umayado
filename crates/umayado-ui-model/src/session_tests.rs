@@ -183,7 +183,7 @@ fn another_recording_takes_the_place_of_a_paused_one() {
 
 #[test]
 fn a_worker_that_says_nothing_has_crashed_whatever_its_exit_code() {
-    for mut session in [running(), active()[1].clone(), active()[2].clone()] {
+    for mut session in [running(), active()[1].clone()] {
         assert_eq!(session.handle(exited(0)), [MAY_SLEEP]);
         assert_eq!(
             session.state(),
@@ -195,6 +195,20 @@ fn a_worker_that_says_nothing_has_crashed_whatever_its_exit_code() {
         );
         assert_eq!(session.state().resumable_job(), Some(&spec()));
     }
+}
+
+#[test]
+fn a_killed_cancel_with_a_journal_discards_it_before_returning_idle() {
+    let mut session = running();
+    session.handle(UiAction::Cancel);
+    session.handle(UiAction::Cancel);
+    assert_eq!(
+        session.handle(exited(0)),
+        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
+    );
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
+    assert_eq!(session.state(), &SessionState::Idle);
 }
 
 #[test]
@@ -248,13 +262,18 @@ fn a_cancel_is_asked_for_once_and_then_forced_once() {
             [SessionEffect::ForceKillWorker]
         );
         assert_eq!(session.handle(UiAction::Cancel), []);
-        assert_eq!(session.handle(exited(code)), [MAY_SLEEP]);
+        assert_eq!(
+            session.handle(exited(code)),
+            [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
+        );
+        assert_eq!(session.state(), &SessionState::Discarding(spec()));
+        assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
         assert_eq!(session.state(), &SessionState::Idle);
     }
 }
 
 #[test]
-fn a_cancel_timeout_force_kills_once_and_its_exit_is_idle() {
+fn a_cancel_timeout_force_kills_once_and_its_exit_discards_the_journal() {
     for code in [0, 1] {
         let mut session = running();
         assert_eq!(
@@ -267,9 +286,44 @@ fn a_cancel_timeout_force_kills_once_and_its_exit_is_idle() {
         );
         assert_eq!(session.handle(UiAction::CancelTimedOut), []);
         assert_eq!(session.handle(UiAction::Cancel), []);
-        assert_eq!(session.handle(exited(code)), [MAY_SLEEP]);
+        assert_eq!(
+            session.handle(exited(code)),
+            [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
+        );
+        assert_eq!(session.state(), &SessionState::Discarding(spec()));
+        assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
         assert_eq!(session.state(), &SessionState::Idle);
     }
+}
+
+#[test]
+fn a_cancel_whose_worker_exits_without_a_journal_is_idle_at_once() {
+    let mut session = running();
+    session.handle(UiAction::Cancel);
+    assert_eq!(
+        session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: false,
+        }),
+        [MAY_SLEEP]
+    );
+    assert_eq!(session.state(), &SessionState::Idle);
+}
+
+#[test]
+fn a_cancel_refused_by_the_worker_keeps_the_reason_and_journal_resumable() {
+    let mut session = running();
+    session.handle(UiAction::Cancel);
+    session.handle(says(WorkerEvent::Refused("理由".to_owned())));
+    assert_eq!(session.handle(exited(2)), [MAY_SLEEP]);
+    assert_eq!(
+        session.state(),
+        &SessionState::Failed {
+            spec: spec(),
+            failure: Failure::Refused("理由".to_owned()),
+            resumable: true,
+        }
+    );
 }
 
 #[test]
@@ -296,7 +350,12 @@ fn a_cancel_wins_over_a_pause_already_under_way() {
     session.handle(UiAction::Pause);
     session.handle(UiAction::Cancel);
     session.handle(says(WorkerEvent::Paused));
-    session.handle(exited(0));
+    assert_eq!(
+        session.handle(exited(0)),
+        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
+    );
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
     assert_eq!(session.state(), &SessionState::Idle);
 }
 
@@ -305,8 +364,65 @@ fn a_paused_job_can_be_given_up_without_a_worker() {
     let mut session = running();
     session.handle(says(WorkerEvent::Paused));
     session.handle(exited(0));
-    assert_eq!(session.handle(UiAction::Cancel), []);
+    assert_eq!(
+        session.handle(UiAction::Cancel),
+        [SessionEffect::DiscardJournal(spec())]
+    );
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
     assert_eq!(session.state(), &SessionState::Idle);
+}
+
+#[test]
+fn discarding_refuses_files_and_ignores_job_controls_until_done() {
+    let mut session = running();
+    session.handle(says(WorkerEvent::Paused));
+    session.handle(exited(0));
+    session.handle(UiAction::Cancel);
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+    assert_eq!(session.handle(UiAction::Start), []);
+    assert_eq!(session.handle(UiAction::Resume), []);
+    assert_eq!(session.handle(UiAction::Pause), []);
+    assert_eq!(session.handle(UiAction::Cancel), []);
+    assert_eq!(session.handle(UiAction::CancelTimedOut), []);
+    assert_eq!(session.handle(drop_files(&["次.wav"])), []);
+    assert_eq!(session.banner(), Some(Banner::Busy));
+    session.handle(UiAction::DismissBanner);
+    assert_eq!(session.handle(UiAction::PickFile("次.wav".into())), []);
+    assert_eq!(session.banner(), Some(Banner::Busy));
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
+    assert_eq!(session.banner(), None);
+    assert_eq!(session.state(), &SessionState::Idle);
+}
+
+#[test]
+fn a_failed_discard_keeps_the_job_resumable_with_the_reason() {
+    let mut session = running();
+    session.handle(says(WorkerEvent::Paused));
+    session.handle(exited(0));
+    session.handle(UiAction::Cancel);
+    assert_eq!(
+        session.handle(UiAction::JournalDiscarded(Err("消せません".to_owned()))),
+        []
+    );
+    assert_eq!(
+        session.state(),
+        &SessionState::Failed {
+            spec: spec(),
+            failure: Failure::Refused("消せません".to_owned()),
+            resumable: true,
+        }
+    );
+    assert_eq!(session.state().resumable_job(), Some(&spec()));
+    assert_eq!(
+        session.handle(UiAction::Resume),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker,
+            SessionEffect::SendCommand(HostCommand::Start(spec())),
+        ]
+    );
 }
 
 fn action() -> impl Strategy<Value = UiAction> {
@@ -320,6 +436,8 @@ fn action() -> impl Strategy<Value = UiAction> {
         Just(UiAction::Resume),
         Just(UiAction::Cancel),
         Just(UiAction::CancelTimedOut),
+        Just(UiAction::JournalDiscarded(Ok(()))),
+        Just(UiAction::JournalDiscarded(Err(String::new()))),
         Just(UiAction::DismissBanner),
         Just(says(WorkerEvent::Ready)),
         Just(says(WorkerEvent::Paused)),
@@ -359,6 +477,9 @@ proptest! {
                     }
                     SessionEffect::SendCommand(_) | SessionEffect::ForceKillWorker => {
                         prop_assert!(alive, "nobody to tell");
+                    }
+                    SessionEffect::DiscardJournal(_) => {
+                        prop_assert!(!alive, "nobody to discard for");
                     }
                     SessionEffect::SetSleepInhibit(inhibit) => {
                         prop_assert_ne!(inhibit, awake);

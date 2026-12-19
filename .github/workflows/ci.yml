@@ -190,6 +190,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --lib
       - run: cargo test -p umayado --test managed_models
+      - run: cargo test -p umayado --test worker_supervisor
 
   workflow_lint:
     runs-on: ubuntu-latest

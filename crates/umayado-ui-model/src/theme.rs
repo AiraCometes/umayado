@@ -353,6 +353,14 @@ impl SemanticTokens {
         let danger_surface = p.base.mix(p.red, 12);
         let accent_surface = p.base.mix(accent, 14);
         let [hover, active] = FLAT_FILL_PERCENT;
+        let flat_fills = [
+            p.base.mix(p.text, hover),
+            p.base.mix(p.text, active),
+            p.surface.mix(p.text, hover),
+            p.surface.mix(p.text, active),
+            p.chrome.mix(p.text, hover),
+            p.chrome.mix(p.text, active),
+        ];
         let quiet_surfaces = [
             accent_surface,
             p.base.mix(p.text, hover),
@@ -395,12 +403,51 @@ impl SemanticTokens {
             focus_ring: accent,
             danger: hue(
                 p.red,
-                &[p.base, p.surface, p.chrome, danger_surface],
+                &[
+                    p.base,
+                    p.surface,
+                    p.chrome,
+                    danger_surface,
+                    flat_fills[0],
+                    flat_fills[1],
+                    flat_fills[2],
+                    flat_fills[3],
+                    flat_fills[4],
+                    flat_fills[5],
+                ],
                 TEXT_CONTRAST,
             ),
             danger_surface,
-            warning: hue(p.yellow, &[p.base, p.surface, p.chrome], TEXT_CONTRAST),
-            success: hue(p.green, &[p.base, p.surface, p.chrome], TEXT_CONTRAST),
+            warning: hue(
+                p.yellow,
+                &[
+                    p.base,
+                    p.surface,
+                    p.chrome,
+                    flat_fills[0],
+                    flat_fills[1],
+                    flat_fills[2],
+                    flat_fills[3],
+                    flat_fills[4],
+                    flat_fills[5],
+                ],
+                TEXT_CONTRAST,
+            ),
+            success: hue(
+                p.green,
+                &[
+                    p.base,
+                    p.surface,
+                    p.chrome,
+                    flat_fills[0],
+                    flat_fills[1],
+                    flat_fills[2],
+                    flat_fills[3],
+                    flat_fills[4],
+                    flat_fills[5],
+                ],
+                TEXT_CONTRAST,
+            ),
         }
     }
 }
@@ -578,6 +625,26 @@ mod tests {
                 t.accent_surface,
                 TEXT_CONTRAST,
             );
+        }
+    }
+
+    #[test]
+    fn status_ink_is_readable_on_every_flat_control_state() {
+        for theme in themes() {
+            let t = theme.tokens;
+            for surface in [t.bg_base, t.bg_surface, t.bg_chrome] {
+                for state in [
+                    Interaction::Rest,
+                    Interaction::Hover,
+                    Interaction::Active,
+                    Interaction::Focus,
+                ] {
+                    let fill = theme.flat(surface, state).fill;
+                    clear(&theme, "danger flat", t.danger, fill, TEXT_CONTRAST);
+                    clear(&theme, "warning flat", t.warning, fill, TEXT_CONTRAST);
+                    clear(&theme, "success flat", t.success, fill, TEXT_CONTRAST);
+                }
+            }
         }
     }
 

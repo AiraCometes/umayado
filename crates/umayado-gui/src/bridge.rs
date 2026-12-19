@@ -1,8 +1,8 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use umayado::supervisor::WorkerSupervisor;
 use umayado_core::SamplePos;
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::SettledTurns;
-use umayado_ui_model::protocol::{HostCommand, Summary, WorkerEvent};
+use umayado_ui_model::protocol::{HostCommand, JobSpec, Summary, WorkerEvent};
 use umayado_ui_model::session::UiAction;
 
 use crate::demo_data;
@@ -19,9 +19,10 @@ use crate::demo_data;
 pub(crate) type ActionSink = Arc<dyn Fn(UiAction) + Send + Sync>;
 
 pub(crate) trait WorkerHost {
-    fn spawn(&mut self, actions: ActionSink);
+    fn spawn(&mut self, output: PathBuf, actions: ActionSink);
     fn send(&mut self, command: HostCommand);
     fn force_kill(&mut self);
+    fn discard_journal(&mut self, spec: JobSpec);
 }
 
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,6 +33,7 @@ pub(crate) struct ProcessWorkerHost {
     supervisor: Option<WorkerSupervisor>,
     output: Arc<Mutex<Option<PathBuf>>>,
     exited: Arc<AtomicBool>,
+    job_id: Arc<AtomicU64>,
 }
 
 impl ProcessWorkerHost {
@@ -42,6 +44,7 @@ impl ProcessWorkerHost {
             supervisor: None,
             output: Arc::new(Mutex::new(None)),
             exited: Arc::new(AtomicBool::new(false)),
+            job_id: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -51,18 +54,31 @@ impl ProcessWorkerHost {
         };
         let fallback = Arc::clone(&actions);
         let exited = Arc::clone(&self.exited);
+        let job_id = self.job_id.load(Ordering::SeqCst);
+        let current_job = Arc::clone(&self.job_id);
         let spawned = thread::Builder::new()
             .name("umayado-cancel-deadline".to_owned())
             .spawn(move || {
                 thread::sleep(CANCEL_TIMEOUT);
-                if !exited.load(Ordering::Acquire) {
+                if cancel_timeout_current(&current_job, job_id, &exited) {
                     actions(UiAction::CancelTimedOut);
                 }
             });
-        if spawned.is_err() && !self.exited.load(Ordering::Acquire) {
+        if spawned.is_err() && cancel_timeout_current(&self.job_id, job_id, &self.exited) {
             fallback(UiAction::CancelTimedOut);
         }
     }
+}
+
+fn cancel_timeout_current(current_job: &AtomicU64, job_id: u64, exited: &AtomicBool) -> bool {
+    !exited.load(Ordering::Acquire) && current_job.load(Ordering::SeqCst) == job_id
+}
+
+fn speech_dll(worker_exe: &Path) -> PathBuf {
+    worker_exe
+        .parent()
+        .map(|folder| folder.join("speech.dll"))
+        .unwrap_or_else(|| PathBuf::from("speech.dll"))
 }
 
 fn journal_exists(output: &Mutex<Option<PathBuf>>) -> bool {
@@ -84,11 +100,12 @@ fn report_spawn_failure(actions: &ActionSink, error: &io::Error, journal_exists:
 }
 
 impl WorkerHost for ProcessWorkerHost {
-    fn spawn(&mut self, actions: ActionSink) {
+    fn spawn(&mut self, output: PathBuf, actions: ActionSink) {
         self.supervisor = None;
         self.actions = Some(Arc::clone(&actions));
+        self.job_id.fetch_add(1, Ordering::SeqCst);
 
-        let output = Arc::new(Mutex::new(None));
+        let output = Arc::new(Mutex::new(Some(output)));
         self.output = Arc::clone(&output);
         let exited = Arc::new(AtomicBool::new(false));
         self.exited = Arc::clone(&exited);
@@ -141,10 +158,31 @@ impl WorkerHost for ProcessWorkerHost {
             let _ = supervisor.force_kill();
         }
     }
+
+    fn discard_journal(&mut self, spec: JobSpec) {
+        let Some(actions) = self.actions.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let program = self.program.clone();
+        let fallback = Arc::clone(&actions);
+        let spawned = thread::Builder::new()
+            .name("umayado-discard-journal".to_owned())
+            .spawn(move || {
+                let dll = speech_dll(&program);
+                let result = umayado::app::discard_job_checkpoint(&spec, &program, &dll)
+                    .map_err(|error| error.to_string());
+                actions(UiAction::JournalDiscarded(result));
+            });
+        if spawned.is_err() {
+            fallback(UiAction::JournalDiscarded(Err(String::from(
+                "再開用ファイルを片付けるスレッドを起動できませんでした。",
+            ))));
+        }
+    }
 }
 
 pub(crate) struct DemoWorkerHost {
-    pending_sink: Option<ActionSink>,
+    actions: Option<ActionSink>,
     sender: Option<Sender<HostCommand>>,
     kill: Arc<AtomicBool>,
 }
@@ -152,7 +190,7 @@ pub(crate) struct DemoWorkerHost {
 impl DemoWorkerHost {
     pub(crate) fn new() -> Self {
         Self {
-            pending_sink: None,
+            actions: None,
             sender: None,
             kill: Arc::new(AtomicBool::new(false)),
         }
@@ -160,15 +198,15 @@ impl DemoWorkerHost {
 }
 
 impl WorkerHost for DemoWorkerHost {
-    fn spawn(&mut self, actions: ActionSink) {
+    fn spawn(&mut self, _output: PathBuf, actions: ActionSink) {
         self.kill = Arc::new(AtomicBool::new(false));
-        self.pending_sink = Some(actions);
+        self.actions = Some(actions);
         self.sender = None;
     }
 
     fn send(&mut self, command: HostCommand) {
         if self.sender.is_none() {
-            let Some(actions) = self.pending_sink.take() else {
+            let Some(actions) = self.actions.as_ref().cloned() else {
                 return;
             };
             let (sender, receiver) = channel();
@@ -196,6 +234,12 @@ impl WorkerHost for DemoWorkerHost {
 
     fn force_kill(&mut self) {
         self.kill.store(true, Ordering::Release);
+    }
+
+    fn discard_journal(&mut self, _spec: JobSpec) {
+        if let Some(actions) = &self.actions {
+            actions(UiAction::JournalDiscarded(Ok(())));
+        }
     }
 }
 
@@ -350,6 +394,9 @@ fn run_demo_worker(
 mod tests {
     use std::sync::mpsc;
 
+    use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
+    use umayado_ui_model::session::{Failure, Session, SessionEffect, SessionState};
+
     use super::*;
 
     fn missing_program() -> PathBuf {
@@ -410,7 +457,7 @@ mod tests {
             let _ = sender.send(action);
         });
         let mut host = ProcessWorkerHost::new(missing_program());
-        host.spawn(sink);
+        host.spawn(PathBuf::from("output.txt"), sink);
 
         let refusal = receiver.recv_timeout(Duration::from_secs(5)).ok();
         assert!(
@@ -446,7 +493,7 @@ mod tests {
             let _ = sender.send(action);
         });
         let mut host = ProcessWorkerHost::new(std::env::current_exe().unwrap());
-        host.spawn(sink);
+        host.spawn(PathBuf::from("output.txt"), sink);
         let model = ModelChoice::File(JobPath::from("model.gguf".to_owned()));
         let spec = JobSpec {
             input: JobPath::from("input.wav".to_owned()),
@@ -492,6 +539,320 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
+    #[test]
+    fn a_stale_cancel_timeout_does_not_fire_for_a_newer_job() {
+        let exited = AtomicBool::new(false);
+        let current = AtomicU64::new(3);
+        assert!(cancel_timeout_current(&current, 3, &exited));
+        current.fetch_add(1, Ordering::SeqCst);
+        assert!(!cancel_timeout_current(&current, 3, &exited));
+        assert!(cancel_timeout_current(&current, 4, &exited));
+        exited.store(true, Ordering::Release);
+        assert!(!cancel_timeout_current(&current, 4, &exited));
+    }
+
+    #[test]
+    fn a_spawn_failure_checks_the_output_known_at_spawn() {
+        let dir =
+            std::env::temp_dir().join(format!("umayado-gui-spawn-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("audio.txt");
+        let state = umayado::app::state_path(&output);
+        std::fs::write(&state, b"state").unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let sink: ActionSink = Arc::new(move |action| {
+            let _ = sender.send(action);
+        });
+        let mut host = ProcessWorkerHost::new(missing_program());
+        host.spawn(output, sink);
+        let _ = receiver.recv_timeout(Duration::from_secs(5));
+        let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
+        assert_eq!(
+            exit,
+            Some(UiAction::WorkerExited {
+                code: None,
+                journal_exists: true,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_journal_reports_its_result_through_the_action_sink() {
+        let (sender, receiver) = mpsc::channel();
+        let sink: ActionSink = Arc::new(move |action| {
+            let _ = sender.send(action);
+        });
+        let mut host = ProcessWorkerHost::new(missing_program());
+        host.spawn(PathBuf::from("output.txt"), sink);
+        while receiver.try_recv().is_ok() {}
+        let model = ModelChoice::File(JobPath::from("missing-model.gguf".to_owned()));
+        let spec = JobSpec {
+            input: JobPath::from("missing-input.wav".to_owned()),
+            output: JobPath::from("missing-output.txt".to_owned()),
+            models: ModelSelection {
+                asr: model.clone(),
+                vad: model,
+                diarization: None,
+            },
+        };
+        host.discard_journal(spec);
+        let action = receiver.recv_timeout(Duration::from_secs(5)).ok();
+        assert!(
+            matches!(action, Some(UiAction::JournalDiscarded(Err(_)))),
+            "expected a discard error, got {action:?}"
+        );
+    }
+
+    struct ScriptedHost {
+        actions: Option<ActionSink>,
+        discard_result: Result<(), String>,
+        discarded: Vec<JobSpec>,
+    }
+
+    impl ScriptedHost {
+        fn new(discard_result: Result<(), String>) -> Self {
+            Self {
+                actions: None,
+                discard_result,
+                discarded: Vec::new(),
+            }
+        }
+    }
+
+    impl WorkerHost for ScriptedHost {
+        fn spawn(&mut self, _output: PathBuf, actions: ActionSink) {
+            self.actions = Some(actions);
+        }
+
+        fn send(&mut self, _command: HostCommand) {}
+        fn force_kill(&mut self) {}
+
+        fn discard_journal(&mut self, spec: JobSpec) {
+            self.discarded.push(spec);
+            if let Some(actions) = &self.actions {
+                actions(UiAction::JournalDiscarded(self.discard_result.clone()));
+            }
+        }
+    }
+
+    fn drain_queue(
+        session: &mut Session,
+        host: &mut ScriptedHost,
+        sink: &ActionSink,
+        queue: &Arc<Mutex<Vec<UiAction>>>,
+    ) {
+        loop {
+            let actions = {
+                let mut queued = queue.lock().expect("action queue");
+                std::mem::take(&mut *queued)
+            };
+            if actions.is_empty() {
+                return;
+            }
+            for action in actions {
+                let effects = session.handle(action);
+                apply_effects(session, host, sink, queue, effects);
+            }
+        }
+    }
+
+    fn apply_effects(
+        session: &mut Session,
+        host: &mut ScriptedHost,
+        sink: &ActionSink,
+        queue: &Arc<Mutex<Vec<UiAction>>>,
+        effects: Vec<SessionEffect>,
+    ) {
+        for effect in effects {
+            match effect {
+                SessionEffect::SpawnWorker => {
+                    let output = session
+                        .state()
+                        .active_job()
+                        .map(|job| job.spec.output.as_path().to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("output.txt"));
+                    host.spawn(output, Arc::clone(sink));
+                }
+                SessionEffect::SendCommand(command) => host.send(command),
+                SessionEffect::ForceKillWorker => host.force_kill(),
+                SessionEffect::DiscardJournal(spec) => host.discard_journal(spec),
+                SessionEffect::SetSleepInhibit(_) => {}
+            }
+            drain_queue(session, host, sink, queue);
+        }
+    }
+
+    fn apply_action(
+        session: &mut Session,
+        host: &mut ScriptedHost,
+        sink: &ActionSink,
+        queue: &Arc<Mutex<Vec<UiAction>>>,
+        action: UiAction,
+    ) {
+        let effects = session.handle(action);
+        apply_effects(session, host, sink, queue, effects);
+    }
+
+    fn started_session(
+        host: &mut ScriptedHost,
+    ) -> (Session, ActionSink, Arc<Mutex<Vec<UiAction>>>) {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let sink: ActionSink = {
+            let queue = Arc::clone(&queue);
+            Arc::new(move |action| {
+                if let Ok(mut queued) = queue.lock() {
+                    queued.push(action);
+                }
+            })
+        };
+        let mut session = Session::new();
+        let path = |name: &str| JobPath::from(name.to_owned());
+        let model = ModelChoice::File(path("model.gguf"));
+        apply_action(
+            &mut session,
+            host,
+            &sink,
+            &queue,
+            UiAction::PickFile(PathBuf::from("会議.wav")),
+        );
+        apply_action(
+            &mut session,
+            host,
+            &sink,
+            &queue,
+            UiAction::SelectModels(ModelSelection {
+                asr: model.clone(),
+                vad: model,
+                diarization: None,
+            }),
+        );
+        apply_action(&mut session, host, &sink, &queue, UiAction::Start);
+        (session, sink, queue)
+    }
+
+    #[test]
+    fn gui_cancelling_a_paused_job_discards_its_journal_before_idle() {
+        let mut host = ScriptedHost::new(Ok(()));
+        let (mut session, sink, queue) = started_session(&mut host);
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::WorkerEvent(WorkerEvent::Paused),
+        );
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::WorkerExited {
+                code: Some(0),
+                journal_exists: true,
+            },
+        );
+        assert!(matches!(session.state(), SessionState::Paused(_)));
+        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
+        assert_eq!(session.state(), &SessionState::Idle);
+        assert_eq!(host.discarded.len(), 1);
+    }
+
+    #[test]
+    fn gui_pause_raced_with_cancel_discards_the_journal() {
+        let mut host = ScriptedHost::new(Ok(()));
+        let (mut session, sink, queue) = started_session(&mut host);
+        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Pause);
+        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::WorkerEvent(WorkerEvent::Paused),
+        );
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::WorkerExited {
+                code: Some(0),
+                journal_exists: true,
+            },
+        );
+        assert_eq!(session.state(), &SessionState::Idle);
+        assert_eq!(host.discarded.len(), 1);
+    }
+
+    #[test]
+    fn gui_force_kill_with_a_journal_discards_it() {
+        let mut host = ScriptedHost::new(Ok(()));
+        let (mut session, sink, queue) = started_session(&mut host);
+        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::CancelTimedOut,
+        );
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::WorkerExited {
+                code: Some(0xDEAD),
+                journal_exists: true,
+            },
+        );
+        assert_eq!(session.state(), &SessionState::Idle);
+        assert_eq!(host.discarded.len(), 1);
+    }
+
+    #[test]
+    fn gui_discard_failure_keeps_the_job_resumable_with_the_reason() {
+        let mut host = ScriptedHost::new(Err("消せません".to_owned()));
+        let (mut session, sink, queue) = started_session(&mut host);
+        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Pause);
+        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::WorkerEvent(WorkerEvent::Paused),
+        );
+        apply_action(
+            &mut session,
+            &mut host,
+            &sink,
+            &queue,
+            UiAction::WorkerExited {
+                code: Some(0),
+                journal_exists: true,
+            },
+        );
+        assert_eq!(
+            session.state(),
+            &SessionState::Failed {
+                spec: JobSpec {
+                    input: JobPath::from("会議.wav".to_owned()),
+                    output: JobPath::from("会議.txt".to_owned()),
+                    models: ModelSelection {
+                        asr: ModelChoice::File(JobPath::from("model.gguf".to_owned())),
+                        vad: ModelChoice::File(JobPath::from("model.gguf".to_owned())),
+                        diarization: None,
+                    },
+                },
+                failure: Failure::Refused("消せません".to_owned()),
+                resumable: true,
+            }
+        );
+        assert!(session.state().resumable_job().is_some());
+    }
+
     #[cfg(windows)]
     #[test]
     fn an_exiting_process_reports_its_exit_once() {
@@ -508,7 +869,7 @@ mod tests {
             return;
         };
         let mut host = ProcessWorkerHost::new(program);
-        host.spawn(sink);
+        host.spawn(PathBuf::from("output.txt"), sink);
 
         let action = receiver.recv_timeout(Duration::from_secs(10)).ok();
         assert!(

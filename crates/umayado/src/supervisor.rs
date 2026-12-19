@@ -160,17 +160,20 @@ mod win {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io::{self, Read, Write};
+    use std::marker::PhantomData;
     use std::mem::{size_of, size_of_val};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::path::Path;
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
     use umayado_ui_model::protocol::{FrameDecoder, HostCommand, WorkerEvent, encode_frame};
     use windows::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE,
-        HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_READ, GENERIC_WRITE,
+        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+        WAIT_OBJECT_0,
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::{
@@ -184,7 +187,7 @@ mod win {
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
         STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
@@ -194,8 +197,63 @@ mod win {
 
     const FORCE_KILL_CODE: u32 = 0xDEAD;
 
+    struct CommandWriter {
+        frames: Option<Sender<Vec<u8>>>,
+    }
+
+    impl CommandWriter {
+        fn spawn(commands: File, job: Arc<Mutex<Option<OwnedHandle>>>) -> io::Result<Self> {
+            let (frames, inbox) = mpsc::channel();
+            thread::Builder::new()
+                .name(String::from("umayado-worker-commands"))
+                .spawn(move || write_loop(commands, inbox, &job))?;
+            Ok(Self {
+                frames: Some(frames),
+            })
+        }
+
+        fn send(&self, command: &HostCommand) -> io::Result<()> {
+            let frame = encode_frame(command).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "worker command exceeds a frame",
+                )
+            })?;
+            let frames = self.frames.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "worker command writer is closed")
+            })?;
+            frames.send(frame).map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "worker command writer stopped")
+            })
+        }
+
+        fn close(&mut self) {
+            self.frames.take();
+        }
+    }
+
+    fn write_loop(mut writer: File, inbox: Receiver<Vec<u8>>, job: &Mutex<Option<OwnedHandle>>) {
+        while let Ok(frame) = inbox.recv() {
+            let mut rest = frame.as_slice();
+            while !rest.is_empty() {
+                match writer.write(rest) {
+                    Ok(0) => {
+                        let _ = terminate(job);
+                        return;
+                    }
+                    Ok(count) => rest = &rest[count..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        let _ = terminate(job);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) struct Supervisor {
-        commands: Mutex<File>,
+        commands: CommandWriter,
         job: Arc<Mutex<Option<OwnedHandle>>>,
     }
 
@@ -218,25 +276,12 @@ mod win {
                 .spawn(move || {
                     read_loop(events, process, &*on_event, &*on_exit, &reader_job);
                 })?;
-            Ok(Self {
-                commands: Mutex::new(commands.into_file()),
-                job,
-            })
+            let commands = CommandWriter::spawn(commands.into_file(), Arc::clone(&job))?;
+            Ok(Self { commands, job })
         }
 
         pub(super) fn send(&self, command: &HostCommand) -> io::Result<()> {
-            let frame = encode_frame(command).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "worker command exceeds a frame",
-                )
-            })?;
-            let mut writer = self
-                .commands
-                .lock()
-                .map_err(|_| io::Error::other("worker command pipe lock is poisoned"))?;
-            writer.write_all(&frame)?;
-            writer.flush()
+            self.commands.send(command)
         }
 
         pub(super) fn force_kill(&self) -> io::Result<()> {
@@ -244,6 +289,7 @@ mod win {
         }
 
         pub(super) fn close(&mut self) {
+            self.commands.close();
             if let Ok(mut job) = self.job.lock() {
                 drop(job.take());
             }
@@ -271,15 +317,35 @@ mod win {
         }
         let command = validate_pipe(command)?;
         let event = validate_pipe(event)?;
-        // SAFETY: both handles were validated as distinct live inheritable pipe
-        // handles received from the parent process, and no other owner closes
-        // them; each `File` takes ownership once.
-        Ok(unsafe {
-            (
-                File::from_raw_handle(command.0),
-                File::from_raw_handle(event.0),
+        Ok((adopt_pipe(command)?, adopt_pipe(event)?))
+    }
+
+    fn adopt_pipe(raw: HANDLE) -> io::Result<File> {
+        let process = {
+            // SAFETY: `GetCurrentProcess` returns a pseudo handle to this
+            // process and consumes nothing.
+            unsafe { GetCurrentProcess() }
+        };
+        let mut duplicate = HANDLE::default();
+        // SAFETY: `process` is the current-process pseudo handle, `raw` was
+        // validated as a live pipe handle, and `duplicate` is a writable
+        // local. The call creates a fresh non-inheritable handle owned
+        // exclusively by the returned `File`; the original is never closed.
+        unsafe {
+            DuplicateHandle(
+                process,
+                raw,
+                process,
+                &mut duplicate,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
             )
-        })
+        }
+        .map_err(io::Error::from)?;
+        // SAFETY: `duplicate` is a brand-new handle produced by `DuplicateHandle`
+        // exclusively for this `File`, so it is closed exactly once on drop.
+        Ok(unsafe { File::from_raw_handle(duplicate.0) })
     }
 
     fn validate_pipe(raw: usize) -> io::Result<HANDLE> {
@@ -482,7 +548,7 @@ mod win {
     ) {
         let mut decoder = FrameDecoder::<WorkerEvent>::new();
         let mut buffer = [0_u8; 8192];
-        'read: loop {
+        loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
@@ -493,14 +559,21 @@ mod win {
                             Ok(None) => break,
                             Err(_) => {
                                 on_corrupt();
-                                break 'read;
+                                return;
                             }
                         }
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                Err(_) => {
+                    on_corrupt();
+                    return;
+                }
             }
+        }
+        if decoder.finish().is_err() {
+            on_corrupt();
         }
     }
 
@@ -588,13 +661,14 @@ mod win {
         OwnedHandle::new(handle)
     }
 
-    struct AttrList {
+    struct AttrList<'a> {
         _buffer: Vec<usize>,
         pointer: LPPROC_THREAD_ATTRIBUTE_LIST,
+        _lifetime: PhantomData<&'a [HANDLE]>,
     }
 
-    impl AttrList {
-        fn new(handles: &[HANDLE], jobs: &[HANDLE]) -> io::Result<Self> {
+    impl<'a> AttrList<'a> {
+        fn new(handles: &'a [HANDLE], jobs: &'a [HANDLE]) -> io::Result<Self> {
             let count = 2_u32;
             let mut bytes = 0_usize;
             // SAFETY: a null attribute-list pointer asks the API for the needed
@@ -617,6 +691,7 @@ mod win {
             let list = Self {
                 _buffer: buffer,
                 pointer,
+                _lifetime: PhantomData,
             };
             // SAFETY: `list` owns an initialized attribute list and the handle
             // slice stays alive through the call.
@@ -650,7 +725,7 @@ mod win {
         }
     }
 
-    impl Drop for AttrList {
+    impl Drop for AttrList<'_> {
         fn drop(&mut self) {
             // SAFETY: `self.pointer` was initialized by this value and is
             // deleted exactly once here before its backing buffer drops.
@@ -694,7 +769,7 @@ mod win {
     mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use super::*;
 
@@ -724,15 +799,85 @@ mod win {
         }
 
         #[test]
+        fn a_truncated_trailing_event_frame_asks_to_terminate() {
+            let (read, write) = create_pipe().expect("pipe");
+            let mut reader = read.into_file();
+            let mut writer = write.into_file();
+            let frame = encode_frame(&WorkerEvent::Ready).expect("encode ready");
+            writer
+                .write_all(&frame[..frame.len() - 1])
+                .expect("truncated frame");
+            writer.flush().expect("flush");
+            drop(writer);
+            let corrupt = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&corrupt);
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let on_event = |_: WorkerEvent| {};
+                let on_corrupt = || seen.store(true, Ordering::SeqCst);
+                read_events(&mut reader, &on_event, &on_corrupt);
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("read loop did not stop at a truncated tail");
+            assert!(corrupt.load(Ordering::SeqCst));
+        }
+
+        #[test]
         fn adopted_pipe_handles_must_be_distinct_inheritable_pipes() {
             let (read, write) = create_pipe().expect("pipe");
             let read_value = raw_handle_value(read.raw());
+            let write_value = raw_handle_value(write.raw());
             assert!(validate_pipe(read_value).is_ok());
-            assert!(validate_pipe(raw_handle_value(write.raw())).is_ok());
+            assert!(validate_pipe(write_value).is_ok());
             assert!(adopt_pipes(read_value, read_value).is_err());
             assert!(validate_pipe(0).is_err());
             let nul = open_nul(GENERIC_READ.0).expect("nul");
             assert!(validate_pipe(raw_handle_value(nul.raw())).is_err());
+
+            let (adopted_read, adopted_write) =
+                adopt_pipes(read_value, write_value).expect("adopt pipes");
+            let mut writer = adopted_write;
+            writer.write_all(b"ok").expect("write duplicate");
+            drop(write);
+            drop(read);
+            let mut reader = adopted_read;
+            let mut buffer = [0_u8; 2];
+            reader.read_exact(&mut buffer).expect("read duplicate");
+            assert_eq!(&buffer, b"ok");
+        }
+
+        #[test]
+        fn sending_a_large_frame_does_not_block_when_the_worker_never_reads() {
+            use umayado_ui_model::protocol::{JobPath, JobSpec, ModelChoice, ModelSelection};
+
+            let (read, write) = create_pipe().expect("pipe");
+            let job = Arc::new(Mutex::new(None));
+            let writer = CommandWriter::spawn(write.into_file(), job).expect("command writer");
+            let model = ModelChoice::File(JobPath::from("model.gguf".to_owned()));
+            let spec = JobSpec {
+                input: JobPath::from("input.wav".to_owned()),
+                output: JobPath::from("output.txt".to_owned()),
+                models: ModelSelection {
+                    asr: ModelChoice::Managed {
+                        folder: JobPath::from("models".to_owned()),
+                        selector: "a".repeat(64 * 1024),
+                    },
+                    vad: model.clone(),
+                    diarization: Some(model),
+                },
+            };
+            let started = Instant::now();
+            writer
+                .send(&HostCommand::Start(spec))
+                .expect("enqueue a large frame");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "send blocked for {:?}",
+                started.elapsed()
+            );
+            drop(read);
         }
     }
 }

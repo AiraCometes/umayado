@@ -218,6 +218,9 @@ pub(crate) trait Diarizer {
     fn settled(&self) -> Option<SamplePos> {
         None
     }
+    fn earliest_speaking(&self) -> Option<SamplePos> {
+        None
+    }
 }
 
 impl Diarizer for Diarization<'_> {
@@ -240,6 +243,10 @@ impl Diarizer for Diarization<'_> {
 
     fn settled(&self) -> Option<SamplePos> {
         Diarization::settled(self)
+    }
+
+    fn earliest_speaking(&self) -> Option<SamplePos> {
+        Diarization::earliest_speaking(self)
     }
 }
 

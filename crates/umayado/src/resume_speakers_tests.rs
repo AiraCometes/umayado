@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use proptest::prelude::*;
-use umayado_ui_model::projection::{Fact, HeardRegion, Mode, SettledTurns, TranscriptProjection};
+use umayado_ui_model::projection::{
+    Fact, HeardRegion, Mode, RowSpeaker, SettledTurns, TranscriptProjection,
+};
 
 use super::*;
 use crate::decode::AudioSource;
@@ -864,12 +867,18 @@ fn a_crash_after_publishing_settles_from_the_journal_alone() {
     drop(journal);
 
     fs::write(&job.output, TRANSCRIPT.replacen('1', "2", 1)).unwrap();
-    assert!(settle(&job.state, key(), &job.output).unwrap().is_none());
+    assert!(
+        settle(&job.state, key(), &job.output, None)
+            .unwrap()
+            .is_none()
+    );
     assert!(fs::read(&job.state).unwrap() == complete);
 
     fs::write(&job.output, TRANSCRIPT).unwrap();
-    assert!(settle(&job.state, PLAIN, &job.output).is_err());
-    let (ending, count) = settle(&job.state, key(), &job.output).unwrap().unwrap();
+    assert!(settle(&job.state, PLAIN, &job.output, None).is_err());
+    let (ending, count) = settle(&job.state, key(), &job.output, None)
+        .unwrap()
+        .unwrap();
     assert_eq!((ending.count, count), (5, 5));
     assert!(!job.state.exists() && !stage.exists());
     assert_eq!(fs::read_to_string(&job.output).unwrap(), TRANSCRIPT);
@@ -887,6 +896,168 @@ fn a_recording_of_turns_without_text_is_no_speech_and_leaves_no_journal() {
     let refused = crate::app::finish_pipeline(journal, &job.input, &job.output, run);
     assert!(matches!(refused, Err(Refusal::NoSpeech { .. })));
     assert_eq!(fs::read_dir(job.dir.path()).unwrap().count(), 1);
+}
+
+struct ProjectionObserver {
+    projection: RefCell<TranscriptProjection>,
+    ready: Cell<bool>,
+    saw_replaying: Cell<bool>,
+    replaying: Cell<Option<bool>>,
+}
+
+impl ProjectionObserver {
+    fn new() -> Self {
+        Self {
+            projection: RefCell::new(TranscriptProjection::new(Mode::Diarized)),
+            ready: Cell::new(false),
+            saw_replaying: Cell::new(false),
+            replaying: Cell::new(None),
+        }
+    }
+}
+
+impl StreamObserver for ProjectionObserver {
+    fn ready(&self) {
+        self.ready.set(true);
+    }
+
+    fn region_heard(&self, span: Span, heard: Recognition) {
+        self.projection
+            .borrow_mut()
+            .apply(Fact::RegionHeard(HeardRegion { span, heard }));
+    }
+
+    fn turns_settled(&self, turns: Vec<Turn>, watermark: SamplePos) {
+        self.projection
+            .borrow_mut()
+            .apply(Fact::TurnsSettled(SettledTurns { turns, watermark }));
+    }
+
+    fn set_replaying(&self, replayed: bool) {
+        if replayed {
+            self.saw_replaying.set(true);
+        }
+        self.replaying.set(Some(replayed));
+    }
+}
+
+#[test]
+fn settling_a_published_journal_replays_regions_and_turns_to_the_observer() {
+    let job = Job::new();
+    let mut journal = job.open();
+    let calls = Cell::new(0);
+    let run = drive(&job.input, &mut journal, Delayed::new(), &calls).unwrap();
+    end(&mut journal, &run);
+    let stage = journal.render_stage(&job.output).unwrap();
+    fs::copy(&stage, &job.output).unwrap();
+    drop(journal);
+
+    let observer = ProjectionObserver::new();
+    let settled = settle(&job.state, key(), &job.output, Some(&observer))
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.1, 5);
+    assert!(observer.ready.get());
+    assert!(observer.saw_replaying.get());
+    assert_eq!(observer.replaying.get(), Some(false));
+    observer.projection.borrow_mut().apply(Fact::Finished);
+    assert_eq!(
+        observer.projection.borrow().render_final_txt().as_deref(),
+        Some(TRANSCRIPT)
+    );
+    assert_eq!(fs::read_to_string(&job.output).unwrap(), TRANSCRIPT);
+    assert!(!job.state.exists());
+}
+
+struct OpenTurn {
+    state: Rc<OpenTurnState>,
+}
+
+struct OpenTurnState {
+    closed: Cell<bool>,
+}
+
+impl Diarizer for OpenTurn {
+    fn push(&mut self, _samples: &[f32]) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), EngineError> {
+        self.state.closed.set(true);
+        Ok(())
+    }
+
+    fn settled_turn_count(&self) -> Result<usize, EngineError> {
+        Ok(usize::from(self.state.closed.get()))
+    }
+
+    fn turn(&self, index: usize) -> Result<Turn, EngineError> {
+        let _ = index;
+        Ok(Turn {
+            span: span(25 * SECOND, 29 * SECOND),
+            speaker: 0,
+        })
+    }
+
+    fn settled(&self) -> Option<SamplePos> {
+        Some(SamplePos::new(if self.state.closed.get() {
+            30 * SECOND
+        } else {
+            27 * SECOND
+        }))
+    }
+
+    fn earliest_speaking(&self) -> Option<SamplePos> {
+        (!self.state.closed.get()).then_some(SamplePos::new(25 * SECOND))
+    }
+}
+
+#[test]
+fn an_open_speaker_turn_clamps_the_watermark_until_it_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let mut journal = Journal::open(path, key()).unwrap();
+    let state = Rc::new(OpenTurnState {
+        closed: Cell::new(false),
+    });
+    let observer = ProjectionObserver::new();
+    let mut target = ResumeSpeakers::with_observer(
+        &mut journal,
+        OpenTurn {
+            state: Rc::clone(&state),
+        },
+        |_: &Region<'_>| Ok(Recognition::from("発言".to_owned())),
+        Some(&observer),
+        None,
+    );
+    target.pushed(&vec![0.0_f32; 27 * SECOND as usize]).unwrap();
+    assert_eq!(
+        observer.projection.borrow().diar_watermark(),
+        SamplePos::new(25 * SECOND)
+    );
+    let region = Region {
+        index: 0,
+        ordinal: 0,
+        span: span(25 * SECOND + SECOND / 2, 26 * SECOND + 4 * SECOND / 5),
+        pushed: SamplePos::new(27 * SECOND),
+        at_end: false,
+        samples: &[0.1],
+    };
+    assert!(target.region(region).unwrap());
+    {
+        let projection = observer.projection.borrow();
+        assert_eq!(projection.rows().len(), 1);
+        assert!(projection.rows()[0].provisional);
+        assert_eq!(projection.rows()[0].speaker, RowSpeaker::Pending);
+    }
+    state.closed.set(true);
+    target.pushed(&vec![0.0_f32; 3 * SECOND as usize]).unwrap();
+    {
+        let projection = observer.projection.borrow();
+        assert_eq!(projection.rows().len(), 1);
+        assert!(!projection.rows()[0].provisional);
+        assert_eq!(projection.rows()[0].speaker, RowSpeaker::Single(1));
+    }
 }
 
 proptest! {

@@ -11,12 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use umayado_ui_model::protocol::{
-    FrameDecoder, HostCommand, JobSpec, ModelChoice, ModelSelection, TooLong, WorkerEvent,
-    encode_frame,
+    FrameDecoder, HostCommand, JobSpec, TooLong, WorkerEvent, encode_frame,
 };
 
-use crate::app::{self, JobControl, Models, StreamOutcome};
-use crate::models::{ModelSource, Selector};
+use crate::app::{self, JobControl, StreamOutcome};
 
 /// `dll` is the speech engine library beside the worker executable.
 ///
@@ -77,7 +75,7 @@ where
                 }
             }
             Message::ProtocolError => {
-                control.cancel();
+                control.pause();
                 if let Some(handle) = job.take() {
                     let _ = handle.join();
                 }
@@ -129,7 +127,22 @@ impl Drop for JobCompletion {
     }
 }
 
+struct ReaderGuard {
+    sender: Option<Sender<Message>>,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Message::ProtocolError);
+        }
+    }
+}
+
 fn read_commands<R: Read>(mut commands: R, sender: Sender<Message>) {
+    let mut guard = ReaderGuard {
+        sender: Some(sender.clone()),
+    };
     let mut decoder = FrameDecoder::<HostCommand>::new();
     let mut buffer = [0_u8; 4096];
     loop {
@@ -139,6 +152,7 @@ fn read_commands<R: Read>(mut commands: R, sender: Sender<Message>) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
             Err(_) => {
+                guard.sender.take();
                 let _ = sender.send(Message::ProtocolError);
                 return;
             }
@@ -148,18 +162,22 @@ fn read_commands<R: Read>(mut commands: R, sender: Sender<Message>) {
             match decoder.next_message() {
                 Ok(Some(command)) => {
                     if sender.send(Message::Command(command)).is_err() {
+                        guard.sender.take();
                         return;
                     }
                 }
                 Ok(None) => break,
                 Err(_) => {
+                    guard.sender.take();
                     let _ = sender.send(Message::ProtocolError);
                     return;
                 }
             }
         }
     }
-    if decoder.finish().is_err() {
+    let finished = decoder.finish();
+    guard.sender.take();
+    if finished.is_err() {
         let _ = sender.send(Message::ProtocolError);
     } else {
         let _ = sender.send(Message::CommandsClosed);
@@ -172,7 +190,7 @@ fn run_job<W: Write>(
     writer: &Mutex<W>,
     dll: &Path,
 ) -> io::Result<()> {
-    let models = match models_from_spec(spec.models) {
+    let models = match app::models_from_spec(spec.models) {
         Ok(models) => models,
         Err(reason) => return write_event(writer, &WorkerEvent::Refused(reason)),
     };
@@ -184,13 +202,7 @@ fn run_job<W: Write>(
         dll,
         control,
         &mut |event| {
-            if write_failed.is_some() {
-                return;
-            }
-            if let Err(error) = write_event(writer, &event) {
-                write_failed = Some(error);
-                control.cancel();
-            }
+            write_event_or_pause(writer, &event, &mut write_failed, control);
         },
     );
     if let Some(error) = write_failed {
@@ -203,6 +215,21 @@ fn run_job<W: Write>(
         Err(refusal) => WorkerEvent::Refused(refusal.to_string()),
     };
     write_event(writer, &event)
+}
+
+fn write_event_or_pause<W: Write>(
+    writer: &Mutex<W>,
+    event: &WorkerEvent,
+    failed: &mut Option<io::Error>,
+    control: &JobControl,
+) {
+    if failed.is_some() {
+        return;
+    }
+    if let Err(error) = write_event(writer, event) {
+        *failed = Some(error);
+        control.pause();
+    }
 }
 
 fn write_event<W: Write>(writer: &Mutex<W>, event: &WorkerEvent) -> io::Result<()> {
@@ -218,28 +245,11 @@ fn too_long(_: TooLong) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "worker event exceeds a frame")
 }
 
-fn models_from_spec(selection: ModelSelection) -> Result<Models, String> {
-    Ok(Models {
-        asr: model_source(selection.asr)?,
-        vad: model_source(selection.vad)?,
-        diarization: selection.diarization.map(model_source).transpose()?,
-    })
-}
-
-fn model_source(choice: ModelChoice) -> Result<ModelSource, String> {
-    Ok(match choice {
-        ModelChoice::File(path) => ModelSource::File(path.as_path().to_path_buf()),
-        ModelChoice::Managed { folder, selector } => ModelSource::Managed {
-            folder: folder.as_path().to_path_buf(),
-            selector: Selector::parse(&selector)
-                .ok_or_else(|| format!("モデル ID が不正です: {selector}"))?,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use umayado_ui_model::protocol::{DecodeError, JobPath, decode_frame};
+    use umayado_ui_model::protocol::{
+        DecodeError, JobPath, ModelChoice, ModelSelection, decode_frame,
+    };
 
     use super::*;
 
@@ -413,6 +423,98 @@ mod tests {
         cancelled_first.cancel();
         cancelled_first.pause();
         assert_eq!(cancelled_first.requested(), Some(app::StopKind::Cancel));
+    }
+
+    #[test]
+    fn a_corrupt_command_stream_pauses_the_job_instead_of_cancelling() {
+        let writer = SharedWriter::default();
+        let mut bytes =
+            encode_frame(&HostCommand::Start(missing_job("anything.wav"))).expect("encode start");
+        bytes.push(0xff);
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let result = serve_with(
+            io::Cursor::new(bytes),
+            writer,
+            Path::new("speech.dll"),
+            move |_spec, control, _writer, _dll| {
+                let started = std::time::Instant::now();
+                let mut observed = None;
+                while started.elapsed() < std::time::Duration::from_secs(5) {
+                    observed = control.requested();
+                    if observed.is_some() {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let _ = seen_tx.send(observed);
+                Ok(())
+            },
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the job did not run"),
+            Some(app::StopKind::Pause)
+        );
+    }
+
+    #[test]
+    fn a_panicking_command_reader_does_not_hang_serve() {
+        struct PanickingRead;
+
+        impl Read for PanickingRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                std::panic::resume_unwind(Box::new("reader panic"))
+            }
+        }
+
+        let writer = SharedWriter::default();
+        let serve_writer = writer.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let spawned = thread::spawn(move || {
+            let result = serve_with(
+                PanickingRead,
+                serve_writer,
+                Path::new("speech.dll"),
+                |_, _, _, _| Ok(()),
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("serve did not return after the reader panicked");
+        assert!(result.is_err(), "{result:?}");
+        spawned.join().expect("serve thread");
+        assert!(events(&writer).is_empty());
+    }
+
+    #[test]
+    fn a_failed_event_write_pauses_the_job_instead_of_cancelling() {
+        struct FailingWriter;
+
+        impl Write for FailingWriter {
+            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "event pipe closed",
+                ))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "event pipe closed",
+                ))
+            }
+        }
+
+        let writer = Mutex::new(FailingWriter);
+        let control = JobControl::new();
+        let mut failed = None;
+        write_event_or_pause(&writer, &WorkerEvent::Ready, &mut failed, &control);
+        assert!(failed.is_some());
+        assert_eq!(control.requested(), Some(app::StopKind::Pause));
     }
 
     #[test]

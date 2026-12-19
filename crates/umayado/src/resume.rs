@@ -1023,17 +1023,33 @@ impl Journal {
         Ok(stage)
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn publish(mut self, output: &Path) -> io::Result<()> {
         let stage = self.render_stage(output)?;
         move_without_replacing(&stage, output)?;
         sync_directory(output)?;
-        self.discard();
+        let _ = self.discard();
         Ok(())
     }
 
-    pub(crate) fn discard(self) {
-        let _ = fs::remove_file(&self.path);
+    pub(crate) fn discard(self) -> io::Result<()> {
+        let removed = match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
         let _ = sync_directory(&self.path);
+        removed
+    }
+}
+
+pub(crate) fn discard_matching(path: &Path, key: Key) -> Result<(), StateError> {
+    match Journal::probe(path, key)? {
+        Some(journal) => journal.discard().map_err(StateError::Io),
+        None => Ok(()),
     }
 }
 
@@ -1041,6 +1057,7 @@ pub(crate) fn settle(
     path: &Path,
     key: impl Into<Key>,
     output: &Path,
+    observer: Option<&dyn StreamObserver>,
 ) -> Result<Option<(Ending, usize)>, StateError> {
     let Some(mut journal) = Journal::probe(path, key.into())? else {
         return Ok(None);
@@ -1059,13 +1076,15 @@ pub(crate) fn settle(
     if rendered != visible {
         return Ok(None);
     }
-    let _ = fs::remove_file(journal.stage_path(output));
-    match fs::remove_file(&journal.path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(StateError::Io(error)),
+    if let Some(observer) = observer {
+        observer.ready();
+        observer.set_replaying(true);
+        let replayed = journal.replay_observer(observer, &ending);
+        observer.set_replaying(false);
+        replayed.map_err(state_read)?;
     }
-    let _ = sync_directory(&journal.path);
+    let _ = fs::remove_file(journal.stage_path(output));
+    journal.discard().map_err(StateError::Io)?;
     Ok(Some((ending, count)))
 }
 
@@ -1098,6 +1117,33 @@ impl Journal {
             Ok(())
         })?;
         Ok((count, hash.finalize().into()))
+    }
+
+    fn replay_observer(
+        &mut self,
+        observer: &dyn StreamObserver,
+        ending: &Ending,
+    ) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(HEADER_LEN))?;
+        loop {
+            match self.read_frame()? {
+                Frame::Record(record) => {
+                    observer.region_heard(record.boundary.span, record.heard);
+                }
+                Frame::Turns(batch) => {
+                    let turns = batch.into_iter().map(|settled| settled.turn).collect();
+                    observer.turns_settled(turns, SamplePos::ZERO);
+                }
+                Frame::Ending(_) | Frame::Eof => break,
+                Frame::Torn => {
+                    return Err(mismatch("公開する復旧ファイルの末尾が途中です"));
+                }
+            }
+        }
+        if self.layout == Layout::Speakers {
+            observer.turns_settled(Vec::new(), ending.length);
+        }
+        Ok(())
     }
 }
 
@@ -1229,17 +1275,21 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
         let next_watermark = if at_end {
             self.pushed
         } else {
-            self.diarizer
-                .settled()
-                .map_or(self.watermark, |at| self.watermark.max(at.min(self.pushed)))
+            let settled_at = self.diarizer.settled().map(|at| at.min(self.pushed));
+            let safe = match (settled_at, self.diarizer.earliest_speaking()) {
+                (Some(at), Some(open)) => Some(at.min(open)),
+                (Some(at), None) => Some(at),
+                (None, _) => None,
+            };
+            safe.map_or(self.watermark, |at| self.watermark.max(at))
         };
         let advanced = next_watermark > self.watermark;
         self.watermark = next_watermark;
-        if let Some(observer) = self.observer
-            && (advanced || at_end || !settled.is_empty())
-        {
-            let turns = settled.iter().map(|settled| settled.turn).collect();
-            observer.turns_settled(turns, self.watermark);
+        if let Some(observer) = self.observer {
+            if advanced || at_end || !settled.is_empty() {
+                let turns = settled.iter().map(|settled| settled.turn).collect();
+                observer.turns_settled(turns, self.watermark);
+            }
         }
         Ok(())
     }

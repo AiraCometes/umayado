@@ -202,6 +202,7 @@ ffi! {
     FnModelLoad: (*const c_char, *const c_void, *mut *mut c_void) -> i32;
     FnModelInfoOpen: (*const c_char, *mut *mut c_void) -> i32;
     FnModelInfoTask: (*const c_void) -> c_int;
+    FnModelInfoSpeakers: (*const c_void) -> c_int;
     FnRequestNew: (*mut c_void, *mut *mut c_void) -> i32;
     FnRequestSetInt: (*mut c_void, c_int, i64) -> i32;
     FnRequestSetFloat: (*mut c_void, c_int, f64) -> i32;
@@ -224,6 +225,7 @@ ffi! {
     FnDiarizationSegmentCount: (*const c_void) -> usize;
     FnDiarizationSegment: (*const c_void, usize, *mut f64, *mut f64, *mut c_int) -> i32;
     FnDiarizationSettled: (*const c_void) -> f64;
+    FnDiarizationSpeaking: (*mut c_void, c_int, *mut f64) -> c_int;
 }
 
 struct Fns {
@@ -238,6 +240,7 @@ struct Fns {
     model_info_free: FnPtr,
     model_info_open: FnModelInfoOpen,
     model_info_task: FnModelInfoTask,
+    model_info_speakers: FnModelInfoSpeakers,
     request_new: FnRequestNew,
     request_free: FnPtr,
     request_set_int: FnRequestSetInt,
@@ -269,6 +272,7 @@ struct SpeakerFns {
     diarization_segment_count: FnDiarizationSegmentCount,
     diarization_segment: FnDiarizationSegment,
     diarization_settled: FnDiarizationSettled,
+    diarization_speaking: FnDiarizationSpeaking,
 }
 
 impl SpeakerFns {
@@ -285,6 +289,7 @@ impl SpeakerFns {
             diarization_segment_count: symbol(library, "speech_diarization_segment_count")?,
             diarization_segment: symbol(library, "speech_diarization_segment")?,
             diarization_settled: symbol(library, "speech_diarization_settled")?,
+            diarization_speaking: symbol(library, "speech_diarization_speaking")?,
         })
     }
 }
@@ -342,6 +347,7 @@ impl Engine {
             model_info_free: symbol(&library, "speech_model_info_free")?,
             model_info_open: symbol(&library, "speech_model_info_open")?,
             model_info_task: symbol(&library, "speech_model_info_task")?,
+            model_info_speakers: symbol(&library, "speech_model_info_speakers")?,
             request_new: symbol(&library, "speech_request_new")?,
             request_free: symbol(&library, "speech_request_free")?,
             request_set_int: symbol(&library, "speech_request_set_int")?,
@@ -399,7 +405,7 @@ impl Engine {
         Ok(())
     }
 
-    fn check_task(&self, path: &Path, task: Task) -> Result<(), EngineError> {
+    fn check_task(&self, path: &Path, task: Task) -> Result<i32, EngineError> {
         let name = c_path(path)?;
         let mut info: *mut c_void = ptr::null_mut();
         // SAFETY: `name` is NUL-terminated for the whole call and `info`
@@ -414,6 +420,8 @@ impl Engine {
         }
         // SAFETY: `info` is the object `speech_model_info_open` returned.
         let actual = unsafe { (self.fns.model_info_task)(info) };
+        // SAFETY: `info` is the same live object and the call only reads it.
+        let speakers = unsafe { (self.fns.model_info_speakers)(info) };
         // SAFETY: `info` is freed exactly once here and is not used after.
         unsafe { (self.fns.model_info_free)(info) };
         if actual != task_code(task) {
@@ -423,7 +431,7 @@ impl Engine {
                 path.display()
             )));
         }
-        Ok(())
+        Ok(speakers)
     }
 
     /// Threads for a model: half the machine, at least one.
@@ -449,6 +457,7 @@ fn c_path(path: &Path) -> Result<CString, EngineError> {
 pub struct Model {
     engine: Arc<Engine>,
     ptr: *mut c_void,
+    speakers: i32,
 }
 
 impl Drop for Model {
@@ -472,7 +481,7 @@ impl Model {
         task: Task,
         threads: i32,
     ) -> Result<Self, EngineError> {
-        engine.check_task(path, task)?;
+        let speakers = engine.check_task(path, task)?;
         let name = c_path(path)?;
         let mut params: *mut c_void = ptr::null_mut();
         // SAFETY: the library writes one owned pointer into `params`.
@@ -507,6 +516,7 @@ impl Model {
         Ok(Self {
             engine: Arc::clone(engine),
             ptr: model,
+            speakers,
         })
     }
 
@@ -863,6 +873,7 @@ pub struct Diarization<'m> {
     request: Request<'m>,
     fns: SpeakerFns,
     ptr: *mut c_void,
+    speakers: i32,
 }
 
 impl Drop for Diarization<'_> {
@@ -903,6 +914,7 @@ impl<'m> Diarization<'m> {
             request,
             fns,
             ptr: diarization,
+            speakers: model.speakers,
         })
     }
 
@@ -956,6 +968,26 @@ impl<'m> Diarization<'m> {
         } else {
             None
         }
+    }
+
+    /// Where the earliest open speaker turn began, if any speaker is speaking.
+    #[must_use]
+    pub fn earliest_speaking(&self) -> Option<SamplePos> {
+        let mut earliest: Option<SamplePos> = None;
+        for speaker in 0..self.speakers {
+            let mut start = 0.0_f64;
+            // SAFETY: `ptr` is a live diarization, `speaker` is one of the
+            // model's speaker numbers, and `start` is a writable local that the
+            // call only writes.
+            let speaking =
+                unsafe { (self.fns.diarization_speaking)(self.ptr, speaker, &mut start) };
+            if speaking > 0 {
+                if let Some(at) = SamplePos::from_seconds(start) {
+                    earliest = Some(earliest.map_or(at, |current| current.min(at)));
+                }
+            }
+        }
+        earliest
     }
 
     /// The segment at `index`, in the order they settled, and the model's

@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
-use umayado_ui_model::protocol::{SkippedAudio, Summary as WireSummary, WorkerEvent};
+use umayado_ui_model::protocol::{
+    JobSpec, ModelChoice, ModelSelection, SkippedAudio, Summary as WireSummary, WorkerEvent,
+};
 
 use crate::core::{SamplePos, Span};
 use crate::decode::{AudioSource, Damage};
 use crate::engine::{CancelFlag, Diarization, Engine, Model, Task};
-use crate::models::{Catalog, ModelSource, PinnedModel};
+use crate::models::{Catalog, ModelSource, PinnedModel, Selector};
 use crate::pipeline::{self, PipelineError, Region};
 use crate::refuse::Refusal;
 use crate::resume::{
@@ -251,33 +253,34 @@ fn stop_outcome(control: Option<&JobControl>) -> Option<StreamOutcome> {
     }
 }
 
-fn discard_state(output: &Path) -> io::Result<()> {
-    match fs::remove_file(state_path(output)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 fn stop_before_ready(
     control: Option<&JobControl>,
-    output: &Path,
+    checkpoint: &Path,
+    key: Key,
 ) -> Result<Option<StreamOutcome>, Refusal> {
     match stop_outcome(control) {
-        Some(StreamOutcome::Cancelled) => {
-            discard_state(output).map_err(|error| Refusal::journal(&state_path(output), error))?;
-            Ok(Some(StreamOutcome::Cancelled))
-        }
+        Some(StreamOutcome::Cancelled) => match resume::discard_matching(checkpoint, key) {
+            Ok(()) | Err(StateError::Busy) | Err(StateError::Unusable(_)) => {
+                Ok(Some(StreamOutcome::Cancelled))
+            }
+            Err(StateError::Io(error)) => Err(Refusal::journal(checkpoint, error)),
+        },
         outcome => Ok(outcome),
     }
 }
 
-fn stopped_outcome(control: Option<&JobControl>, journal: Journal) -> StreamOutcome {
+fn stopped_outcome(
+    control: Option<&JobControl>,
+    journal: Journal,
+) -> Result<StreamOutcome, Refusal> {
     match control.and_then(JobControl::requested) {
-        Some(StopKind::Pause) => StreamOutcome::Paused,
+        Some(StopKind::Pause) => Ok(StreamOutcome::Paused),
         _ => {
-            journal.discard();
-            StreamOutcome::Cancelled
+            let path = journal.path().to_path_buf();
+            journal
+                .discard()
+                .map_err(|error| Refusal::journal(&path, error))?;
+            Ok(StreamOutcome::Cancelled)
         }
     }
 }
@@ -308,36 +311,18 @@ fn run_job(
 
     let threads = Engine::worker_threads();
     let executable = std::env::current_exe().map_err(|error| Refusal::output(output, error))?;
-    let input_hash = resume::file_hash(input).map_err(|error| Refusal::Unreadable {
-        path: input.to_path_buf(),
-        detail: error.to_string(),
-    })?;
+    let pinned = pin_models(models)?;
+    let key = compute_key(input, &pinned, output, dll, &executable, threads)?;
     let Pinned {
         asr: asr_model,
         vad: vad_model,
         diarization: diarization_model,
-    } = pin_models(models)?;
-    let identity = resume::identity(
-        output,
-        [
-            input_hash,
-            asr_model.content().bytes(),
-            vad_model.content().bytes(),
-            resume::file_hash(dll).map_err(|error| asset(dll, error))?,
-            resume::file_hash(&executable).map_err(|error| Refusal::output(output, error))?,
-        ],
-        threads,
-    )
-    .map_err(|error| Refusal::output(output, error))?;
-    let key = match &diarization_model {
-        Some(model) => Key::with_speakers(identity, model.content().bytes()),
-        None => Key::from(identity),
-    };
+    } = pinned;
 
     if output_taken {
-        return settle(&checkpoint, key, output).map(StreamOutcome::Finished);
+        return settle(&checkpoint, key, output, observer).map(StreamOutcome::Finished);
     }
-    if let Some(outcome) = stop_before_ready(control, output)? {
+    if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
         return Ok(outcome);
     }
 
@@ -353,7 +338,7 @@ fn run_job(
         .as_ref()
         .map(|model| load(model, Task::Diarization))
         .transpose()?;
-    if let Some(outcome) = stop_before_ready(control, output)? {
+    if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
         return Ok(outcome);
     }
 
@@ -365,7 +350,9 @@ fn run_job(
     }
     if let Some(outcome) = stop_outcome(control) {
         if matches!(outcome, StreamOutcome::Cancelled) {
-            journal.discard();
+            journal
+                .discard()
+                .map_err(|error| Refusal::journal(&checkpoint, error))?;
         }
         return Ok(outcome);
     }
@@ -397,7 +384,7 @@ fn run_job(
     };
     let run = match run {
         Ok(run) => run,
-        Err(PipelineError::Cancelled) => return Ok(stopped_outcome(control, journal)),
+        Err(PipelineError::Cancelled) => return stopped_outcome(control, journal),
         Err(error) => return Err(pipeline_refusal(journal, input, output, error)),
     };
     let count = if diarization.is_some() {
@@ -440,6 +427,91 @@ struct Pinned {
     asr: PinnedModel,
     vad: PinnedModel,
     diarization: Option<PinnedModel>,
+}
+
+fn compute_key(
+    input: &Path,
+    pinned: &Pinned,
+    output: &Path,
+    dll: &Path,
+    executable: &Path,
+    threads: i32,
+) -> Result<Key, Refusal> {
+    let input_hash = resume::file_hash(input).map_err(|error| Refusal::Unreadable {
+        path: input.to_path_buf(),
+        detail: error.to_string(),
+    })?;
+    let identity = resume::identity(
+        output,
+        [
+            input_hash,
+            pinned.asr.content().bytes(),
+            pinned.vad.content().bytes(),
+            resume::file_hash(dll).map_err(|error| asset(dll, error))?,
+            resume::file_hash(executable).map_err(|error| Refusal::output(output, error))?,
+        ],
+        threads,
+    )
+    .map_err(|error| Refusal::output(output, error))?;
+    let key = match &pinned.diarization {
+        Some(model) => Key::with_speakers(identity, model.content().bytes()),
+        None => Key::from(identity),
+    };
+    Ok(key)
+}
+
+pub(crate) fn models_from_spec(selection: ModelSelection) -> Result<Models, String> {
+    Ok(Models {
+        asr: model_source(selection.asr)?,
+        vad: model_source(selection.vad)?,
+        diarization: selection.diarization.map(model_source).transpose()?,
+    })
+}
+
+fn model_source(choice: ModelChoice) -> Result<ModelSource, String> {
+    Ok(match choice {
+        ModelChoice::File(path) => ModelSource::File(path.as_path().to_path_buf()),
+        ModelChoice::Managed { folder, selector } => ModelSource::Managed {
+            folder: folder.as_path().to_path_buf(),
+            selector: Selector::parse(&selector)
+                .ok_or_else(|| format!("モデル ID が不正です: {selector}"))?,
+        },
+    })
+}
+
+/// Deletes the resumable state file for `spec` only when it belongs to the
+/// same job and no worker holds it.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] when the job cannot be identified or the state file
+/// is busy, mismatched or cannot be removed.
+pub fn discard_job_checkpoint(
+    spec: &JobSpec,
+    worker_exe: &Path,
+    dll: &Path,
+) -> Result<(), Refusal> {
+    let models =
+        models_from_spec(spec.models.clone()).map_err(|detail| Refusal::Internal { detail })?;
+    let pinned = pin_models(models)?;
+    let checkpoint = resume::journal_path(spec.output.as_path());
+    let key = compute_key(
+        spec.input.as_path(),
+        &pinned,
+        spec.output.as_path(),
+        dll,
+        worker_exe,
+        Engine::worker_threads(),
+    )?;
+    match resume::discard_matching(&checkpoint, key) {
+        Ok(()) => Ok(()),
+        Err(StateError::Busy) => Err(Refusal::StateBusy { path: checkpoint }),
+        Err(StateError::Unusable(reason)) => Err(Refusal::StateUnusable {
+            path: checkpoint,
+            reason,
+        }),
+        Err(StateError::Io(error)) => Err(Refusal::journal(&checkpoint, error)),
+    }
 }
 
 fn pin_models(models: Models) -> Result<Pinned, Refusal> {
@@ -495,13 +567,18 @@ fn pipeline_refusal(
         error,
         PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
     ) {
-        journal.discard();
+        let _ = journal.discard();
     }
     Refusal::pipeline(input, output, error)
 }
 
-fn settle(checkpoint: &Path, key: impl Into<Key>, output: &Path) -> Result<Summary, Refusal> {
-    match resume::settle(checkpoint, key, output) {
+fn settle(
+    checkpoint: &Path,
+    key: impl Into<Key>,
+    output: &Path,
+    observer: Option<&dyn StreamObserver>,
+) -> Result<Summary, Refusal> {
+    match resume::settle(checkpoint, key, output, observer) {
         Ok(Some((ending, count))) => Ok(Summary {
             count,
             length: ending.length,
@@ -699,7 +776,7 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"").unwrap();
 
-        let summary = settle(&state, ID, &output).unwrap();
+        let summary = settle(&state, ID, &output, None).unwrap();
         assert_eq!(summary.count, 0);
         assert_eq!(summary.max_window_samples, 9);
         assert_eq!(summary.output, output);
@@ -713,7 +790,7 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"edited\n").unwrap();
 
-        let refusal = settle(&state, ID, &output).expect_err("mismatched output settled");
+        let refusal = settle(&state, ID, &output, None).expect_err("mismatched output settled");
         assert!(
             matches!(refusal, Refusal::OutputExists { .. }),
             "{refusal:?}"
@@ -732,30 +809,128 @@ mod state_tests {
         fs::write(path, bytes)
     }
 
-    #[test]
-    fn cancelling_before_the_journal_opens_discards_an_existing_state_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("audio.wav");
+    #[allow(clippy::unwrap_used)]
+    fn job_key(input: &Path, models: &Models, output: &Path, dll: &Path, worker_exe: &Path) -> Key {
+        let pinned = pin_models(models.clone()).unwrap();
+        compute_key(
+            input,
+            &pinned,
+            output,
+            dll,
+            worker_exe,
+            Engine::worker_threads(),
+        )
+        .unwrap()
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn prepare_job(dir: &Path) -> (PathBuf, PathBuf, PathBuf, Models) {
+        let input = dir.join("audio.wav");
         write_wav(&input).unwrap();
-        let output = dir.path().join("audio.txt");
-        let state = state_path(&output);
-        fs::write(&state, b"stale state").unwrap();
-        let model = dir.path().join("model.gguf");
+        let output = dir.join("audio.txt");
+        let model = dir.join("model.gguf");
         fs::write(&model, b"model").unwrap();
-        let dll = dir.path().join("speech.dll");
+        let dll = dir.join("speech.dll");
         fs::write(&dll, b"engine").unwrap();
-        let control = JobControl::new();
-        control.cancel();
         let models = Models {
             asr: ModelSource::File(model.clone()),
             vad: ModelSource::File(model),
             diarization: None,
         };
+        (input, output, dll, models)
+    }
 
+    #[test]
+    fn cancelling_before_the_journal_opens_discards_only_a_matching_unlocked_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let state = state_path(&output);
+        let key = job_key(
+            &input,
+            &models,
+            &output,
+            &dll,
+            &std::env::current_exe().unwrap(),
+        );
+
+        drop(Journal::open(state.clone(), key).unwrap());
+        assert!(state.exists());
+        let control = JobControl::new();
+        control.cancel();
+        let outcome =
+            transcribe_streaming(&input, models.clone(), &output, &dll, &control, &mut |_| {})
+                .expect("cancellation is not an error");
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(!state.exists(), "matching unlocked state survived cancel");
+
+        let locked = Journal::open(state.clone(), key).unwrap();
+        let control = JobControl::new();
+        control.cancel();
+        let outcome =
+            transcribe_streaming(&input, models.clone(), &output, &dll, &control, &mut |_| {})
+                .expect("cancellation is not an error");
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(state.exists(), "locked state was removed");
+        drop(locked);
+
+        fs::remove_file(&state).unwrap();
+        let other = Journal::open(state.clone(), Key::from([0; 32])).unwrap();
+        drop(other);
+        let before = fs::read(&state).unwrap();
+        let control = JobControl::new();
+        control.cancel();
         let outcome = transcribe_streaming(&input, models, &output, &dll, &control, &mut |_| {})
             .expect("cancellation is not an error");
-
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
-        assert!(!state.exists());
+        assert_eq!(
+            fs::read(&state).unwrap(),
+            before,
+            "mismatched state changed"
+        );
+        fs::remove_file(&state).unwrap();
+    }
+
+    #[test]
+    fn discarding_a_job_checkpoint_uses_the_worker_exe_and_reports_refusals() {
+        use umayado_ui_model::protocol::JobPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let worker_exe = dir.path().join("umayado.exe");
+        fs::write(&worker_exe, b"worker").unwrap();
+        let spec = JobSpec {
+            input: JobPath::try_from(input.clone()).unwrap(),
+            output: JobPath::try_from(output.clone()).unwrap(),
+            models: ModelSelection {
+                asr: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
+                vad: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
+                diarization: None,
+            },
+        };
+        let state = state_path(&output);
+        let key = job_key(&input, &models, &output, &dll, &worker_exe);
+        drop(Journal::open(state.clone(), key).unwrap());
+        assert!(state.exists());
+        discard_job_checkpoint(&spec, &worker_exe, &dll).unwrap();
+        assert!(!state.exists(), "matching state was not removed");
+
+        let held = Journal::open(state.clone(), key).unwrap();
+        let refusal =
+            discard_job_checkpoint(&spec, &worker_exe, &dll).expect_err("busy state was discarded");
+        assert!(matches!(refusal, Refusal::StateBusy { .. }), "{refusal:?}");
+        assert!(state.exists());
+        drop(held);
+        fs::remove_file(&state).unwrap();
+
+        let other = Journal::open(state.clone(), Key::from([0; 32])).unwrap();
+        drop(other);
+        let before = fs::read(&state).unwrap();
+        let refusal = discard_job_checkpoint(&spec, &worker_exe, &dll)
+            .expect_err("mismatched state was discarded");
+        assert!(
+            matches!(refusal, Refusal::StateUnusable { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(fs::read(&state).unwrap(), before);
     }
 }

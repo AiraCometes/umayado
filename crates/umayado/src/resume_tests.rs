@@ -1001,13 +1001,13 @@ fn a_finished_journal_settles_a_crash_after_publish() {
     let journal_bytes = fs::read(&path).unwrap();
     let output_bytes = fs::read(&output).unwrap();
     assert!(matches!(
-        settle(&path, [0; 32], &output),
+        settle(&path, [0; 32], &output, None),
         Err(StateError::Unusable(_))
     ));
     assert_eq!(fs::read(&path).unwrap(), journal_bytes);
     assert_eq!(fs::read(&output).unwrap(), output_bytes);
 
-    let (stored, count) = settle(&path, ID, &output).unwrap().unwrap();
+    let (stored, count) = settle(&path, ID, &output, None).unwrap().unwrap();
     assert_eq!(stored, ending);
     assert_eq!(count, 1);
     assert!(!path.exists());
@@ -1039,7 +1039,7 @@ fn settling_leaves_a_transcript_that_does_not_match() {
     drop(journal);
     fs::write(&output, b"user edited\n").unwrap();
 
-    assert!(settle(&path, ID, &output).unwrap().is_none());
+    assert!(settle(&path, ID, &output, None).unwrap().is_none());
     assert!(path.exists(), "a mismatched journal was removed");
     assert_eq!(fs::read(&output).unwrap(), b"user edited\n");
 
@@ -1053,7 +1053,7 @@ fn settling_leaves_a_transcript_that_does_not_match() {
     let stage = journal.render_stage(&output).unwrap();
     fs::copy(&stage, &output).unwrap();
     drop(journal);
-    assert!(settle(&incomplete, ID, &output).unwrap().is_none());
+    assert!(settle(&incomplete, ID, &output, None).unwrap().is_none());
     assert!(incomplete.exists());
 }
 
@@ -1176,7 +1176,7 @@ fn discarding_state_removes_only_the_journal() {
     let beside = dir.path().join("audio.txt.part");
     fs::write(&beside, b"kept").unwrap();
     let journal = Journal::open(path.clone(), ID).unwrap();
-    journal.discard();
+    journal.discard().unwrap();
     assert!(!path.exists());
     assert_eq!(fs::read(&beside).unwrap(), b"kept");
 
@@ -1451,7 +1451,7 @@ fn the_fuzz_base_journal_settles_when_untouched() {
     let output = dir.path().join("audio.txt");
     fs::write(&path, completed_journal()).unwrap();
     fs::write(&output, expected_transcript()).unwrap();
-    let settled = settle(&path, ID, &output).unwrap();
+    let settled = settle(&path, ID, &output, None).unwrap();
     assert!(settled.is_some());
     assert!(!path.exists());
     assert_eq!(fs::read(&output).unwrap(), expected_transcript());
@@ -1557,7 +1557,7 @@ proptest! {
         prop_assert!(lines.is_err(), "corrupted journal rendered {lines:?} lines");
         drop(journal);
 
-        let settled = settle(&path, ID, &output);
+        let settled = settle(&path, ID, &output, None);
         prop_assert!(
             !matches!(settled, Ok(Some(_))),
             "corrupted journal settled: {settled:?}"
@@ -1595,7 +1595,7 @@ proptest! {
             );
             drop(journal);
         }
-        let settled = settle(&path, ID, &output);
+        let settled = settle(&path, ID, &output, None);
         if length < HEADER_LEN as usize {
             prop_assert!(
                 matches!(settled, Err(StateError::Unusable(_))),
@@ -1634,7 +1634,7 @@ proptest! {
         let _ = journal.final_line_count();
         drop(journal);
 
-        let settled = settle(&path, ID, &output);
+        let settled = settle(&path, ID, &output, None);
         prop_assert!(
             !matches!(settled, Ok(Some(_))),
             "arbitrary journal body settled: {settled:?}"
