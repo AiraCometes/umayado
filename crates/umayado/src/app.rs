@@ -1,14 +1,24 @@
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use umayado_ui_model::eta::Progress;
+use umayado_ui_model::projection::{HeardRegion, SettledTurns};
+use umayado_ui_model::protocol::{Summary as WireSummary, WorkerEvent};
 
 use crate::core::SamplePos;
 use crate::decode::{AudioSource, Damage};
-use crate::engine::{Diarization, Engine, Model, Task};
+use crate::engine::{CancelFlag, Diarization, Engine, Model, Task};
 use crate::models::{Catalog, ModelSource, PinnedModel};
 use crate::pipeline::{self, PipelineError, Region};
 use crate::refuse::Refusal;
-use crate::resume::{self, Ending, Journal, Key, Resume, ResumeSpeakers, StateError};
+use crate::resume::{
+    self, Ending, Journal, Key, Resume, ResumeSpeakers, StateError, StreamObserver,
+};
+use crate::speakers::{Recognition, Turn};
 
 /// The models a job uses.
 #[derive(Clone, Debug)]
@@ -75,6 +85,202 @@ pub fn transcribe_with(
     dll: &Path,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Summary, Refusal> {
+    match run_job(input, models, output, dll, None, None, progress)? {
+        StreamOutcome::Finished(summary) => Ok(summary),
+        StreamOutcome::Paused | StreamOutcome::Cancelled => Err(Refusal::Internal {
+            detail: String::from("中断要求のない処理が中断されました"),
+        }),
+    }
+}
+
+/// A cooperative stop requested for a streaming job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    /// Stop and keep the `.rsm` journal so the job can resume later.
+    Pause,
+    /// Stop and discard the `.rsm` journal.
+    Cancel,
+}
+
+/// The flag another thread raises to stop a streaming job.
+///
+/// Clones share one control. [`Self::pause`] keeps the journal; [`Self::cancel`]
+/// discards it and wins over a pause. Both cancel the active ASR request
+/// immediately, so a region being recognized stops at the library's next
+/// checkpoint.
+#[derive(Clone, Debug, Default)]
+pub struct JobControl {
+    inner: Arc<JobControlInner>,
+}
+
+const RUNNING: u8 = 0;
+const PAUSING: u8 = 1;
+const CANCELLING: u8 = 2;
+
+#[derive(Debug, Default)]
+struct JobControlInner {
+    stop: AtomicU8,
+    cancel: CancelFlag,
+}
+
+impl JobControl {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests a pause, keeping the journal. A later cancel wins.
+    pub fn pause(&self) {
+        let _ =
+            self.inner
+                .stop
+                .compare_exchange(RUNNING, PAUSING, Ordering::SeqCst, Ordering::SeqCst);
+        self.inner.cancel.cancel();
+    }
+
+    /// Requests a cancel, discarding the journal. This wins over a pause.
+    pub fn cancel(&self) {
+        self.inner.stop.store(CANCELLING, Ordering::SeqCst);
+        self.inner.cancel.cancel();
+    }
+
+    /// What stop has been requested, if any.
+    #[must_use]
+    pub fn requested(&self) -> Option<StopKind> {
+        match self.inner.stop.load(Ordering::SeqCst) {
+            PAUSING => Some(StopKind::Pause),
+            CANCELLING => Some(StopKind::Cancel),
+            _ => None,
+        }
+    }
+
+    fn cancel_flag(&self) -> &CancelFlag {
+        &self.inner.cancel
+    }
+}
+
+/// How a streaming transcription ended.
+#[derive(Debug)]
+pub enum StreamOutcome {
+    /// The transcript was published; its summary is returned.
+    Finished(Summary),
+    /// The job paused after committing finished regions; its journal is kept.
+    Paused,
+    /// The job was cancelled; its journal was discarded.
+    Cancelled,
+}
+
+/// Transcribes like [`transcribe_with`] and reports intermediate results as
+/// [`WorkerEvent`]s.
+///
+/// `Ready` is emitted after the models load and the journal is opened;
+/// `Progress`, `RegionHeard` and `TurnsSettled` follow during the run. Terminal
+/// results are returned in [`StreamOutcome`] or [`Refusal`], not emitted.
+///
+/// # Errors
+///
+/// Returns a [`Refusal`] for the same reasons as [`transcribe_with`].
+/// Cancelling through `control` is not an error.
+pub fn transcribe_streaming(
+    input: &Path,
+    models: Models,
+    output: &Path,
+    dll: &Path,
+    control: &JobControl,
+    events: &mut dyn FnMut(WorkerEvent),
+) -> Result<StreamOutcome, Refusal> {
+    let reporter = Reporter {
+        events: RefCell::new(events),
+        replayed: Cell::new(false),
+    };
+    let mut progress = |decoded: SamplePos, total: Option<SamplePos>| {
+        reporter.emit(WorkerEvent::Progress(Progress {
+            decoded,
+            total,
+            replayed: reporter.replayed.get(),
+        }));
+    };
+    run_job(
+        input,
+        models,
+        output,
+        dll,
+        Some(control),
+        Some(&reporter),
+        &mut progress,
+    )
+}
+
+struct Reporter<'a> {
+    events: RefCell<&'a mut dyn FnMut(WorkerEvent)>,
+    replayed: Cell<bool>,
+}
+
+impl Reporter<'_> {
+    fn emit(&self, event: WorkerEvent) {
+        (self.events.borrow_mut())(event);
+    }
+}
+
+impl StreamObserver for Reporter<'_> {
+    fn ready(&self) {
+        self.emit(WorkerEvent::Ready);
+    }
+
+    fn region_heard(&self, span: crate::core::Span, heard: Recognition) {
+        self.emit(WorkerEvent::RegionHeard(HeardRegion { span, heard }));
+    }
+
+    fn turns_settled(&self, turns: Vec<Turn>, watermark: SamplePos) {
+        self.emit(WorkerEvent::TurnsSettled(SettledTurns { turns, watermark }));
+    }
+
+    fn replay_state(&self, replayed: bool) {
+        self.replayed.set(replayed);
+    }
+}
+
+/// The summary the UI protocol carries for a finished transcript.
+#[must_use]
+pub fn wire_summary(summary: &Summary) -> WireSummary {
+    WireSummary {
+        lines: u64::try_from(summary.count).unwrap_or(u64::MAX),
+        length: summary.length,
+        skipped: summary
+            .damage
+            .map(|damage| umayado_ui_model::protocol::SkippedAudio {
+                count: damage.count,
+                first_at: damage.first_at,
+            }),
+    }
+}
+
+fn stop_outcome(control: Option<&JobControl>) -> Option<StreamOutcome> {
+    match control?.requested()? {
+        StopKind::Pause => Some(StreamOutcome::Paused),
+        StopKind::Cancel => Some(StreamOutcome::Cancelled),
+    }
+}
+
+fn stopped_outcome(control: Option<&JobControl>, journal: Journal) -> StreamOutcome {
+    match control.and_then(JobControl::requested) {
+        Some(StopKind::Pause) => StreamOutcome::Paused,
+        _ => {
+            journal.discard();
+            StreamOutcome::Cancelled
+        }
+    }
+}
+
+fn run_job(
+    input: &Path,
+    models: Models,
+    output: &Path,
+    dll: &Path,
+    control: Option<&JobControl>,
+    observer: Option<&dyn StreamObserver>,
+    progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
+) -> Result<StreamOutcome, Refusal> {
     let checkpoint = resume::journal_path(output);
     let output_taken = path_taken(output).map_err(|error| Refusal::output(output, error))?;
     let has_state = path_taken(&checkpoint).map_err(|error| Refusal::output(output, error))?;
@@ -119,7 +325,10 @@ pub fn transcribe_with(
     };
 
     if output_taken {
-        return settle(&checkpoint, key, output);
+        return settle(&checkpoint, key, output).map(StreamOutcome::Finished);
+    }
+    if let Some(outcome) = stop_outcome(control) {
+        return Ok(outcome);
     }
 
     let engine = Engine::load_from(dll).map_err(Refusal::engine)?;
@@ -134,29 +343,53 @@ pub fn transcribe_with(
         .as_ref()
         .map(|model| load(model, Task::Diarization))
         .transpose()?;
+    if let Some(outcome) = stop_outcome(control) {
+        return Ok(outcome);
+    }
 
     let mut journal = Journal::open(checkpoint.clone(), key)
         .map_err(|error| Refusal::state(&checkpoint, error))?;
     check_output(output)?;
+    if let Some(observer) = observer {
+        observer.replay_state(journal.is_replaying());
+    }
+    if let Some(outcome) = stop_outcome(control) {
+        if matches!(outcome, StreamOutcome::Cancelled) {
+            journal.discard();
+        }
+        return Ok(outcome);
+    }
+    if let Some(observer) = observer {
+        observer.ready();
+    }
 
+    let cancel = control.map(JobControl::cancel_flag);
     let run = match &diarization {
         None => {
             let mut target = Resume {
                 journal: &mut journal,
-                recognise: |samples: &[f32]| pipeline::recognise(&asr, samples),
+                recognise: |samples: &[f32]| pipeline::recognise_cancellable(&asr, samples, cancel),
+                observer,
+                cancel,
             };
             pipeline::run_with(&mut source, &vad, &mut target, progress)
         }
         Some(model) => {
-            let mut target = ResumeSpeakers::new(
+            let mut target = ResumeSpeakers::with_observer(
                 &mut journal,
                 Diarization::start(model).map_err(Refusal::engine)?,
-                |region: &Region<'_>| pipeline::recognise_timed(&asr, region),
+                |region: &Region<'_>| pipeline::recognise_timed_cancellable(&asr, region, cancel),
+                observer,
+                cancel,
             );
             pipeline::run_with(&mut source, &vad, &mut target, progress)
         }
     };
-    let (run, mut journal) = finish_pipeline(journal, input, output, run)?;
+    let run = match run {
+        Ok(run) => run,
+        Err(PipelineError::Cancelled) => return Ok(stopped_outcome(control, journal)),
+        Err(error) => return Err(pipeline_refusal(journal, input, output, error)),
+    };
     let count = if diarization.is_some() {
         journal
             .final_line_count()
@@ -183,14 +416,14 @@ pub fn transcribe_with(
             Refusal::journal(&checkpoint, error)
         }
     })?;
-    Ok(Summary {
+    Ok(StreamOutcome::Finished(Summary {
         count,
         length: run.length,
         output: output.to_path_buf(),
         damage: run.damage,
         max_window_samples: run.max_window_samples,
         recalled,
-    })
+    }))
 }
 
 struct Pinned {
@@ -229,6 +462,7 @@ fn asset(path: &Path, error: io::Error) -> Refusal {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn finish_pipeline(
     journal: Journal,
     input: &Path,
@@ -237,16 +471,23 @@ pub(crate) fn finish_pipeline(
 ) -> Result<(pipeline::Transcript, Journal), Refusal> {
     match run {
         Ok(run) => Ok((run, journal)),
-        Err(error) => {
-            if matches!(
-                error,
-                PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
-            ) {
-                journal.discard();
-            }
-            Err(Refusal::pipeline(input, output, error))
-        }
+        Err(error) => Err(pipeline_refusal(journal, input, output, error)),
     }
+}
+
+fn pipeline_refusal(
+    journal: Journal,
+    input: &Path,
+    output: &Path,
+    error: PipelineError,
+) -> Refusal {
+    if matches!(
+        error,
+        PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
+    ) {
+        journal.discard();
+    }
+    Refusal::pipeline(input, output, error)
 }
 
 fn settle(checkpoint: &Path, key: impl Into<Key>, output: &Path) -> Result<Summary, Refusal> {

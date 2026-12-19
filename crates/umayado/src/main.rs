@@ -42,7 +42,11 @@ const USAGE: &str = "\
 ";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.first().and_then(|arg| arg.to_str()) == Some("--worker-pipes") {
+        return worker_pipes(&args[1..]);
+    }
+    let mut args = args.into_iter();
     match parse(&mut args) {
         Ok(Command::Help) => {
             print!("{USAGE}");
@@ -53,6 +57,44 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn worker_pipes(args: &[OsString]) -> ExitCode {
+    let [command_handle, event_handle] = args else {
+        eprintln!("--worker-pipes には 2 つのハンドル番号が必要です");
+        return ExitCode::from(2);
+    };
+    let handles = command_handle
+        .to_str()
+        .and_then(|text| text.parse::<usize>().ok())
+        .zip(
+            event_handle
+                .to_str()
+                .and_then(|text| text.parse::<usize>().ok()),
+        );
+    let Some((command_handle, event_handle)) = handles else {
+        eprintln!("--worker-pipes のハンドル番号が不正です");
+        return ExitCode::from(2);
+    };
+    let (commands, events) =
+        match umayado::supervisor::adopt_worker_pipes(command_handle, event_handle) {
+            Ok(pipes) => pipes,
+            Err(error) => {
+                eprintln!("worker のパイプを使えません: {error}");
+                return ExitCode::from(1);
+            }
+        };
+    let dll = match program_folder() {
+        Ok(folder) => folder.join("speech.dll"),
+        Err(refusal) => return fail(&refusal),
+    };
+    match umayado::worker::serve(commands, events, &dll) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("worker が失敗しました: {error}");
+            ExitCode::from(1)
         }
     }
 }

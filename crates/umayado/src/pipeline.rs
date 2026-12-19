@@ -3,7 +3,7 @@ use std::io;
 pub use crate::core::SPEECH_PAD_MS;
 use crate::core::{SamplePos, Span, Utterance, Window, WindowError, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
-use crate::engine::{Detection, Diarization, EngineError, Model, VadOptions};
+use crate::engine::{CancelFlag, Detection, Diarization, EngineError, Model, VadOptions};
 use crate::speakers::{Recognition, Turn};
 
 /// How long silence must last to end a region.
@@ -67,6 +67,8 @@ pub enum PipelineError {
     },
     /// The destination could not take an utterance.
     Output(io::Error),
+    /// Cancellation was requested while a request was running.
+    Cancelled,
 }
 
 impl From<DecodeError> for PipelineError {
@@ -134,6 +136,10 @@ pub(crate) trait Regions {
     }
     fn ended(&mut self) -> Result<(), PipelineError> {
         Ok(())
+    }
+    /// Whether a cooperative stop has been requested before the next region.
+    fn stopped(&self) -> bool {
+        false
     }
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError>;
     fn finish(&mut self) -> io::Result<()> {
@@ -210,6 +216,10 @@ pub(crate) trait Diarizer {
     fn end(&mut self) -> Result<(), EngineError>;
     fn settled_turn_count(&self) -> Result<usize, EngineError>;
     fn turn(&self, index: usize) -> Result<Turn, EngineError>;
+    /// Where settled audio ends, or `None` when no finite place is reported.
+    fn settled(&self) -> Option<SamplePos> {
+        None
+    }
 }
 
 impl Diarizer for Diarization<'_> {
@@ -228,6 +238,10 @@ impl Diarizer for Diarization<'_> {
     fn turn(&self, index: usize) -> Result<Turn, EngineError> {
         self.segment(index)
             .map(|(span, speaker)| Turn { span, speaker })
+    }
+
+    fn settled(&self) -> Option<SamplePos> {
+        Diarization::settled(self)
     }
 }
 
@@ -248,6 +262,9 @@ pub(crate) fn run_detected(
 
     let mut more = true;
     while more {
+        if regions.stopped() {
+            return Err(PipelineError::Cancelled);
+        }
         chunk.clear();
         while more && chunk.len() < PUSH_SAMPLES {
             more = source.read(&mut chunk)?;
@@ -311,6 +328,9 @@ impl<D: Detector> Pass<D> {
 
     fn emit(&mut self, regions: &mut dyn Regions, at_end: bool) -> Result<(), PipelineError> {
         while self.next_region < self.detection.region_count() {
+            if regions.stopped() {
+                return Err(PipelineError::Cancelled);
+            }
             let span = self
                 .detection
                 .region(self.next_region)?
@@ -336,20 +356,53 @@ impl<D: Detector> Pass<D> {
 }
 
 pub(crate) fn recognise(asr: &Model, samples: &[f32]) -> Result<String, PipelineError> {
-    let request = asr.request()?;
-    request.set_audio(samples)?;
-    Ok(request.transcribe()?)
+    recognise_cancellable(asr, samples, None)
 }
 
-pub(crate) fn recognise_timed(
+pub(crate) fn recognise_cancellable(
+    asr: &Model,
+    samples: &[f32],
+    cancel: Option<&CancelFlag>,
+) -> Result<String, PipelineError> {
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(PipelineError::Cancelled);
+    }
+    let request = asr.request()?;
+    request.set_audio(samples)?;
+    match cancel {
+        Some(cancel) => request
+            .transcribe_cancellable(cancel)
+            .map_err(cancelled_or_engine),
+        None => Ok(request.transcribe()?),
+    }
+}
+
+pub(crate) fn recognise_timed_cancellable(
     asr: &Model,
     region: &Region<'_>,
+    cancel: Option<&CancelFlag>,
 ) -> Result<Recognition, PipelineError> {
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(PipelineError::Cancelled);
+    }
     let request = asr.request()?;
     request.set_audio(region.samples)?;
-    let (text, mut pieces) = request.transcribe_timed()?;
+    let (text, mut pieces) = match cancel {
+        Some(cancel) => request
+            .transcribe_timed_cancellable(cancel)
+            .map_err(cancelled_or_engine)?,
+        None => request.transcribe_timed()?,
+    };
     for (said, _) in &mut pieces {
         *said = said.within(region.span);
     }
     Ok(Recognition::from_pieces(text, &pieces))
+}
+
+fn cancelled_or_engine(error: EngineError) -> PipelineError {
+    if error.is_cancelled() {
+        PipelineError::Cancelled
+    } else {
+        PipelineError::Engine(error)
+    }
 }

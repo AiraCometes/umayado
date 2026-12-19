@@ -7,7 +7,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::path::Path;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use libloading::Library;
 
@@ -51,12 +52,21 @@ pub const STREAMING_MODE: &CStr = c"offline";
 #[derive(Clone, Debug)]
 pub struct EngineError {
     detail: String,
+    cancelled: bool,
 }
 
 impl EngineError {
     fn new(detail: impl Into<String>) -> Self {
         Self {
             detail: detail.into(),
+            cancelled: false,
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            detail: String::from("音声認識がキャンセルされました"),
+            cancelled: true,
         }
     }
 
@@ -64,6 +74,101 @@ impl EngineError {
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+
+    /// Whether the library reported that the request was cancelled through a
+    /// [`CancelFlag`].
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+/// A lightweight, thread-safe cancellation flag for a running request.
+///
+/// Clones share one flag. [`Self::cancel`] may be called from another thread
+/// at any time, including before a request starts; the request active at that
+/// moment is cancelled through `speech_request_cancel`, and the library stops
+/// it at its next checkpoint. A request unregisters before it returns, while
+/// it is still alive, so the flag never holds a dangling pointer.
+#[derive(Clone, Debug, Default)]
+pub struct CancelFlag {
+    inner: Arc<CancelInner>,
+}
+
+#[derive(Debug, Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    active: Mutex<Option<ActiveRequest>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveRequest {
+    ptr: usize,
+    cancel: FnRequestCancel,
+}
+
+impl CancelFlag {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether [`Self::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Cancels the active request, if any, and every later request that uses
+    /// this flag.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        let active = match self.inner.active.lock() {
+            Ok(active) => *active,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        if let Some(active) = active {
+            // SAFETY: the lock is held while the call runs, and a request
+            // unregisters under the same lock before it is freed, so `ptr` is
+            // a live request object for the whole call.
+            unsafe { (active.cancel)(active.ptr as *mut c_void) };
+        }
+    }
+
+    fn register(&self, ptr: *mut c_void, cancel: FnRequestCancel) -> Registration<'_> {
+        let mut slot = match self.inner.active.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(ActiveRequest {
+            ptr: ptr as usize,
+            cancel,
+        });
+        if self.is_cancelled() {
+            // SAFETY: the lock is held and `ptr` is the live request being
+            // registered, which outlives this call.
+            unsafe { cancel(ptr) };
+        }
+        drop(slot);
+        Registration { flag: self, ptr }
+    }
+}
+
+struct Registration<'a> {
+    flag: &'a CancelFlag,
+    ptr: *mut c_void,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut slot = match self.flag.inner.active.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if slot.is_some_and(|active| active.ptr == self.ptr as usize) {
+            *slot = None;
+        }
     }
 }
 
@@ -104,6 +209,7 @@ ffi! {
     FnRequestSetFloat: (*mut c_void, c_int, f64) -> i32;
     FnRequestSetAudio: (*mut c_void, *const f32, usize, c_int) -> i32;
     FnRequestRun: (*mut c_void) -> i32;
+    FnRequestCancel: (*mut c_void) -> ();
     FnRequestResult: (*const c_void) -> *const c_void;
     FnResultText: (*const c_void) -> *const c_char;
     FnDetectionStart: (*const c_void, c_int, *mut *mut c_void) -> i32;
@@ -119,6 +225,7 @@ ffi! {
     FnDiarizationPush: (*mut c_void, *const f32, usize) -> i32;
     FnDiarizationSegmentCount: (*const c_void) -> usize;
     FnDiarizationSegment: (*const c_void, usize, *mut f64, *mut f64, *mut c_int) -> i32;
+    FnDiarizationSettled: (*const c_void) -> f64;
 }
 
 struct Fns {
@@ -139,6 +246,7 @@ struct Fns {
     request_set_float: FnRequestSetFloat,
     request_set_audio: FnRequestSetAudio,
     transcribe: FnRequestRun,
+    request_cancel: FnRequestCancel,
     request_result: FnRequestResult,
     result_text: FnResultText,
     detection_start: FnDetectionStart,
@@ -162,6 +270,7 @@ struct SpeakerFns {
     diarization_end: FnStatusOn,
     diarization_segment_count: FnDiarizationSegmentCount,
     diarization_segment: FnDiarizationSegment,
+    diarization_settled: FnDiarizationSettled,
 }
 
 impl SpeakerFns {
@@ -177,6 +286,7 @@ impl SpeakerFns {
             diarization_end: symbol(library, "speech_diarization_end")?,
             diarization_segment_count: symbol(library, "speech_diarization_segment_count")?,
             diarization_segment: symbol(library, "speech_diarization_segment")?,
+            diarization_settled: symbol(library, "speech_diarization_settled")?,
         })
     }
 }
@@ -240,6 +350,7 @@ impl Engine {
             request_set_float: symbol(&library, "speech_request_set_float")?,
             request_set_audio: symbol(&library, "speech_request_set_audio")?,
             transcribe: symbol(&library, "speech_transcribe")?,
+            request_cancel: symbol(&library, "speech_request_cancel")?,
             request_result: symbol(&library, "speech_request_result")?,
             result_text: symbol(&library, "speech_result_text")?,
             detection_start: symbol(&library, "speech_detection_start")?,
@@ -508,7 +619,26 @@ impl Request<'_> {
     ///
     /// Returns an error when the library cannot transcribe or reports no result.
     pub fn transcribe(&self) -> Result<String, EngineError> {
-        self.recognise().map(|(text, _)| text)
+        self.transcribe_cancellable_or_not(None)
+    }
+
+    /// Runs the recognition and returns the text, stopping cooperatively when
+    /// `cancel` is raised from any thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library cannot transcribe or reports no
+    /// result, or an error whose [`EngineError::is_cancelled`] is true when
+    /// the request was cancelled.
+    pub fn transcribe_cancellable(&self, cancel: &CancelFlag) -> Result<String, EngineError> {
+        self.transcribe_cancellable_or_not(Some(cancel))
+    }
+
+    fn transcribe_cancellable_or_not(
+        &self,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<String, EngineError> {
+        self.recognise(cancel).map(|(text, _)| text)
     }
 
     /// Runs the recognition and returns the text with the pieces it is made of
@@ -521,10 +651,32 @@ impl Request<'_> {
     ///
     /// Returns an error when the library cannot transcribe or reports no result.
     pub fn transcribe_timed(&self) -> Result<(String, Vec<(Span, String)>), EngineError> {
+        self.transcribe_timed_or_not(None)
+    }
+
+    /// Runs the recognition with timestamps, stopping cooperatively when
+    /// `cancel` is raised from any thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the library cannot transcribe or reports no
+    /// result, or an error whose [`EngineError::is_cancelled`] is true when
+    /// the request was cancelled.
+    pub fn transcribe_timed_cancellable(
+        &self,
+        cancel: &CancelFlag,
+    ) -> Result<(String, Vec<(Span, String)>), EngineError> {
+        self.transcribe_timed_or_not(Some(cancel))
+    }
+
+    fn transcribe_timed_or_not(
+        &self,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<(String, Vec<(Span, String)>), EngineError> {
         let fns = self.model.engine.speaker_fns()?;
         // SAFETY: `ptr` is a live request and the library copies the value.
         let status = unsafe { (fns.request_set_bool)(self.ptr, OPT_TIMESTAMPS, 1) };
-        let (text, result) = self.recognise()?;
+        let (text, result) = self.recognise(cancel)?;
         if status < 0 {
             return Ok((text, Vec::new()));
         }
@@ -552,9 +704,20 @@ impl Request<'_> {
     }
 
     /// The result stays alive until this request runs again or is dropped.
-    fn recognise(&self) -> Result<(String, *const c_void), EngineError> {
+    fn recognise(
+        &self,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<(String, *const c_void), EngineError> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(EngineError::cancelled());
+        }
+        let _registration =
+            cancel.map(|flag| flag.register(self.ptr, self.model.engine.fns.request_cancel));
         // SAFETY: `ptr` is a live request with audio set.
         let status = unsafe { (self.model.engine.fns.transcribe)(self.ptr) };
+        if status == 1 {
+            return Err(EngineError::cancelled());
+        }
         self.model.engine.check(status, "音声認識")?;
         // SAFETY: the result belongs to the request and is read before the
         // request is dropped; the call takes it by const pointer.
@@ -784,6 +947,24 @@ impl<'m> Diarization<'m> {
     pub fn segment_count(&self) -> Result<usize, EngineError> {
         // SAFETY: `ptr` is a live diarization.
         Ok(unsafe { (self.fns.diarization_segment_count)(self.ptr) })
+    }
+
+    /// Where the audio settled so far ends, on the 16 kHz timeline.
+    ///
+    /// Before any audio settles the library reports zero, which is
+    /// `Some(SamplePos::ZERO)`. After [`Self::end`] it reports infinity,
+    /// meaning all pushed audio has settled; that and any other non-finite or
+    /// negative value give `None`, so a caller that knows how far it pushed
+    /// should treat `None` as the end of the pushed audio.
+    #[must_use]
+    pub fn settled(&self) -> Option<SamplePos> {
+        // SAFETY: `ptr` is a live diarization.
+        let seconds = unsafe { (self.fns.diarization_settled)(self.ptr) };
+        if seconds.is_finite() {
+            SamplePos::from_seconds(seconds)
+        } else {
+            None
+        }
     }
 
     /// The segment at `index`, in the order they settled, and the model's

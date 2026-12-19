@@ -151,6 +151,8 @@ fn drive_with(
     let mut source = AudioSource::open(input).unwrap();
     let mut resume = Resume {
         journal,
+        observer: None,
+        cancel: None,
         recognise: |samples: &[f32]| {
             calls.set(calls.get() + 1);
             let sample = samples.get(samples.len() / 2).copied().unwrap_or(0.0);
@@ -1274,6 +1276,8 @@ fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
         let mut source = AudioSource::open(&media).unwrap();
         let mut resume = Resume {
             journal,
+            observer: None,
+            cancel: None,
             recognise: |samples: &[f32]| {
                 calls.set(calls.get() + 1);
                 recognise(&asr, samples)

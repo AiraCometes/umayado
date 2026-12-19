@@ -89,6 +89,9 @@ impl Refusal {
                     }
                 }
             }
+            PipelineError::Cancelled => Self::Internal {
+                detail: String::from("文字起こしが中断されました"),
+            },
         }
     }
 

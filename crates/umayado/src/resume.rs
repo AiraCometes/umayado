@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::app::move_without_replacing;
 use crate::core::{SamplePos, Span};
 use crate::decode::Damage;
-use crate::engine::STREAMING_MODE;
+use crate::engine::{CancelFlag, STREAMING_MODE};
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
 use crate::speakers::{Labels, Recognition, Token, Turn, single_line};
 
@@ -562,6 +562,7 @@ impl Journal {
         layout: Layout,
     ) -> io::Result<Self> {
         let known_written_end = end_without_zero_padding(&mut file)?;
+        let replaying = known_written_end > HEADER_LEN;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
         Ok(Self {
             file,
@@ -569,7 +570,7 @@ impl Journal {
             nonce,
             layout,
             audio: Sha256::new(),
-            replaying: true,
+            replaying,
             replayed: 0,
             pending_turns: VecDeque::new(),
             ending: None,
@@ -579,6 +580,11 @@ impl Journal {
 
     pub(crate) fn replayed(&self) -> usize {
         self.replayed
+    }
+
+    /// Whether saved frames may still be replayed ahead of new work.
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.replaying
     }
 
     fn plain_checksum(&self, bytes: &[u8]) -> Hash {
@@ -787,6 +793,7 @@ impl Journal {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn text(
         &mut self,
         region: Region<'_>,
@@ -797,11 +804,21 @@ impl Journal {
         })
     }
 
+    #[cfg(test)]
     fn heard(
         &mut self,
         region: &Region<'_>,
         recognise: impl FnOnce(&Region<'_>) -> Result<Recognition, PipelineError>,
     ) -> Result<bool, PipelineError> {
+        self.heard_recognition(region, recognise)
+            .map(|heard| !heard.is_blank())
+    }
+
+    fn heard_recognition(
+        &mut self,
+        region: &Region<'_>,
+        recognise: impl FnOnce(&Region<'_>) -> Result<Recognition, PipelineError>,
+    ) -> Result<Recognition, PipelineError> {
         let boundary = Boundary {
             ordinal: region.ordinal as u64,
             span: region.span,
@@ -816,7 +833,7 @@ impl Journal {
         match self.replay()? {
             Some(Frame::Record(record)) if record.boundary == boundary => {
                 self.replayed += 1;
-                return Ok(!record.heard.is_blank());
+                return Ok(record.heard);
             }
             Some(_) => {
                 return Err(mismatch("復旧ファイルと再検出した音声区間が一致しません").into());
@@ -833,7 +850,7 @@ impl Journal {
             self.write_frame(Kind::Timed, &body)?;
             self.file.sync_all()?;
         }
-        Ok(!heard.is_blank())
+        Ok(heard)
     }
 
     fn replay_or_append_turns(&mut self, turns: &[Settled]) -> io::Result<()> {
@@ -1085,9 +1102,32 @@ impl Journal {
     }
 }
 
+/// Receives the streaming transcription's intermediate results as they
+/// happen.
+///
+/// Every method takes `&self` so one observer can be shared by the resume
+/// targets and the progress callback at the same time; implementations keep
+/// their own interior mutability.
+pub(crate) trait StreamObserver {
+    /// The models are loaded and the journal is open.
+    fn ready(&self) {}
+
+    /// A region's recognition, replayed from the journal or newly computed.
+    fn region_heard(&self, span: Span, heard: Recognition);
+
+    /// Newly settled diarization turns and the place up to which the
+    /// diarization is done.
+    fn turns_settled(&self, turns: Vec<Turn>, watermark: SamplePos);
+
+    /// Whether the journal is still replaying saved regions at this point.
+    fn replay_state(&self, replayed: bool);
+}
+
 pub(crate) struct Resume<'a, F> {
     pub journal: &'a mut Journal,
     pub recognise: F,
+    pub observer: Option<&'a dyn StreamObserver>,
+    pub cancel: Option<&'a CancelFlag>,
 }
 
 impl<F> Regions for Resume<'_, F>
@@ -1096,15 +1136,42 @@ where
 {
     fn pushed(&mut self, samples: &[f32]) -> Result<(), PipelineError> {
         self.journal.pushed(samples);
+        self.note_replay();
         Ok(())
     }
 
+    fn stopped(&self) -> bool {
+        self.cancel.is_some_and(CancelFlag::is_cancelled)
+    }
+
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
-        self.journal.text(region, &mut self.recognise)
+        let span = region.span;
+        let heard = {
+            let recognise = &mut self.recognise;
+            self.journal.heard_recognition(&region, |region| {
+                recognise(region.samples).map(Recognition::from)
+            })?
+        };
+        let blank = heard.is_blank();
+        if let Some(observer) = self.observer {
+            observer.region_heard(span, heard);
+        }
+        self.note_replay();
+        Ok(!blank)
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.journal.finish()
+        let result = self.journal.finish();
+        self.note_replay();
+        result
+    }
+}
+
+impl<F> Resume<'_, F> {
+    fn note_replay(&self) {
+        if let Some(observer) = self.observer {
+            observer.replay_state(self.journal.is_replaying());
+        }
     }
 }
 
@@ -1112,18 +1179,41 @@ pub(crate) struct ResumeSpeakers<'a, D, F> {
     journal: &'a mut Journal,
     diarizer: D,
     recognise: F,
+    observer: Option<&'a dyn StreamObserver>,
+    cancel: Option<&'a CancelFlag>,
     next_turn: usize,
     pushed: SamplePos,
+    watermark: SamplePos,
 }
 
 impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
+    #[cfg(test)]
     pub(crate) fn new(journal: &'a mut Journal, diarizer: D, recognise: F) -> Self {
+        Self::with_observer(journal, diarizer, recognise, None, None)
+    }
+
+    pub(crate) fn with_observer(
+        journal: &'a mut Journal,
+        diarizer: D,
+        recognise: F,
+        observer: Option<&'a dyn StreamObserver>,
+        cancel: Option<&'a CancelFlag>,
+    ) -> Self {
         Self {
             journal,
             diarizer,
             recognise,
+            observer,
+            cancel,
             next_turn: 0,
             pushed: SamplePos::ZERO,
+            watermark: SamplePos::ZERO,
+        }
+    }
+
+    fn note_replay(&self) {
+        if let Some(observer) = self.observer {
+            observer.replay_state(self.journal.is_replaying());
         }
     }
 
@@ -1148,6 +1238,21 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
             self.next_turn = index + 1;
         }
         self.journal.replay_or_append_turns(&settled)?;
+        let next_watermark = if at_end {
+            self.pushed
+        } else {
+            self.diarizer
+                .settled()
+                .map_or(self.watermark, |at| self.watermark.max(at.min(self.pushed)))
+        };
+        let advanced = next_watermark > self.watermark;
+        self.watermark = next_watermark;
+        if let Some(observer) = self.observer {
+            if advanced || at_end || !settled.is_empty() {
+                let turns = settled.iter().map(|settled| settled.turn).collect();
+                observer.turns_settled(turns, self.watermark);
+            }
+        }
         Ok(())
     }
 }
@@ -1161,20 +1266,40 @@ where
         self.journal.pushed(samples);
         self.pushed = self.pushed.after(samples.len() as u64);
         self.diarizer.push(samples)?;
-        self.save_settled(false)
+        self.save_settled(false)?;
+        self.note_replay();
+        Ok(())
     }
 
     fn ended(&mut self) -> Result<(), PipelineError> {
         self.diarizer.end()?;
-        self.save_settled(true)
+        self.save_settled(true)?;
+        self.note_replay();
+        Ok(())
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.is_some_and(CancelFlag::is_cancelled)
     }
 
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
-        self.journal.heard(&region, &mut self.recognise)
+        let span = region.span;
+        let heard = {
+            let recognise = &mut self.recognise;
+            self.journal.heard_recognition(&region, recognise)?
+        };
+        let blank = heard.is_blank();
+        if let Some(observer) = self.observer {
+            observer.region_heard(span, heard);
+        }
+        self.note_replay();
+        Ok(!blank)
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.journal.finish()
+        let result = self.journal.finish();
+        self.note_replay();
+        result
     }
 }
 

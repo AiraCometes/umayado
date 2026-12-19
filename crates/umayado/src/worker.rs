@@ -1,0 +1,375 @@
+//! The worker side of the UI protocol.
+//!
+//! The host frames [`HostCommand`]s on one pipe and reads [`WorkerEvent`]s
+//! from another. A single job runs per worker: `Start` begins it, while
+//! `Pause` and `Cancel` race against it through the cooperative control flag.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use umayado_ui_model::protocol::{
+    FrameDecoder, HostCommand, JobSpec, ModelChoice, ModelSelection, TooLong, WorkerEvent,
+    encode_frame,
+};
+
+use crate::app::{self, JobControl, Models, StreamOutcome};
+use crate::models::{ModelSource, Selector};
+
+/// Runs the worker protocol over arbitrary streams until the job ends or the
+/// command stream closes.
+///
+/// `dll` is the speech engine library beside the worker executable.
+///
+/// # Errors
+///
+/// Returns an error when the command stream is corrupt or an event cannot be
+/// written to `events`.
+pub fn serve<R, W>(commands: R, events: W, dll: &Path) -> io::Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    let writer = Arc::new(Mutex::new(events));
+    let (sender, inbox) = mpsc::channel();
+    let reader_sender = sender.clone();
+    thread::spawn(move || read_commands(commands, reader_sender));
+
+    let control = JobControl::new();
+    let mut job: Option<JoinHandle<()>> = None;
+    let mut started = false;
+    while let Ok(message) = inbox.recv() {
+        match message {
+            Message::Command(HostCommand::Start(spec)) => {
+                if started {
+                    continue;
+                }
+                started = true;
+                let control = control.clone();
+                let writer = Arc::clone(&writer);
+                let sender = sender.clone();
+                let dll = dll.to_path_buf();
+                job = Some(thread::spawn(move || {
+                    let result = run_job(spec, &control, &writer, &dll);
+                    let _ = sender.send(Message::JobFinished(result));
+                }));
+            }
+            Message::Command(HostCommand::Pause) => control.pause(),
+            Message::Command(HostCommand::Cancel) => control.cancel(),
+            Message::CommandsClosed => {
+                if job.is_none() {
+                    return Ok(());
+                }
+            }
+            Message::ProtocolError => {
+                control.cancel();
+                if let Some(handle) = job.take() {
+                    let _ = handle.join();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "worker command stream is corrupt",
+                ));
+            }
+            Message::JobFinished(result) => {
+                if let Some(handle) = job.take() {
+                    let _ = handle.join();
+                }
+                return result;
+            }
+        }
+    }
+    if let Some(handle) = job.take() {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+enum Message {
+    Command(HostCommand),
+    CommandsClosed,
+    ProtocolError,
+    JobFinished(io::Result<()>),
+}
+
+fn read_commands<R: Read>(mut commands: R, sender: Sender<Message>) {
+    let mut decoder = FrameDecoder::<HostCommand>::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let count = match commands.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+            Err(_) => {
+                let _ = sender.send(Message::ProtocolError);
+                return;
+            }
+        };
+        decoder.push(&buffer[..count]);
+        loop {
+            match decoder.next_message() {
+                Ok(Some(command)) => {
+                    if sender.send(Message::Command(command)).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = sender.send(Message::ProtocolError);
+                    return;
+                }
+            }
+        }
+    }
+    if decoder.finish().is_err() {
+        let _ = sender.send(Message::ProtocolError);
+    } else {
+        let _ = sender.send(Message::CommandsClosed);
+    }
+}
+
+fn run_job<W: Write>(
+    spec: JobSpec,
+    control: &JobControl,
+    writer: &Mutex<W>,
+    dll: &Path,
+) -> io::Result<()> {
+    let models = match models_from_spec(spec.models) {
+        Ok(models) => models,
+        Err(reason) => return write_event(writer, &WorkerEvent::Refused(reason)),
+    };
+    let mut write_failed = None;
+    let outcome = app::transcribe_streaming(
+        spec.input.as_path(),
+        models,
+        spec.output.as_path(),
+        dll,
+        control,
+        &mut |event| {
+            if write_failed.is_none() {
+                if let Err(error) = write_event(writer, &event) {
+                    write_failed = Some(error);
+                    control.cancel();
+                }
+            }
+        },
+    );
+    if let Some(error) = write_failed {
+        return Err(error);
+    }
+    let event = match outcome {
+        Ok(StreamOutcome::Finished(summary)) => WorkerEvent::Finished(app::wire_summary(&summary)),
+        Ok(StreamOutcome::Paused) => WorkerEvent::Paused,
+        Ok(StreamOutcome::Cancelled) => WorkerEvent::Cancelled,
+        Err(refusal) => WorkerEvent::Refused(refusal.to_string()),
+    };
+    write_event(writer, &event)
+}
+
+fn write_event<W: Write>(writer: &Mutex<W>, event: &WorkerEvent) -> io::Result<()> {
+    let frame = encode_frame(event).map_err(too_long)?;
+    let mut writer = writer
+        .lock()
+        .map_err(|_| io::Error::other("worker event pipe lock is poisoned"))?;
+    writer.write_all(&frame)?;
+    writer.flush()
+}
+
+fn too_long(_: TooLong) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "worker event exceeds a frame")
+}
+
+fn models_from_spec(selection: ModelSelection) -> Result<Models, String> {
+    Ok(Models {
+        asr: model_source(selection.asr)?,
+        vad: model_source(selection.vad)?,
+        diarization: selection.diarization.map(model_source).transpose()?,
+    })
+}
+
+fn model_source(choice: ModelChoice) -> Result<ModelSource, String> {
+    Ok(match choice {
+        ModelChoice::File(path) => ModelSource::File(path.as_path().to_path_buf()),
+        ModelChoice::Managed { folder, selector } => ModelSource::Managed {
+            folder: folder.as_path().to_path_buf(),
+            selector: Selector::parse(&selector)
+                .ok_or_else(|| format!("モデル ID が不正です: {selector}"))?,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use umayado_ui_model::protocol::{
+        DecodeError, FrameDecoder, HostCommand, JobPath, ModelChoice, ModelSelection, WorkerEvent,
+        decode_frame, encode_frame,
+    };
+
+    use super::*;
+
+    fn serve<R, W>(commands: R, events: W) -> io::Result<()>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        super::serve(commands, events, Path::new("speech.dll"))
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("writer lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn input_with(commands: &[HostCommand]) -> io::Cursor<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for command in commands {
+            bytes.extend(encode_frame(command).expect("encode command"));
+        }
+        io::Cursor::new(bytes)
+    }
+
+    fn events(writer: &SharedWriter) -> Vec<WorkerEvent> {
+        let bytes = writer.0.lock().expect("writer lock").clone();
+        let mut decoder = FrameDecoder::<WorkerEvent>::new();
+        decoder.push(&bytes);
+        let mut decoded = Vec::new();
+        while let Some(event) = decoder.next_message().expect("valid event frame") {
+            decoded.push(event);
+        }
+        decoder.finish().expect("whole frames");
+        decoded
+    }
+
+    fn missing_job(input: &str) -> JobSpec {
+        let model = ModelChoice::File(JobPath::from("missing-model.gguf".to_owned()));
+        JobSpec {
+            input: JobPath::from(input.to_owned()),
+            output: JobPath::from("missing-output.txt".to_owned()),
+            models: ModelSelection {
+                asr: model.clone(),
+                vad: model,
+                diarization: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_missing_input_is_refused_in_well_framed_events() {
+        let writer = SharedWriter::default();
+        let commands = input_with(&[HostCommand::Start(missing_job(
+            "no-such-recording-anywhere.wav",
+        ))]);
+        serve(commands, writer.clone()).expect("worker refusal is a clean exit");
+        let decoded = events(&writer);
+        assert_eq!(decoded.len(), 1, "{decoded:?}");
+        assert!(
+            matches!(&decoded[0], WorkerEvent::Refused(_)),
+            "expected Refused, got {:?}",
+            decoded[0]
+        );
+        if let WorkerEvent::Refused(reason) = &decoded[0] {
+            assert!(reason.contains("入力ファイルが見つかりません"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_selector_is_refused() {
+        let writer = SharedWriter::default();
+        let model = ModelChoice::Managed {
+            folder: JobPath::from("models".to_owned()),
+            selector: "not a selector#zz".to_owned(),
+        };
+        let mut spec = missing_job("anything.wav");
+        spec.models = ModelSelection {
+            asr: model.clone(),
+            vad: model,
+            diarization: None,
+        };
+        serve(input_with(&[HostCommand::Start(spec)]), writer.clone()).expect("clean refusal");
+        let decoded = events(&writer);
+        assert_eq!(decoded.len(), 1, "{decoded:?}");
+        assert!(
+            matches!(&decoded[0], WorkerEvent::Refused(_)),
+            "expected Refused, got {:?}",
+            decoded[0]
+        );
+        if let WorkerEvent::Refused(reason) = &decoded[0] {
+            assert!(reason.contains("モデル ID が不正です"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_corrupt_command_is_an_error_and_writes_no_events() {
+        let writer = SharedWriter::default();
+        let mut bytes = Vec::new();
+        bytes.extend(encode_frame(&HostCommand::Pause).expect("encode"));
+        bytes.push(0xff);
+        let result = serve(io::Cursor::new(bytes), writer.clone());
+        assert!(result.is_err(), "{result:?}");
+        assert!(events(&writer).is_empty());
+    }
+
+    #[test]
+    fn a_truncated_command_frame_is_rejected_at_eof() {
+        let writer = SharedWriter::default();
+        let frame = encode_frame(&HostCommand::Pause).expect("encode");
+        let result = serve(
+            io::Cursor::new(frame[..frame.len() - 1].to_vec()),
+            writer.clone(),
+        );
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn closing_the_command_pipe_before_a_start_ends_cleanly() {
+        let writer = SharedWriter::default();
+        serve(io::Cursor::new(Vec::new()), writer.clone()).expect("no job to run");
+        assert!(events(&writer).is_empty());
+    }
+
+    #[test]
+    fn job_control_pause_is_kept_and_cancel_wins() {
+        let control = JobControl::new();
+        assert_eq!(control.requested(), None);
+        control.pause();
+        assert_eq!(control.requested(), Some(app::StopKind::Pause));
+        control.pause();
+        assert_eq!(control.requested(), Some(app::StopKind::Pause));
+        control.cancel();
+        assert_eq!(control.requested(), Some(app::StopKind::Cancel));
+        control.pause();
+        assert_eq!(control.requested(), Some(app::StopKind::Cancel));
+
+        let cancelled_first = JobControl::new();
+        cancelled_first.cancel();
+        cancelled_first.pause();
+        assert_eq!(cancelled_first.requested(), Some(app::StopKind::Cancel));
+    }
+
+    #[test]
+    fn event_frames_decode_one_at_a_time() {
+        let frame = encode_frame(&WorkerEvent::Ready).expect("encode");
+        assert_eq!(
+            decode_frame::<WorkerEvent>(&frame),
+            Ok((WorkerEvent::Ready, frame.len()))
+        );
+        assert_eq!(
+            decode_frame::<WorkerEvent>(&frame[..frame.len() - 1]),
+            Err(DecodeError::Truncated)
+        );
+    }
+}
