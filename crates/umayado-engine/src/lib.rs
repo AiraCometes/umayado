@@ -124,11 +124,11 @@ impl CancelFlag {
     /// this flag.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
-        let active = match self.inner.active.lock() {
-            Ok(active) => *active,
-            Err(poisoned) => *poisoned.into_inner(),
+        let slot = match self.inner.active.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(active) = active {
+        if let Some(active) = *slot {
             // SAFETY: the lock is held while the call runs, and a request
             // unregisters under the same lock before it is freed, so `ptr` is
             // a live request object for the whole call.

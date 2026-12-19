@@ -18,9 +18,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|arg| arg == "--demo");
     let capture_dir = args
-        .windows(2)
-        .find(|pair| pair.first().is_some_and(|flag| flag == "--capture-suite"))
-        .and_then(|pair| pair.get(1))
+        .iter()
+        .position(|arg| arg == "--capture-suite")
+        .and_then(|index| args.get(index + 1))
         .map(PathBuf::from);
     let capture_requested = capture_dir.is_some();
     let host = app::host_for(demo || capture_requested);

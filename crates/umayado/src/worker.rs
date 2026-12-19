@@ -149,11 +149,12 @@ fn run_job<W: Write>(
         dll,
         control,
         &mut |event| {
-            if write_failed.is_none() {
-                if let Err(error) = write_event(writer, &event) {
-                    write_failed = Some(error);
-                    control.cancel();
-                }
+            if write_failed.is_some() {
+                return;
+            }
+            if let Err(error) = write_event(writer, &event) {
+                write_failed = Some(error);
+                control.cancel();
             }
         },
     );
@@ -203,12 +204,7 @@ fn model_source(choice: ModelChoice) -> Result<ModelSource, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use umayado_ui_model::protocol::{
-        DecodeError, FrameDecoder, HostCommand, JobPath, ModelChoice, ModelSelection, WorkerEvent,
-        decode_frame, encode_frame,
-    };
+    use umayado_ui_model::protocol::{DecodeError, JobPath, decode_frame};
 
     use super::*;
 

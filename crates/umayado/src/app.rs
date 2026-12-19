@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
-use umayado_ui_model::protocol::{Summary as WireSummary, WorkerEvent};
+use umayado_ui_model::protocol::{SkippedAudio, Summary as WireSummary, WorkerEvent};
 
-use crate::core::SamplePos;
+use crate::core::{SamplePos, Span};
 use crate::decode::{AudioSource, Damage};
 use crate::engine::{CancelFlag, Diarization, Engine, Model, Task};
 use crate::models::{Catalog, ModelSource, PinnedModel};
@@ -227,7 +227,7 @@ impl StreamObserver for Reporter<'_> {
         self.emit(WorkerEvent::Ready);
     }
 
-    fn region_heard(&self, span: crate::core::Span, heard: Recognition) {
+    fn region_heard(&self, span: Span, heard: Recognition) {
         self.emit(WorkerEvent::RegionHeard(HeardRegion { span, heard }));
     }
 
@@ -246,12 +246,10 @@ pub fn wire_summary(summary: &Summary) -> WireSummary {
     WireSummary {
         lines: u64::try_from(summary.count).unwrap_or(u64::MAX),
         length: summary.length,
-        skipped: summary
-            .damage
-            .map(|damage| umayado_ui_model::protocol::SkippedAudio {
-                count: damage.count,
-                first_at: damage.first_at,
-            }),
+        skipped: summary.damage.map(|damage| SkippedAudio {
+            count: damage.count,
+            first_at: damage.first_at,
+        }),
     }
 }
 

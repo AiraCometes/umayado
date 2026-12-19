@@ -1247,11 +1247,11 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
         };
         let advanced = next_watermark > self.watermark;
         self.watermark = next_watermark;
-        if let Some(observer) = self.observer {
-            if advanced || at_end || !settled.is_empty() {
-                let turns = settled.iter().map(|settled| settled.turn).collect();
-                observer.turns_settled(turns, self.watermark);
-            }
+        if let Some(observer) = self.observer
+            && (advanced || at_end || !settled.is_empty())
+        {
+            let turns = settled.iter().map(|settled| settled.turn).collect();
+            observer.turns_settled(turns, self.watermark);
         }
         Ok(())
     }

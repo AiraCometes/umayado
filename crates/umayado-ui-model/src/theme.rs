@@ -27,7 +27,7 @@ impl Rgb {
         let over = u32::from(percent.min(100));
         let channel = |from: u8, to: u8| {
             let sum = u32::from(from) * (100 - over) + u32::from(to) * over;
-            u8::try_from((sum + 50) / 100).unwrap_or(u8::MAX)
+            ((sum + 50) / 100) as u8
         };
         Self {
             r: channel(self.r, other.r),

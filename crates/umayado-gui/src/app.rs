@@ -380,11 +380,8 @@ impl UiState {
             }
             _ => {}
         }
-        match &action {
-            UiAction::DismissBanner => {}
-            _ => {
-                self.local_error = None;
-            }
+        if !matches!(&action, UiAction::DismissBanner) {
+            self.local_error = None;
         }
         if matches!(
             &action,
@@ -635,14 +632,14 @@ fn row_widget_key(id: RowKey) -> String {
     format!("row-{}-{}", id.region, id.line)
 }
 
+fn body_family(font: &FontConfig) -> Family {
+    font.body_family().map_or(Family::Sans, Family::intern)
+}
+
 fn body_text_style(metrics: &LayoutMetrics, font: &FontConfig) -> TextStyle {
-    let family = font
-        .body_family()
-        .filter(|name| !name.trim().is_empty())
-        .map_or(Family::Sans, Family::intern);
     TextStyle::new(metrics.body_size_px as f32, 400.0)
         .lh(metrics.line_height_px as f32)
-        .family(family)
+        .family(body_family(font))
 }
 
 fn fmt_timestamp(position: SamplePos) -> String {
@@ -859,24 +856,24 @@ fn short_choice(choice: &ModelChoice) -> String {
 fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let state = s.session.state();
-    let (primary_label, primary_action, primary_enabled) = match state {
-        SessionState::Idle => ("開始", Some(UiAction::Start), true),
-        SessionState::Running(_) => ("一時停止", Some(UiAction::Pause), true),
-        SessionState::Pausing(_) => ("一時停止中…", None, false),
-        SessionState::Paused(_) => ("再開", Some(UiAction::Resume), true),
-        SessionState::Cancelling { .. } => ("中止しています…", None, false),
-        SessionState::Completed { .. } => ("もう一度", Some(UiAction::Start), true),
+    let (primary_label, primary_action) = match state {
+        SessionState::Idle => ("開始", Some(UiAction::Start)),
+        SessionState::Running(_) => ("一時停止", Some(UiAction::Pause)),
+        SessionState::Pausing(_) => ("一時停止中…", None),
+        SessionState::Paused(_) => ("再開", Some(UiAction::Resume)),
+        SessionState::Cancelling { .. } => ("中止しています…", None),
+        SessionState::Completed { .. } => ("もう一度", Some(UiAction::Start)),
         SessionState::Failed { resumable, .. } => {
             if *resumable {
-                ("再開", Some(UiAction::Resume), true)
+                ("再開", Some(UiAction::Resume))
             } else {
-                ("再試行", Some(UiAction::Start), true)
+                ("再試行", Some(UiAction::Start))
             }
         }
     };
 
-    let primary = match (primary_action, primary_enabled) {
-        (Some(action), true) => accent_button(
+    let primary = match primary_action {
+        Some(action) => accent_button(
             "primary-action",
             primary_label,
             &t,
@@ -884,7 +881,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             text_style(MASTER_FONT),
         )
         .on_press(move |state: &mut UiState| state.dispatch(action.clone())),
-        _ => el().key("primary-status").px(14.0).py(6.0).child(
+        None => el().key("primary-status").px(14.0).py(6.0).child(
             text(primary_label.to_owned())
                 .font(text_style(MASTER_FONT))
                 .color(color(t.ink_secondary)),
@@ -1396,14 +1393,9 @@ fn timestamp_cell(
 
 fn marker_cell(row: &DisplayRow, ctx: &RowBuildCtx) -> El {
     let t = ctx.resolved.tokens;
-    let family = ctx
-        .font
-        .body_family()
-        .filter(|name| !name.trim().is_empty())
-        .map_or(Family::Sans, Family::intern);
     let style = TextStyle::new(ctx.metrics.timestamp_size_px as f32, 500.0)
         .lh(ctx.metrics.line_height_px as f32)
-        .family(family);
+        .family(body_family(&ctx.font));
     let marker = if row.provisional { "仮" } else { "" };
     text(marker)
         .font(style)
@@ -1498,11 +1490,6 @@ fn lane_cell(speaker: &RowSpeaker, t: &SemanticTokens) -> El {
 fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
-    let family = ctx
-        .font
-        .body_family()
-        .filter(|name| !name.trim().is_empty())
-        .map_or(Family::Sans, Family::intern);
     let base_row = row()
         .key(row_widget_key(line.id))
         .role("listitem")
@@ -1532,7 +1519,7 @@ fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildC
             500.0,
             500.0,
             ctx,
-            family,
+            body_family(&ctx.font),
         ))
         .child(body_cell(line, ctx, None))
         .child(marker_cell(line, ctx))
@@ -1541,11 +1528,6 @@ fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildC
 fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
-    let family = ctx
-        .font
-        .body_family()
-        .filter(|name| !name.trim().is_empty())
-        .map_or(Family::Sans, Family::intern);
     let body_max = metrics
         .body_max_width_px
         .map_or(50.0 * metrics.body_size_px as f32, |max| max as f32);
@@ -1572,7 +1554,7 @@ fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBu
             600.0,
             400.0,
             ctx,
-            family,
+            body_family(&ctx.font),
         ))
         .child(body_cell(line, ctx, Some(body_max)))
         .child(marker_cell(line, ctx))
@@ -1580,11 +1562,6 @@ fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBu
 
 fn taidan_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
     let metrics = &ctx.metrics;
-    let family = ctx
-        .font
-        .body_family()
-        .filter(|name| !name.trim().is_empty())
-        .map_or(Family::Sans, Family::intern);
     let body_max = metrics
         .body_max_width_px
         .map_or(40.0 * metrics.body_size_px as f32, |max| max as f32);
@@ -1601,7 +1578,7 @@ fn taidan_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuil
             700.0,
             500.0,
             ctx,
-            family,
+            body_family(&ctx.font),
         ))
         .child(body_cell(line, ctx, Some(body_max)))
         .child(marker_cell(line, ctx));
@@ -2013,26 +1990,31 @@ fn model_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             ];
             for (slot, task) in slots {
                 body = body.child(section_label(task_label(task), &t));
-                let mut found = false;
-                let matching = catalog
+                let mut matching = catalog
                     .models
                     .iter()
-                    .filter(|entry| entry.task() == Some(task));
+                    .filter(|entry| entry.task() == Some(task))
+                    .peekable();
+                if slot != ModelSlot::Diarization && matching.peek().is_none() {
+                    body = body.child(
+                        text("見つかりません")
+                            .font(text_style(CONTROL_FONT))
+                            .color(color(t.ink_secondary)),
+                    );
+                }
                 for (index, entry) in matching.enumerate() {
-                    found = true;
                     let choice = choice_for_entry(entry, &s.models_folder);
                     let selected = model_choice_selected(&s.drafts, slot, &choice);
                     let label = entry.id();
                     let key = format!("model-{}-{index}", task_label(task));
                     let item = menu_option(&key, &label, selected, &t, resolved);
-                    let mut item = item;
-                    if let Some(choice) = choice {
-                        item = item.on_press(move |state: &mut UiState| {
+                    body = body.child(match choice {
+                        Some(choice) => item.on_press(move |state: &mut UiState| {
                             state.choose_model(slot, Some(choice.clone()));
                             state.popover = None;
-                        });
-                    }
-                    body = body.child(item);
+                        }),
+                        None => item,
+                    });
                 }
                 if slot == ModelSlot::Diarization {
                     let none_selected = s.drafts.diarization.is_none();
@@ -2048,12 +2030,6 @@ fn model_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                             state.choose_model(ModelSlot::Diarization, None);
                             state.popover = None;
                         }),
-                    );
-                } else if !found {
-                    body = body.child(
-                        text("見つかりません")
-                            .font(text_style(CONTROL_FONT))
-                            .color(color(t.ink_secondary)),
                     );
                 }
             }

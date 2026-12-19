@@ -175,12 +175,11 @@ mod win {
                 process,
                 job,
             } = spawn_process(worker_exe)?;
-            let reader = thread::Builder::new()
+            thread::Builder::new()
                 .name(String::from("umayado-worker-events"))
                 .spawn(move || {
                     read_loop(events, process, &*on_event, &*on_exit);
                 })?;
-            drop(reader);
             Ok(Self {
                 commands: Mutex::new(commands.into_file()),
                 job: Some(job),
@@ -336,14 +335,7 @@ mod win {
         .map_err(io::Error::from)?;
 
         let process = OwnedHandle::new(info.hProcess)?;
-        let thread = OwnedHandle::new(info.hThread)?;
-        drop(attributes);
-        drop(thread);
-        drop(cmd_read);
-        drop(evt_write);
-        drop(nul_in);
-        drop(nul_out);
-        drop(nul_err);
+        let _thread = OwnedHandle::new(info.hThread)?;
 
         Ok(Spawned {
             commands: cmd_write,
@@ -385,9 +377,6 @@ mod win {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
-        }
-        if !corrupt {
-            let _ = decoder.finish();
         }
         drop(reader);
 

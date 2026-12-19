@@ -370,7 +370,7 @@ mod wire {
     /// A length past `u32` only appears in a payload that is too long anyway,
     /// which `encode_frame` refuses.
     fn write_length(length: usize, out: &mut Vec<u8>) {
-        u32::try_from(length).unwrap_or(u32::MAX).write(out);
+        (length as u32).write(out);
     }
 
     fn read_length(bytes: &mut &[u8]) -> Result<usize, Invalid> {
