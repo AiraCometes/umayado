@@ -460,7 +460,7 @@ fn asset(path: &Path, error: io::Error) -> Refusal {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 pub(crate) fn finish_pipeline(
     journal: Journal,
     input: &Path,

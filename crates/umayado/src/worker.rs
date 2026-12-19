@@ -264,6 +264,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn a_missing_input_is_refused_in_well_framed_events() {
         let writer = SharedWriter::default();
         let commands = input_with(&[HostCommand::Start(missing_job(

@@ -793,7 +793,7 @@ impl Journal {
         Ok(None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     fn text(
         &mut self,
         region: Region<'_>,
@@ -804,7 +804,7 @@ impl Journal {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     fn heard(
         &mut self,
         region: &Region<'_>,
@@ -1187,7 +1187,7 @@ pub(crate) struct ResumeSpeakers<'a, D, F> {
 }
 
 impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn new(journal: &'a mut Journal, diarizer: D, recognise: F) -> Self {
         Self::with_observer(journal, diarizer, recognise, None, None)
     }
