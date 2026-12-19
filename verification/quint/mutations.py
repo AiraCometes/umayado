@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Runs a Quint model against mutations that break what it claims.
 
-`faults.py` and `journal_faults.py` each list their model's faults and share
-this runner:
+`journal_faults.py`, `models_faults.py` and `diarization_faults.py` each list
+their model's faults and share this runner:
 
-    python verification/quint/faults.py [--check-anchors] [--max-steps N]
+    python verification/quint/journal_faults.py [--check-anchors] [--max-steps N]
 
 Exit code 0 means every fault was caught by the invariant it names, 1 means a
 fault got through the model, and 2 means a fault could not be checked at all.

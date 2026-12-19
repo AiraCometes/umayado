@@ -2,7 +2,7 @@
   "name": "umayado-quint",
   "private": true,
   "apalacheVersion": "0.62.4",
-  "description": "State model of the timeline's lost and delayed audio handling",
+  "description": "State models for the recovery journal, model choice and diarization",
   "devDependencies": {
     "@informalsystems/quint": "0.35.0"
   }

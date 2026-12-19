@@ -144,7 +144,7 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          all='["journal-verify-0","journal-verify-1","journal-verify-2","journal-verify-3","timeline","journal-damaged","models","diarization","tests"]'
+          all='["journal-verify-0","journal-verify-1","journal-verify-2","journal-verify-3","journal-damaged","models","diarization","tests"]'
           tests='["tests"]'
           checks=$all
           case "$EVENT_NAME" in
@@ -197,12 +197,17 @@ jobs:
 
   lean:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y elan
-      - run: python3 verification/lean/check_axioms.py --all
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: "lean"
+      - name: Check TickRounding.lean and its axioms
+        working-directory: verification/lean
+        run: lean -DwarningAsError=true TickRounding.lean
 
   kani:
     runs-on: ubuntu-latest
@@ -222,7 +227,7 @@ jobs:
       - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           version: "2.5.1"
-      - name: Verify the 16 kHz clock, sample ranges, recovery boundaries, model choice and speakers
+      - name: Verify the 16 kHz clock, sample ranges, recovery boundaries and speakers
         uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
         with:
           kani-version: "0.68.0"
@@ -256,9 +261,11 @@ jobs:
       - run: cargo test --workspace --lib
       - run: cargo test -p umayado --test managed_models
 
-  actionlint:
+  workflow_lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -274,16 +281,6 @@ jobs:
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
           echo "${ACTIONLINT_SHA256}  ${archive}" | sha256sum --check --strict
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
-      - name: Lint every workflow
-        run: '"$RUNNER_TEMP/actionlint" -no-color'
-
-  pinact:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
       - name: Install pinact 5.0.2
         env:
           PINACT_VERSION: 5.0.2
@@ -295,47 +292,16 @@ jobs:
             "https://github.com/suzuki-shunsuke/pinact/releases/download/v${PINACT_VERSION}/pinact_linux_amd64.tar.gz"
           echo "${PINACT_SHA256}  ${archive}" | sha256sum --check --strict
           tar -xzf "$archive" -C "$RUNNER_TEMP" pinact
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.24"
+      - name: Lint every workflow
+        run: '"$RUNNER_TEMP/actionlint" -no-color'
       - name: Check that every action is pinned to a commit
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: '"$RUNNER_TEMP/pinact" run --check --verify-comment'
-
-  zizmor:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.12.24"
       - name: Audit every workflow
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: uvx zizmor@1.33.1 --no-progress --persona=regular .
-
-  anneal:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - name: Install the pinned Anneal 0.2.0-alpha.18 toolchain
-        run: |
-          set -euo pipefail
-          if ! command -v zstd >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends zstd
-          fi
-          file="$RUNNER_TEMP/anneal-toolchain-linux-x86_64.tar.zst"
-          url="https://github.com/google/anneal/releases/download/anneal-toolchain-f0489d845663-6f5c841a7b2cddad/anneal-toolchain-linux-x86_64.tar.zst"
-          sha256="6f5c841a7b2cddada1d3663f88cf8001212da41b31d082b90ed6f9f8881e63b7"
-          curl -fsSL --retry 3 --retry-delay 2 -o "$file" "$url"
-          echo "${sha256}  ${file}" | sha256sum --check --strict
-          mkdir -p "$RUNNER_TEMP/anneal"
-          tar --zstd -xf "$file" -C "$RUNNER_TEMP/anneal"
-          rm -f "$file"
-      - name: Capture MIR for SamplePos::new in crates/umayado-core/src/lib.rs
-        run: sh verification/anneal/capture.sh "$RUNNER_TEMP/anneal" "$RUNNER_TEMP/anneal-capture"

@@ -15,7 +15,7 @@ test:
 
 verify:
   mise exec -- hk check --all
-  mise exec -- hk --profile formal run ci-formal --step lean-axioms
+  cd verification/lean && mise exec -- lean -DwarningAsError=true TickRounding.lean
   sh verification/quint/verify.sh
 
 formal:
@@ -31,6 +31,9 @@ kani:
 
 audit:
   mise exec -- hk run audit
+
+mutants:
+  cargo mutants --workspace
 
 cov:
   cargo llvm-cov --all-features --workspace

@@ -113,13 +113,9 @@ local pushGate = new Mapping<String, Step> {
 
   ["lean-axioms"] {
     glob = List("verification/lean/*.lean")
+    dir = "verification/lean"
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 verification/lean/check_axioms.py {{files}}"
-        macos = "python3 verification/lean/check_axioms.py {{files}}"
-        windows = "python verification/lean/check_axioms.py {{files}}"
-        other = "python3 verification/lean/check_axioms.py {{files}}"
-      }
+      command = "lean -DwarningAsError=true TickRounding.lean"
       effect = "read"
     }
   }
@@ -142,26 +138,14 @@ local pushGate = new Mapping<String, Step> {
       effect = "read"
     }
   }
-
-  ["verus"] {
-    glob = List("verification/verus/*.rs")
-    check = new CommandSpec {
-      command = "verus --edition=2024 {{files}}"
-      effect = "read"
-    }
-  }
 }
 
 local formalGate = new Mapping<String, Step> {
   ["lean-axioms"] {
     profiles = List("formal")
+    dir = "verification/lean"
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 verification/lean/check_axioms.py --all"
-        macos = "python3 verification/lean/check_axioms.py --all"
-        windows = "python verification/lean/check_axioms.py --all"
-        other = "python3 verification/lean/check_axioms.py --all"
-      }
+      command = "lean -DwarningAsError=true TickRounding.lean"
       effect = "read"
     }
   }

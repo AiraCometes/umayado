@@ -227,12 +227,24 @@ theorem framesToTicks_media_foundation :
       framesToTicks 1 1 10_000_000 44_100 = 227 := by
   decide
 
-run_cmd do
-  for theoremName in [``roundedTicks_natAbs_halfTick, ``u128_no_wrap,
-      ``framesToTicks_halfTick, ``framesToTicks_saturates_only_past_i64,
-      ``framesToTicks_mono, ``framesToTicks_media_foundation] do
-    for ax in ← Lean.collectAxioms theoremName do
-      unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
-        throwError "Unexpected axiom {ax} in {theoremName}"
-
 end Umayado.Timeline
+
+/- Audit every constant defined in this module, not only a named subset:
+`Lean.collectAxioms` walks each constant's transitive proof dependencies, and
+anything outside the three standard axioms is rejected. Keep this command last
+so every declaration above it is in scope. -/
+run_cmd do
+  let env ← Lean.getEnv
+  let allowed : List Lean.Name := [``propext, ``Classical.choice, ``Quot.sound]
+  let mut current : Array Lean.Name := #[]
+  for (name, _) in env.constants.toList do
+    if (env.getModuleIdxFor? name).isNone then
+      current := current.push name
+  let mut axioms : Lean.NameSet := {}
+  for name in current do
+    for ax in ← Lean.collectAxioms name do
+      axioms := axioms.insert ax
+  let bad := axioms.toList.filter (fun ax => !allowed.contains ax)
+  unless bad.isEmpty do
+    throwError "Unexpected axioms {bad} in constants defined in this module"
+  Lean.logInfo m!"audited {current.size} module constants, axioms: {axioms.toList}"
