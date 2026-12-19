@@ -61,7 +61,6 @@ fn running() -> Session {
     ])
 }
 
-/// Every state with a live worker.
 fn active() -> [Session; 3] {
     [None, Some(UiAction::Pause), Some(UiAction::Cancel)].map(|action| {
         let mut session = running();

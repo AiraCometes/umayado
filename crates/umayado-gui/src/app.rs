@@ -1,7 +1,3 @@
-//! The one window: toolbar, 26px timeline/status strip, virtualized transcript
-//! list, and the two anchored popovers. Everything visual comes from
-//! `umayado_ui_model` tokens and layout metrics.
-
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
@@ -2131,8 +2127,6 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-/// Resolves the worker executable: `UMAYADO_WORKER_EXE` when set, otherwise
-/// `umayado.exe` beside this executable.
 fn worker_program() -> PathBuf {
     if let Some(path) = std::env::var_os("UMAYADO_WORKER_EXE").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
@@ -2144,8 +2138,6 @@ fn worker_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Builds the host the GUI runs on: `--demo` and the capture suite use the
-/// in-process scripted worker; a plain launch uses the process supervisor.
 pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
     if demo {
         Box::new(DemoWorkerHost::new())

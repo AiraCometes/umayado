@@ -89,8 +89,7 @@ impl EngineError {
 /// Clones share one flag. [`Self::cancel`] may be called from another thread
 /// at any time, including before a request starts; the request active at that
 /// moment is cancelled through `speech_request_cancel`, and the library stops
-/// it at its next checkpoint. A request unregisters before it returns, while
-/// it is still alive, so the flag never holds a dangling pointer.
+/// it at its next checkpoint.
 #[derive(Clone, Debug, Default)]
 pub struct CancelFlag {
     inner: Arc<CancelInner>,
@@ -114,7 +113,6 @@ impl CancelFlag {
         Self::default()
     }
 
-    /// Whether [`Self::cancel`] has been called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)

@@ -137,7 +137,6 @@ pub(crate) trait Regions {
     fn ended(&mut self) -> Result<(), PipelineError> {
         Ok(())
     }
-    /// Whether a cooperative stop has been requested before the next region.
     fn stopped(&self) -> bool {
         false
     }
@@ -216,7 +215,6 @@ pub(crate) trait Diarizer {
     fn end(&mut self) -> Result<(), EngineError>;
     fn settled_turn_count(&self) -> Result<usize, EngineError>;
     fn turn(&self, index: usize) -> Result<Turn, EngineError>;
-    /// Where settled audio ends, or `None` when no finite place is reported.
     fn settled(&self) -> Option<SamplePos> {
         None
     }

@@ -1,5 +1,3 @@
-//! The rows on screen, projected from what the worker has reported.
-
 use std::fmt;
 
 use umayado_core::speakers::{
@@ -28,7 +26,6 @@ pub struct SettledTurns {
     pub watermark: SamplePos,
 }
 
-/// Something that happened and never changes afterwards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fact {
     RegionHeard(HeardRegion),
@@ -42,18 +39,15 @@ pub enum Fact {
 pub struct RowKey {
     /// The region's position among the regions heard, counting blank ones.
     pub region: usize,
-    /// The line's position in its region.
     pub line: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowSpeaker {
-    /// The job does not name speakers.
     Plain,
     Single(usize),
     Overlap(Vec<usize>),
     Unknown,
-    /// The diarization has not reached the row yet.
     Pending,
 }
 
@@ -68,7 +62,6 @@ impl From<SpeakerLabel> for RowSpeaker {
 }
 
 impl RowSpeaker {
-    /// The label the transcript file writes, or `None` when it writes none.
     #[must_use]
     pub fn label(&self) -> Option<SpeakerLabel> {
         match self {
@@ -80,7 +73,6 @@ impl RowSpeaker {
     }
 }
 
-/// The text of the speaker column, which is empty for [`RowSpeaker::Plain`].
 impl fmt::Display for RowSpeaker {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -95,7 +87,6 @@ impl fmt::Display for RowSpeaker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayRow {
     pub id: RowKey,
-    /// The row's position in the list, from 0.
     pub ordinal_index: usize,
     pub span: Span,
     pub speaker: RowSpeaker,
@@ -104,7 +95,6 @@ pub struct DisplayRow {
     pub provisional: bool,
 }
 
-/// Up to where rows are final.
 #[derive(Clone, Copy, Debug)]
 struct Frontier {
     mode: Mode,
@@ -122,7 +112,6 @@ impl Frontier {
     }
 }
 
-/// How many regions have rows, and how many rows those are.
 #[derive(Clone, Copy, Debug, Default)]
 struct Prefix {
     regions: usize,
@@ -177,7 +166,6 @@ impl TranscriptProjection {
         self.ingest([fact]);
     }
 
-    /// Takes every fact and then projects the rows once.
     pub fn ingest(&mut self, facts: impl IntoIterator<Item = Fact>) {
         let known_turns = self.settled_turns.len();
         for fact in facts {
@@ -526,8 +514,6 @@ mod tests {
             })
     }
 
-    /// The worker's reports for `recording`: every region when it ends, and the
-    /// turns in chunks of `chunk` samples, one chunk behind the regions.
     fn reports(recording: &Recording, chunk: u64) -> Vec<Fact> {
         let mut facts = Vec::new();
         let mut regions = recording.regions.iter().cloned().peekable();
@@ -551,8 +537,6 @@ mod tests {
         facts
     }
 
-    /// What the CLI's `publish` writes: labels over every saved turn, then each
-    /// record in order, with line breaks as spaces.
     fn cli_txt(recording: &Recording, mode: Mode) -> String {
         let mut labels = Labels::new(&recording.turns);
         let mut txt = String::new();

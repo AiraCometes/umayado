@@ -12,7 +12,6 @@ use std::path::Path;
 
 use umayado_ui_model::protocol::{HostCommand, WorkerEvent};
 
-/// A running worker process and the pipes its host talks to it over.
 pub struct WorkerSupervisor {
     #[cfg(windows)]
     inner: win::Supervisor,
@@ -90,11 +89,6 @@ impl Drop for WorkerSupervisor {
 }
 
 /// Takes ownership of the two pipe handles the worker inherited.
-///
-/// # Errors
-///
-/// Returns an error when either handle is not a valid handle, or on
-/// non-Windows targets.
 pub fn adopt_worker_pipes(
     command_handle: usize,
     event_handle: usize,

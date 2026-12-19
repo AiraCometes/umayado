@@ -1,7 +1,3 @@
-//! The deterministic roundtable used by the demo worker host and the static
-//! capture fixtures. Every region and turn here goes through the real
-//! `Session`, `TranscriptProjection` and `EtaEstimator` pipeline.
-
 use std::path::PathBuf;
 
 use umayado_core::speakers::{Recognition, Turn};
@@ -10,8 +6,8 @@ use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, Summary, WorkerEvent};
 
-pub(crate) const FIXTURE_OFFSET_S: u64 = 2_172; // 00:36:12
-pub(crate) const FIXTURE_TOTAL_S: u64 = 5_538; // 1:32:18
+pub(crate) const FIXTURE_OFFSET_S: u64 = 2_172;
+pub(crate) const FIXTURE_TOTAL_S: u64 = 5_538;
 pub(crate) const DEMO_INPUT: &str = "demo/2026-12-08_座談会_街の本屋.m4a";
 
 pub(crate) fn demo_input_path() -> PathBuf {
@@ -29,7 +25,6 @@ pub(crate) fn demo_models() -> ModelSelection {
 }
 
 struct Line {
-    /// Silence before the line starts, in seconds.
     gap_s: u64,
     speakers: &'static [u32],
     text: &'static str,
@@ -287,8 +282,6 @@ pub(crate) fn region_turns(index: usize, script: &[ScriptRegion]) -> Vec<Turn> {
         .collect()
 }
 
-/// All worker events for the static fixture, ending with a finished job. The
-/// projection settles each region's turns two regions behind the audio.
 pub(crate) fn fixture_events() -> Vec<WorkerEvent> {
     let script = fixture_script();
     let total = SamplePos::new(FIXTURE_TOTAL_S * u64::from(RATE));

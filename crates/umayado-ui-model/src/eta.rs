@@ -2,21 +2,13 @@
 
 use umayado_core::SamplePos;
 
-/// Wall-clock time that must pass before a speed is taken. A push without
-/// speech takes a few milliseconds and one that ends a region takes seconds,
-/// so a shorter stretch says little.
 const FOLD_MS: u64 = 1_000;
-/// Each new stretch adds to 7/8 of the sums before it.
 const DECAY: u64 = 8;
-/// The most milliseconds or samples one stretch counts, which is over a month
-/// and three days of audio, and keeps every sum far inside `u64`.
 const STRETCH_LIMIT: u64 = u32::MAX as u64;
 
-/// A step the worker reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
     pub decoded: SamplePos,
-    /// The length the file states, when it states one.
     pub total: Option<SamplePos>,
     /// The text up to here came from an earlier run and not from the ASR.
     pub replayed: bool,
@@ -31,10 +23,6 @@ pub struct ProgressSnapshot {
     pub eta_seconds: Option<u64>,
 }
 
-/// Exponentially weighted sums of the audio processed and of the time it took.
-///
-/// The speed is their ratio. An average of the speeds themselves would let the
-/// many fast pushes of silence hide the few slow ones that run the ASR.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Pace {
     samples: u64,
@@ -59,7 +47,6 @@ impl Pace {
     }
 }
 
-/// Time spent working: the caller's monotonic clock without the pauses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct WorkClock {
     paused_ms: u64,
@@ -101,7 +88,6 @@ pub struct EtaEstimator {
     decoded: SamplePos,
     total: Option<SamplePos>,
     clock: WorkClock,
-    /// Where the stretch being timed began.
     mark: Option<Mark>,
     pace: Pace,
 }
@@ -335,7 +321,6 @@ mod tests {
         }
         let left = HOUR - heard;
         let due = eta.snapshot().eta_seconds.unwrap();
-        // The job runs at 6 times real time. The mean of its speeds is 25.
         assert!((left / 7..=left / 5).contains(&due), "{due} for {left}");
     }
 

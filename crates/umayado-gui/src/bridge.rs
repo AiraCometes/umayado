@@ -1,6 +1,3 @@
-//! The worker-process boundary. The GUI drives a [`WorkerHost`] from
-//! `SessionEffect`s and hears back through the action sink.
-
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,26 +16,16 @@ use umayado_ui_model::session::UiAction;
 
 use crate::demo_data;
 
-/// Sends one action to the UI thread. Cheap to clone and safe from any worker
-/// thread.
 pub(crate) type ActionSink = Arc<dyn Fn(UiAction) + Send + Sync>;
 
-/// The process (or demo thread) a job runs in.
-///
-/// Mirrors [`umayado_ui_model::session::SessionEffect`]: spawn, send a
-/// command, or kill. A host reports progress and exit via the sink passed to
-/// [`Self::spawn`].
 pub(crate) trait WorkerHost {
     fn spawn(&mut self, actions: ActionSink);
     fn send(&mut self, command: HostCommand);
     fn force_kill(&mut self);
 }
 
-/// How long a cooperative cancel waits for the worker to exit before the UI
-/// asks the session to force-kill it.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Runs one job per spawned worker process under [`WorkerSupervisor`].
 pub(crate) struct ProcessWorkerHost {
     program: PathBuf,
     actions: Option<ActionSink>,
@@ -154,8 +141,6 @@ impl WorkerHost for ProcessWorkerHost {
     }
 }
 
-/// In-process worker that plays the roundtable script at streaming pace.
-/// Used by `--demo` and by the automated capture suite.
 pub(crate) struct DemoWorkerHost {
     pending_sink: Option<ActionSink>,
     sender: Option<Sender<HostCommand>>,

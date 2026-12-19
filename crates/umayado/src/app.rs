@@ -93,7 +93,6 @@ pub fn transcribe_with(
     }
 }
 
-/// A cooperative stop requested for a streaming job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopKind {
     /// Stop and keep the `.rsm` journal so the job can resume later.
@@ -129,7 +128,6 @@ impl JobControl {
         Self::default()
     }
 
-    /// Requests a pause, keeping the journal. A later cancel wins.
     pub fn pause(&self) {
         let _ =
             self.inner
@@ -138,13 +136,11 @@ impl JobControl {
         self.inner.cancel.cancel();
     }
 
-    /// Requests a cancel, discarding the journal. This wins over a pause.
     pub fn cancel(&self) {
         self.inner.stop.store(CANCELLING, Ordering::SeqCst);
         self.inner.cancel.cancel();
     }
 
-    /// What stop has been requested, if any.
     #[must_use]
     pub fn requested(&self) -> Option<StopKind> {
         match self.inner.stop.load(Ordering::SeqCst) {
@@ -159,14 +155,10 @@ impl JobControl {
     }
 }
 
-/// How a streaming transcription ended.
 #[derive(Debug)]
 pub enum StreamOutcome {
-    /// The transcript was published; its summary is returned.
     Finished(Summary),
-    /// The job paused after committing finished regions; its journal is kept.
     Paused,
-    /// The job was cancelled; its journal was discarded.
     Cancelled,
 }
 
@@ -240,7 +232,6 @@ impl StreamObserver for Reporter<'_> {
     }
 }
 
-/// The summary the UI protocol carries for a finished transcript.
 #[must_use]
 pub fn wire_summary(summary: &Summary) -> WireSummary {
     WireSummary {

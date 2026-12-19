@@ -27,7 +27,6 @@ pub enum UiAction {
     /// after the last event it could read from the pipe.
     WorkerExited {
         code: Option<i32>,
-        /// Whether the job's journal is beside its output.
         journal_exists: bool,
     },
     DismissBanner,
@@ -42,7 +41,6 @@ pub enum SessionEffect {
     SetSleepInhibit(bool),
 }
 
-/// Why nothing happened. Shown in place of the timeline strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Banner {
     Busy,
@@ -69,7 +67,6 @@ impl Banner {
     }
 }
 
-/// How the worker said the job ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ending {
     Paused,
@@ -84,21 +81,16 @@ pub enum Stage {
     Transcribing,
 }
 
-/// Where cancelling the job is in stopping its worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cancellation {
-    /// The worker has been asked to stop and may still say how it ended.
     Waiting,
-    /// The worker is being killed.
     Killing,
 }
 
-/// A job whose worker has not exited.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveJob {
     pub spec: JobSpec,
     pub stage: Stage,
-    /// Set once the worker has nothing left to do but exit.
     pub ending: Option<Ending>,
 }
 
@@ -134,7 +126,6 @@ pub enum SessionState {
 }
 
 impl SessionState {
-    /// The job whose worker is alive, if any.
     #[must_use]
     pub fn active_job(&self) -> Option<&ActiveJob> {
         match self {
@@ -150,7 +141,6 @@ impl SessionState {
         }
     }
 
-    /// The job that [`UiAction::Resume`] would go on with, if any.
     #[must_use]
     pub fn resumable_job(&self) -> Option<&JobSpec> {
         match self {
@@ -164,7 +154,6 @@ impl SessionState {
         }
     }
 
-    /// Where the job goes when its worker exits.
     fn after_exit(self, code: Option<i32>, resumable: bool) -> Self {
         let (job, cancellation) = match self {
             Self::Running(job) | Self::Pausing(job) => (job, None),
@@ -173,7 +162,6 @@ impl SessionState {
         };
         let ActiveJob { spec, ending, .. } = job;
         let failure = match ending {
-            // The transcript is in place even when a cancel came too late.
             Some(Ending::Finished(summary)) => return Self::Completed { spec, summary },
             Some(Ending::Cancelled) => return Self::Idle,
             Some(_) if cancellation.is_some() => return Self::Idle,
@@ -190,7 +178,6 @@ impl SessionState {
     }
 }
 
-/// The one window's job, the choices for the next one, and the banner.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     state: SessionState,
@@ -210,7 +197,6 @@ impl Session {
         &self.state
     }
 
-    /// The recording that [`UiAction::Start`] would take.
     #[must_use]
     pub fn input(&self) -> Option<&JobPath> {
         self.input.as_ref()
@@ -300,8 +286,6 @@ impl Session {
         Vec::new()
     }
 
-    /// Takes `path` for the next job. A paused job it replaces keeps its
-    /// journal, so choosing that recording again goes on from there.
     fn choose(&mut self, path: PathBuf) -> Vec<SessionEffect> {
         if self.state.active_job().is_some() {
             return self.refuse(Banner::Busy);
@@ -333,8 +317,6 @@ impl Session {
         })
     }
 
-    /// The command goes into the pipe at once, so a pause or cancel that comes
-    /// before the worker is up is still read after it.
     fn run(&mut self, spec: JobSpec) -> Vec<SessionEffect> {
         self.banner = None;
         self.state = SessionState::Running(ActiveJob {
@@ -370,8 +352,6 @@ impl Session {
         }
     }
 
-    /// Force-kills the worker once, whether a second cancel or the host's
-    /// timeout asked for it.
     fn kill(&mut self, job: ActiveJob, cancellation: Cancellation) -> Vec<SessionEffect> {
         match cancellation {
             Cancellation::Waiting => {

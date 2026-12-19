@@ -1,21 +1,13 @@
-//! How the one window is laid out: a toolbar, a thin timeline strip and one
-//! virtualized list of rows. A preset changes how rows look and nothing else.
-
 use crate::projection::RowSpeaker;
 
 pub const TOOLBAR_HEIGHT_PX: u32 = 48;
-/// The timeline strip. The refusal banner takes its place at the same height,
-/// so the list below never jumps.
 pub const STRIP_HEIGHT_PX: u32 = 26;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ViewPreset {
-    /// 卓: a dense studio table.
     #[default]
     Taku,
-    /// 標準: names stand out where the speaker changes.
     Standard,
-    /// 対談: a narrow column to read.
     Taidan,
 }
 
@@ -45,13 +37,11 @@ impl ViewPreset {
 pub enum Column {
     RowNumber,
     Timestamp,
-    /// A neutral hairline that shows where turns change, without hues.
     SpeakerLane,
     Speaker,
     Body,
 }
 
-/// How a row names a speaker who also said the row above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepeatedSpeaker {
     Shown,
@@ -68,7 +58,6 @@ pub enum BodyWidth {
     Centered(u16),
 }
 
-/// What a preset fixes whatever the font is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowStyle {
     pub columns: &'static [Column],
@@ -126,11 +115,9 @@ pub enum LabelStyle {
     Hidden,
 }
 
-/// How one row is drawn under the row above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowLook {
     pub label: LabelStyle,
-    /// The row starts a turn, so it gets [`LayoutMetrics::turn_gap_px`].
     pub opens_turn: bool,
 }
 
@@ -159,8 +146,6 @@ impl RowLook {
     }
 }
 
-/// The font the user reads in. Timestamps and row numbers stay in a monospace
-/// font whatever this says, so their digits line up.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FontConfig {
     body_family: Option<String>,
@@ -260,7 +245,6 @@ impl LayoutMetrics {
         }
     }
 
-    /// The height of a row whose body wraps into `body_lines` lines.
     #[must_use]
     pub fn row_height_px(&self, body_lines: u32, look: RowLook) -> u32 {
         let gap = if look.opens_turn { self.turn_gap_px } else { 0 };

@@ -18,9 +18,6 @@ use umayado_ui_model::protocol::{
 use crate::app::{self, JobControl, Models, StreamOutcome};
 use crate::models::{ModelSource, Selector};
 
-/// Runs the worker protocol over arbitrary streams until the job ends or the
-/// command stream closes.
-///
 /// `dll` is the speech engine library beside the worker executable.
 ///
 /// # Errors

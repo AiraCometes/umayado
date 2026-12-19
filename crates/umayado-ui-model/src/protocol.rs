@@ -23,7 +23,6 @@ const PREFIX_BYTES: usize = size_of::<u32>();
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JobPath(String);
 
-/// The path holds a name that Unicode cannot spell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotUnicode(pub PathBuf);
 
@@ -50,7 +49,6 @@ impl JobPath {
         Path::new(&self.0)
     }
 
-    /// Where the transcript goes when nobody says otherwise, as in the CLI.
     #[must_use]
     pub fn default_output(&self) -> Self {
         let output = self.as_path().with_extension("txt");
@@ -73,7 +71,6 @@ pub enum ModelChoice {
 pub struct ModelSelection {
     pub asr: ModelChoice,
     pub vad: ModelChoice,
-    /// Names the speaker of every line when given.
     pub diarization: Option<ModelChoice>,
 }
 
@@ -91,7 +88,6 @@ pub enum HostCommand {
     Cancel,
 }
 
-/// What the decoder had to skip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SkippedAudio {
     pub count: u64,
@@ -107,7 +103,6 @@ pub struct Summary {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerEvent {
-    /// The models are loaded.
     Ready,
     Progress(Progress),
     RegionHeard(HeardRegion),
@@ -122,7 +117,6 @@ pub enum WorkerEvent {
 }
 
 impl WorkerEvent {
-    /// What the event adds to the transcript, if anything.
     #[must_use]
     pub fn into_fact(self) -> Option<Fact> {
         match self {
@@ -136,7 +130,6 @@ impl WorkerEvent {
     }
 }
 
-/// The message does not fit in [`MAX_FRAME_BYTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooLong;
 
@@ -147,7 +140,6 @@ pub enum DecodeError {
     Invalid(Invalid),
 }
 
-/// Why a frame cannot have come from this protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalid {
     /// The payload's length is 0 or over [`MAX_FRAME_BYTES`].
@@ -161,7 +153,6 @@ pub enum Invalid {
     Value,
 }
 
-/// A message that fits in a frame: [`HostCommand`] or [`WorkerEvent`].
 pub trait Message: wire::Wire {}
 impl Message for HostCommand {}
 impl Message for WorkerEvent {}
@@ -283,7 +274,6 @@ mod wire {
         WorkerEvent,
     };
 
-    /// A value with one byte form. `read` takes its bytes off the front.
     pub trait Wire: Sized {
         fn write(&self, out: &mut Vec<u8>);
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid>;
@@ -316,7 +306,6 @@ mod wire {
     }
     integers!(u8, u32, u64);
 
-    /// A struct is its fields in order.
     macro_rules! fields {
         ($($name:ident { $($field:ident),* })*) => {$(
             impl Wire for $name {
@@ -367,8 +356,6 @@ mod wire {
         }
     }
 
-    /// A length past `u32` only appears in a payload that is too long anyway,
-    /// which `encode_frame` refuses.
     fn write_length(length: usize, out: &mut Vec<u8>) {
         (length as u32).write(out);
     }
@@ -387,8 +374,6 @@ mod wire {
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
             let count = read_length(bytes)?;
-            // Not sized by `count`, which a corrupt payload can make huge. The
-            // first value the payload lacks ends the list.
             (0..count).map(|_| T::read(bytes)).collect()
         }
     }
@@ -594,7 +579,6 @@ mod proofs {
         }
     }
 
-    /// Tag, position, optional total and replay flag: 19 bytes at most.
     #[kani::proof]
     #[kani::unwind(21)]
     fn progress_comes_back_as_it_was_sent() {
@@ -608,7 +592,6 @@ mod proofs {
         assert!(decode_payload::<Progress>(&payload) == Ok(sent));
     }
 
-    /// Any bytes give a span in order or a refusal, and never a panic.
     #[kani::proof]
     #[kani::unwind(18)]
     fn any_bytes_give_an_ordered_span_or_a_refusal() {

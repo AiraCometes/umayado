@@ -1,10 +1,3 @@
-//! Colors in two layers. A [`Primitives`] holds what a palette's authors
-//! publish. [`SemanticTokens`] gives those colors their jobs, and moves one
-//! only as far as WCAG 2.1 needs.
-//!
-//! About 70% of the window is surface, 25% ink and lines, and 5% the one
-//! accent. Status hues mean a status and never a speaker.
-
 /// An sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rgb {
@@ -14,7 +7,6 @@ pub struct Rgb {
 }
 
 impl Rgb {
-    /// The color written `#rrggbb`.
     #[must_use]
     pub const fn hex(rgb: u32) -> Self {
         let [_, r, g, b] = rgb.to_be_bytes();
@@ -72,10 +64,8 @@ pub enum Polarity {
     Dark,
 }
 
-/// Layer 1: the colors of one palette in one polarity, as published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Primitives {
-    /// The window's background.
     pub base: Rgb,
     /// The layers over it, each further from `base` in luminance.
     pub surface: Rgb,
@@ -212,7 +202,6 @@ pub enum PaletteId {
     Dracula,
 }
 
-/// The polarities a palette comes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variants {
     LightAndDark {
@@ -275,7 +264,6 @@ pub struct ThemeSelection {
 }
 
 impl ThemeSelection {
-    /// Whether the palette has no light side, so that the mode has no effect.
     #[must_use]
     pub const fn is_forced_dark(self) -> bool {
         matches!(self.palette.variants(), Variants::DarkOnly(_))
@@ -301,47 +289,35 @@ impl ThemeSelection {
     }
 }
 
-/// A color drawn over what is behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scrim {
     pub color: Rgb,
     pub opacity_percent: u8,
 }
 
-/// Layer 2: what each color is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SemanticTokens {
-    // 70%: surfaces. Each layer differs from the one below in luminance, so
-    // that layers stay apart without a shadow.
     pub bg_base: Rgb,
     pub bg_surface: Rgb,
     pub bg_chrome: Rgb,
     /// Popups, menus and dialogs, which also take a `border_strong` edge.
     pub bg_elevated: Rgb,
-    /// Over the window, behind a dialog.
     pub bg_scrim: Scrim,
 
-    // 25%: ink and lines.
     pub ink_primary: Rgb,
     pub ink_secondary: Rgb,
     /// Timestamps and repeated names, on `bg_base`, `bg_surface`, a selected
     /// row and hovered or pressed flat rows. Elsewhere only for large text.
     pub ink_muted: Rgb,
-    /// Row dividers, which carry no meaning of their own.
     pub border_subtle: Rgb,
-    /// The edges of controls and popups.
     pub border_strong: Rgb,
-    /// The hairline beside the speaker column, in a neutral color only.
     pub speaker_lane: Rgb,
 
-    // 5%: the one accent, for the main action, the selection and the focus.
     pub accent_primary: Rgb,
     pub accent_on_primary: Rgb,
-    /// Behind a selected row.
     pub accent_surface: Rgb,
     pub focus_ring: Rgb,
 
-    // Status only.
     pub danger: Rgb,
     pub danger_surface: Rgb,
     pub warning: Rgb,
@@ -353,8 +329,6 @@ impl SemanticTokens {
         let p = primitives;
         let quiet = [p.base, p.surface];
         let layers = [p.base, p.surface, p.chrome, p.elevated];
-        // Neutrals move toward the ink. Hues move toward black or white, since
-        // the ink's own tint would turn a red into a purple.
         let pole = match polarity {
             Polarity::Light => BLACK,
             Polarity::Dark => WHITE,
@@ -418,11 +392,8 @@ impl SemanticTokens {
     }
 }
 
-/// How far a flat row's fill moves toward its ink when hovered and pressed.
 const FLAT_FILL_PERCENT: [u8; 2] = [5, 9];
 
-/// `color`, moved toward `pole` only as far as it needs to reach `least` on
-/// every one of `on`.
 fn readable(color: Rgb, pole: Rgb, on: &[Rgb], least: f64) -> Rgb {
     (0..100)
         .map(|percent| color.mix(pole, percent))
@@ -447,12 +418,10 @@ pub enum Interaction {
     Focus,
 }
 
-/// What a control looks like in one [`Interaction`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ControlColors {
     pub fill: Rgb,
     pub ink: Rgb,
-    /// Drawn around the control, over the surface the control lies on.
     pub ring: Option<Rgb>,
 }
 

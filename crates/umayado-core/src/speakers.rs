@@ -1,6 +1,3 @@
-//! Who said each line: the one attribution the CLI's transcript and the
-//! desktop UI's rows both come from.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
@@ -21,7 +18,6 @@ pub struct Token {
     pub text_end: usize,
 }
 
-/// The text of one region, with the times of its pieces when they are known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recognition {
     text: String,
@@ -286,7 +282,6 @@ impl fmt::Display for SpeakerLabel {
     }
 }
 
-/// What one speaker said without a break.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttributedLine {
     /// When it was said, from the times of its tokens, or from its region when
@@ -339,7 +334,6 @@ impl Labels {
         }
     }
 
-    /// The region's lines as the transcript writes them.
     pub fn lines(&mut self, region: Span, heard: &Recognition) -> Vec<String> {
         self.attribute(region, heard)
             .iter()

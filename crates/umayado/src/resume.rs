@@ -582,7 +582,6 @@ impl Journal {
         self.replayed
     }
 
-    /// Whether saved frames may still be replayed ahead of new work.
     pub(crate) fn is_replaying(&self) -> bool {
         self.replaying
     }
@@ -1102,24 +1101,13 @@ impl Journal {
     }
 }
 
-/// Receives the streaming transcription's intermediate results as they
-/// happen.
-///
-/// Every method takes `&self` so one observer can be shared by the resume
-/// targets and the progress callback at the same time; implementations keep
-/// their own interior mutability.
 pub(crate) trait StreamObserver {
-    /// The models are loaded and the journal is open.
     fn ready(&self) {}
 
-    /// A region's recognition, replayed from the journal or newly computed.
     fn region_heard(&self, span: Span, heard: Recognition);
 
-    /// Newly settled diarization turns and the place up to which the
-    /// diarization is done.
     fn turns_settled(&self, turns: Vec<Turn>, watermark: SamplePos);
 
-    /// Whether the journal is still replaying saved regions at this point.
     fn replay_state(&self, replayed: bool);
 }
 

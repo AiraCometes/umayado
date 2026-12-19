@@ -1,7 +1,3 @@
-//! Automated real-window capture suite. Drives the live app through the states
-//! and themes the design needs, captures each real frame with
-//! `Tx::capture_frame`, and writes PNGs into the requested directory.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

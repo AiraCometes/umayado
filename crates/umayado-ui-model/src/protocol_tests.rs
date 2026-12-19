@@ -85,7 +85,6 @@ fn event() -> impl Strategy<Value = WorkerEvent> {
     ]
 }
 
-/// Sent whole, the message comes back. Cut anywhere, it is cut and not corrupt.
 fn comes_back<M: Message + PartialEq + Debug>(message: &M) -> Result<(), TestCaseError> {
     let frame = encode_frame(message).unwrap();
     let (back, used) = decode_frame::<M>(&frame).unwrap();
@@ -100,7 +99,6 @@ fn comes_back<M: Message + PartialEq + Debug>(message: &M) -> Result<(), TestCas
     Ok(())
 }
 
-/// Whatever is accepted is exactly what this protocol writes.
 fn is_canonical<M: Message>(bytes: &[u8]) -> Result<(), TestCaseError> {
     if let Ok((message, used)) = decode_frame::<M>(bytes) {
         prop_assert_eq!(encode_frame(&message).unwrap(), &bytes[..used]);
