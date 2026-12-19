@@ -8,6 +8,7 @@ members = [
   "crates/umayado-ui-model",
   "crates/umayado",
 ]
+exclude = ["crates/umayado-gui"]
 
 [workspace.package]
 version = "0.1.0"

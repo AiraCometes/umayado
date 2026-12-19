@@ -1,0 +1,24 @@
+[package]
+name = "umayado-gui"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "2955c02222", features = ["native-file-dialog"] }
+umayado-core = { path = "../umayado-core" }
+umayado-models = { path = "../umayado-models" }
+umayado-ui-model = { path = "../umayado-ui-model" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

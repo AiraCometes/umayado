@@ -1,0 +1,95 @@
+#![forbid(unsafe_code)]
+
+mod app;
+mod bridge;
+mod capture;
+mod demo_data;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rune::{App, AppSpec, FrameOutcome};
+
+fn main() {
+    rune::text::prewarm_system_fonts();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let demo = args.iter().any(|arg| arg == "--demo");
+    let capture_dir = args
+        .windows(2)
+        .find(|pair| pair.first().is_some_and(|flag| flag == "--capture-suite"))
+        .and_then(|pair| pair.get(1))
+        .map(PathBuf::from);
+    let capture_requested = capture_dir.is_some();
+    let host = app::host_for(demo || capture_requested);
+    let models_folder = app::models_folder();
+
+    let title = if capture_requested {
+        "umayado (capture)"
+    } else if demo {
+        "umayado (demo)"
+    } else {
+        "umayado"
+    };
+    let spec = AppSpec {
+        on_key: Some(app::on_key),
+        ..AppSpec::without_init(title, (1000.0, 700.0), app::view)
+    };
+    let app = App::new(spec).args(Vec::<String>::new());
+    let handle = app.handle();
+    let init_handle = handle.clone();
+    let app = app.init(move || {
+        app::UiState::new(init_handle, host, models_folder, demo && !capture_requested)
+    });
+
+    let first_drawn = Arc::new(AtomicBool::new(false));
+    let first_drawn_frame = Arc::clone(&first_drawn);
+    let handle_ready = handle.clone();
+
+    let app = app
+        .on_frame_encoded(move |frame| {
+            if matches!(frame.outcome(), FrameOutcome::Drawn) {
+                first_drawn_frame.store(true, Ordering::Release);
+            }
+        })
+        .on_ready(move |window| {
+            if let Some(dir) = capture_dir.clone() {
+                if let Err(error) = capture::spawn_coordinator(
+                    handle_ready.clone(),
+                    window.clone(),
+                    Arc::clone(&first_drawn),
+                    dir,
+                ) {
+                    eprintln!("CAPTURE_SUITE_ERROR spawn coordinator: {error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            if demo {
+                let handle = handle_ready.clone();
+                let first = Arc::clone(&first_drawn);
+                let spawned = thread::Builder::new()
+                    .name("umayado-demo-auto".to_owned())
+                    .spawn(move || {
+                        let start = Instant::now();
+                        while !first.load(Ordering::Acquire)
+                            && start.elapsed() < Duration::from_secs(10)
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        thread::sleep(Duration::from_millis(450));
+                        handle.update(|state, tx| {
+                            state.prepare_demo_and_start();
+                            tx.instant();
+                        });
+                    });
+                if let Err(error) = spawned {
+                    eprintln!("umayado: could not auto-start demo: {error}");
+                }
+            }
+        });
+
+    app.run();
+}
