@@ -227,24 +227,30 @@ fn the_decisions_keep_their_promises_for_every_three_models() {
         .into_iter()
         .flat_map(|fit| [(fit, false), (fit, true)])
         .collect();
+    let mut model_cases = 0_u32;
     for a in &models {
         for b in &models {
             for c in &models {
                 promises::of_best_fit([*a, *b, *c]);
+                model_cases += 1;
             }
         }
     }
-    for contents in 0..27_u8 {
-        let values = [None, Some(0), Some(1)];
-        let contents = [
-            values[(contents / 9) as usize],
-            values[(contents / 3 % 3) as usize],
-            values[(contents % 3) as usize],
-        ];
-        for wanted in [None, Some(0), Some(1), Some(2)] {
-            promises::of_one_content(wanted, contents);
+    assert_eq!(model_cases, 216);
+    let candidates = [None, Some(0), Some(1), Some(2)];
+    let wanted_values = [None, Some(0), Some(1), Some(2), Some(3)];
+    let mut content_cases = 0_u32;
+    for a in candidates {
+        for b in candidates {
+            for c in candidates {
+                for wanted in wanted_values {
+                    promises::of_one_content(wanted, [a, b, c]);
+                    content_cases += 1;
+                }
+            }
         }
     }
+    assert_eq!(content_cases, 320);
 }
 
 #[test]

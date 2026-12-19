@@ -32,5 +32,8 @@ kani:
 audit:
   mise exec -- hk run audit
 
+mutants:
+  cargo mutants --workspace
+
 cov:
   cargo llvm-cov --all-features --workspace

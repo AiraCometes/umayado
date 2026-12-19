@@ -4,6 +4,9 @@ use std::cell::Cell;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
+use proptest::test_runner::Config;
+
 use super::*;
 use crate::decode::AudioSource;
 use crate::engine::EngineError;
@@ -1394,4 +1397,247 @@ fn an_unfinished_job_resumes_only_with_the_same_contents() {
     .unwrap();
     open("asr", "vad").unwrap();
     assert_eq!(fs::read(&state).unwrap(), saved);
+}
+
+fn proptest_config() -> Config {
+    Config {
+        cases: 128,
+        failure_persistence: None,
+        ..Config::default()
+    }
+}
+
+fn completed_journal() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.rsm");
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        assert!(journal.text(first_region(), |_| Ok("前".into())).unwrap());
+        assert!(journal.text(region_at(1), |_| Ok("後".into())).unwrap());
+        let turns = [Settled {
+            ordinal: 0,
+            turn: Turn {
+                span: Span::new(SamplePos::new(1), SamplePos::new(2)).unwrap(),
+                speaker: 0,
+            },
+        }];
+        journal.replay_or_append_turns(&turns).unwrap();
+        journal
+            .end(Ending {
+                count: 2,
+                length: SamplePos::new(100),
+                max_window_samples: 0,
+                damage: None,
+            })
+            .unwrap();
+        drop(journal);
+        fs::read(&path).unwrap()
+    })
+}
+
+fn expected_transcript() -> &'static [u8] {
+    "前\n後\n".as_bytes()
+}
+
+#[test]
+fn the_fuzz_base_journal_settles_when_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    fs::write(&path, completed_journal()).unwrap();
+    fs::write(&output, expected_transcript()).unwrap();
+    let settled = settle(&path, ID, &output).unwrap();
+    assert!(settled.is_some());
+    assert!(!path.exists());
+    assert_eq!(fs::read(&output).unwrap(), expected_transcript());
+}
+
+proptest! {
+    #![proptest_config(proptest_config())]
+
+    #[test]
+    fn arbitrary_boundary_fields_decode_exactly_when_the_span_is_valid(
+        bytes in proptest::collection::vec(any::<u8>(), RECORD_FIELDS..=RECORD_FIELDS),
+    ) {
+        let bytes: [u8; RECORD_FIELDS] = bytes.try_into().unwrap();
+        let field = |offset: usize| {
+            u64::from_le_bytes(std::array::from_fn(|i| bytes[offset + i]))
+        };
+        let (start, end, pushed) = (field(8), field(16), field(24));
+        let decoded = Boundary::decode(bytes);
+        prop_assert_eq!(decoded.is_some(), start < end && end <= pushed);
+        if let Some(boundary) = decoded {
+            prop_assert_eq!(boundary.ordinal, field(0));
+            prop_assert_eq!(boundary.span.start().index(), start);
+            prop_assert_eq!(boundary.span.end().index(), end);
+            prop_assert_eq!(boundary.pushed.index(), pushed);
+            prop_assert_eq!(boundary.audio, std::array::from_fn(|i| bytes[32 + i]));
+        }
+    }
+
+    #[test]
+    fn arbitrary_turn_fields_decode_exactly_when_the_span_is_nonempty(
+        bytes in proptest::collection::vec(any::<u8>(), TURN_FIELDS..=TURN_FIELDS),
+    ) {
+        let bytes: [u8; TURN_FIELDS] = bytes.try_into().unwrap();
+        let field = |offset: usize| {
+            u64::from_le_bytes(std::array::from_fn(|i| bytes[offset + i]))
+        };
+        let (ordinal, start, end) = (field(0), field(8), field(16));
+        let speaker = u32::from_le_bytes(std::array::from_fn(|i| bytes[24 + i]));
+        let decoded = Settled::decode(bytes);
+        prop_assert_eq!(decoded.is_some(), start < end);
+        if let Some(settled) = decoded {
+            prop_assert_eq!(settled.ordinal, ordinal);
+            prop_assert_eq!(settled.turn.span.start().index(), start);
+            prop_assert_eq!(settled.turn.span.end().index(), end);
+            prop_assert_eq!(settled.turn.speaker, speaker);
+        }
+    }
+
+    #[test]
+    fn frame_kind_tags_match_the_wire_format_and_unknown_tags_have_no_kind(tag in any::<u32>()) {
+        const WIRE: [(Kind, u32); 3] = [
+            (Kind::Text, 0x0000_0000),
+            (Kind::Timed, 0x5A5A_5A5A),
+            (Kind::Turns, 0xA5A5_A5A5),
+        ];
+        for (index, (kind, literal)) in WIRE.iter().enumerate() {
+            prop_assert!(Kind::read(*literal) == Some(*kind));
+            prop_assert_eq!((*kind).tag(), *literal);
+            for (other_kind, other_literal) in WIRE[index + 1..].iter() {
+                prop_assert!(kind != other_kind);
+                prop_assert!(literal != other_literal);
+            }
+        }
+        let known = WIRE.iter().any(|(_, literal)| *literal == tag);
+        let kind = Kind::read(tag);
+        prop_assert_eq!(kind.is_some(), known);
+        if let Some(kind) = kind {
+            let expected = WIRE.iter().find(|(_, literal)| *literal == tag);
+            prop_assert!(expected.is_some_and(|(expected, _)| *expected == kind));
+        }
+    }
+
+    #[test]
+    fn a_corrupted_journal_body_is_never_settled(
+        mutations in proptest::collection::vec((0_usize..4096, 1_u8..=255), 1..5),
+    ) {
+        let base = completed_journal();
+        let body_len = base.len() - HEADER_LEN as usize;
+        let mut corrupted = base.to_vec();
+        for (position, xor) in mutations {
+            let index = HEADER_LEN as usize + position % body_len;
+            corrupted[index] ^= xor;
+        }
+        if corrupted.as_slice() == base {
+            corrupted[HEADER_LEN as usize] ^= 1;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.rsm");
+        let output = dir.path().join("audio.txt");
+        fs::write(&path, &corrupted).unwrap();
+        fs::write(&output, expected_transcript()).unwrap();
+
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let ending = journal.scan_ending();
+        prop_assert!(
+            !matches!(ending, Ok(Some(_))),
+            "corrupted journal was accepted as finished: {ending:?}"
+        );
+        drop(journal);
+
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let lines = journal.final_line_count();
+        prop_assert!(lines.is_err(), "corrupted journal rendered {lines:?} lines");
+        drop(journal);
+
+        let settled = settle(&path, ID, &output);
+        prop_assert!(
+            !matches!(settled, Ok(Some(_))),
+            "corrupted journal settled: {settled:?}"
+        );
+
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let _ = journal.saved_turns();
+        drop(journal);
+
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let _ = journal.finish();
+        drop(journal);
+    }
+
+    #[test]
+    fn a_truncated_journal_is_never_settled(cut in 0_usize..4096) {
+        let base = completed_journal();
+        let length = cut % base.len();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.rsm");
+        let output = dir.path().join("audio.txt");
+        fs::write(&path, &base[..length]).unwrap();
+        fs::write(&output, expected_transcript()).unwrap();
+        if length < HEADER_LEN as usize {
+            prop_assert!(matches!(
+                Journal::open(path.clone(), ID),
+                Err(StateError::Unusable(_))
+            ));
+        } else {
+            let mut journal = Journal::open(path.clone(), ID).unwrap();
+            let ending = journal.scan_ending();
+            prop_assert!(
+                matches!(ending, Ok(None)),
+                "truncated journal cut at {length} gave {ending:?}"
+            );
+            drop(journal);
+        }
+        let settled = settle(&path, ID, &output);
+        if length < HEADER_LEN as usize {
+            prop_assert!(
+                matches!(settled, Err(StateError::Unusable(_))),
+                "truncated header cut at {length}: {settled:?}"
+            );
+        } else {
+            prop_assert!(
+                matches!(settled, Ok(None)),
+                "truncated journal cut at {length}: {settled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn arbitrary_journal_body_bytes_are_never_settled(
+        body in proptest::collection::vec(any::<u8>(), 0..256),
+    ) {
+        let base = completed_journal();
+        let mut bytes = base[..HEADER_LEN as usize].to_vec();
+        bytes.extend_from_slice(&body);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.rsm");
+        let output = dir.path().join("audio.txt");
+        fs::write(&path, &bytes).unwrap();
+        fs::write(&output, expected_transcript()).unwrap();
+
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let ending = journal.scan_ending();
+        prop_assert!(
+            !matches!(ending, Ok(Some(_))),
+            "arbitrary journal body was accepted as finished: {ending:?}"
+        );
+        drop(journal);
+
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let _ = journal.final_line_count();
+        drop(journal);
+
+        let settled = settle(&path, ID, &output);
+        prop_assert!(
+            !matches!(settled, Ok(Some(_))),
+            "arbitrary journal body settled: {settled:?}"
+        );
+
+        let mut journal = Journal::open(path.clone(), ID).unwrap();
+        let _ = journal.finish();
+        drop(journal);
+    }
 }

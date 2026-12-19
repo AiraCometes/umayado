@@ -491,12 +491,12 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "large audio buffers for the 60-second cutoff")]
-    fn quint_loss_traces() {
-        // The model counts in ticks of 30 seconds: `TICK` frames at the 1 kHz
-        // the file and the reader share, which is `TICK_SAMPLES` of the 16 kHz
-        // samples `SamplePos` counts. `LENGTH` is the model's own, in ticks.
-        const TICK: u64 = 30_000;
-        const TICK_SAMPLES: u64 = 480_000;
+    fn loss_recovery_traces() {
+        const MODEL_TICK_SECONDS: u64 = 30;
+        const INPUT_RATE_HZ: u64 = 1_000;
+        const OUTPUT_RATE_HZ: u64 = 16_000;
+        const TICK: u64 = MODEL_TICK_SECONDS * INPUT_RATE_HZ;
+        const TICK_SAMPLES: u64 = MODEL_TICK_SECONDS * OUTPUT_RATE_HZ;
         const LENGTH: u64 = 2;
         let file_frame = |ticks: u64| i64::try_from(ticks * TICK).unwrap_or(i64::MAX);
         let packet = |ticks: u64| audio(file_frame(ticks), LENGTH * TICK);
@@ -899,6 +899,38 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_stretch_is_counted_once_for_every_six_packet_pattern() {
+        let time_base = samples_of(48_000);
+        for pattern in 0_u8..64 {
+            let mut clock = Clock::default();
+            let mut counted = 0_u32;
+            let mut stretches = 0_u32;
+            let mut previous_lost = false;
+            for index in 0_u32..6 {
+                let lose = pattern & (1_u8 << index) != 0;
+                if lose {
+                    if clock.starts_lost_stretch() {
+                        counted += 1;
+                    }
+                    if !previous_lost {
+                        stretches += 1;
+                    }
+                } else {
+                    clock.decoded(
+                        i64::from(index) * 960,
+                        NonZeroU64::new(960),
+                        960,
+                        Some(time_base),
+                        Some(rate(48_000)),
+                    );
+                }
+                previous_lost = lose;
+            }
+            assert_eq!(counted, stretches, "pattern {pattern:#08b}");
+        }
+    }
+
+    #[test]
     fn a_media_foundation_gap_is_measured_in_hundred_nanoseconds() {
         let base = TimeBase::try_new(1, 10_000_000).unwrap_or_else(|| unreachable!());
         assert_eq!(frames_to_ticks(441, base, rate(44_100)), 100_000);
@@ -1129,6 +1161,453 @@ mod tests {
             }
         }
     }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ClockSpec {
+        time_base_numer: u32,
+        time_base_denom: u32,
+        sample_rate_hz: u32,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Owed {
+        silence: u64,
+        corrupt: bool,
+    }
+
+    const ORACLE_ROUNDING_THRESHOLD_MS: u128 = 10;
+    const ORACLE_MS_PER_SECOND: u128 = 1_000;
+
+    struct Oracle {
+        spec: ClockSpec,
+        declared: Option<Declared>,
+        origin: Origin,
+        clock_next: Option<i64>,
+        lost: bool,
+        damage: Option<Damage>,
+        produced: u64,
+        silence_owed: u64,
+        held: Vec<f32>,
+        out: Vec<f32>,
+        ended: bool,
+    }
+
+    impl Oracle {
+        fn new(spec: ClockSpec, declared: Option<Declared>, origin: Origin) -> Self {
+            Self {
+                spec,
+                declared,
+                origin,
+                clock_next: None,
+                lost: false,
+                damage: None,
+                produced: 0,
+                silence_owed: origin.silence,
+                held: Vec::new(),
+                out: Vec::new(),
+                ended: false,
+            }
+        }
+
+        fn frames_to_ticks_nearest_ties_up(&self, frames: u64) -> i64 {
+            let per_frame =
+                u128::from(self.spec.time_base_numer) * u128::from(self.spec.sample_rate_hz);
+            let ticks = (u128::from(frames) * u128::from(self.spec.time_base_denom)
+                + per_frame / 2)
+                / per_frame;
+            i64::try_from(ticks).unwrap_or(i64::MAX)
+        }
+
+        fn ticks_to_samples_nearest_ties_up(&self, ticks: i64) -> u64 {
+            let numerator = u128::from(u64::try_from(ticks).unwrap_or(0))
+                * u128::from(self.spec.time_base_numer)
+                * u128::from(self.spec.sample_rate_hz);
+            let denom = u128::from(self.spec.time_base_denom);
+            let samples = (numerator * 2 + denom) / (denom * 2);
+            u64::try_from(samples).unwrap_or(u64::MAX)
+        }
+
+        fn sample_position(&self, produced: u64) -> SamplePos {
+            let rate = u128::from(self.spec.sample_rate_hz);
+            let samples = (u128::from(produced) * 16_000 + rate / 2) / rate;
+            SamplePos::new(u64::try_from(samples).unwrap_or(u64::MAX))
+        }
+
+        fn longest_hole(&self) -> u64 {
+            60 * u64::from(self.spec.sample_rate_hz)
+        }
+
+        fn is_rounding(&self, samples: u64) -> bool {
+            u128::from(samples) * ORACLE_MS_PER_SECOND
+                < u128::from(self.spec.sample_rate_hz) * ORACLE_ROUNDING_THRESHOLD_MS
+        }
+
+        fn left(&self) -> Option<u64> {
+            let given = (self.produced + self.silence_owed + self.held.len() as u64)
+                .saturating_sub(self.origin.silence);
+            self.declared
+                .map(|declared| declared.frames.saturating_sub(given))
+        }
+
+        fn room(&self) -> Option<u64> {
+            match self.declared {
+                Some(Declared {
+                    exact: Exactness::Exact { .. },
+                    ..
+                }) => Some(self.left().unwrap_or(0)),
+                _ => None,
+            }
+        }
+
+        fn gap(&self, pts: i64) -> Owed {
+            let Some(expected) = self.clock_next else {
+                return Owed {
+                    silence: 0,
+                    corrupt: false,
+                };
+            };
+            let ahead = pts.saturating_sub(expected);
+            if ahead <= 0 {
+                return Owed {
+                    silence: 0,
+                    corrupt: false,
+                };
+            }
+            let samples = self.ticks_to_samples_nearest_ties_up(ahead);
+            let rounded = !self.lost && self.is_rounding(samples);
+            if let Some(left) = self.room() {
+                let silence = if rounded { 0 } else { samples.min(left) };
+                assert!(silence <= left, "silence {silence} exceeded room {left}");
+                Owed {
+                    silence,
+                    corrupt: false,
+                }
+            } else if rounded {
+                Owed {
+                    silence: 0,
+                    corrupt: false,
+                }
+            } else {
+                let longest = self.longest_hole();
+                let corrupt = samples > longest;
+                let silence = if corrupt { 0 } else { samples };
+                assert!(
+                    silence <= longest,
+                    "silence {silence} exceeded window {longest}"
+                );
+                Owed { silence, corrupt }
+            }
+        }
+
+        fn note_lost(&mut self) {
+            if self.lost {
+                return;
+            }
+            self.lost = true;
+            let at = self.sample_position(self.produced);
+            match &mut self.damage {
+                Some(damage) => damage.count += 1,
+                None => {
+                    self.damage = Some(Damage {
+                        count: 1,
+                        first_at: at,
+                    });
+                }
+            }
+        }
+
+        fn arrive(&mut self, pts: i64, duration: Option<NonZeroU64>, frames: &[f32]) {
+            if self.clock_next.is_none() && self.lost {
+                self.clock_next = Some(self.origin.at);
+            }
+            let hole = self.gap(pts);
+            if hole.silence > 0 || hole.corrupt {
+                self.note_lost();
+                self.silence_owed += hole.silence;
+            }
+            let length = match duration.and_then(|duration| i64::try_from(duration.get()).ok()) {
+                Some(stated) => stated,
+                None => self.frames_to_ticks_nearest_ties_up(
+                    u64::try_from(frames.len()).unwrap_or(u64::MAX),
+                ),
+            };
+            let next = pts.saturating_add(length);
+            assert!(next >= pts, "clock moved backwards from {pts} to {next}");
+            self.clock_next = Some(next);
+            self.lost = false;
+            self.held.extend_from_slice(frames);
+        }
+
+        fn audio(&mut self, pts: i64, duration: Option<NonZeroU64>, rate: u32, frames: &[f32]) {
+            if rate != self.spec.sample_rate_hz {
+                self.note_lost();
+                return;
+            }
+            if frames.is_empty() {
+                return;
+            }
+            self.arrive(pts, duration, frames);
+        }
+
+        fn resume(&mut self, pts: i64) {
+            self.arrive(pts, None, &[]);
+        }
+
+        fn drain_once(&mut self) -> bool {
+            if self.silence_owed > 0 {
+                let piece = self.silence_owed.min(u64::from(self.spec.sample_rate_hz));
+                self.out
+                    .resize(self.out.len() + usize::try_from(piece).unwrap_or(0), 0.0);
+                self.silence_owed -= piece;
+                self.produced += piece;
+                return true;
+            }
+            if self.held.is_empty() {
+                return false;
+            }
+            self.produced += self.held.len() as u64;
+            self.out.append(&mut self.held);
+            true
+        }
+
+        fn drain_all(&mut self) -> usize {
+            let mut pieces = 0;
+            while self.drain_once() {
+                pieces += 1;
+            }
+            pieces
+        }
+
+        fn cut_short(&self) -> bool {
+            match self.declared {
+                Some(Declared {
+                    frames,
+                    exact: Exactness::Exact { slack_ms },
+                }) => {
+                    let given = (self.produced + self.silence_owed + self.held.len() as u64)
+                        .saturating_sub(self.origin.silence);
+                    let slack = u64::from(slack_ms) * u64::from(self.spec.sample_rate_hz) / 1_000;
+                    given < frames.saturating_sub(slack)
+                }
+                _ => false,
+            }
+        }
+
+        fn end(&mut self) {
+            self.ended = true;
+            if self.cut_short() {
+                self.note_lost();
+            }
+        }
+
+        fn truncated(&mut self) {
+            self.ended = true;
+            self.note_lost();
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum TimelineEvent {
+        Audio {
+            advance: i64,
+            duration: Option<NonZeroU64>,
+            frames: usize,
+            rate: u32,
+        },
+        Resume {
+            advance: i64,
+        },
+        Lost,
+        End,
+        Truncated,
+        DrainOnce,
+        DrainAll,
+    }
+
+    fn advance() -> impl Strategy<Value = i64> {
+        prop_oneof![
+            Just(0_i64),
+            -2_000_i64..0_i64,
+            0_i64..10_i64,
+            10_i64..2_000_i64,
+            2_000_i64..10_000_i64,
+            60_001_i64..70_000_i64,
+        ]
+    }
+
+    fn duration() -> impl Strategy<Value = Option<NonZeroU64>> {
+        prop_oneof![
+            Just(None::<NonZeroU64>),
+            (1_u64..500).prop_map(NonZeroU64::new),
+            Just(Some(NonZeroU64::MAX)),
+        ]
+    }
+
+    fn cases() -> impl Strategy<Value = ClockSpec> {
+        prop_oneof![
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 1_000,
+                sample_rate_hz: 1_000,
+            }),
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 16_000,
+                sample_rate_hz: 16_000,
+            }),
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 90_000,
+                sample_rate_hz: 48_000,
+            }),
+            Just(ClockSpec {
+                time_base_numer: 1,
+                time_base_denom: 10_000_000,
+                sample_rate_hz: 44_100,
+            }),
+        ]
+    }
+
+    fn audio_rate(spec: ClockSpec) -> impl Strategy<Value = u32> {
+        prop_oneof![
+            Just(spec.sample_rate_hz),
+            Just(spec.sample_rate_hz),
+            Just(spec.sample_rate_hz),
+            Just(0_u32),
+            Just(spec.sample_rate_hz + 1),
+        ]
+    }
+
+    fn declared() -> impl Strategy<Value = Option<Declared>> {
+        prop_oneof![
+            Just(None),
+            (0_u64..30_000).prop_map(|frames| Some(Declared {
+                frames,
+                exact: Exactness::Estimated,
+            })),
+            (0_u64..30_000, 0_u32..50).prop_map(|(frames, slack_ms)| Some(Declared {
+                frames,
+                exact: Exactness::Exact { slack_ms },
+            })),
+        ]
+    }
+
+    fn origin() -> impl Strategy<Value = Origin> {
+        (-1_000_i64..5_000, 0_u64..3_000).prop_map(|(at, silence)| Origin { at, silence })
+    }
+
+    fn event(spec: ClockSpec) -> impl Strategy<Value = TimelineEvent> {
+        prop_oneof![
+            4 => (advance(), duration(), 0_usize..64, audio_rate(spec)).prop_map(
+                |(advance, duration, frames, rate)| TimelineEvent::Audio {
+                    advance,
+                    duration,
+                    frames,
+                    rate,
+                }
+            ),
+            2 => advance().prop_map(|advance| TimelineEvent::Resume { advance }),
+            2 => Just(TimelineEvent::Lost),
+            1 => Just(TimelineEvent::End),
+            1 => Just(TimelineEvent::Truncated),
+            2 => Just(TimelineEvent::DrainOnce),
+            1 => Just(TimelineEvent::DrainAll),
+        ]
+    }
+
+    fn scenario() -> impl Strategy<Value = (ClockSpec, Vec<TimelineEvent>)> {
+        cases().prop_flat_map(|spec| (Just(spec), proptest::collection::vec(event(spec), 0..12)))
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn timeline_matches_the_reference_oracle_for_arbitrary_events(
+            declared in declared(),
+            origin in origin(),
+            scenario in scenario(),
+        ) {
+            let (spec, events) = scenario;
+            let time_base = TimeBase::try_new(spec.time_base_numer, spec.time_base_denom)
+                .unwrap_or_else(|| unreachable!());
+            let mut line = Timeline::new(
+                Some(time_base),
+                Some(spec.sample_rate_hz),
+                declared,
+                origin,
+            );
+            let mut oracle = Oracle::new(spec, declared, origin);
+            let mut out = Vec::new();
+            let mut cursor = 0_i64;
+            for event in &events {
+                match event {
+                    TimelineEvent::Audio { advance, duration, frames, rate } => {
+                        let pts = cursor.saturating_add(*advance);
+                        cursor = pts;
+                        let samples = vec![0.5_f32; *frames];
+                        let step = Step::Audio { pts, dur: *duration, rate: *rate };
+                        let taken = line.take(step, &samples);
+                        prop_assert!(taken.is_ok(), "take failed: {taken:?}");
+                        oracle.audio(pts, *duration, *rate, &samples);
+                    }
+                    TimelineEvent::Resume { advance } => {
+                        let pts = cursor.saturating_add(*advance);
+                        cursor = pts;
+                        let taken = line.take(Step::Resume { pts }, &[]);
+                        prop_assert!(taken.is_ok(), "take failed: {taken:?}");
+                        oracle.resume(pts);
+                    }
+                    TimelineEvent::Lost => {
+                        let taken = line.take(Step::Lost, &[]);
+                        prop_assert!(taken.is_ok(), "take failed: {taken:?}");
+                        oracle.note_lost();
+                    }
+                    TimelineEvent::End => {
+                        let taken = line.take(Step::End, &[]);
+                        prop_assert!(taken.is_ok(), "take failed: {taken:?}");
+                        oracle.end();
+                    }
+                    TimelineEvent::Truncated => {
+                        let taken = line.take(Step::Truncated, &[]);
+                        prop_assert!(taken.is_ok(), "take failed: {taken:?}");
+                        oracle.truncated();
+                    }
+                    TimelineEvent::DrainOnce => {
+                        let produced = line.drain(&mut out);
+                        prop_assert_eq!(produced, oracle.drain_once());
+                    }
+                    TimelineEvent::DrainAll => {
+                        let mut pieces = 0_usize;
+                        while line.drain(&mut out) {
+                            pieces += 1;
+                        }
+                        prop_assert_eq!(pieces, oracle.drain_all());
+                    }
+                }
+                prop_assert_eq!(line.rate(), Some(spec.sample_rate_hz));
+                prop_assert_eq!(line.damage(), oracle.damage, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.ended(), oracle.ended, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.produced, oracle.produced, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(out.len() as u64, oracle.produced, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.silence_owed, oracle.silence_owed, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.clock.next, oracle.clock_next, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.clock.lost, oracle.lost, "spec {:?}, event {:?}", spec, event);
+                prop_assert_eq!(line.held.len(), oracle.held.len(), "spec {:?}, event {:?}", spec, event);
+            }
+            while line.drain(&mut out) {}
+            oracle.drain_all();
+            prop_assert_eq!(line.produced, oracle.produced);
+            prop_assert!(
+                out == oracle.out,
+                "output mismatch: {} vs {} samples",
+                out.len(),
+                oracle.out.len()
+            );
+            prop_assert!(!line.drain(&mut out));
+            prop_assert!(!oracle.drain_once());
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -1281,37 +1760,5 @@ mod verification {
         let guessed = owed_silence(samples, 48_000, Loss::Known, Room::Guessed);
         assert!(guessed.silence == if samples <= longest { samples } else { 0 });
         assert!(guessed.corrupt == (samples > longest));
-    }
-
-    #[kani::proof]
-    fn a_lost_stretch_is_counted_once_however_many_packets_it_swallows() {
-        // Up to six packets, each good or lost, in every order there is.
-        let lost: u8 = kani::any();
-        let time_base = base(1, 48_000);
-        let mut clock = Clock::default();
-        let mut counted = 0_u32;
-        let mut stretches = 0_u32;
-        let mut previous_lost = false;
-        for index in 0_u32..6 {
-            let lose = lost & (1 << index) != 0;
-            if lose {
-                if clock.starts_lost_stretch() {
-                    counted += 1;
-                }
-                if !previous_lost {
-                    stretches += 1;
-                }
-            } else {
-                clock.decoded(
-                    i64::from(index) * 960,
-                    NonZeroU64::new(960),
-                    960,
-                    Some(time_base),
-                    Some(rate(48_000)),
-                );
-            }
-            previous_lost = lose;
-        }
-        assert!(counted == stretches);
     }
 }

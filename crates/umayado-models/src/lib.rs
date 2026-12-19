@@ -702,7 +702,7 @@ impl fmt::Display for SelectError {
 
 impl std::error::Error for SelectError {}
 
-#[cfg(any(all(test, not(miri)), kani))]
+#[cfg(all(test, not(miri)))]
 mod promises {
     use super::*;
 
@@ -748,54 +748,6 @@ mod promises {
                 assert!(candidates.iter().any(|other| *other != candidates[0]));
             }
         }
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    fn any_model() -> (Fit, bool) {
-        let fit = match kani::any::<u8>() % 3 {
-            0 => Fit::No,
-            1 => Fit::Short,
-            _ => Fit::Whole,
-        };
-        (fit, kani::any())
-    }
-
-    #[kani::proof]
-    #[kani::unwind(5)]
-    fn a_chosen_model_does_the_task_and_has_the_closest_name() {
-        promises::of_best_fit([any_model(), any_model(), any_model()]);
-    }
-
-    fn any_candidate() -> Option<u8> {
-        match kani::any::<u8>() % 4 {
-            0 => None,
-            1 => Some(0),
-            2 => Some(1),
-            _ => Some(2),
-        }
-    }
-
-    fn any_wanted() -> Option<u8> {
-        match kani::any::<u8>() % 5 {
-            0 => None,
-            1 => Some(0),
-            2 => Some(1),
-            3 => Some(2),
-            _ => Some(3),
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(5)]
-    fn a_chosen_content_is_the_one_asked_for_or_the_only_one() {
-        promises::of_one_content(
-            any_wanted(),
-            [any_candidate(), any_candidate(), any_candidate()],
-        );
     }
 }
 

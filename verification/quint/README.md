@@ -1,41 +1,31 @@
 # Model checking
 
-Four Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
+Three Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
+Run it with Node 24 and Java 21; the script installs the locked dependencies and
+downloads Apalache on first use. `sh verification/quint/verify.sh tests` runs
+with Node 24 and `--backend=rust` without Java; the Apalache checks require
+Java 21. `models` and `journal-damaged` pass `apalache-invariant-after.json`
+(`search.invariant.mode=after`), which still checks every state from depth 0
+through `--max-steps` once per step after the transition disjunction.
 With no argument it runs every check in sequence. CI runs one named check per
-matrix job through the same script and keeps the aggregate `quint` check; the
-journal's fresh-start verification is split into four `journal-verify-0` through
-`journal-verify-3` jobs. The matrix narrows to `tests` only when a pull request
-or push changes neither `verification/quint/` nor `.github/workflows/quint.yml`;
-any other change, or a comparison that cannot be made, runs all nine checks.
-The entry also runs `--check-anchors` on the four mutation
-scripts, which only checks that every fault still finds its anchor; a fault that
-no longer matches would otherwise leave its model unchanged and its check
-passing. The injections themselves need one `quint verify` per fault and are run by hand.
+matrix job through `.github/workflows/quint.yml` and keeps the aggregate
+`quint` check; the journal's fresh-start verification is split into four
+`journal-verify-0` through `journal-verify-3` jobs. The matrix narrows to
+`tests` only when a pull request or push changes neither `verification/quint/`
+nor `.github/workflows/quint.yml`; any other change, or a comparison that
+cannot be made, runs all eight checks. The entry also runs `--check-anchors` on
+the three mutation scripts, which only checks that every fault still finds its
+anchor; a fault that no longer matches would otherwise leave its model
+unchanged and its check passing. The injections themselves need one
+`quint verify` per fault and are run by hand. Exit 0 from a fault script means
+each counterexample named the expected invariant; exit 1 means a mutation
+passed; exit 2 means injection or verification failed. Check the diagnostic
+before interpreting the result.
 
-## Timeline model
-
-Run `sh verification/quint/verify.sh` with Node 24 and Java 21. The script
-installs the locked dependencies and downloads Apalache on first use.
-`sh verification/quint/verify.sh tests` runs with Node 24 and `--backend=rust`
-without Java; the Apalache checks require Java 21. `models` and `journal-damaged`
-pass `apalache-invariant-after.json` (`search.invariant.mode=after`), which still
-checks every state from depth 0 through `--max-steps` once per step after the
-transition disjunction.
-`python verification/quint/faults.py` checks that five mutations are detected.
-It checks four transitions per mutation by default. Exit 0 means each
-counterexample named the expected invariant. Exit 1 means a mutation passed.
-Exit 2 means injection or verification failed. Check the diagnostic before
-interpreting the result.
-
-`quint verify` checks the six invariants for up to eight transitions with
-packet timestamps from 0 through 5. `quint test` also replays five explicit
-traces, including recovery at timestamp 7. Longer simulations sample paths.
-
-The Rust test `quint_loss_traces` replays the same five traces at 1 kHz.
-One model tick spans 30 seconds, so two ticks reach the 60-second silence
-limit exactly. Rust drains silence in one-second chunks. The model combines
-those chunks into one transition. It covers ordered timestamps and unknown
-stream length. Short gaps and exact lengths have separate Rust tests.
+The timeline is no longer modelled in Quint; the real-code `proptest`
+state-machine against a reference oracle in
+`crates/umayado-decode/src/timeline.rs` owns it, and `cargo-mutants` checks
+that the Rust tests catch mutations there.
 
 ## Journal model
 

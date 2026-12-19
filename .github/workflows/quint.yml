@@ -27,7 +27,7 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          all='["journal-verify-0","journal-verify-1","journal-verify-2","journal-verify-3","timeline","journal-damaged","models","diarization","tests"]'
+          all='["journal-verify-0","journal-verify-1","journal-verify-2","journal-verify-3","journal-damaged","models","diarization","tests"]'
           tests='["tests"]'
           checks=$all
           case "$EVENT_NAME" in

@@ -776,6 +776,7 @@ dependencies = [
 name = "umayado-models"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "sha2",
  "tempfile",
  "umayado-core",

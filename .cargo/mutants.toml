@@ -1,0 +1,21 @@
+examine_globs = [
+  "crates/umayado-core/src/lib.rs",
+  "crates/umayado-decode/src/timeline.rs",
+  "crates/umayado-decode/src/priming.rs",
+  "crates/umayado-decode/src/resample.rs",
+  "crates/umayado-models/src/gguf.rs",
+  "crates/umayado-models/src/lib.rs",
+  "crates/umayado/src/speakers.rs",
+  "crates/umayado/src/resume.rs",
+]
+
+exclude_re = [
+  "verification::",
+  "proofs::",
+  "a_tensor_starts_inside_the_file_exactly_when_its_offset_does",
+  "decoded_region_is_nonempty_and_already_read",
+  "decoded_turn_is_nonempty_and_the_one_saved",
+  "flipped_header_has_no_kind",
+  "no_single_bit_flip_in_header_aliases_another_frame_kind",
+  "corrupt_byte_nonzero",
+]

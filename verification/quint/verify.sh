@@ -1,16 +1,17 @@
 #!/bin/sh
 #   ./verification/quint/verify.sh
-#   QUINT_MAX_STEPS=8 JOURNAL_MAX_STEPS=12 ./verification/quint/verify.sh
 set -eu
 cd "$(dirname "$0")"
 
 CHECK="${1:-all}"
 case "$CHECK" in
-  all|tests|timeline|models|diarization|journal-damaged) ;;
+  all|tests|models|diarization|journal-damaged) ;;
   journal-verify-[0-3]) ;;
   *)
-    echo "unknown check: $CHECK" >&2
-    exit 2
+    if [ ! -f "${CHECK}.qnt" ]; then
+      echo "unknown check: $CHECK" >&2
+      exit 2
+    fi
     ;;
 esac
 
@@ -46,17 +47,6 @@ if [ "$CHECK" != tests ]; then
   APALACHE_VERSION=${APALACHE_VERSION:-$(node -p "require('./package.json').apalacheVersion")}
   echo "apalache $APALACHE_VERSION, downloaded by quint into \$HOME/.quint"
 fi
-
-timeline() {
-  echo "verifying every timeline state within $QUINT_MAX_STEPS steps"
-  quint verify \
-    --verbosity=0 \
-    --max-steps="$QUINT_MAX_STEPS" \
-    --apalache-version="$APALACHE_VERSION" \
-    --invariant=inv \
-    timeline.qnt
-  echo "verified: no timeline invariant broken within $QUINT_MAX_STEPS steps"
-}
 
 journal() {
   echo "verifying journal $1 within $JOURNAL_MAX_STEPS steps"
@@ -106,8 +96,20 @@ diarization() {
   echo "verified: no speaker changes place within $DIARIZATION_MAX_STEPS steps"
 }
 
+verify_model() {
+  echo "verifying $1 within $QUINT_MAX_STEPS steps"
+  quint verify \
+    --verbosity=0 \
+    --max-steps="$QUINT_MAX_STEPS" \
+    --apalache-version="$APALACHE_VERSION" \
+    --invariant=inv \
+    "$1"
+  echo "verified: $1 within $QUINT_MAX_STEPS steps"
+}
+
 run_model() {
   model=$1
+  quint typecheck "$model"
   quint test --backend=rust "$model"
   quint run --backend=rust --max-samples=20000 --max-steps=16 --invariant=inv "$model"
 }
@@ -116,18 +118,34 @@ tests() {
   evaluator_version=$(node -p "require('./node_modules/@informalsystems/quint/dist/src/rust/binaryManager').QUINT_EVALUATOR_VERSION")
   evaluator_dir="${QUINT_HOME:-$HOME/.quint}/rust-evaluator-$evaluator_version"
 
+  models_list=
+  found=0
+  for model in *.qnt; do
+    [ -f "$model" ] || continue
+    found=$((found + 1))
+    models_list="${models_list:+$models_list }$model"
+  done
+  if [ "$found" -eq 0 ]; then
+    echo "no quint models found" >&2
+    exit 1
+  fi
+
   logs=$(mktemp -d)
   pids=
   trap 'rm -rf "$logs"' EXIT
   trap 'kill $pids 2>/dev/null || :; rm -rf "$logs"; exit 130' INT
   trap 'kill $pids 2>/dev/null || :; rm -rf "$logs"; exit 143' TERM
 
+  parallel_models=$models_list
   if [ ! -f "$evaluator_dir/quint_evaluator" ] && [ ! -f "$evaluator_dir/quint_evaluator.exe" ]; then
-    echo "downloading the Rust evaluator once with timeline.qnt"
-    run_model timeline.qnt
-    parallel_models="journal.qnt models.qnt diarization.qnt"
-  else
-    parallel_models="timeline.qnt journal.qnt models.qnt diarization.qnt"
+    seed_model=${models_list%% *}
+    if [ "$seed_model" = "$models_list" ]; then
+      parallel_models=
+    else
+      parallel_models=${models_list#* }
+    fi
+    echo "downloading the Rust evaluator once with $seed_model"
+    run_model "$seed_model"
   fi
 
   for model in $parallel_models; do
@@ -167,26 +185,38 @@ tests() {
     echo "python is needed for the mutation anchor check" >&2
     exit 1
   fi
-  "$PYTHON" faults.py --check-anchors
-  "$PYTHON" journal_faults.py --check-anchors
-  "$PYTHON" models_faults.py --check-anchors
-  "$PYTHON" diarization_faults.py --check-anchors
+  fault_found=0
+  for script in *_faults.py; do
+    [ -f "$script" ] || continue
+    fault_found=$((fault_found + 1))
+    "$PYTHON" "$script" --check-anchors
+  done
+  if [ "$fault_found" -eq 0 ]; then
+    echo "no mutation scripts found" >&2
+    exit 1
+  fi
   echo "verified: every mutation still finds its anchor"
 }
 
 case "$CHECK" in
   all)
     tests
-    timeline
     journal init
     damaged
     models
     diarization
+    for model in *.qnt; do
+      [ -f "$model" ] || continue
+      case "$model" in
+        journal.qnt|models.qnt|diarization.qnt) ;;
+        *) verify_model "$model" ;;
+      esac
+    done
     ;;
   tests) tests ;;
-  timeline) timeline ;;
   models) models ;;
   diarization) diarization ;;
   journal-verify-[0-3]) journal "initPart${CHECK#journal-verify-}" ;;
   journal-damaged) damaged ;;
+  *) verify_model "${CHECK}.qnt" ;;
 esac

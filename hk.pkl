@@ -24,11 +24,11 @@ local fastGate = new Mapping<String, Step> {
       ["RUST_LOG"] = "error"
     }
     check = new CommandSpec {
-      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
+      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
       effect = "read"
     }
     fix = new CommandSpec {
-      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml"
+      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
       effect = "write"
     }
   }
@@ -139,14 +139,6 @@ local pushGate = new Mapping<String, Step> {
         linux = "cargo kani --workspace -Z stubbing"
         windows = "python -c \"import sys\""
       }
-      effect = "read"
-    }
-  }
-
-  ["verus"] {
-    glob = List("verification/verus/*.rs")
-    check = new CommandSpec {
-      command = "verus --edition=2024 {{files}}"
       effect = "read"
     }
   }
