@@ -78,12 +78,30 @@ diarization() {
   echo "verified: no speaker changes place within $DIARIZATION_MAX_STEPS steps"
 }
 
+verify_model() {
+  echo "verifying $1 within $QUINT_MAX_STEPS steps"
+  npx --no-install quint verify \
+    --verbosity=0 \
+    --max-steps="$QUINT_MAX_STEPS" \
+    --apalache-version="$APALACHE_VERSION" \
+    --invariant=inv \
+    "$1"
+  echo "verified: $1 within $QUINT_MAX_STEPS steps"
+}
+
 tests() {
-  for model in timeline.qnt journal.qnt models.qnt diarization.qnt; do
+  found=0
+  for model in *.qnt; do
+    [ -f "$model" ] || continue
+    found=$((found + 1))
     npx --no-install quint typecheck "$model"
     npx --no-install quint test --backend=typescript "$model"
     npx --no-install quint run --backend=typescript --max-samples=20000 --max-steps=16 --invariant=inv "$model"
   done
+  if [ "$found" -eq 0 ]; then
+    echo "no quint models found" >&2
+    exit 1
+  fi
 
   # `python3` is a Store stub on Windows that exits without running anything, so
   # the candidate has to start, not just exist.
@@ -98,10 +116,16 @@ tests() {
     echo "python is needed for the mutation anchor check" >&2
     exit 1
   fi
-  "$PYTHON" faults.py --check-anchors
-  "$PYTHON" journal_faults.py --check-anchors
-  "$PYTHON" models_faults.py --check-anchors
-  "$PYTHON" diarization_faults.py --check-anchors
+  fault_found=0
+  for script in faults.py *_faults.py; do
+    [ -f "$script" ] || continue
+    fault_found=$((fault_found + 1))
+    "$PYTHON" "$script" --check-anchors
+  done
+  if [ "$fault_found" -eq 0 ]; then
+    echo "no mutation scripts found" >&2
+    exit 1
+  fi
   echo "verified: every mutation still finds its anchor"
 }
 
@@ -113,6 +137,13 @@ case "${1:-all}" in
     damaged
     models
     diarization
+    for model in *.qnt; do
+      [ -f "$model" ] || continue
+      case "$model" in
+        timeline.qnt|journal.qnt|models.qnt|diarization.qnt) ;;
+        *) verify_model "$model" ;;
+      esac
+    done
     ;;
   tests) tests ;;
   timeline) timeline ;;
@@ -120,5 +151,12 @@ case "${1:-all}" in
   diarization) diarization ;;
   journal-verify-[0-3]) journal "initPart${1#journal-verify-}" ;;
   journal-damaged) damaged ;;
-  *) echo "unknown check: $1" >&2; exit 2 ;;
+  *)
+    if [ -f "${1}.qnt" ]; then
+      verify_model "${1}.qnt"
+    else
+      echo "unknown check: $1" >&2
+      exit 2
+    fi
+    ;;
 esac
