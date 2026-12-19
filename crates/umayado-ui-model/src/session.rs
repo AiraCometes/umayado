@@ -9,6 +9,9 @@ use std::path::PathBuf;
 
 use crate::protocol::{HostCommand, JobPath, JobSpec, ModelSelection, Summary, WorkerEvent};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JobId(pub u64);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     DropFiles(Vec<PathBuf>),
@@ -20,8 +23,8 @@ pub enum UiAction {
     /// A second one, while the worker is still stopping, kills it.
     Cancel,
     /// The host's deadline for a cooperative cancel passed. Kills the worker
-    /// if it is still stopping.
-    CancelTimedOut,
+    /// if it is still the job that was stopping.
+    CancelTimedOut(JobId),
     WorkerEvent(WorkerEvent),
     /// The worker is gone, or could not be started. The supervisor sends this
     /// after the last event it could read from the pipe.
@@ -36,7 +39,7 @@ pub enum UiAction {
 /// What the shell must do, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEffect {
-    SpawnWorker,
+    SpawnWorker(JobId),
     SendCommand(HostCommand),
     ForceKillWorker,
     DiscardJournal(JobSpec),
@@ -91,9 +94,17 @@ pub enum Cancellation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveJob {
+    id: JobId,
     pub spec: JobSpec,
     pub stage: Stage,
     pub ending: Option<Ending>,
+}
+
+impl ActiveJob {
+    #[must_use]
+    pub fn id(&self) -> JobId {
+        self.id
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +232,7 @@ impl SessionState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     state: SessionState,
+    next_job_id: u64,
     input: Option<JobPath>,
     models: Option<ModelSelection>,
     banner: Option<Banner>,
@@ -291,7 +303,7 @@ impl Session {
                 other => self.stay(other),
             },
             UiAction::Cancel => self.cancel(),
-            UiAction::CancelTimedOut => self.cancel_timed_out(),
+            UiAction::CancelTimedOut(id) => self.cancel_timed_out(id),
             UiAction::WorkerEvent(event) => {
                 if let Some(job) = self.state.active_job_mut() {
                     hear(job, event);
@@ -385,13 +397,16 @@ impl Session {
 
     fn run(&mut self, spec: JobSpec) -> Vec<SessionEffect> {
         self.banner = None;
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        let id = JobId(self.next_job_id);
         self.state = SessionState::Running(ActiveJob {
+            id,
             spec: spec.clone(),
             stage: Stage::LoadingModels,
             ending: None,
         });
         vec![
-            SessionEffect::SpawnWorker,
+            SessionEffect::SpawnWorker(id),
             SessionEffect::SendCommand(HostCommand::Start(spec)),
         ]
     }
@@ -414,9 +429,11 @@ impl Session {
         }
     }
 
-    fn cancel_timed_out(&mut self) -> Vec<SessionEffect> {
+    fn cancel_timed_out(&mut self, id: JobId) -> Vec<SessionEffect> {
         match mem::take(&mut self.state) {
-            SessionState::Cancelling { job, cancellation } => self.kill(job, cancellation),
+            SessionState::Cancelling { job, cancellation } if job.id == id => {
+                self.kill(job, cancellation)
+            }
             other => self.stay(other),
         }
     }

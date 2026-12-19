@@ -59,7 +59,7 @@ jobs:
           tar -xzf "$shear_archive" -C "$RUNNER_TEMP/cargo-shear"
           find "$RUNNER_TEMP/cargo-shear" -type f -name cargo-shear -exec chmod +x {} \; -exec cp {} "$RUNNER_TEMP/cargo-deny/cargo-shear" \;
       - name: Check TOML formatting
-        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-gui/Cargo.toml crates/umayado-models/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml
+        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-gui/Cargo.toml crates/umayado-gui/rust-toolchain.toml crates/umayado-models/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml
       - name: Audit dependencies
         run: |
           cargo shear
@@ -191,6 +191,25 @@ jobs:
       - run: cargo test --workspace --lib
       - run: cargo test -p umayado --test managed_models
       - run: cargo test -p umayado --test worker_supervisor
+
+  windows_gui:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: crates/umayado-gui
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
 
   workflow_lint:
     runs-on: ubuntu-latest

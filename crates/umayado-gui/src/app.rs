@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rune::text::installed_families;
 use rune::{
@@ -47,6 +47,9 @@ const TAIDAN_GAP: f32 = 12.0;
 const TAIDAN_PAD_X: f32 = 20.0;
 const TAIDAN_FIXED_W: f32 = 208.0;
 const MARKER_W: f32 = 34.0;
+
+const REPLAY_BATCH_LIMIT: usize = 128;
+const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ViewSettings {
@@ -259,11 +262,75 @@ struct RowBuildCtx {
     resolved: ResolvedTheme,
 }
 
+#[derive(Default)]
+struct ReplayBatch {
+    replaying: bool,
+    pending: Vec<WorkerEvent>,
+    since: Option<Instant>,
+}
+
+impl ReplayBatch {
+    fn accept(&mut self, event: WorkerEvent, now: Instant) -> Vec<WorkerEvent> {
+        let mut ready = Vec::new();
+        match event {
+            WorkerEvent::Progress(progress) => {
+                if progress.replayed {
+                    self.replaying = true;
+                } else if self.replaying {
+                    self.replaying = false;
+                    self.take_into(&mut ready);
+                }
+                if self.expired(now) {
+                    self.take_into(&mut ready);
+                }
+                ready.push(WorkerEvent::Progress(progress));
+            }
+            WorkerEvent::RegionHeard(_) | WorkerEvent::TurnsSettled(_) if self.replaying => {
+                if self.since.is_none() {
+                    self.since = Some(now);
+                }
+                self.pending.push(event);
+                if self.pending.len() >= REPLAY_BATCH_LIMIT || self.expired(now) {
+                    self.take_into(&mut ready);
+                }
+            }
+            event => {
+                self.replaying = false;
+                self.take_into(&mut ready);
+                ready.push(event);
+            }
+        }
+        ready
+    }
+
+    fn drain(&mut self) -> Vec<WorkerEvent> {
+        let mut ready = Vec::new();
+        self.take_into(&mut ready);
+        ready
+    }
+
+    fn finish(&mut self) -> Vec<WorkerEvent> {
+        self.replaying = false;
+        self.drain()
+    }
+
+    fn take_into(&mut self, ready: &mut Vec<WorkerEvent>) {
+        self.since = None;
+        ready.append(&mut self.pending);
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|since| now.duration_since(since) >= REPLAY_BATCH_DELAY)
+    }
+}
+
 pub(crate) struct UiState {
     handle: AppHandle<UiState>,
     host: Box<dyn WorkerHost>,
     session: Session,
     projection: TranscriptProjection,
+    replay_batch: ReplayBatch,
     eta: EtaEstimator,
     progress: ProgressSnapshot,
     clock: Instant,
@@ -319,6 +386,7 @@ impl UiState {
             host,
             session: Session::new(),
             projection: TranscriptProjection::new(Mode::Diarized),
+            replay_batch: ReplayBatch::default(),
             eta: EtaEstimator::new(),
             progress: ProgressSnapshot::default(),
             clock: Instant::now(),
@@ -397,16 +465,19 @@ impl UiState {
             return;
         }
         self.local_error = None;
-        let mut facts = Vec::with_capacity(events.len());
+        let mut facts = Vec::with_capacity(events.len() + self.replay_batch.pending.len());
         let mut relayout = false;
+        let now = Instant::now();
         for event in events {
             if let WorkerEvent::Progress(progress) = &event {
-                let now = self.clock_ms();
-                self.progress = self.eta.update(now, *progress);
+                let now_ms = self.clock_ms();
+                self.progress = self.eta.update(now_ms, *progress);
             }
-            if let Some(fact) = event.clone().into_fact() {
-                relayout |= !matches!(&fact, Fact::RegionHeard(_));
-                facts.push(fact);
+            for ready in self.replay_batch.accept(event.clone(), now) {
+                if let Some(fact) = ready.into_fact() {
+                    relayout |= !matches!(&fact, Fact::RegionHeard(_));
+                    facts.push(fact);
+                }
             }
             let effects = self.session.handle(UiAction::WorkerEvent(event));
             self.apply_effects(effects);
@@ -419,7 +490,30 @@ impl UiState {
         }
     }
 
+    fn ingest_events(&mut self, events: Vec<WorkerEvent>) {
+        let mut facts = Vec::new();
+        let mut relayout = false;
+        for event in events {
+            if let Some(fact) = event.into_fact() {
+                relayout |= !matches!(&fact, Fact::RegionHeard(_));
+                facts.push(fact);
+            }
+        }
+        if !facts.is_empty() {
+            self.projection.ingest(facts);
+            if relayout {
+                self.rows_version = self.rows_version.wrapping_add(1);
+            }
+        }
+    }
+
     fn dispatch_other(&mut self, action: UiAction) {
+        let flushed = if matches!(&action, UiAction::WorkerExited { .. }) {
+            self.replay_batch.finish()
+        } else {
+            self.replay_batch.drain()
+        };
+        self.ingest_events(flushed);
         if !matches!(&action, UiAction::DismissBanner) {
             self.local_error = None;
         }
@@ -454,7 +548,9 @@ impl UiState {
                         self.sleep_guard = None;
                     }
                 }
-                SessionEffect::SpawnWorker => {
+                SessionEffect::SpawnWorker(job_id) => {
+                    let leftover = self.replay_batch.finish();
+                    self.ingest_events(leftover);
                     let (mode, output) = match self.session.state().active_job() {
                         Some(job) => (
                             if job.spec.models.diarization.is_some() {
@@ -473,7 +569,7 @@ impl UiState {
                     self.selected = None;
                     self.visible = 0..0;
                     let sink = self.action_sink();
-                    self.host.spawn(output, sink);
+                    self.host.spawn(job_id, output, sink);
                 }
                 SessionEffect::SendCommand(command) => self.host.send(command),
                 SessionEffect::ForceKillWorker => self.host.force_kill(),
@@ -615,6 +711,7 @@ impl UiState {
             journal_exists: true,
         });
         self.session = session;
+        self.replay_batch = ReplayBatch::default();
         self.projection = projection;
         self.progress = eta.snapshot();
         self.eta = eta;
@@ -642,6 +739,7 @@ impl UiState {
             journal_exists: false,
         });
         self.session = session;
+        self.replay_batch = ReplayBatch::default();
         self.projection = TranscriptProjection::new(Mode::Diarized);
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
@@ -2350,5 +2448,77 @@ mod tests {
         cache.prepare(&rows, ViewPreset::Taidan, &talk, 600);
         assert_eq!(cache.key.as_ref(), Some(&talk.key));
         assert!(cache.height(0) > small_height);
+    }
+
+    #[test]
+    fn replay_batches_flush_on_cap_deadline_end_and_finished() {
+        use umayado_core::speakers::Recognition;
+        use umayado_ui_model::eta::Progress;
+        use umayado_ui_model::projection::HeardRegion;
+
+        let heard = |index: u64| {
+            let start = index * 16_000;
+            WorkerEvent::RegionHeard(HeardRegion {
+                span: Span::new(SamplePos::new(start), SamplePos::new(start + 8_000)).unwrap(),
+                heard: Recognition::from(format!("発話{index}")),
+            })
+        };
+        let progress = |replayed: bool| {
+            WorkerEvent::Progress(Progress {
+                decoded: SamplePos::ZERO,
+                total: None,
+                replayed,
+            })
+        };
+
+        let start = Instant::now();
+        let mut batch = ReplayBatch::default();
+        let ready = batch.accept(progress(true), start);
+        assert_eq!(ready.len(), 1);
+        for index in 0..REPLAY_BATCH_LIMIT as u64 - 1 {
+            assert!(batch.accept(heard(index), start).is_empty());
+        }
+        let flushed = batch.accept(heard(REPLAY_BATCH_LIMIT as u64 - 1), start);
+        assert_eq!(flushed.len(), REPLAY_BATCH_LIMIT);
+        assert!(
+            flushed
+                .iter()
+                .all(|event| matches!(event, WorkerEvent::RegionHeard(_)))
+        );
+
+        assert!(batch.accept(heard(20), start).is_empty());
+        let flushed = batch.accept(progress(false), start);
+        assert_eq!(flushed.len(), 2);
+        assert!(matches!(flushed.first(), Some(WorkerEvent::RegionHeard(_))));
+        assert!(matches!(flushed.last(), Some(WorkerEvent::Progress(_))));
+
+        batch.accept(progress(true), start);
+        let mut projection = TranscriptProjection::new(Mode::Plain);
+        assert!(batch.accept(heard(40), start).is_empty());
+        assert!(batch.accept(heard(41), start).is_empty());
+        let flushed = batch.accept(
+            WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            }),
+            start,
+        );
+        assert_eq!(flushed.len(), 3);
+        let facts: Vec<Fact> = flushed
+            .into_iter()
+            .filter_map(WorkerEvent::into_fact)
+            .collect();
+        assert!(matches!(facts.first(), Some(Fact::RegionHeard(_))));
+        assert!(matches!(facts.last(), Some(Fact::Finished)));
+        projection.ingest(facts);
+        assert_eq!(projection.rows().len(), 2);
+        assert!(projection.is_finished());
+
+        let mut batch = ReplayBatch::default();
+        batch.accept(progress(true), start);
+        assert!(batch.accept(heard(60), start).is_empty());
+        let flushed = batch.accept(heard(61), start + Duration::from_millis(50));
+        assert_eq!(flushed.len(), 2);
     }
 }

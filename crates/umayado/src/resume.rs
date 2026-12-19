@@ -189,13 +189,23 @@ fn create_journal(path: &Path, identity: Hash) -> Result<(), StateError> {
     }
 }
 
+#[cfg(windows)]
+const JOURNAL_ACCESS: u32 = 0x0012_0089 | 0x0012_0116 | 0x0001_0000;
+
+fn open_journal_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(JOURNAL_ACCESS);
+    }
+    options.open(path)
+}
+
 fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
     if is_regular(path)? {
-        return OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(StateError::Io);
+        return open_journal_file(path).map_err(StateError::Io);
     }
     create_journal(path, identity)?;
     if !is_regular(path)? {
@@ -203,11 +213,7 @@ fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
             "復旧ファイルが通常のファイルではありません",
         )));
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(StateError::Io)
+    open_journal_file(path).map_err(StateError::Io)
 }
 
 struct LockedFile(File);
@@ -540,14 +546,17 @@ impl Journal {
     }
 
     fn probe(path: &Path, Key { identity, layout }: Key) -> Result<Option<Self>, StateError> {
-        if !is_regular(path)? {
-            return Ok(None);
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(StateError::Unusable(String::from(
+                    "復旧ファイルが通常のファイルではありません",
+                )));
+            }
+            Err(error) => return Err(StateError::Io(error)),
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(StateError::Io)?;
+        let file = open_journal_file(path).map_err(StateError::Io)?;
         let mut file = LockedFile::lock(file)?;
         let nonce = read_header(&mut file, identity)?;
         Self::new(file, path.to_path_buf(), nonce, layout)
@@ -793,7 +802,7 @@ impl Journal {
     }
 
     #[cfg(all(test, not(miri)))]
-    fn text(
+    pub(crate) fn text(
         &mut self,
         region: Region<'_>,
         recognise: impl FnOnce(&[f32]) -> Result<String, PipelineError>,
@@ -1036,13 +1045,21 @@ impl Journal {
     }
 
     pub(crate) fn discard(self) -> io::Result<()> {
-        let removed = match fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        };
-        let _ = sync_directory(&self.path);
-        removed
+        #[cfg(all(windows, not(miri)))]
+        {
+            crate::supervisor::delete_open_file(&self.file)?;
+            Ok(())
+        }
+        #[cfg(any(not(windows), miri))]
+        {
+            let removed = match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+            let _ = sync_directory(&self.path);
+            removed
+        }
     }
 }
 
@@ -1053,39 +1070,55 @@ pub(crate) fn discard_matching(path: &Path, key: Key) -> Result<(), StateError> 
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum SettleOutcome {
+    Settled(Ending, usize),
+    NotReady,
+    Stopped,
+}
+
 pub(crate) fn settle(
     path: &Path,
     key: impl Into<Key>,
     output: &Path,
     observer: Option<&dyn StreamObserver>,
-) -> Result<Option<(Ending, usize)>, StateError> {
+) -> Result<SettleOutcome, StateError> {
     let Some(mut journal) = Journal::probe(path, key.into())? else {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
     };
     let Some(ending) = journal.scan_ending().map_err(state_read)? else {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
     };
     let (count, rendered) = journal.render_digest().map_err(state_read)?;
     if count as u64 != ending.count {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
     }
     let visible = match file_hash(output) {
         Ok(hash) => hash,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(SettleOutcome::NotReady),
     };
     if rendered != visible {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
     }
     if let Some(observer) = observer {
+        if observer.stopped() {
+            return Ok(SettleOutcome::Stopped);
+        }
         observer.ready();
+        if observer.stopped() {
+            return Ok(SettleOutcome::Stopped);
+        }
         observer.set_replaying(true);
         let replayed = journal.replay_observer(observer, &ending);
         observer.set_replaying(false);
-        replayed.map_err(state_read)?;
+        match replayed.map_err(state_read)? {
+            ReplayOutcome::Completed => {}
+            ReplayOutcome::Stopped => return Ok(SettleOutcome::Stopped),
+        }
     }
     let _ = fs::remove_file(journal.stage_path(output));
     journal.discard().map_err(StateError::Io)?;
-    Ok(Some((ending, count)))
+    Ok(SettleOutcome::Settled(ending, count))
 }
 
 impl Journal {
@@ -1123,16 +1156,25 @@ impl Journal {
         &mut self,
         observer: &dyn StreamObserver,
         ending: &Ending,
-    ) -> io::Result<()> {
+    ) -> io::Result<ReplayOutcome> {
         self.file.seek(SeekFrom::Start(HEADER_LEN))?;
         loop {
+            if observer.stopped() {
+                return Ok(ReplayOutcome::Stopped);
+            }
             match self.read_frame()? {
                 Frame::Record(record) => {
                     observer.region_heard(record.boundary.span, record.heard);
+                    if observer.stopped() {
+                        return Ok(ReplayOutcome::Stopped);
+                    }
                 }
                 Frame::Turns(batch) => {
                     let turns = batch.into_iter().map(|settled| settled.turn).collect();
                     observer.turns_settled(turns, SamplePos::ZERO);
+                    if observer.stopped() {
+                        return Ok(ReplayOutcome::Stopped);
+                    }
                 }
                 Frame::Ending(_) | Frame::Eof => break,
                 Frame::Torn => {
@@ -1142,9 +1184,17 @@ impl Journal {
         }
         if self.layout == Layout::Speakers {
             observer.turns_settled(Vec::new(), ending.length);
+            if observer.stopped() {
+                return Ok(ReplayOutcome::Stopped);
+            }
         }
-        Ok(())
+        Ok(ReplayOutcome::Completed)
     }
+}
+
+enum ReplayOutcome {
+    Completed,
+    Stopped,
 }
 
 pub(crate) trait StreamObserver {
@@ -1155,6 +1205,10 @@ pub(crate) trait StreamObserver {
     fn turns_settled(&self, turns: Vec<Turn>, watermark: SamplePos);
 
     fn set_replaying(&self, replayed: bool);
+
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct Resume<'a, F> {

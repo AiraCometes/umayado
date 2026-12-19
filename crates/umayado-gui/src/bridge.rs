@@ -2,7 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,14 +12,14 @@ use umayado_core::SamplePos;
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::SettledTurns;
 use umayado_ui_model::protocol::{HostCommand, JobSpec, Summary, WorkerEvent};
-use umayado_ui_model::session::UiAction;
+use umayado_ui_model::session::{JobId, UiAction};
 
 use crate::demo_data;
 
 pub(crate) type ActionSink = Arc<dyn Fn(UiAction) + Send + Sync>;
 
 pub(crate) trait WorkerHost {
-    fn spawn(&mut self, output: PathBuf, actions: ActionSink);
+    fn spawn(&mut self, job_id: JobId, output: PathBuf, actions: ActionSink);
     fn send(&mut self, command: HostCommand);
     fn force_kill(&mut self);
     fn discard_journal(&mut self, spec: JobSpec);
@@ -33,7 +33,7 @@ pub(crate) struct ProcessWorkerHost {
     supervisor: Option<WorkerSupervisor>,
     output: Arc<Mutex<Option<PathBuf>>>,
     exited: Arc<AtomicBool>,
-    job_id: Arc<AtomicU64>,
+    job_id: JobId,
 }
 
 impl ProcessWorkerHost {
@@ -44,7 +44,7 @@ impl ProcessWorkerHost {
             supervisor: None,
             output: Arc::new(Mutex::new(None)),
             exited: Arc::new(AtomicBool::new(false)),
-            job_id: Arc::new(AtomicU64::new(0)),
+            job_id: JobId(0),
         }
     }
 
@@ -54,24 +54,19 @@ impl ProcessWorkerHost {
         };
         let fallback = Arc::clone(&actions);
         let exited = Arc::clone(&self.exited);
-        let job_id = self.job_id.load(Ordering::SeqCst);
-        let current_job = Arc::clone(&self.job_id);
+        let job_id = self.job_id;
         let spawned = thread::Builder::new()
             .name("umayado-cancel-deadline".to_owned())
             .spawn(move || {
                 thread::sleep(CANCEL_TIMEOUT);
-                if cancel_timeout_current(&current_job, job_id, &exited) {
-                    actions(UiAction::CancelTimedOut);
+                if !exited.load(Ordering::Acquire) {
+                    actions(UiAction::CancelTimedOut(job_id));
                 }
             });
-        if spawned.is_err() && cancel_timeout_current(&self.job_id, job_id, &self.exited) {
-            fallback(UiAction::CancelTimedOut);
+        if spawned.is_err() && !self.exited.load(Ordering::Acquire) {
+            fallback(UiAction::CancelTimedOut(job_id));
         }
     }
-}
-
-fn cancel_timeout_current(current_job: &AtomicU64, job_id: u64, exited: &AtomicBool) -> bool {
-    !exited.load(Ordering::Acquire) && current_job.load(Ordering::SeqCst) == job_id
 }
 
 fn speech_dll(worker_exe: &Path) -> PathBuf {
@@ -100,10 +95,10 @@ fn report_spawn_failure(actions: &ActionSink, error: &io::Error, journal_exists:
 }
 
 impl WorkerHost for ProcessWorkerHost {
-    fn spawn(&mut self, output: PathBuf, actions: ActionSink) {
+    fn spawn(&mut self, job_id: JobId, output: PathBuf, actions: ActionSink) {
         self.supervisor = None;
         self.actions = Some(Arc::clone(&actions));
-        self.job_id.fetch_add(1, Ordering::SeqCst);
+        self.job_id = job_id;
 
         let output = Arc::new(Mutex::new(Some(output)));
         self.output = Arc::clone(&output);
@@ -198,7 +193,7 @@ impl DemoWorkerHost {
 }
 
 impl WorkerHost for DemoWorkerHost {
-    fn spawn(&mut self, _output: PathBuf, actions: ActionSink) {
+    fn spawn(&mut self, _job_id: JobId, _output: PathBuf, actions: ActionSink) {
         self.kill = Arc::new(AtomicBool::new(false));
         self.actions = Some(actions);
         self.sender = None;
@@ -457,7 +452,7 @@ mod tests {
             let _ = sender.send(action);
         });
         let mut host = ProcessWorkerHost::new(missing_program());
-        host.spawn(PathBuf::from("output.txt"), sink);
+        host.spawn(JobId(1), PathBuf::from("output.txt"), sink);
 
         let refusal = receiver.recv_timeout(Duration::from_secs(5)).ok();
         assert!(
@@ -493,7 +488,7 @@ mod tests {
             let _ = sender.send(action);
         });
         let mut host = ProcessWorkerHost::new(std::env::current_exe().unwrap());
-        host.spawn(PathBuf::from("output.txt"), sink);
+        host.spawn(JobId(1), PathBuf::from("output.txt"), sink);
         let model = ModelChoice::File(JobPath::from("model.gguf".to_owned()));
         let spec = JobSpec {
             input: JobPath::from("input.wav".to_owned()),
@@ -540,15 +535,16 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_cancel_timeout_does_not_fire_for_a_newer_job() {
-        let exited = AtomicBool::new(false);
-        let current = AtomicU64::new(3);
-        assert!(cancel_timeout_current(&current, 3, &exited));
-        current.fetch_add(1, Ordering::SeqCst);
-        assert!(!cancel_timeout_current(&current, 3, &exited));
-        assert!(cancel_timeout_current(&current, 4, &exited));
-        exited.store(true, Ordering::Release);
-        assert!(!cancel_timeout_current(&current, 4, &exited));
+    fn spawning_stores_the_session_job_id() {
+        let (sender, receiver) = mpsc::channel();
+        let sink: ActionSink = Arc::new(move |action| {
+            let _ = sender.send(action);
+        });
+        let mut host = ProcessWorkerHost::new(missing_program());
+        host.spawn(JobId(7), PathBuf::from("output.txt"), sink);
+        assert_eq!(host.job_id, JobId(7));
+        let _ = receiver.recv_timeout(Duration::from_secs(5));
+        let _ = receiver.recv_timeout(Duration::from_secs(5));
     }
 
     #[test]
@@ -564,7 +560,7 @@ mod tests {
             let _ = sender.send(action);
         });
         let mut host = ProcessWorkerHost::new(missing_program());
-        host.spawn(output, sink);
+        host.spawn(JobId(1), output, sink);
         let _ = receiver.recv_timeout(Duration::from_secs(5));
         let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
         assert_eq!(
@@ -584,7 +580,7 @@ mod tests {
             let _ = sender.send(action);
         });
         let mut host = ProcessWorkerHost::new(missing_program());
-        host.spawn(PathBuf::from("output.txt"), sink);
+        host.spawn(JobId(1), PathBuf::from("output.txt"), sink);
         while receiver.try_recv().is_ok() {}
         let model = ModelChoice::File(JobPath::from("missing-model.gguf".to_owned()));
         let spec = JobSpec {
@@ -621,7 +617,7 @@ mod tests {
     }
 
     impl WorkerHost for ScriptedHost {
-        fn spawn(&mut self, _output: PathBuf, actions: ActionSink) {
+        fn spawn(&mut self, _job_id: JobId, _output: PathBuf, actions: ActionSink) {
             self.actions = Some(actions);
         }
 
@@ -666,13 +662,13 @@ mod tests {
     ) {
         for effect in effects {
             match effect {
-                SessionEffect::SpawnWorker => {
+                SessionEffect::SpawnWorker(job_id) => {
                     let output = session
                         .state()
                         .active_job()
                         .map(|job| job.spec.output.as_path().to_path_buf())
                         .unwrap_or_else(|| PathBuf::from("output.txt"));
-                    host.spawn(output, Arc::clone(sink));
+                    host.spawn(job_id, output, Arc::clone(sink));
                 }
                 SessionEffect::SendCommand(command) => host.send(command),
                 SessionEffect::ForceKillWorker => host.force_kill(),
@@ -789,13 +785,14 @@ mod tests {
     fn gui_force_kill_with_a_journal_discards_it() {
         let mut host = ScriptedHost::new(Ok(()));
         let (mut session, sink, queue) = started_session(&mut host);
+        let id = session.state().active_job().map(|job| job.id()).unwrap();
         apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
         apply_action(
             &mut session,
             &mut host,
             &sink,
             &queue,
-            UiAction::CancelTimedOut,
+            UiAction::CancelTimedOut(id),
         );
         apply_action(
             &mut session,
@@ -869,7 +866,7 @@ mod tests {
             return;
         };
         let mut host = ProcessWorkerHost::new(program);
-        host.spawn(PathBuf::from("output.txt"), sink);
+        host.spawn(JobId(1), PathBuf::from("output.txt"), sink);
 
         let action = receiver.recv_timeout(Duration::from_secs(10)).ok();
         assert!(

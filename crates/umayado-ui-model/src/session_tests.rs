@@ -81,7 +81,7 @@ fn starting_spawns_a_worker_and_hands_it_the_job() {
         session.handle(UiAction::Start),
         [
             AWAKE,
-            SessionEffect::SpawnWorker,
+            SessionEffect::SpawnWorker(JobId(1)),
             SessionEffect::SendCommand(HostCommand::Start(spec())),
         ]
     );
@@ -165,7 +165,7 @@ fn a_paused_job_goes_on_with_the_same_files_and_models() {
         session.handle(UiAction::Resume),
         [
             AWAKE,
-            SessionEffect::SpawnWorker,
+            SessionEffect::SpawnWorker(JobId(2)),
             SessionEffect::SendCommand(HostCommand::Start(spec())),
         ]
     );
@@ -280,11 +280,12 @@ fn a_cancel_timeout_force_kills_once_and_its_exit_discards_the_journal() {
             session.handle(UiAction::Cancel),
             [SessionEffect::SendCommand(HostCommand::Cancel)]
         );
+        let id = session.state().active_job().map(|job| job.id()).unwrap();
         assert_eq!(
-            session.handle(UiAction::CancelTimedOut),
+            session.handle(UiAction::CancelTimedOut(id)),
             [SessionEffect::ForceKillWorker]
         );
-        assert_eq!(session.handle(UiAction::CancelTimedOut), []);
+        assert_eq!(session.handle(UiAction::CancelTimedOut(id)), []);
         assert_eq!(session.handle(UiAction::Cancel), []);
         assert_eq!(
             session.handle(exited(code)),
@@ -329,8 +330,50 @@ fn a_cancel_refused_by_the_worker_keeps_the_reason_and_journal_resumable() {
 #[test]
 fn a_cancel_timeout_before_any_cancel_changes_nothing() {
     let mut session = running();
-    assert_eq!(session.handle(UiAction::CancelTimedOut), []);
+    assert_eq!(session.handle(UiAction::CancelTimedOut(JobId(1))), []);
     assert!(matches!(session.state(), SessionState::Running(_)));
+}
+
+#[test]
+fn a_stale_cancel_timeout_from_an_older_job_does_not_kill_the_new_one() {
+    let mut session = running();
+    let first = session.state().active_job().map(|job| job.id()).unwrap();
+    session.handle(says(WorkerEvent::Paused));
+    session.handle(exited(0));
+    assert_eq!(session.state(), &SessionState::Paused(spec()));
+    assert_eq!(
+        session.handle(UiAction::Resume),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(2)),
+            SessionEffect::SendCommand(HostCommand::Start(spec())),
+        ]
+    );
+    let second = session.state().active_job().map(|job| job.id()).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        session.handle(UiAction::Cancel),
+        [SessionEffect::SendCommand(HostCommand::Cancel)]
+    );
+    assert_eq!(session.handle(UiAction::CancelTimedOut(first)), []);
+    assert!(matches!(
+        session.state(),
+        SessionState::Cancelling {
+            cancellation: Cancellation::Waiting,
+            ..
+        }
+    ));
+    assert_eq!(
+        session.handle(UiAction::CancelTimedOut(second)),
+        [SessionEffect::ForceKillWorker]
+    );
+    assert!(matches!(
+        session.state(),
+        SessionState::Cancelling {
+            cancellation: Cancellation::Killing,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -384,7 +427,7 @@ fn discarding_refuses_files_and_ignores_job_controls_until_done() {
     assert_eq!(session.handle(UiAction::Resume), []);
     assert_eq!(session.handle(UiAction::Pause), []);
     assert_eq!(session.handle(UiAction::Cancel), []);
-    assert_eq!(session.handle(UiAction::CancelTimedOut), []);
+    assert_eq!(session.handle(UiAction::CancelTimedOut(JobId(1))), []);
     assert_eq!(session.handle(drop_files(&["次.wav"])), []);
     assert_eq!(session.banner(), Some(Banner::Busy));
     session.handle(UiAction::DismissBanner);
@@ -419,7 +462,7 @@ fn a_failed_discard_keeps_the_job_resumable_with_the_reason() {
         session.handle(UiAction::Resume),
         [
             AWAKE,
-            SessionEffect::SpawnWorker,
+            SessionEffect::SpawnWorker(JobId(2)),
             SessionEffect::SendCommand(HostCommand::Start(spec())),
         ]
     );
@@ -435,7 +478,8 @@ fn action() -> impl Strategy<Value = UiAction> {
         Just(UiAction::Pause),
         Just(UiAction::Resume),
         Just(UiAction::Cancel),
-        Just(UiAction::CancelTimedOut),
+        Just(UiAction::CancelTimedOut(JobId(1))),
+        Just(UiAction::CancelTimedOut(JobId(2))),
         Just(UiAction::JournalDiscarded(Ok(()))),
         Just(UiAction::JournalDiscarded(Err(String::new()))),
         Just(UiAction::DismissBanner),
@@ -471,7 +515,7 @@ proptest! {
             }
             for effect in session.handle(action) {
                 match effect {
-                    SessionEffect::SpawnWorker => {
+                    SessionEffect::SpawnWorker(_) => {
                         prop_assert!(!alive, "a second worker");
                         alive = true;
                     }

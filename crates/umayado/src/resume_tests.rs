@@ -1007,7 +1007,9 @@ fn a_finished_journal_settles_a_crash_after_publish() {
     assert_eq!(fs::read(&path).unwrap(), journal_bytes);
     assert_eq!(fs::read(&output).unwrap(), output_bytes);
 
-    let (stored, count) = settle(&path, ID, &output, None).unwrap().unwrap();
+    let SettleOutcome::Settled(stored, count) = settle(&path, ID, &output, None).unwrap() else {
+        panic!("the finished journal did not settle");
+    };
     assert_eq!(stored, ending);
     assert_eq!(count, 1);
     assert!(!path.exists());
@@ -1039,7 +1041,10 @@ fn settling_leaves_a_transcript_that_does_not_match() {
     drop(journal);
     fs::write(&output, b"user edited\n").unwrap();
 
-    assert!(settle(&path, ID, &output, None).unwrap().is_none());
+    assert!(matches!(
+        settle(&path, ID, &output, None).unwrap(),
+        SettleOutcome::NotReady
+    ));
     assert!(path.exists(), "a mismatched journal was removed");
     assert_eq!(fs::read(&output).unwrap(), b"user edited\n");
 
@@ -1053,7 +1058,10 @@ fn settling_leaves_a_transcript_that_does_not_match() {
     let stage = journal.render_stage(&output).unwrap();
     fs::copy(&stage, &output).unwrap();
     drop(journal);
-    assert!(settle(&incomplete, ID, &output, None).unwrap().is_none());
+    assert!(matches!(
+        settle(&incomplete, ID, &output, None).unwrap(),
+        SettleOutcome::NotReady
+    ));
     assert!(incomplete.exists());
 }
 
@@ -1183,6 +1191,166 @@ fn discarding_state_removes_only_the_journal() {
     let journal = Journal::open(path.clone(), ID).unwrap();
     drop(journal);
     assert!(path.exists());
+}
+
+#[cfg(all(windows, not(miri)))]
+#[test]
+fn discarding_deletes_the_verified_handle_not_a_replacement_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let moved = dir.path().join("moved.rsm");
+    let journal = Journal::open(path.clone(), ID).unwrap();
+    fs::rename(&path, &moved).unwrap();
+    let mut replacement = Journal::open(path.clone(), ID).unwrap();
+    assert!(
+        replacement
+            .text(region_at(0), |_| Ok("新しい".into()))
+            .unwrap()
+    );
+    let read_locked = |journal: &mut Journal| {
+        journal.file.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = Vec::new();
+        journal.file.read_to_end(&mut bytes).unwrap();
+        bytes
+    };
+    let replacement_bytes = read_locked(&mut replacement);
+
+    journal.discard().unwrap();
+    assert!(
+        !moved.exists(),
+        "the verified handle's file was not removed"
+    );
+    assert!(
+        path.exists(),
+        "a newer file at the journal path was removed"
+    );
+    assert_eq!(read_locked(&mut replacement), replacement_bytes);
+    drop(replacement);
+}
+
+#[test]
+fn a_directory_at_the_journal_path_is_unusable_and_missing_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        discard_matching(&path, Key::from(ID)),
+        Err(StateError::Unusable(_))
+    ));
+    assert!(matches!(
+        settle(&path, ID, &output, None),
+        Err(StateError::Unusable(_))
+    ));
+    let missing = dir.path().join("missing.rsm");
+    assert!(discard_matching(&missing, Key::from(ID)).is_ok());
+    assert!(matches!(
+        settle(&missing, ID, &output, None),
+        Ok(SettleOutcome::NotReady)
+    ));
+}
+
+#[test]
+fn a_stopped_settle_replay_keeps_the_journal_and_stage_until_retry() {
+    struct RecordingObserver {
+        stop_at_ready: bool,
+        stop_on_region: Option<usize>,
+        stopped: Cell<bool>,
+        ready: Cell<bool>,
+        regions: Cell<usize>,
+        turns: Cell<usize>,
+        replaying: Cell<bool>,
+    }
+
+    impl RecordingObserver {
+        fn new(stop_at_ready: bool, stop_on_region: Option<usize>) -> Self {
+            Self {
+                stop_at_ready,
+                stop_on_region,
+                stopped: Cell::new(false),
+                ready: Cell::new(false),
+                regions: Cell::new(0),
+                turns: Cell::new(0),
+                replaying: Cell::new(false),
+            }
+        }
+    }
+
+    impl StreamObserver for RecordingObserver {
+        fn ready(&self) {
+            self.ready.set(true);
+            if self.stop_at_ready {
+                self.stopped.set(true);
+            }
+        }
+
+        fn region_heard(&self, _span: Span, _heard: Recognition) {
+            let count = self.regions.get() + 1;
+            self.regions.set(count);
+            if self.stop_on_region == Some(count) {
+                self.stopped.set(true);
+            }
+        }
+
+        fn turns_settled(&self, _turns: Vec<Turn>, _watermark: SamplePos) {
+            self.turns.set(self.turns.get() + 1);
+        }
+
+        fn set_replaying(&self, replayed: bool) {
+            self.replaying.set(replayed);
+        }
+
+        fn stopped(&self) -> bool {
+            self.stopped.get()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    fs::write(&path, completed_journal()).unwrap();
+    fs::write(&output, expected_transcript()).unwrap();
+    let stage = {
+        let journal = Journal::open(path.clone(), ID).unwrap();
+        journal.stage_path(&output)
+    };
+    fs::write(&stage, b"staged").unwrap();
+
+    let at_ready = RecordingObserver::new(true, None);
+    assert!(matches!(
+        settle(&path, ID, &output, Some(&at_ready)).unwrap(),
+        SettleOutcome::Stopped
+    ));
+    assert!(at_ready.ready.get());
+    assert_eq!(at_ready.regions.get(), 0);
+    assert!(path.exists(), "a stopped settle removed the journal");
+    assert_eq!(fs::read(&stage).unwrap(), b"staged");
+
+    let on_region = RecordingObserver::new(false, Some(1));
+    assert!(matches!(
+        settle(&path, ID, &output, Some(&on_region)).unwrap(),
+        SettleOutcome::Stopped
+    ));
+    assert_eq!(on_region.regions.get(), 1);
+    assert_eq!(on_region.turns.get(), 0);
+    assert!(!on_region.replaying.get());
+    assert!(path.exists(), "a stopped settle removed the journal");
+    assert_eq!(fs::read(&stage).unwrap(), b"staged");
+    assert_eq!(fs::read(&output).unwrap(), expected_transcript());
+
+    let healthy = RecordingObserver::new(false, None);
+    let SettleOutcome::Settled(ending, count) = settle(&path, ID, &output, Some(&healthy)).unwrap()
+    else {
+        panic!("the healthy retry did not settle");
+    };
+    assert_eq!((ending.count, count), (2, 2));
+    assert!(healthy.ready.get());
+    assert_eq!(healthy.regions.get(), 2);
+    assert_eq!(healthy.turns.get(), 1);
+    assert!(!healthy.replaying.get());
+    assert!(!path.exists(), "the settled journal stayed behind");
+    assert!(!stage.exists(), "the staging file stayed behind");
+    assert_eq!(fs::read(&output).unwrap(), expected_transcript());
 }
 
 #[test]
@@ -1452,7 +1620,7 @@ fn the_fuzz_base_journal_settles_when_untouched() {
     fs::write(&path, completed_journal()).unwrap();
     fs::write(&output, expected_transcript()).unwrap();
     let settled = settle(&path, ID, &output, None).unwrap();
-    assert!(settled.is_some());
+    assert!(matches!(settled, SettleOutcome::Settled(..)));
     assert!(!path.exists());
     assert_eq!(fs::read(&output).unwrap(), expected_transcript());
 }
@@ -1559,7 +1727,7 @@ proptest! {
 
         let settled = settle(&path, ID, &output, None);
         prop_assert!(
-            !matches!(settled, Ok(Some(_))),
+            !matches!(settled, Ok(SettleOutcome::Settled(..))),
             "corrupted journal settled: {settled:?}"
         );
 
@@ -1603,7 +1771,7 @@ proptest! {
             );
         } else {
             prop_assert!(
-                matches!(settled, Ok(None)),
+                matches!(settled, Ok(SettleOutcome::NotReady)),
                 "truncated journal cut at {length}: {settled:?}"
             );
         }
@@ -1636,7 +1804,7 @@ proptest! {
 
         let settled = settle(&path, ID, &output, None);
         prop_assert!(
-            !matches!(settled, Ok(Some(_))),
+            !matches!(settled, Ok(SettleOutcome::Settled(..))),
             "arbitrary journal body settled: {settled:?}"
         );
 

@@ -18,7 +18,7 @@ use crate::models::{Catalog, ModelSource, PinnedModel, Selector};
 use crate::pipeline::{self, PipelineError, Region};
 use crate::refuse::Refusal;
 use crate::resume::{
-    self, Ending, Journal, Key, Resume, ResumeSpeakers, StateError, StreamObserver,
+    self, Ending, Journal, Key, Resume, ResumeSpeakers, SettleOutcome, StateError, StreamObserver,
 };
 use crate::speakers::{Recognition, Turn};
 
@@ -186,6 +186,7 @@ pub fn transcribe_streaming(
     let reporter = Reporter {
         events: RefCell::new(events),
         replayed: Cell::new(false),
+        control: Some(control),
     };
     let mut progress = |decoded: SamplePos, total: Option<SamplePos>| {
         reporter.emit(WorkerEvent::Progress(Progress {
@@ -208,6 +209,7 @@ pub fn transcribe_streaming(
 struct Reporter<'a> {
     events: RefCell<&'a mut dyn FnMut(WorkerEvent)>,
     replayed: Cell<bool>,
+    control: Option<&'a JobControl>,
 }
 
 impl Reporter<'_> {
@@ -231,6 +233,11 @@ impl StreamObserver for Reporter<'_> {
 
     fn set_replaying(&self, replayed: bool) {
         self.replayed.set(replayed);
+    }
+
+    fn stopped(&self) -> bool {
+        self.control
+            .is_some_and(|control| control.requested().is_some())
     }
 }
 
@@ -320,7 +327,7 @@ fn run_job(
     } = pinned;
 
     if output_taken {
-        return settle(&checkpoint, key, output, observer).map(StreamOutcome::Finished);
+        return settle(&checkpoint, key, output, observer);
     }
     if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
         return Ok(outcome);
@@ -577,19 +584,20 @@ fn settle(
     key: impl Into<Key>,
     output: &Path,
     observer: Option<&dyn StreamObserver>,
-) -> Result<Summary, Refusal> {
+) -> Result<StreamOutcome, Refusal> {
     match resume::settle(checkpoint, key, output, observer) {
-        Ok(Some((ending, count))) => Ok(Summary {
+        Ok(SettleOutcome::Settled(ending, count)) => Ok(StreamOutcome::Finished(Summary {
             count,
             length: ending.length,
             output: output.to_path_buf(),
             damage: ending.damage,
             max_window_samples: ending.max_window_samples,
             recalled: 0,
-        }),
-        Ok(None) | Err(StateError::Unusable(_)) => Err(Refusal::OutputExists {
+        })),
+        Ok(SettleOutcome::NotReady) | Err(StateError::Unusable(_)) => Err(Refusal::OutputExists {
             path: output.to_path_buf(),
         }),
+        Ok(SettleOutcome::Stopped) => Ok(StreamOutcome::Paused),
         Err(StateError::Busy) => Err(Refusal::StateBusy {
             path: checkpoint.to_path_buf(),
         }),
@@ -776,7 +784,11 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"").unwrap();
 
-        let summary = settle(&state, ID, &output, None).unwrap();
+        let outcome = settle(&state, ID, &output, None).unwrap();
+        assert!(matches!(outcome, StreamOutcome::Finished(_)));
+        let StreamOutcome::Finished(summary) = outcome else {
+            return;
+        };
         assert_eq!(summary.count, 0);
         assert_eq!(summary.max_window_samples, 9);
         assert_eq!(summary.output, output);
@@ -932,5 +944,100 @@ mod state_tests {
             "{refusal:?}"
         );
         assert_eq!(fs::read(&state).unwrap(), before);
+
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        let refusal = discard_job_checkpoint(&spec, &worker_exe, &dll)
+            .expect_err("directory at journal path was discarded");
+        assert!(
+            matches!(refusal, Refusal::StateUnusable { .. }),
+            "{refusal:?}"
+        );
+        assert!(state.is_dir());
+    }
+
+    #[test]
+    fn a_paused_settle_replay_keeps_the_journal_for_a_clean_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let state = state_path(&output);
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        {
+            let mut journal = Journal::open(state.clone(), key).unwrap();
+            let region = |index: usize| Region {
+                index,
+                ordinal: index,
+                span: Span::new(
+                    SamplePos::new(index as u64 * 16_000 + 1),
+                    SamplePos::new(index as u64 * 16_000 + 3),
+                )
+                .unwrap(),
+                pushed: SamplePos::new((index as u64 + 1) * 16_000),
+                at_end: false,
+                samples: &[],
+            };
+            for (index, text) in ["前", "後"].into_iter().enumerate() {
+                assert!(
+                    journal
+                        .text(region(index), |_| Ok(text.to_owned()))
+                        .unwrap()
+                );
+            }
+            journal
+                .end(Ending {
+                    count: 2,
+                    length: SamplePos::new(32_000),
+                    max_window_samples: 0,
+                    damage: None,
+                })
+                .unwrap();
+        }
+        fs::write(&output, "前\n後\n").unwrap();
+
+        let control = JobControl::new();
+        let pause = control.clone();
+        let mut heard = 0_usize;
+        let outcome = transcribe_streaming(
+            &input,
+            models.clone(),
+            &output,
+            &dll,
+            &control,
+            &mut |event| {
+                if matches!(event, WorkerEvent::RegionHeard(_)) {
+                    heard += 1;
+                    if heard == 1 {
+                        pause.pause();
+                    }
+                }
+            },
+        )
+        .expect("pausing during settle replay is not an error");
+        assert!(matches!(outcome, StreamOutcome::Paused), "{outcome:?}");
+        assert_eq!(heard, 1);
+        assert!(state.exists(), "paused settle replay removed the journal");
+
+        let healthy = JobControl::new();
+        let mut events = Vec::new();
+        let outcome = transcribe_streaming(&input, models, &output, &dll, &healthy, &mut |event| {
+            events.push(event)
+        })
+        .expect("the healthy retry settles");
+        assert!(matches!(outcome, StreamOutcome::Finished(_)), "{outcome:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, WorkerEvent::RegionHeard(_)))
+                .count(),
+            2
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, WorkerEvent::Ready))
+        );
+        assert!(!state.exists(), "settled journal was not removed");
+        assert_eq!(fs::read(&output).unwrap(), "前\n後\n".as_bytes());
     }
 }

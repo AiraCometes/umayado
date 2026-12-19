@@ -867,18 +867,19 @@ fn a_crash_after_publishing_settles_from_the_journal_alone() {
     drop(journal);
 
     fs::write(&job.output, TRANSCRIPT.replacen('1', "2", 1)).unwrap();
-    assert!(
-        settle(&job.state, key(), &job.output, None)
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        settle(&job.state, key(), &job.output, None).unwrap(),
+        SettleOutcome::NotReady
+    ));
     assert!(fs::read(&job.state).unwrap() == complete);
 
     fs::write(&job.output, TRANSCRIPT).unwrap();
     assert!(settle(&job.state, PLAIN, &job.output, None).is_err());
-    let (ending, count) = settle(&job.state, key(), &job.output, None)
-        .unwrap()
-        .unwrap();
+    let SettleOutcome::Settled(ending, count) =
+        settle(&job.state, key(), &job.output, None).unwrap()
+    else {
+        panic!("the finished journal did not settle");
+    };
     assert_eq!((ending.count, count), (5, 5));
     assert!(!job.state.exists() && !stage.exists());
     assert_eq!(fs::read_to_string(&job.output).unwrap(), TRANSCRIPT);
@@ -953,10 +954,12 @@ fn settling_a_published_journal_replays_regions_and_turns_to_the_observer() {
     drop(journal);
 
     let observer = ProjectionObserver::new();
-    let settled = settle(&job.state, key(), &job.output, Some(&observer))
-        .unwrap()
-        .unwrap();
-    assert_eq!(settled.1, 5);
+    let SettleOutcome::Settled(_, count) =
+        settle(&job.state, key(), &job.output, Some(&observer)).unwrap()
+    else {
+        panic!("the finished journal did not settle");
+    };
+    assert_eq!(count, 5);
     assert!(observer.ready.get());
     assert!(observer.saw_replaying.get());
     assert_eq!(observer.replaying.get(), Some(false));

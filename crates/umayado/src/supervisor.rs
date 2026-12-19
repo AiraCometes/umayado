@@ -93,6 +93,18 @@ impl Drop for WorkerSupervisor {
     }
 }
 
+/// Marks the exact open file behind `file` for deletion when its last handle
+/// closes, without touching a newer file at the same path.
+///
+/// # Errors
+///
+/// Returns an error when the handle does not grant delete access or the
+/// system rejects the disposition request.
+#[cfg(all(windows, not(miri)))]
+pub(crate) fn delete_open_file(file: &File) -> io::Result<()> {
+    win::delete_open_file(file)
+}
+
 /// Takes ownership of the worker pipe handles named on this process's command
 /// line, at most once per process.
 ///
@@ -177,8 +189,9 @@ mod win {
     };
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_PIPE,
-        GetFileType, OPEN_EXISTING,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TYPE_PIPE, FileDispositionInfo, GetFileType, OPEN_EXISTING,
+        SetFileInformationByHandle,
     };
     use windows::Win32::System::JobObjects::{
         CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -294,6 +307,25 @@ mod win {
                 drop(job.take());
             }
         }
+    }
+
+    #[cfg(not(miri))]
+    pub(super) fn delete_open_file(file: &File) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `file` owns a live handle opened with DELETE access, and
+        // `info` lives for the call, so Windows marks that exact file for
+        // deletion when the handle closes.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .map_err(io::Error::from)
     }
 
     fn terminate(job: &Mutex<Option<OwnedHandle>>) -> io::Result<()> {
