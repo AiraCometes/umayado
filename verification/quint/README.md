@@ -164,8 +164,8 @@ It fixes both models in one step, and the load compares contents where
 `PinnedModel::check` compares length, modification time and inode. A file that
 cannot be read is tracked by the `usable` map during pin. The model lets a file
 become unreadable only while no active job uses it; changes to a fixed file are
-covered by `rewrite` and refusal. Names that fit several files are left to the
-Lean and Kani checks.
+covered by `rewrite` and refusal. Names that fit several files are left to Kani
+and the Rust unit tests.
 
 ## Diarization model
 
@@ -189,7 +189,7 @@ mixes two numberings would show at step 8. `quint test` replays six traces.
 `python verification/quint/diarization_faults.py` injects six regressions, each
 with the step bound that shows it.
 
-Overlapping and unknown sentences, and several sentences in one region, are left
-to the Rust property tests and `verification/lean/Diarization.lean`. Torn frames
-and settling after publication follow the journal model, since both kinds of
-event use the same frames.
+Overlapping and unknown sentences, and several sentences in one region, are
+left to Kani and the Rust property tests. Torn frames and settling after
+publication follow the journal model, since both kinds of event use the same
+frames.
