@@ -63,6 +63,57 @@ pub(crate) fn demo_catalog_missing_asr() -> DemoCatalog {
     }
 }
 
+pub(crate) fn demo_catalog_many() -> DemoCatalog {
+    DemoCatalog {
+        asr: vec![
+            DemoModel {
+                id: "demo/parakeet-ja@v1.0:Q8_0",
+                file: "demo/parakeet-ja.gguf",
+            },
+            DemoModel {
+                id: "demo/haas-ja@v1.0:Q8_0",
+                file: "demo/haas-ja.gguf",
+            },
+            DemoModel {
+                id: "demo/haas-ja-dialogue@v1.0:F16",
+                file: "demo/haas-ja-dialogue.gguf",
+            },
+            DemoModel {
+                id: "demo/whisper-large-ja-long-recording-finetune@v3.1:Q5_K_M",
+                file: "demo/whisper-large-ja.gguf",
+            },
+        ],
+        vad: vec![
+            DemoModel {
+                id: "demo/silero-vad@v6.2:F32",
+                file: "demo/silero-vad.gguf",
+            },
+            DemoModel {
+                id: "demo/silero-vad@v5.1:F32",
+                file: "demo/silero-vad-5.gguf",
+            },
+            DemoModel {
+                id: "demo/other-vad@v1.0:F16",
+                file: "demo/other-vad.gguf",
+            },
+        ],
+        diarization: vec![
+            DemoModel {
+                id: "demo/pyannote-diarization@v1.0:Q8_0",
+                file: "demo/pyannote-diarization.gguf",
+            },
+            DemoModel {
+                id: "demo/nemotron-diarization@v1.0:Q8_0",
+                file: "demo/nemotron-diarization.gguf",
+            },
+            DemoModel {
+                id: "demo/nemotron-diarization@v1.0:F16",
+                file: "demo/nemotron-diarization.gguf",
+            },
+        ],
+    }
+}
+
 struct Line {
     gap_s: u64,
     speakers: &'static [u32],

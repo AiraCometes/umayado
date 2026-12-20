@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use rune::text::installed_families;
 use rune::{
     Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, KeepAwakeGuard, Key,
-    KeyEvent, ScrollSpec, Side, TextStyle, Tx, col, el, row, spacer, text,
+    KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
-use umayado_core::{RATE, SamplePos, Task};
+use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
 use umayado_ui_model::eta::{EtaEstimator, ProgressSnapshot};
 use umayado_ui_model::layout::{
@@ -21,7 +21,9 @@ use umayado_ui_model::projection::{
     DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
 };
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, WorkerEvent};
-use umayado_ui_model::session::{Failure, Session, SessionEffect, SessionState, Stage, UiAction};
+use umayado_ui_model::session::{
+    Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
+};
 use umayado_ui_model::settings::{
     InstalledModels, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
@@ -36,6 +38,9 @@ use crate::settings_file;
 const MASTER_FONT: (f32, f32) = (13.0, 500.0);
 const CONTROL_FONT: (f32, f32) = (12.0, 500.0);
 const SMALL_FONT: (f32, f32) = (11.0, 500.0);
+const HEADER_HEIGHT_PX: f32 = 42.0;
+const WORKBENCH_LEFT_FRAC: f32 = 0.43;
+const SETTINGS_SIDEBAR_WIDTH: f32 = 200.0;
 
 const TAKU_ROW_NUM_W: f32 = 44.0;
 const TAKU_TIME_W: f32 = 70.0;
@@ -56,8 +61,15 @@ const REPLAY_BATCH_LIMIT: usize = 128;
 const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Popover {
-    Settings,
+pub(crate) enum SettingsSection {
+    Appearance,
+    Models,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveScreen {
+    Workspace,
+    Settings(SettingsSection),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,14 +357,19 @@ pub(crate) struct UiState {
     rows_version: u64,
     heights: RefCell<HeightCache>,
     settings: Settings,
-    popover: Option<Popover>,
+    screen: ActiveScreen,
     drag_hover: bool,
     selected: Option<RowKey>,
     visible: Range<usize>,
     models_folder: PathBuf,
     models_scan: Result<ModelOptions, String>,
+    unusable_models: Vec<(String, String)>,
     demo_models: bool,
     panel_input: Option<JobPath>,
+    output_name_edit: TextEdit,
+    output_name_synced: String,
+    output_name_error: Option<&'static str>,
+    resume_checkpoint_exists: bool,
     settings_path: Option<PathBuf>,
     settings_write_failed: bool,
     /// Stays until it is closed or a save works. `local_error` goes with the
@@ -377,14 +394,29 @@ pub(crate) struct Probe {
     pub(crate) idle: bool,
 }
 
-pub(crate) fn models_folder() -> PathBuf {
+pub(crate) fn env_models_folder() -> Option<PathBuf> {
     std::env::var_os("UMAYADO_MODELS")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("models"))
 }
 
-fn scan_models(folder: &Path) -> Result<Catalog, String> {
-    Catalog::scan(folder).map_err(|error| error.to_string())
+fn default_models_folder() -> PathBuf {
+    PathBuf::from("models")
+}
+
+fn scan_models(folder: &Path) -> (Result<ModelOptions, String>, Vec<(String, String)>) {
+    match Catalog::scan(folder) {
+        Ok(catalog) => {
+            let options = model_options(&catalog, folder);
+            let unusable = catalog
+                .unusable
+                .into_iter()
+                .map(|item| (display_file_name(&item.path), item.reason))
+                .collect();
+            (Ok(options), unusable)
+        }
+        Err(error) => (Err(error.to_string()), Vec::new()),
+    }
 }
 
 fn model_options(catalog: &Catalog, folder: &Path) -> ModelOptions {
@@ -448,12 +480,10 @@ impl UiState {
     pub(crate) fn new(
         handle: AppHandle<UiState>,
         host: Box<dyn WorkerHost>,
-        models_folder: PathBuf,
+        models_folder_override: Option<PathBuf>,
         prepare_demo: bool,
         settings_path: Option<PathBuf>,
     ) -> Self {
-        let models_scan =
-            scan_models(&models_folder).map(|catalog| model_options(&catalog, &models_folder));
         let (settings, load_error) = match &settings_path {
             Some(path) => match settings_file::load(path) {
                 Ok(settings) => (settings, None),
@@ -464,6 +494,10 @@ impl UiState {
             },
             None => (Settings::default(), None),
         };
+        let models_folder = models_folder_override
+            .or_else(|| settings.models_folder.as_ref().map(PathBuf::from))
+            .unwrap_or_else(default_models_folder);
+        let (models_scan, unusable_models) = scan_models(&models_folder);
         let mut state = Self {
             handle,
             host,
@@ -476,14 +510,19 @@ impl UiState {
             rows_version: 0,
             heights: RefCell::new(HeightCache::default()),
             settings,
-            popover: None,
+            screen: ActiveScreen::Workspace,
             drag_hover: false,
             selected: None,
             visible: 0..0,
             models_folder,
             models_scan,
+            unusable_models,
             demo_models: false,
             panel_input: None,
+            output_name_edit: TextEdit::new(""),
+            output_name_synced: String::new(),
+            output_name_error: None,
+            resume_checkpoint_exists: false,
             settings_path,
             settings_write_failed: false,
             settings_error: load_error,
@@ -503,24 +542,96 @@ impl UiState {
         let _ = self
             .session
             .handle(UiAction::PickFile(demo_data::demo_input_path()));
-        self.sync_setup_panel();
+        self.panel_input = None;
+        let _ = self.sync_setup_panel();
+        self.refresh_resume_checkpoint();
     }
 
     fn install_demo_models(&mut self, catalog: demo_data::DemoCatalog) {
         let options = demo_model_options(catalog);
         self.settings.job = demo_job(&options);
         self.models_scan = Ok(options);
+        self.unusable_models.clear();
         self.demo_models = true;
     }
 
-    fn sync_setup_panel(&mut self) {
+    fn sync_setup_panel(&mut self) -> bool {
         let shown = self.session.setup_input().cloned();
-        if shown != self.panel_input {
-            self.panel_input = shown;
-            if self.panel_input.is_some() {
-                self.rescan_models();
+        if shown == self.panel_input {
+            return false;
+        }
+        self.panel_input = shown;
+        if self.panel_input.is_some() {
+            self.rescan_models();
+            if let Some(output) = self.session.setup_output() {
+                let name = display_file_name(output.as_path());
+                self.output_name_edit.replace_text(name.clone());
+                self.output_name_synced = name;
+            } else {
+                self.output_name_edit.replace_text(String::new());
+                self.output_name_synced.clear();
             }
         }
+        self.output_name_error = None;
+        true
+    }
+
+    fn refresh_resume_checkpoint(&mut self) {
+        self.resume_checkpoint_exists = self
+            .session
+            .setup_output()
+            .is_some_and(|output| umayado::app::state_path(output.as_path()).exists());
+    }
+
+    fn sync_output_name_from_edit(&mut self) -> bool {
+        if self.output_name_edit.text == self.output_name_synced {
+            return false;
+        }
+        self.output_name_synced = self.output_name_edit.text.clone();
+        let Some(output) = self.session.setup_output().cloned() else {
+            self.output_name_error = None;
+            return false;
+        };
+        let dir = output
+            .as_path()
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        match compose_output_path(&dir, &self.output_name_edit.text) {
+            Ok(path) => {
+                self.output_name_error = None;
+                self.dispatch(UiAction::SetOutput(path));
+                true
+            }
+            Err(error) => {
+                self.output_name_error = Some(error.japanese());
+                true
+            }
+        }
+    }
+
+    fn change_output_folder(&mut self, folder: PathBuf) {
+        let Some(current) = self.session.setup_output().cloned() else {
+            return;
+        };
+        let Some(file_name) = current.as_path().file_name() else {
+            return;
+        };
+        let path = folder.join(file_name);
+        self.dispatch(UiAction::SetOutput(path));
+    }
+
+    fn set_models_folder(&mut self, folder: PathBuf) {
+        self.models_folder = folder.clone();
+        self.settings.models_folder = Some(folder.to_string_lossy().into_owned());
+        self.persist_settings();
+        self.rescan_models();
+    }
+
+    fn reset_models_folder(&mut self) {
+        self.models_folder = default_models_folder();
+        self.settings.models_folder = None;
+        self.persist_settings();
+        self.rescan_models();
     }
 
     fn action_sink(&self) -> ActionSink {
@@ -566,9 +677,10 @@ impl UiState {
     }
 
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let typed = self.sync_output_name_from_edit();
         let changed = self.flush_replay_if_due(now);
         self.arm_replay_wake_at(tx, now);
-        changed
+        typed || changed
     }
 
     fn arm_replay_wake(&self, tx: &mut Tx) {
@@ -638,6 +750,14 @@ impl UiState {
     }
 
     fn dispatch_other(&mut self, action: UiAction) {
+        let refresh_checkpoint = matches!(
+            &action,
+            UiAction::PickFile(_)
+                | UiAction::DropFiles(_)
+                | UiAction::SetOutput(_)
+                | UiAction::WorkerExited { .. }
+                | UiAction::JournalDiscarded(_)
+        );
         let flushed = if matches!(&action, UiAction::WorkerExited { .. }) {
             self.replay_batch.finish()
         } else {
@@ -671,7 +791,10 @@ impl UiState {
         {
             self.reset_transcript(Mode::Plain);
         }
-        self.sync_setup_panel();
+        let input_changed = self.sync_setup_panel();
+        if input_changed || refresh_checkpoint {
+            self.refresh_resume_checkpoint();
+        }
     }
 
     fn reset_transcript(&mut self, mode: Mode) {
@@ -724,8 +847,9 @@ impl UiState {
         if self.demo_models {
             return;
         }
-        self.models_scan = scan_models(&self.models_folder)
-            .map(|catalog| model_options(&catalog, &self.models_folder));
+        let (scan, unusable) = scan_models(&self.models_folder);
+        self.models_scan = scan;
+        self.unusable_models = unusable;
     }
 
     fn installed_models(&self) -> InstalledModels {
@@ -824,6 +948,10 @@ impl UiState {
     }
 
     fn start_from_panel(&mut self, tx: &mut Tx) {
+        let _ = self.sync_output_name_from_edit();
+        if self.output_name_error.is_some() || self.session.setup_input().is_none() {
+            return;
+        }
         let Some((selection, models)) = self.ready_selection() else {
             return;
         };
@@ -930,6 +1058,12 @@ impl UiState {
         tx.scroll_into_view(row_widget_key(id));
     }
 
+    fn shows_workbench(&self) -> bool {
+        self.session.setup_input().is_some()
+            || (matches!(self.session.state(), SessionState::Idle)
+                && self.projection.rows().is_empty())
+    }
+
     pub(crate) fn probe(&self) -> Probe {
         let rows = self.projection.rows();
         Probe {
@@ -957,16 +1091,31 @@ impl UiState {
             theme: ThemeSelection { mode, palette },
             font,
         };
-        self.popover = None;
+        self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
     }
 
-    pub(crate) fn set_popover(&mut self, popover: Option<Popover>) {
-        self.popover = popover;
+    pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
+        self.screen = screen;
     }
 
     pub(crate) fn set_drag_hover(&mut self, hover: bool) {
         self.drag_hover = hover;
+    }
+
+    pub(crate) fn set_output_name_for_capture(&mut self, text: &str) {
+        self.output_name_edit.replace_text(text);
+        let _ = self.sync_output_name_from_edit();
+    }
+
+    fn set_output_for_capture(&mut self, path: PathBuf) {
+        let _ = self.session.handle(UiAction::SetOutput(path));
+        if let Some(output) = self.session.setup_output() {
+            let name = display_file_name(output.as_path());
+            self.output_name_edit.replace_text(name.clone());
+            self.output_name_synced = name;
+            self.output_name_error = None;
+        }
     }
 
     pub(crate) fn prepare_demo_and_start(&mut self) {
@@ -1013,11 +1162,13 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
-        self.popover = None;
+        self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
         self.local_error = None;
-        self.sync_setup_panel();
+        self.panel_input = None;
+        let _ = self.sync_setup_panel();
+        self.refresh_resume_checkpoint();
     }
 
     pub(crate) fn load_failed_fixture(&mut self) {
@@ -1044,19 +1195,44 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
-        self.popover = None;
+        self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
         self.local_error = None;
-        self.sync_setup_panel();
+        self.panel_input = None;
+        let _ = self.sync_setup_panel();
+        self.refresh_resume_checkpoint();
     }
 
     pub(crate) fn load_setup_fixture(&mut self) {
         self.load_setup(demo_data::demo_catalog());
     }
 
+    pub(crate) fn load_setup_ready_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog());
+        self.set_output_for_capture(PathBuf::from(
+            "D:\\録音\\2026-12\\2026-12-08_座談会_街の本屋.txt",
+        ));
+        self.resume_checkpoint_exists = true;
+    }
+
+    pub(crate) fn load_setup_many_models_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog_many());
+    }
+
     pub(crate) fn load_missing_model_fixture(&mut self) {
         self.load_setup(demo_data::demo_catalog_missing_asr());
+    }
+
+    pub(crate) fn load_models_settings_fixture(&mut self) {
+        self.demo_models = false;
+        self.rescan_models();
+        self.screen = ActiveScreen::Workspace;
+        self.drag_hover = false;
+    }
+
+    pub(crate) fn set_unusable_models_for_capture(&mut self, unusable: Vec<(String, String)>) {
+        self.unusable_models = unusable;
     }
 
     fn load_setup(&mut self, catalog: demo_data::DemoCatalog) {
@@ -1071,11 +1247,13 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
-        self.popover = None;
+        self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
         self.local_error = None;
-        self.sync_setup_panel();
+        self.panel_input = None;
+        let _ = self.sync_setup_panel();
+        self.refresh_resume_checkpoint();
     }
 }
 
@@ -1176,45 +1354,30 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         body_width,
     );
 
-    let toolbar = toolbar_el(s, &resolved);
-    let strip = strip_el(s, &resolved);
-    let central = if s.session.setup_input().is_some() {
-        setup_panel_el(s, &resolved)
-    } else if !s.projection.rows().is_empty() || s.session.is_busy() {
-        transcript_el(s, &resolved, &metrics)
-    } else {
-        empty_el(s, &resolved)
-    };
+    let mut root = col().key("root").w_full().h_full().fill(color(t.bg_base));
 
-    let mut root = col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(color(t.bg_base))
-        .child(toolbar)
-        .child(strip)
-        .child(central);
-
-    if s.drag_hover {
-        root = root.child(
-            el().key("drop-line")
-                .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .h(2.0)
-                .fill(color(t.accent_primary))
-                .a11y_hidden(),
-        );
-    }
-
-    if s.popover.is_some() {
-        root = root.child(
-            el().key("popover-backdrop")
-                .absolute(0.0, 0.0)
-                .size(window_size.0, window_size.1)
-                .fill(color(t.bg_base).alpha(0.002))
-                .on_press(|state: &mut UiState| state.popover = None),
-        );
-        let panel = settings_popover_el(s, &resolved);
-        root = root.child(panel.anchored_fit("settings-trigger", Side::Bottom, Align::End, 4.0));
+    match s.screen {
+        ActiveScreen::Settings(section) => {
+            root = root.child(settings_screen_el(s, &resolved, section));
+        }
+        ActiveScreen::Workspace if s.shows_workbench() => {
+            root = root.child(workbench_screen_el(s, &resolved));
+        }
+        ActiveScreen::Workspace => {
+            let toolbar = toolbar_el(s, &resolved);
+            let strip = strip_el(s, &resolved);
+            let central = transcript_el(s, &resolved, &metrics);
+            root = root.child(toolbar).child(strip).child(central);
+            if s.drag_hover {
+                root = root.child(
+                    el().key("drop-line")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                        .h(2.0)
+                        .fill(color(t.accent_primary))
+                        .a11y_hidden(),
+                );
+            }
+        }
     }
 
     root.on_drop_files(|state: &mut UiState, files: &[PathBuf], _tx: &mut Tx| {
@@ -1256,6 +1419,18 @@ fn accent_button(
     resolved: &ResolvedTheme,
     font: TextStyle,
 ) -> El {
+    accent_button_with_padding(key, label, 14.0, 6.0, t, resolved, font)
+}
+
+fn accent_button_with_padding(
+    key: &str,
+    label: &str,
+    padding_x: f32,
+    padding_y: f32,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
     let rest = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Rest);
     let hover = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Hover);
     let active = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Active);
@@ -1264,8 +1439,8 @@ fn accent_button(
         .label(label.to_owned())
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .px(14.0)
-        .py(6.0)
+        .px(padding_x)
+        .py(padding_y)
         .radius(5.0)
         .fill(color(rest.fill))
         .hover_fill(color(hover.fill))
@@ -1459,7 +1634,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
     let settings_button = flat_button(
         "settings-trigger",
-        "表示",
+        "詳細設定",
         t.bg_chrome,
         t.ink_primary,
         &t,
@@ -1467,11 +1642,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         text_style(CONTROL_FONT),
     )
     .on_press(|state: &mut UiState| {
-        state.popover = if state.popover == Some(Popover::Settings) {
-            None
-        } else {
-            Some(Popover::Settings)
-        };
+        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
     });
 
     bar = bar
@@ -1534,21 +1705,26 @@ fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) 
     strip
 }
 
-fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+fn notice_strip_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let t = resolved.tokens;
-    if let Some((notice, message)) = s.notice() {
-        let mut actions = Vec::new();
-        if notice == Notice::Failure && s.session.state().resumable_job().is_some() {
-            let resume = danger_strip_action("failure-resume", "再開", &t)
-                .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
-            actions.push(resume);
-        }
-        let close = danger_strip_action("notice-dismiss", "閉じる", &t)
-            .on_press(move |state: &mut UiState| state.dismiss(notice));
-        actions.push(close);
-        return danger_strip("strip-notice", &message, &t, actions);
+    let (notice, message) = s.notice()?;
+    let mut actions = Vec::new();
+    if notice == Notice::Failure && s.session.state().resumable_job().is_some() {
+        let resume = danger_strip_action("failure-resume", "再開", &t)
+            .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
+        actions.push(resume);
     }
+    let close = danger_strip_action("notice-dismiss", "閉じる", &t)
+        .on_press(move |state: &mut UiState| state.dismiss(notice));
+    actions.push(close);
+    Some(danger_strip("strip-notice", &message, &t, actions))
+}
 
+fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    if let Some(notice) = notice_strip_el(s, resolved) {
+        return notice;
+    }
+    let t = resolved.tokens;
     let rows = s.projection.rows().len();
     let row_count = format!("{rows} 行");
     let snapshot = &s.progress;
@@ -1671,62 +1847,6 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .font(TextStyle::new(12.0, 500.0).mono())
             .color(color(t.ink_secondary)),
     )
-}
-
-fn empty_el(s: &UiState, resolved: &ResolvedTheme) -> El {
-    let t = resolved.tokens;
-    let (title, sub) = if s.drag_hover {
-        (
-            "離すとこの録音を開きます",
-            "読み込みが終わるまでお待ちください",
-        )
-    } else {
-        (
-            "音声ファイルをここにドロップ",
-            "または「開く」から選んでください",
-        )
-    };
-    let open_button = el()
-        .key("empty-open")
-        .role("button")
-        .label("音声ファイルを開く")
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(14.0)
-        .py(7.0)
-        .radius(4.0)
-        .fill(color(t.bg_surface))
-        .border(1.0, color(t.border_subtle))
-        .hover_fill(color(resolved.flat(t.bg_surface, Interaction::Hover).fill))
-        .press_fill(color(resolved.flat(t.bg_surface, Interaction::Active).fill))
-        .focus_ring(2.0, 1.0, color(t.focus_ring))
-        .child(
-            text("ファイルを開く")
-                .font(text_style(MASTER_FONT))
-                .color(color(t.ink_primary)),
-        )
-        .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx));
-
-    col()
-        .key("empty-state")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .items_center()
-        .justify_center()
-        .gap(10.0)
-        .fill(color(t.bg_base))
-        .child(
-            text(title)
-                .font(TextStyle::new(16.0, 600.0))
-                .color(color(t.ink_primary)),
-        )
-        .child(
-            text(sub)
-                .font(TextStyle::new(13.0, 400.0))
-                .color(color(t.ink_secondary)),
-        )
-        .child(open_button)
 }
 
 fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
@@ -2112,20 +2232,9 @@ fn segmented_option(
         )
 }
 
-fn popover_surface(key: &str, t: &SemanticTokens) -> El {
-    col()
-        .key(key)
-        .w(400.0)
-        .padding(14.0)
-        .gap(8.0)
-        .fill(color(t.bg_elevated))
-        .border(1.0, color(t.border_strong))
-        .radius(6.0)
-}
-
 fn section_label(label: &str, t: &SemanticTokens) -> El {
     text(label.to_owned())
-        .font(text_style(SMALL_FONT))
+        .font(TextStyle::new(11.5, 600.0))
         .color(color(t.ink_secondary))
 }
 
@@ -2155,46 +2264,73 @@ fn step_button(
         )
 }
 
-fn menu_option(
+fn secondary_button(
+    key: &str,
+    label: &str,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(12.0)
+        .py(6.0)
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .border(1.0, color(t.border_subtle))
+        .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .center()
+        .child(
+            text(label.to_owned())
+                .font(font)
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn radio_option(
     key: &str,
     label: &str,
     selected: bool,
-    surface: Rgb,
     t: &SemanticTokens,
     resolved: &ResolvedTheme,
 ) -> El {
-    let base = if selected { t.accent_surface } else { surface };
-    let hover = if selected {
-        t.accent_surface
+    let base = t.bg_base;
+    let dot = if selected { "●" } else { "○" };
+    let dot_color = if selected {
+        t.accent_primary
     } else {
-        resolved.flat(surface, Interaction::Hover).fill
-    };
-    let press = if selected {
-        t.accent_surface
-    } else {
-        resolved.flat(surface, Interaction::Active).fill
+        t.ink_muted
     };
     el().key(key)
-        .role("option")
+        .role("radio")
         .label(label.to_owned())
         .checked(selected)
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .px(8.0)
-        .py(5.0)
+        .px(6.0)
+        .py(4.0)
         .radius(4.0)
+        .gap(8.0)
+        .items_center()
         .fill(color(base))
-        .hover_fill(color(hover))
-        .press_fill(color(press))
+        .hover_fill(color(resolved.flat(base, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(base, Interaction::Active).fill))
         .focus_ring(2.0, 1.0, color(t.focus_ring))
         .child(
+            text(dot)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(color(dot_color))
+                .w(14.0),
+        )
+        .child(
             text(label.to_owned())
-                .font(text_style(if selected {
-                    (12.0, 600.0)
-                } else {
-                    (12.0, 400.0)
-                }))
+                .font(TextStyle::new(12.5, if selected { 600.0 } else { 400.0 }))
                 .color(color(t.ink_primary))
                 .grow(1.0)
                 .min_w(0.0)
@@ -2202,12 +2338,87 @@ fn menu_option(
         )
 }
 
-fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+fn nav_option(
+    key: &str,
+    label: &str,
+    selected: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = if selected {
+        t.accent_surface
+    } else {
+        t.bg_surface
+    };
+    let hover = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_surface, Interaction::Hover).fill
+    };
+    let press = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_surface, Interaction::Active).fill
+    };
+    el().key(key)
+        .role("tab")
+        .label(label.to_owned())
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .radius(4.0)
+        .fill(color(base))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, if selected { 600.0 } else { 500.0 }))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn segmented_group(key: &str, width: f32, options: Vec<El>, t: &SemanticTokens) -> El {
+    row()
+        .key(key)
+        .w(width)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .children(options)
+}
+
+fn settings_row(label: &str, key: &str, control: El, t: &SemanticTokens) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .py(7.0)
+        .gap(16.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(color(t.ink_primary))
+                .w(132.0)
+                .shrink(),
+        )
+        .child(control)
+}
+
+fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let view = &s.settings.view;
+    let metrics = LayoutMetrics::new(view.preset, &view.font);
 
-    let preset_label = section_label("表示形式", &t);
-    let preset_options: Vec<El> = ViewPreset::ALL
+    let preset_options = ViewPreset::ALL
         .into_iter()
         .map(|preset| {
             let key = match preset {
@@ -2219,15 +2430,9 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .on_press(move |state: &mut UiState| state.set_preset(preset))
         })
         .collect();
-    let preset_row = row()
-        .w_full()
-        .gap(2.0)
-        .padding(2.0)
-        .radius(4.0)
-        .fill(color(t.bg_chrome))
-        .children(preset_options);
+    let preset_control = segmented_group("preset-group", 264.0, preset_options, &t);
 
-    let theme_options: Vec<El> = [
+    let theme_options = [
         (ThemeMode::System, "システム", "mode-system"),
         (ThemeMode::Light, "ライト", "mode-light"),
         (ThemeMode::Dark, "ダーク", "mode-dark"),
@@ -2238,15 +2443,9 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .on_press(move |state: &mut UiState| state.set_theme_mode(mode))
     })
     .collect();
-    let theme_row = row()
-        .w_full()
-        .gap(2.0)
-        .padding(2.0)
-        .radius(4.0)
-        .fill(color(t.bg_chrome))
-        .children(theme_options);
+    let theme_control = segmented_group("theme-group", 264.0, theme_options, &t);
 
-    let palette_options: Vec<El> = PaletteId::ALL
+    let palette_options = PaletteId::ALL
         .into_iter()
         .map(|palette| {
             let key = match palette {
@@ -2265,31 +2464,25 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .on_press(move |state: &mut UiState| state.set_palette(palette))
         })
         .collect();
-    let palette_row = row()
-        .w_full()
-        .gap(2.0)
-        .padding(2.0)
-        .radius(4.0)
-        .fill(color(t.bg_chrome))
-        .children(palette_options);
+    let mut palette_control = col().key("palette-control").gap(5.0).child(segmented_group(
+        "palette-group",
+        432.0,
+        palette_options,
+        &t,
+    ));
+    if view.theme.is_forced_dark() {
+        palette_control = palette_control.child(
+            text("Dracula はダークテーマのみです。")
+                .key("dracula-hint")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary)),
+        );
+    }
 
-    let forced_dark_hint = view.theme.is_forced_dark().then(|| {
-        text("Dracula はダークテーマのみです。")
-            .key("dracula-hint")
-            .font(text_style(SMALL_FONT))
-            .color(color(t.ink_secondary))
-    });
-
-    let size_row = row()
-        .w_full()
+    let size_control = row()
+        .key("size-control")
         .items_center()
         .gap(8.0)
-        .child(
-            text("文字サイズ")
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.ink_primary))
-                .grow(1.0),
-        )
         .child(
             step_button("font-size-dec", "文字を小さく", "-", &t, resolved)
                 .on_press(|state: &mut UiState| state.adjust_font_size(-1)),
@@ -2298,23 +2491,18 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             text(format!("{} px", view.font.size_px()))
                 .font(TextStyle::new(12.0, 500.0).mono())
                 .color(color(t.ink_primary))
-                .w(56.0)
+                .w(52.0)
                 .align(Align::Center),
         )
         .child(
             step_button("font-size-inc", "文字を大きく", "+", &t, resolved)
                 .on_press(|state: &mut UiState| state.adjust_font_size(1)),
-        );
-
-    let line_row = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
+        )
+        .child(el().w(18.0))
         .child(
             text("行間")
                 .font(text_style(CONTROL_FONT))
-                .color(color(t.ink_primary))
-                .grow(1.0),
+                .color(color(t.ink_primary)),
         )
         .child(
             step_button("font-lh-dec", "行間を狭く", "-", &t, resolved)
@@ -2324,7 +2512,7 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             text(format!("{}%", view.font.line_height_percent()))
                 .font(TextStyle::new(12.0, 500.0).mono())
                 .color(color(t.ink_primary))
-                .w(56.0)
+                .w(52.0)
                 .align(Align::Center),
         )
         .child(
@@ -2333,60 +2521,355 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         );
 
     let selected_family = view.font.body_family().map(str::to_owned);
-    let default_item = menu_option(
-        "font-family-default",
-        "既定（システムの日本語フォント）",
-        selected_family.is_none(),
-        t.bg_elevated,
-        &t,
-        resolved,
-    )
-    .on_press(|state: &mut UiState| state.set_font_family(None));
-    let family_items: Vec<El> = std::iter::once(default_item)
-        .chain(
-            installed_families()
-                .iter()
-                .enumerate()
-                .map(|(index, family)| {
-                    let name = family.name();
-                    let selected = selected_family.as_deref() == Some(name);
-                    let key = format!("font-family-{index}");
-                    menu_option(&key, name, selected, t.bg_elevated, &t, resolved).on_press(
-                        move |state: &mut UiState| state.set_font_family(Some(name.to_owned())),
-                    )
-                }),
+    let mut family_rows = col().key("font-family-options").w_full().gap(1.0).child(
+        radio_option(
+            "font-family-default",
+            "既定（システムの日本語フォント）",
+            selected_family.is_none(),
+            &t,
+            resolved,
         )
-        .collect();
+        .on_press(|state: &mut UiState| state.set_font_family(None)),
+    );
+    for (index, family) in installed_families().iter().enumerate() {
+        let name = family.name();
+        let selected = selected_family.as_deref() == Some(name);
+        let key = format!("font-family-{index}");
+        family_rows = family_rows.child(
+            radio_option(&key, name, selected, &t, resolved)
+                .on_press(move |state: &mut UiState| state.set_font_family(Some(name.to_owned()))),
+        );
+    }
     let family_list = col()
         .key("font-family-list")
-        .w_full()
-        .h(132.0)
+        .w(460.0)
+        .min_w(0.0)
+        .h(124.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(col().w_full().children(family_items));
+        .child(family_rows);
 
-    let mut panel = popover_surface("settings-popover", &t)
+    col()
+        .key("appearance-settings")
+        .w_full()
+        .padding(28.0)
         .child(
-            text("表示とフォント")
-                .font(text_style((13.0, 600.0)))
-                .color(color(t.ink_primary)),
+            col()
+                .key("appearance-heading")
+                .w_full()
+                .gap(4.0)
+                .pb(14.0)
+                .child(
+                    text("表示とフォント")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text("文字起こしの見え方を調整します。")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary)),
+                ),
         )
-        .child(preset_label)
-        .child(preset_row)
-        .child(section_label("テーマ", &t))
-        .child(theme_row)
-        .child(section_label("パレット", &t))
-        .child(palette_row);
-    if let Some(hint) = forced_dark_hint {
-        panel = panel.child(hint);
+        .child(settings_row("表示形式", "preset-row", preset_control, &t))
+        .child(settings_row("明暗テーマ", "theme-row", theme_control, &t))
+        .child(settings_row(
+            "カラーテーマ",
+            "palette-row",
+            palette_control,
+            &t,
+        ))
+        .child(settings_row(
+            "文字サイズ・行間",
+            "size-row",
+            size_control,
+            &t,
+        ))
+        .child(settings_row("書体", "font-row", family_list, &t))
+        .child(
+            col()
+                .key("appearance-preview-section")
+                .w_full()
+                .pt(12.0)
+                .gap(8.0)
+                .child(
+                    text("見え方")
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(preview_el(s, resolved, &metrics)),
+        )
+}
+
+fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
+    let t = resolved.tokens;
+    let ctx = RowBuildCtx {
+        preset: s.settings.view.preset,
+        metrics: metrics.clone(),
+        font: s.settings.view.font.clone(),
+        resolved: *resolved,
+    };
+    let specs = [
+        (
+            1usize,
+            12u64,
+            17u64,
+            "はい。棚はですね、うちは開店したときから古い棚をそのまま使っていて、高さが微妙に揃ってなくて、文庫の段だけちょっと余るんです。",
+        ),
+        (
+            1usize,
+            20u64,
+            25u64,
+            "でもその余ったところに、小さい札を置いてあるじゃないですか。",
+        ),
+        (
+            2usize,
+            28u64,
+            33u64,
+            "それを読むのが好きで通ってる、というお客さんもいます。",
+        ),
+    ];
+    let mut preview = col()
+        .key("appearance-preview")
+        .w_full()
+        .padding(10.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_subtle))
+        .radius(4.0);
+    let mut above: Option<RowSpeaker> = None;
+    for (index, (speaker, start_s, end_s, body)) in specs.into_iter().enumerate() {
+        let Some(span) = Span::new(
+            SamplePos::new(start_s * u64::from(RATE)),
+            SamplePos::new(end_s * u64::from(RATE)),
+        ) else {
+            continue;
+        };
+        let row = DisplayRow {
+            id: RowKey {
+                region: index,
+                line: 0,
+            },
+            ordinal_index: index,
+            span,
+            speaker: RowSpeaker::Single(speaker),
+            text: body.to_owned(),
+            provisional: false,
+        };
+        let look = RowLook::new(ctx.preset, above.as_ref(), &row.speaker);
+        let row_el = match ctx.preset {
+            ViewPreset::Taku => taku_row_el(&row, look, false, &ctx),
+            ViewPreset::Standard => standard_row_el(&row, look, false, &ctx),
+            ViewPreset::Taidan => taidan_row_el(&row, look, false, &ctx),
+        };
+        preview = preview.child(row_el);
+        above = Some(row.speaker);
     }
-    panel
-        .child(section_label("本文フォント", &t))
-        .child(size_row)
-        .child(line_row)
-        .child(section_label("書体", &t))
-        .child(family_list)
+    preview
+}
+
+fn models_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut content = col()
+        .key("models-settings")
+        .w_full()
+        .padding(28.0)
+        .gap(18.0)
+        .child(
+            col()
+                .key("models-heading")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("モデル管理")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text(
+                        "音声認識・音声区間検出・話者分離に使うモデルファイル（.gguf）を選べます。",
+                    )
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(color(t.ink_secondary))
+                    .w_full()
+                    .wrap(),
+                ),
+        )
+        .child(models_folder_el(s, resolved));
+    match &s.models_scan {
+        Ok(options) => {
+            content = content
+                .child(models_task_group_el(
+                    "models-asr",
+                    Task::Recognition,
+                    &options.asr,
+                    resolved,
+                ))
+                .child(models_task_group_el(
+                    "models-vad",
+                    Task::Detection,
+                    &options.vad,
+                    resolved,
+                ))
+                .child(models_task_group_el(
+                    "models-diarization",
+                    Task::Diarization,
+                    &options.diarization,
+                    resolved,
+                ));
+        }
+        Err(error) => {
+            content = content.child(
+                text(format!("モデルを読み込めません: {error}"))
+                    .key("models-scan-error")
+                    .font(text_style(CONTROL_FONT))
+                    .color(color(t.danger))
+                    .w_full()
+                    .wrap(),
+            );
+        }
+    }
+    if !s.unusable_models.is_empty() {
+        let mut unusable = col().key("models-unusable").w_full().gap(8.0).child(
+            text(format!(
+                "読み込めなかったモデル（{} 件）",
+                s.unusable_models.len()
+            ))
+            .font(TextStyle::new(12.5, 600.0))
+            .color(color(t.warning))
+            .w_full(),
+        );
+        for (index, (name, reason)) in s.unusable_models.iter().enumerate() {
+            unusable = unusable.child(
+                col()
+                    .key(format!("models-unusable-{index}"))
+                    .w_full()
+                    .gap(2.0)
+                    .child(
+                        text(name.clone())
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(color(t.ink_primary))
+                            .w_full()
+                            .wrap(),
+                    )
+                    .child(
+                        text(reason.clone())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(color(t.ink_secondary))
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        content = content.child(unusable);
+    }
+    content
+}
+
+fn models_folder_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let change = secondary_button(
+        "models-change-folder",
+        "フォルダーを変更…",
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|_state: &mut UiState, tx: &mut Tx| open_models_folder_dialog(tx));
+    let rescan = secondary_button(
+        "models-rescan",
+        "再読み込み",
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|state: &mut UiState, tx: &mut Tx| {
+        state.rescan_models();
+        tx.instant();
+    });
+    let mut buttons = row()
+        .key("models-folder-actions")
+        .items_center()
+        .gap(8.0)
+        .child(change)
+        .child(rescan);
+    if s.settings.models_folder.is_some() {
+        let reset = secondary_button(
+            "models-reset-folder",
+            "既定に戻す",
+            &t,
+            resolved,
+            text_style(CONTROL_FONT),
+        )
+        .on_press(|state: &mut UiState, tx: &mut Tx| {
+            state.reset_models_folder();
+            tx.instant();
+        });
+        buttons = buttons.child(reset);
+    }
+    col()
+        .key("models-folder")
+        .w_full()
+        .gap(8.0)
+        .child(section_label("現在のモデルフォルダー", &t))
+        .child(
+            text(s.models_folder.display().to_string())
+                .font(TextStyle::new(12.5, 500.0))
+                .color(color(t.ink_primary))
+                .w_full()
+                .wrap(),
+        )
+        .child(buttons)
+}
+
+fn models_task_group_el(
+    key: &str,
+    task: Task,
+    options: &[ModelOption],
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let mut group = col().key(key).w_full().gap(6.0).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(task.japanese().to_owned())
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(color(t.ink_primary)),
+            )
+            .child(
+                text(format!("{} 件", options.len()))
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(color(t.ink_secondary)),
+            ),
+    );
+    if options.is_empty() {
+        group = group.child(
+            text("モデルが見つかりません")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(color(t.ink_secondary)),
+        );
+    } else {
+        for (index, option) in options.iter().enumerate() {
+            group = group.child(
+                row()
+                    .key(format!("{key}-item-{index}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .child(
+                        text(option.id.clone())
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(color(t.ink_primary))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+    group
 }
 
 fn choice_for_entry(entry: &Entry, folder: &Path) -> Option<ModelChoice> {
@@ -2410,64 +2893,498 @@ fn missing_model_message(slot: Slot) -> &'static str {
     }
 }
 
-fn setup_section(label: &str, t: &SemanticTokens, children: Vec<El>) -> El {
+fn workbench_screen_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut screen = col()
+        .key("workbench-screen")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(color(t.bg_base))
+        .child(workbench_header_el(resolved));
+    if let Some(notice) = notice_strip_el(s, resolved) {
+        screen = screen.child(notice);
+    }
+    screen.child(if s.drag_hover && !s.session.is_busy() {
+        drag_overlay_el(resolved)
+    } else {
+        workbench_body_el(s, resolved)
+    })
+}
+
+fn workbench_header_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let settings = flat_button(
+        "settings-trigger",
+        "詳細設定",
+        t.bg_chrome,
+        t.ink_primary,
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|state: &mut UiState| {
+        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+    });
+    row()
+        .key("workbench-header")
+        .w_full()
+        .h(HEADER_HEIGHT_PX)
+        .px(16.0)
+        .gap(10.0)
+        .items_center()
+        .fill(color(t.bg_chrome))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(
+            text("umayado")
+                .font(TextStyle::new(14.0, 600.0))
+                .color(color(t.ink_primary)),
+        )
+        .child(
+            text("音声文字起こし")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary)),
+        )
+        .child(spacer())
+        .child(settings)
+}
+
+fn workbench_body_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    row()
+        .key("workbench-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(workbench_left_el(s, resolved))
+        .child(workbench_right_el(s, resolved))
+}
+
+fn workbench_left_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut content = col()
+        .key("workbench-left-content")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(28.0)
+        .gap(24.0)
+        .child(recording_section_el(s, resolved))
+        .child(output_section_el(s, resolved));
+    if shows_resume_notice(s) {
+        content = content.child(resume_notice_el(s, resolved));
+    }
+    content = content.child(spacer()).child(formats_note_el(resolved));
     col()
+        .key("workbench-left")
+        .w_frac(WORKBENCH_LEFT_FRAC)
+        .h_full()
+        .min_h(0.0)
+        .fill(color(t.bg_surface))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(t.border_subtle))
+        .child(content)
+}
+
+fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut section = col()
+        .key("recording-section")
+        .w_full()
+        .gap(8.0)
+        .child(section_label("録音ファイル", &t));
+    match s.session.setup_input() {
+        Some(input) => {
+            let path = input.as_path();
+            let name = display_file_name(path);
+            section = section.child(
+                text(name)
+                    .font(TextStyle::new(17.0, 600.0))
+                    .color(color(t.ink_primary))
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            );
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                section = section.child(
+                    text(parent.display().to_string())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            section = section
+                .child(
+                    row().w_full().child(
+                        secondary_button(
+                            "workbench-open",
+                            "別の録音を参照…",
+                            &t,
+                            resolved,
+                            text_style(CONTROL_FONT),
+                        )
+                        .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx)),
+                    ),
+                )
+                .child(
+                    text("別の録音をドロップして差し替えられます")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .wrap(),
+                );
+        }
+        None => {
+            section = section
+                .gap(10.0)
+                .child(
+                    text("録音ファイルを開く")
+                        .font(TextStyle::new(19.0, 600.0))
+                        .color(color(t.ink_primary))
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text("音声ファイルをここへドロップ、または参照して選びます")
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    row().w_full().child(
+                        secondary_button(
+                            "workbench-open",
+                            "ファイルを参照…",
+                            &t,
+                            resolved,
+                            text_style(CONTROL_FONT),
+                        )
+                        .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx)),
+                    ),
+                );
+        }
+    }
+    section
+}
+
+fn display_folder(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        "現在のフォルダー".to_owned()
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let Some(output) = s.session.setup_output() else {
+        return col()
+            .key("output-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_label("出力ファイル", &t))
+            .child(
+                text("録音を選ぶと、出力ファイル名と保存場所を設定できます")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(color(t.ink_secondary))
+                    .w_full()
+                    .wrap(),
+            );
+    };
+    let dir = output
+        .as_path()
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    let dir_for_dialog = dir.clone();
+    let input = text_input(&s.output_name_edit, TextStyle::new(13.0, 500.0))
+        .key("output-name-input")
+        .single_line()
+        .label("出力ファイル名")
+        .placeholder("出力ファイル名", color(t.ink_muted))
+        .color(color(t.ink_primary))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .radius(4.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_strong))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .on_edit(|state: &mut UiState| &mut state.output_name_edit);
+    let mut section = col()
+        .key("output-section")
+        .w_full()
+        .gap(8.0)
+        .child(section_label("出力ファイル", &t))
+        .child(
+            col()
+                .key("output-file-name")
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("ファイル名")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(color(t.ink_secondary)),
+                )
+                .child(input),
+        );
+    if let Some(error) = s.output_name_error {
+        section = section.child(
+            text(error.to_owned())
+                .key("output-name-error")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(color(t.danger))
+                .w_full()
+                .wrap(),
+        );
+    }
+    let folder_button = secondary_button(
+        "output-folder-button",
+        "変更…",
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(move |_state: &mut UiState, tx: &mut Tx| {
+        open_output_folder_dialog(Some(dir_for_dialog.clone()), tx);
+    });
+    section.child(
+        row()
+            .key("output-folder-row")
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("保存場所")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(color(t.ink_secondary)),
+                    )
+                    .child(
+                        text(display_folder(&dir))
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(color(t.ink_secondary))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            )
+            .child(folder_button),
+    )
+}
+
+fn shows_resume_notice(s: &UiState) -> bool {
+    s.resume_checkpoint_exists
+        && !s
+            .notice()
+            .is_some_and(|(notice, _)| notice == Notice::Failure)
+}
+
+fn resume_notice_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let file_name = s
+        .session
+        .setup_output()
+        .map(|output| format!("{}.rsm", display_file_name(output.as_path())))
+        .unwrap_or_else(|| ".rsm".to_owned());
+    col()
+        .key("resume-notice")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(3.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_subtle))
+        .radius(4.0)
+        .child(
+            text("途中までの記録があります")
+                .font(TextStyle::new(12.5, 600.0))
+                .color(color(t.ink_primary))
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(file_name)
+                .font(TextStyle::new(11.0, 500.0).mono())
+                .color(color(t.ink_secondary))
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text("同じ設定なら続きから再開します")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn formats_note_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    col()
+        .key("formats-note")
+        .w_full()
+        .gap(3.0)
+        .child(
+            text("読み込める形式")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary)),
+        )
+        .child(
+            text("wav / mp3 / m4a / mp4 / flac / ogg / opus / aac / mkv / webm")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn workbench_right_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let empty = ModelOptions::default();
+    let options = match &s.models_scan {
+        Ok(options) => options,
+        Err(_) => &empty,
+    };
+    let content = col()
+        .key("workbench-settings-content")
+        .w_full()
+        .px(32.0)
+        .py(26.0)
+        .gap(20.0)
+        .child(
+            col()
+                .key("workbench-settings-heading")
+                .w_full()
+                .gap(3.0)
+                .child(
+                    text("書き起こし設定")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text("録音を選ぶ前でも変更できます")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary)),
+                ),
+        )
+        .child(model_section_el(
+            s,
+            Slot::Asr,
+            "asr",
+            "音声認識モデル（ASR）",
+            &options.asr,
+            resolved,
+        ))
+        .child(model_section_el(
+            s,
+            Slot::Vad,
+            "vad",
+            "VAD モデル（音声区間検出）",
+            &options.vad,
+            resolved,
+        ))
+        .child(diarization_section_el(s, &options.diarization, resolved));
+    let scroller = col()
+        .key("workbench-settings-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content);
+    col()
+        .key("workbench-right")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(color(t.bg_base))
+        .child(scroller)
+        .child(workbench_action_bar_el(s, resolved))
+}
+
+fn empty_models_el(s: &UiState, key_prefix: &str, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let message = match &s.models_scan {
+        Err(error) => format!("モデルを読み込めません: {error}"),
+        Ok(_) => "モデルが見つかりません".to_owned(),
+    };
+    col()
+        .key(format!("{key_prefix}-empty"))
         .w_full()
         .gap(6.0)
-        .child(section_label(label, t))
-        .children(children)
+        .child(
+            text(message)
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row().w_full().child(
+                secondary_button(
+                    &format!("{key_prefix}-open-models"),
+                    "モデル管理を開く",
+                    &t,
+                    resolved,
+                    text_style(CONTROL_FONT),
+                )
+                .on_press(|state: &mut UiState| {
+                    state.screen = ActiveScreen::Settings(SettingsSection::Models);
+                }),
+            ),
+        )
 }
 
-fn folder_line(folder: &Path, t: &SemanticTokens) -> El {
-    text(format!("フォルダー: {}", folder.display()))
-        .font(text_style(SMALL_FONT))
-        .color(color(t.ink_secondary))
-        .w_full()
-        .wrap()
-}
-
-fn model_options_section(
+fn model_section_el(
     s: &UiState,
     slot: Slot,
+    key_prefix: &str,
     label: &str,
     options: &[ModelOption],
-    installed: &InstalledModels,
     resolved: &ResolvedTheme,
 ) -> El {
     let t = resolved.tokens;
-    let mut children = Vec::new();
+    let installed = s.installed_models();
+    let selected = s.settings.job.settled(slot, &installed).map(str::to_owned);
+    let mut children = vec![section_label(label, &t)];
     if options.is_empty() {
-        children.push(
-            text("モデルが見つかりません")
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.ink_secondary)),
-        );
-        children.push(folder_line(&s.models_folder, &t));
+        children.push(empty_models_el(s, key_prefix, resolved));
     } else {
-        let selected = s.settings.job.settled(slot, installed);
+        let mut rows = col().key(format!("{key_prefix}-options")).w_full().gap(1.0);
         for (index, option) in options.iter().enumerate() {
             let key = match slot {
                 Slot::Asr => format!("asr-option-{index}"),
                 Slot::Vad => format!("vad-option-{index}"),
                 Slot::Diarizer => format!("diarization-option-{index}"),
             };
-            let is_selected = selected == Some(option.id.as_str());
+            let is_selected = selected.as_deref() == Some(option.id.as_str());
             let id = option.id.clone();
-            children.push(
-                menu_option(&key, &option.id, is_selected, t.bg_base, &t, resolved)
+            rows = rows.child(
+                radio_option(&key, &option.id, is_selected, &t, resolved)
                     .on_press(move |state: &mut UiState| state.choose_model(slot, &id)),
             );
         }
+        children.push(rows);
     }
-    setup_section(label, &t, children)
+    col()
+        .key(format!("{key_prefix}-section"))
+        .w_full()
+        .gap(7.0)
+        .children(children)
 }
 
-fn diarization_section(s: &UiState, resolved: &ResolvedTheme) -> El {
+fn diarization_section_el(s: &UiState, options: &[ModelOption], resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let options = match &s.models_scan {
-        Ok(options) => &options.diarization[..],
-        Err(_) => &[],
-    };
     let installed = s.installed_models();
     let has_model = !options.is_empty();
     let shown_on = s.settings.job.diarize && has_model;
@@ -2479,168 +3396,290 @@ fn diarization_section(s: &UiState, resolved: &ResolvedTheme) -> El {
             .focusable(false)
             .cursor(Cursor::Default)
     };
-    let off = segmented_option("diarize-off", "なし", !shown_on, &t, resolved);
-    let off = if has_model {
-        off.on_press(|state: &mut UiState| state.set_diarize(false))
-    } else {
-        off
-    };
+    let off = segmented_option("diarize-off", "なし", !shown_on, &t, resolved)
+        .on_press(|state: &mut UiState| state.set_diarize(false));
     let segmented = row()
-        .w(220.0)
+        .key("diarize-toggle")
+        .w(196.0)
         .gap(2.0)
         .padding(2.0)
         .radius(4.0)
         .fill(color(t.bg_chrome))
         .children(vec![on, off]);
-    let mut children = vec![segmented];
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .child(section_label("話者分離", &t).grow(1.0))
+        .child(segmented);
+    let mut section = col()
+        .key("diarization-section")
+        .w_full()
+        .gap(7.0)
+        .child(header);
     if !has_model {
-        children.push(
-            text("モデルが見つかりません")
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.ink_secondary)),
-        );
-        children.push(folder_line(&s.models_folder, &t));
+        section = section.child(empty_models_el(s, "diarization", resolved));
     } else if s.settings.job.diarize {
-        let selected = s.settings.job.settled(Slot::Diarizer, &installed);
+        let selected = s
+            .settings
+            .job
+            .settled(Slot::Diarizer, &installed)
+            .map(str::to_owned);
+        let mut rows = col().key("diarization-options").w_full().gap(1.0);
         for (index, option) in options.iter().enumerate() {
             let key = format!("diarization-option-{index}");
-            let is_selected = selected == Some(option.id.as_str());
+            let is_selected = selected.as_deref() == Some(option.id.as_str());
             let id = option.id.clone();
-            children.push(
-                menu_option(&key, &option.id, is_selected, t.bg_base, &t, resolved)
+            rows = rows.child(
+                radio_option(&key, &option.id, is_selected, &t, resolved)
                     .on_press(move |state: &mut UiState| state.choose_model(Slot::Diarizer, &id)),
             );
         }
+        section = section.child(rows);
     }
-    setup_section(Task::Diarization.japanese(), &t, children)
+    section
 }
 
-fn setup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let Some(input) = s.session.setup_input() else {
-        return el();
-    };
-    let input_path = input.as_path();
-    let file_name = display_file_name(input_path);
-    let folder = input_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf);
-    let output = input.default_output();
-    let output_name = display_file_name(output.as_path());
-
-    let mut recording_children = vec![
-        text(file_name)
-            .font(TextStyle::new(15.0, 600.0))
-            .color(color(t.ink_primary))
-            .w_full()
-            .min_w(0.0)
-            .truncate(),
-    ];
-    if let Some(folder) = &folder {
-        recording_children.push(
-            text(folder.display().to_string())
-                .font(text_style(SMALL_FONT))
-                .color(color(t.ink_secondary))
-                .w_full()
-                .min_w(0.0)
-                .truncate(),
-        );
-    }
-    let recording = setup_section("録音", &t, recording_children);
-    let output = setup_section(
-        "保存先",
-        &t,
-        vec![
-            text(output_name)
-                .font(TextStyle::new(13.0, 500.0))
-                .color(color(t.ink_primary))
-                .w_full()
-                .min_w(0.0)
-                .truncate(),
-        ],
-    );
-
-    let empty = ModelOptions::default();
-    let options = match &s.models_scan {
-        Ok(options) => options,
-        Err(_) => &empty,
-    };
+    let has_input = s.session.setup_input().is_some();
     let installed = s.installed_models();
-
-    let mut panel = col()
-        .key("setup-panel")
-        .w(560.0)
-        .max_w_full()
-        .gap(18.0)
-        .child(recording)
-        .child(output);
-    if let Err(error) = &s.models_scan {
-        panel = panel.child(
-            text(format!("モデルを読み込めません: {error}"))
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.ink_secondary))
-                .w_full()
-                .wrap(),
-        );
-    }
-    panel = panel
-        .child(model_options_section(
-            s,
-            Slot::Asr,
-            Task::Recognition.japanese(),
-            &options.asr,
-            &installed,
-            resolved,
-        ))
-        .child(model_options_section(
-            s,
-            Slot::Vad,
-            Task::Detection.japanese(),
-            &options.vad,
-            &installed,
-            resolved,
-        ))
-        .child(diarization_section(s, resolved));
-
     let plan = s.settings.job.settle(&installed);
-    let start = if matches!(plan, ModelPlan::Ready(_)) {
-        accent_button("setup-start", "開始", &t, resolved, text_style(MASTER_FONT))
-            .on_press(|state: &mut UiState, tx: &mut Tx| state.start_from_panel(tx))
+    let ready = has_input && s.output_name_error.is_none() && matches!(plan, ModelPlan::Ready(_));
+    let (message, message_color) = if let Some(error) = s.output_name_error {
+        (error.to_owned(), t.danger)
+    } else if !has_input {
+        ("録音を入れると開始できます".to_owned(), t.ink_secondary)
+    } else if let ModelPlan::Missing(slot) = plan {
+        (missing_model_message(slot).to_owned(), t.ink_secondary)
+    } else {
+        ("準備ができました".to_owned(), t.ink_secondary)
+    };
+    let start = if ready {
+        accent_button_with_padding(
+            "setup-start",
+            "開始",
+            22.0,
+            8.0,
+            &t,
+            resolved,
+            text_style(MASTER_FONT),
+        )
+        .min_w(96.0)
+        .h(34.0)
+        .center()
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.start_from_panel(tx))
     } else {
         el().key("setup-start")
             .role("button")
             .label("開始")
             .focusable(true)
             .aria_disabled(true)
-            .px(14.0)
-            .py(6.0)
+            .cursor(Cursor::Default)
+            .min_w(96.0)
+            .h(34.0)
+            .px(22.0)
+            .py(8.0)
             .radius(5.0)
             .fill(color(t.bg_chrome))
+            .border(1.0, color(t.border_subtle))
+            .center()
             .child(
                 text("開始")
                     .font(text_style(MASTER_FONT))
                     .color(color(t.ink_secondary)),
             )
     };
-    let mut start_row = row().w_full().items_center().gap(12.0).child(start);
-    if let ModelPlan::Missing(slot) = plan {
-        start_row = start_row.child(
-            text(missing_model_message(slot))
+    row()
+        .key("workbench-action-bar")
+        .w_full()
+        .px(28.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .fill(color(t.bg_base))
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle))
+        .child(
+            text(message)
+                .key("workbench-readiness")
                 .font(text_style(CONTROL_FONT))
-                .color(color(t.ink_secondary))
+                .color(color(message_color))
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap(),
-        );
-    }
-    panel = panel.child(start_row);
+        )
+        .child(start)
+}
 
-    let content = row().w_full().justify_center().padding(28.0).child(panel);
+fn drag_overlay_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
     col()
-        .key("setup-scroll")
+        .key("workbench-drop-overlay")
         .w_full()
         .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .justify_center()
+        .gap(8.0)
+        .fill(color(t.accent_surface))
+        .border(2.0, color(t.accent_primary))
+        .child(
+            text("離すとこの録音を読み込みます")
+                .font(TextStyle::new(18.0, 600.0))
+                .color(color(t.ink_primary)),
+        )
+        .child(
+            text("すぐには始まりません。設定を確認してから開始します")
+                .font(TextStyle::new(12.5, 400.0))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn open_output_folder_dialog(directory: Option<PathBuf>, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "保存先フォルダーを選ぶ".to_owned(),
+        directory,
+        ..Default::default()
+    };
+    tx.open_folder(
+        options,
+        |state: &mut UiState, result, tx: &mut Tx| match result {
+            Ok(Some(folder)) => {
+                state.change_output_folder(folder);
+                tx.instant();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                state.local_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
+            }
+        },
+    );
+}
+
+fn open_models_folder_dialog(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "モデルフォルダーを選ぶ".to_owned(),
+        ..Default::default()
+    };
+    tx.open_folder(
+        options,
+        |state: &mut UiState, result, tx: &mut Tx| match result {
+            Ok(Some(folder)) => {
+                state.set_models_folder(folder);
+                tx.instant();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                state.local_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
+            }
+        },
+    );
+}
+
+fn settings_screen_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsSection) -> El {
+    let t = resolved.tokens;
+    let mut screen = col()
+        .key("settings-screen")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(color(t.bg_base))
+        .child(settings_header_el(resolved));
+    if let Some(notice) = notice_strip_el(s, resolved) {
+        screen = screen.child(notice);
+    }
+    screen.child(
+        row()
+            .key("settings-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(settings_sidebar_el(resolved, section))
+            .child(settings_content_el(s, resolved, section)),
+    )
+}
+
+fn settings_header_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let back = flat_button(
+        "settings-back",
+        "← 戻る",
+        t.bg_chrome,
+        t.ink_primary,
+        &t,
+        resolved,
+        text_style(MASTER_FONT),
+    )
+    .on_press(|state: &mut UiState| {
+        state.screen = ActiveScreen::Workspace;
+    });
+    row()
+        .key("settings-header")
+        .w_full()
+        .h(HEADER_HEIGHT_PX)
+        .px(16.0)
+        .gap(12.0)
+        .items_center()
+        .fill(color(t.bg_chrome))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(back)
+        .child(vertical_separator(&t))
+        .child(
+            text("詳細設定")
+                .font(TextStyle::new(14.0, 600.0))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El {
+    let t = resolved.tokens;
+    col()
+        .key("settings-sidebar")
+        .w(SETTINGS_SIDEBAR_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .px(12.0)
+        .py(18.0)
+        .gap(2.0)
+        .fill(color(t.bg_surface))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(t.border_subtle))
+        .child(
+            nav_option(
+                "settings-nav-appearance",
+                "表示とフォント",
+                section == SettingsSection::Appearance,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+            }),
+        )
+        .child(
+            nav_option(
+                "settings-nav-models",
+                "モデル管理",
+                section == SettingsSection::Models,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.screen = ActiveScreen::Settings(SettingsSection::Models);
+            }),
+        )
+}
+
+fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsSection) -> El {
+    let t = resolved.tokens;
+    let content = match section {
+        SettingsSection::Appearance => appearance_settings_el(s, resolved),
+        SettingsSection::Models => models_settings_el(s, resolved),
+    };
+    col()
+        .key("settings-content")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .min_h(0.0)
         .fill(color(t.bg_base))
         .scroll(ScrollSpec {
@@ -2651,12 +3690,12 @@ fn setup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
-        if s.popover.is_some() {
-            s.popover = None;
-            return true;
-        }
         if let Some((notice, _)) = s.notice() {
             s.dismiss(notice);
+            return true;
+        }
+        if s.screen != ActiveScreen::Workspace {
+            s.screen = ActiveScreen::Workspace;
             return true;
         }
         return false;
@@ -2750,7 +3789,7 @@ mod tests {
     fn escape_closes_only_the_notice_on_screen() {
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
-        let mut state = UiState::new(handle, host_for(true), PathBuf::new(), false, None);
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_failed_fixture();
         state.settings_error = Some("保存できません".to_owned());
         state.local_error = Some("開けません".to_owned());
@@ -2766,6 +3805,171 @@ mod tests {
         }
         assert!(!on_key(&mut state, &escape, &mut tx));
         assert_eq!(seen, [Notice::Failure, Notice::Settings, Notice::Local]);
+    }
+
+    #[test]
+    fn escape_leaves_settings_only_after_the_notice_on_screen() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
+        state.local_error = Some("開けません".to_owned());
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        let mut tx = Tx::default();
+        assert!(on_key(&mut state, &escape, &mut tx));
+        assert_eq!(state.notice().map(|(notice, _)| notice), None);
+        assert_eq!(
+            state.screen,
+            ActiveScreen::Settings(SettingsSection::Models)
+        );
+        assert!(on_key(&mut state, &escape, &mut tx));
+        assert_eq!(state.screen, ActiveScreen::Workspace);
+        assert!(matches!(
+            state.session.state(),
+            SessionState::Completed { .. }
+        ));
+        assert!(!on_key(&mut state, &escape, &mut tx));
+    }
+
+    #[test]
+    fn editing_the_output_name_validates_and_updates_the_session() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+        assert!(state.session.setup_output().is_some());
+        let mut tx = Tx::default();
+
+        state.output_name_edit.replace_text("別名.txt");
+        assert!(state.poll(Instant::now(), &mut tx));
+        assert_eq!(state.output_name_error, None);
+        assert_eq!(
+            state
+                .session
+                .setup_output()
+                .map(|output| display_file_name(output.as_path())),
+            Some("別名.txt".to_owned())
+        );
+
+        let before = state.session.setup_output().cloned();
+        state.output_name_edit.replace_text("bad/name.txt");
+        assert!(state.poll(Instant::now(), &mut tx));
+        assert!(state.output_name_error.is_some());
+        assert_eq!(state.session.setup_output(), before.as_ref());
+
+        state.output_name_edit.replace_text("  整った.txt  ");
+        assert!(state.poll(Instant::now(), &mut tx));
+        assert_eq!(state.output_name_error, None);
+        assert_eq!(
+            state
+                .session
+                .setup_output()
+                .map(|output| display_file_name(output.as_path())),
+            Some("整った.txt".to_owned())
+        );
+
+        state.change_output_folder(PathBuf::from("別フォルダー"));
+        assert_eq!(
+            state
+                .session
+                .setup_output()
+                .map(|output| output.as_path().to_path_buf()),
+            Some(PathBuf::from("別フォルダー").join("整った.txt"))
+        );
+    }
+
+    #[test]
+    fn resume_checkpoint_cache_refreshes_when_the_output_changes_or_the_worker_exits() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let dir = std::env::temp_dir().join(format!("umayado-gui-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("会議.wav");
+        let output = dir.join("会議.txt");
+        std::fs::write(&input, b"audio").unwrap();
+        state.dispatch(UiAction::PickFile(input));
+        assert_eq!(state.output_name_edit.text, "会議.txt");
+        assert!(!state.resume_checkpoint_exists);
+
+        let journal = umayado::app::state_path(&output);
+        std::fs::write(&journal, b"state").unwrap();
+        state.output_name_edit.replace_text("会議2.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(!state.resume_checkpoint_exists);
+        state.output_name_edit.replace_text("会議.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.resume_checkpoint_exists);
+
+        std::fs::remove_file(&journal).unwrap();
+        state.dispatch(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: false,
+        });
+        assert!(!state.resume_checkpoint_exists);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_folder_precedence_and_overrides_are_remembered() {
+        let dir = std::env::temp_dir().join(format!("umayado-gui-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings_dir = dir.join("settings");
+        let env_models = dir.join("env-models");
+        let settings_models = dir.join("settings-models");
+        std::fs::create_dir_all(&settings_dir).unwrap();
+        std::fs::create_dir_all(&env_models).unwrap();
+        std::fs::create_dir_all(&settings_models).unwrap();
+        let settings_path = settings_dir.join("settings.txt");
+        let settings = Settings {
+            models_folder: Some(settings_models.to_string_lossy().into_owned()),
+            ..Settings::default()
+        };
+        settings_file::save(&settings_path, &settings).unwrap();
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let state = UiState::new(
+            handle,
+            host_for(true),
+            None,
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(state.models_folder, settings_models);
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut overridden = UiState::new(
+            handle,
+            host_for(true),
+            Some(env_models.clone()),
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(overridden.models_folder, env_models);
+
+        let changed = dir.join("changed-models");
+        std::fs::create_dir_all(&changed).unwrap();
+        overridden.set_models_folder(changed.clone());
+        assert_eq!(overridden.models_folder, changed);
+        assert_eq!(
+            settings_file::load(&settings_path).unwrap().models_folder,
+            Some(changed.to_string_lossy().into_owned())
+        );
+        overridden.reset_models_folder();
+        assert_eq!(overridden.models_folder, default_models_folder());
+        assert_eq!(overridden.settings.models_folder, None);
+        assert_eq!(
+            settings_file::load(&settings_path).unwrap().models_folder,
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2794,6 +3998,9 @@ mod tests {
                 ("muted elevated", t.ink_secondary, t.bg_elevated),
                 ("primary selected", t.ink_primary, t.accent_surface),
                 ("pending on selected", t.ink_secondary, t.accent_surface),
+                ("radio dot", t.accent_primary, t.bg_base),
+                ("danger base", t.danger, t.bg_base),
+                ("warning base", t.warning, t.bg_base),
                 ("danger on surface", t.danger, t.danger_surface),
                 (
                     "danger hover",

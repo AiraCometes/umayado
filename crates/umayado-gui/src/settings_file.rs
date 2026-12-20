@@ -98,6 +98,7 @@ mod tests {
                 },
                 font: FontConfig::new(Some("Yu Mincho".to_owned()), 19, 180),
             },
+            models_folder: Some("D:\\models".to_owned()),
         }
     }
 

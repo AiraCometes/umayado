@@ -12,7 +12,7 @@ use umayado_ui_model::layout::{FontConfig, ViewPreset};
 use umayado_ui_model::session::UiAction;
 use umayado_ui_model::theme::{PaletteId, ThemeMode};
 
-use crate::app::{Popover, Probe, UiState};
+use crate::app::{ActiveScreen, Probe, SettingsSection, UiState};
 
 pub(crate) fn spawn_coordinator(
     handle: AppHandle<UiState>,
@@ -63,15 +63,202 @@ fn run_capture(
             FontConfig::default(),
         );
     });
+    settle(170);
+    shot(handle, out_dir, "w01-start-empty-light-1000x700.png")?;
+
+    resize(window, 1280.0, 800.0);
+    settle(150);
+    shot(handle, out_dir, "w02-start-empty-light-1280x800.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(170);
+    shot(handle, out_dir, "w03-start-empty-dark-1280x800.png")?;
+
+    resize(window, 1000.0, 700.0);
+    settle(150);
+    shot(handle, out_dir, "w04-start-empty-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_drag_hover(true);
+    });
+    settle(170);
+    shot(handle, out_dir, "w05-drop-hover-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_drag_hover(true);
+    });
+    settle(170);
+    shot(handle, out_dir, "w06-drop-hover-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_drag_hover(false);
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_setup_ready_fixture();
+    });
+    settle(190);
+    shot(handle, out_dir, "w07-setup-ready-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(170);
+    shot(handle, out_dir, "w08-setup-ready-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_setup_many_models_fixture();
+    });
+    settle(190);
+    shot(handle, out_dir, "w09-setup-many-models-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_missing_model_fixture();
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w10-setup-missing-model-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_setup_fixture();
+        state.set_output_name_for_capture("会議/不良.txt");
+    });
+    settle(190);
+    shot(handle, out_dir, "w11-setup-invalid-name-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_failed_fixture();
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w12-setup-refusal-notice-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_completed_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w13-settings-appearance-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Dracula,
+            FontConfig::default(),
+        );
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w14-settings-appearance-dracula-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_models_settings_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
+    });
+    settle(190);
+    shot(handle, out_dir, "w15-settings-models-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_unusable_models_for_capture(vec![(
+            "broken-model.gguf".to_owned(),
+            "GGUF ヘッダーを読み取れませんでした。".to_owned(),
+        )]);
+    });
     settle(160);
-    shot(handle, out_dir, "01-empty-taku-light-1000x700.png")?;
+    shot(
+        handle,
+        out_dir,
+        "w16-settings-models-unusable-light-1000x700.png",
+    )?;
 
-    update(handle, |state| state.set_drag_hover(true));
-    settle(140);
-    shot(handle, out_dir, "02-drop-hover-taku-light-1000x700.png")?;
-    update(handle, |state| state.set_drag_hover(false));
-    settle(100);
-
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_drag_hover(false);
+    });
+    settle(120);
     update(handle, UiState::prepare_demo_and_start);
     wait_for(handle, Duration::from_secs(10), "streaming rows", |probe| {
         probe.running && probe.rows >= 6 && probe.provisional >= 2 && probe.eta && probe.inhibited
@@ -280,42 +467,8 @@ fn run_capture(
             PaletteId::Standard,
             FontConfig::default(),
         );
-        state.set_popover(Some(Popover::Settings));
-    });
-    settle(170);
-    shot(handle, out_dir, "24-settings-open-taku-light-1000x700.png")?;
-
-    update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Dark,
-            PaletteId::Dracula,
-            FontConfig::default(),
-        );
-        state.set_popover(Some(Popover::Settings));
-    });
-    settle(170);
-    shot(
-        handle,
-        out_dir,
-        "25-settings-open-dracula-hint-1000x700.png",
-    )?;
-
-    update(handle, |state| {
-        state.set_popover(None);
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
     });
     settle(120);
-
-    update(handle, UiState::load_failed_fixture);
-    settle(180);
-    shot(handle, out_dir, "26-failed-refusal-taku-light-1000x700.png")?;
-
     load_fixture_top(handle);
     let family = installed_families()
         .iter()
@@ -362,45 +515,6 @@ fn run_capture(
     })?;
     settle(140);
     shot(handle, out_dir, "28-selected-row-taku-light-1000x700.png")?;
-
-    update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
-        state.load_setup_fixture();
-    });
-    settle(180);
-    shot(handle, out_dir, "29-setup-taku-light-1000x700.png")?;
-
-    update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Dark,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
-    });
-    settle(160);
-    shot(handle, out_dir, "30-setup-taku-dark-1000x700.png")?;
-
-    update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
-        state.load_missing_model_fixture();
-    });
-    settle(180);
-    shot(
-        handle,
-        out_dir,
-        "31-setup-missing-model-taku-light-1000x700.png",
-    )?;
     Ok(())
 }
 

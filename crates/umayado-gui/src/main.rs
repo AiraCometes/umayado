@@ -28,7 +28,7 @@ fn main() {
         .map(PathBuf::from);
     let capture_requested = capture_dir.is_some();
     let host = app::host_for(demo || capture_requested);
-    let models_folder = app::models_folder();
+    let models_folder = app::env_models_folder();
     let settings_path = if demo || capture_requested {
         None
     } else {
