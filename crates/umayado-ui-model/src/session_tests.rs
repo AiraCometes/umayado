@@ -126,19 +126,40 @@ fn output_names_are_trimmed_and_joined_under_the_folder() {
         Ok(dir.join("会議.txt"))
     );
     assert_eq!(
-        compose_output_path(dir, " \t会議.txt \t\n"),
+        compose_output_path(dir, "  会議.txt"),
+        Ok(dir.join("会議.txt"))
+    );
+    assert_eq!(
+        compose_output_path(dir, "\u{3000}会議.txt"),
         Ok(dir.join("会議.txt"))
     );
     assert_eq!(
         compose_output_path(dir, "a b(1).txt"),
         Ok(dir.join("a b(1).txt"))
     );
+    assert_eq!(compose_output_path(dir, ".hidden"), Ok(dir.join(".hidden")));
+    for name in [
+        "console.txt",
+        "com0.txt",
+        "com10.txt",
+        "lpt0.txt",
+        "lpt10.txt",
+        "aux_notes.txt",
+        "prn2.txt",
+        "COM¹0.txt",
+    ] {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Ok(dir.join(name)),
+            "{name:?}"
+        );
+    }
 }
 
 #[test]
 fn output_names_with_empty_or_reserved_words_are_refused() {
     let dir = Path::new("出力");
-    for name in ["", "   ", "\t\n"] {
+    for name in ["", "   "] {
         assert_eq!(
             compose_output_path(dir, name),
             Err(OutputNameError::Empty),
@@ -155,10 +176,67 @@ fn output_names_with_empty_or_reserved_words_are_refused() {
 }
 
 #[test]
+fn output_names_with_reserved_windows_device_names_are_refused() {
+    let dir = Path::new("出力");
+    let mut reserved: Vec<String> = [
+        "CON",
+        "con",
+        "Con.txt",
+        "PRN",
+        "prn.log",
+        "AUX",
+        "aux.txt",
+        "NUL",
+        "nul.txt",
+        "CoM¹.log",
+        "com²",
+        "COM³.txt",
+        "lpt³",
+        "LPT¹.txt",
+        "LPT²",
+        "CON .txt",
+        "nul .log",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    for digit in 1..=9 {
+        reserved.push(format!("COM{digit}"));
+        reserved.push(format!("com{digit}.txt"));
+        reserved.push(format!("LPT{digit}"));
+        reserved.push(format!("lpt{digit}.log"));
+    }
+    for name in &reserved {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Err(OutputNameError::ReservedName),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
 fn output_names_with_path_separators_or_windows_forbidden_characters_are_refused() {
     let dir = Path::new("出力");
     for name in [
-        "a/b.txt", "a\\b.txt", "/", "\\", "a\0b", "a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b",
+        "a/b.txt",
+        "a\\b.txt",
+        "/",
+        "\\",
+        "a\0b",
+        "a<b",
+        "a>b",
+        "a:b",
+        "a\"b",
+        "a|b",
+        "a?b",
+        "a*b",
+        "a\tb.txt",
+        "\tfoo.txt",
+        "a\nb.txt",
+        "a\rb.txt",
+        "\u{001F}",
+        "a\u{001F}b",
     ] {
         assert_eq!(
             compose_output_path(dir, name),
@@ -171,7 +249,16 @@ fn output_names_with_path_separators_or_windows_forbidden_characters_are_refused
 #[test]
 fn output_names_with_a_trailing_dot_or_space_are_refused() {
     let dir = Path::new("出力");
-    for name in ["foo.", "foo. ", "foo .", "..."] {
+    for name in [
+        "foo.",
+        "foo. ",
+        "foo .",
+        "...",
+        "foo ",
+        " foo ",
+        "foo.\u{3000}",
+        "\u{3000}foo ",
+    ] {
         assert_eq!(
             compose_output_path(dir, name),
             Err(OutputNameError::TrailingDot),
@@ -188,7 +275,7 @@ fn output_name_errors_explain_themselves_in_japanese() {
     );
     assert_eq!(
         OutputNameError::ReservedName.japanese(),
-        "出力ファイル名に . や .. は使えません。"
+        "出力ファイル名に . や ..、予約された名前は使えません。"
     );
     assert_eq!(
         OutputNameError::ForbiddenChar.japanese(),
@@ -882,10 +969,15 @@ proptest! {
                 prop_assert!(!trimmed.is_empty());
                 prop_assert!(trimmed != "." && trimmed != "..");
                 prop_assert!(!trimmed.ends_with('.'));
+                let has_control = name.chars().any(|ch| ch <= '\u{001F}');
+                prop_assert!(!has_control);
+                let has_trailing_space = name.trim_end() != name;
+                prop_assert!(!has_trailing_space);
+                prop_assert!(!is_reserved_device_name(trimmed));
                 prop_assert!(
                     !trimmed.chars().any(|ch| matches!(
                         ch,
-                        '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+                        '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
                     ))
                 );
             }
@@ -900,7 +992,7 @@ proptest! {
     ) {
         let stem: String = stem.into_iter().collect();
         let ext: String = ext.into_iter().collect();
-        let name = format!(" {stem}.{ext}\t");
+        let name = format!(" {stem}.{ext}");
         let dir = Path::new("保存先");
         prop_assert_eq!(
             compose_output_path(dir, &name),

@@ -525,7 +525,7 @@ fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
     update_tx(handle, |_state, tx| {
         tx.scroll_to_y("transcript", 24.0);
     });
-    settle(150);
+    pump_frame(handle)?;
     let (offset_before, max_before) = read_scroll(handle)?;
     if max_before <= offset_before + 80.0 {
         return Err(format!(
@@ -540,7 +540,7 @@ fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
         "append while reading",
         |probe| probe.running && probe.rows >= target_rows,
     )?;
-    settle(150);
+    pump_frame(handle)?;
     let (offset_after, max_after) = read_scroll(handle)?;
     println!(
         "SCROLL_ANCHOR before=({offset_before:.2},{max_before:.2}) after=({offset_after:.2},{max_after:.2})"
@@ -559,7 +559,7 @@ fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
     update_tx(handle, |_state, tx| {
         tx.scroll_to_bottom_instant("transcript");
     });
-    settle(150);
+    pump_frame(handle)?;
     let (offset_tail, max_tail) = read_scroll(handle)?;
     if (offset_tail - max_tail).abs() > 2.0 {
         return Err(format!(
@@ -574,7 +574,7 @@ fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
         "append while at tail",
         |probe| probe.running && probe.rows >= follow_rows,
     )?;
-    settle(150);
+    pump_frame(handle)?;
     let (offset_follow, max_follow) = read_scroll(handle)?;
     println!(
         "SCROLL_FOLLOW tail=({offset_tail:.2},{max_tail:.2}) follow=({offset_follow:.2},{max_follow:.2})"
@@ -590,6 +590,18 @@ fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn pump_frame(handle: &AppHandle<UiState>) -> Result<(), String> {
+    let (sender, receiver) = mpsc::channel::<Result<(), String>>();
+    handle.update(move |_state, tx| {
+        tx.capture_frame(move |_state: &mut UiState, result, _tx| {
+            let _ = sender.send(result.map_err(|error| error.to_string()).map(|_| ()));
+        });
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|error| format!("pump frame: {error}"))?
 }
 
 fn read_scroll(handle: &AppHandle<UiState>) -> Result<(f32, f32), String> {

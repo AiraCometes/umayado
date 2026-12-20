@@ -14,6 +14,7 @@ use umayado_ui_model::projection::SettledTurns;
 use umayado_ui_model::protocol::{HostCommand, JobSpec, Summary, WorkerEvent};
 use umayado_ui_model::session::{JobId, UiAction};
 
+use crate::app::has_regular_state_file;
 use crate::demo_data;
 
 pub(crate) type ActionSink = Arc<dyn Fn(UiAction) + Send + Sync>;
@@ -81,7 +82,7 @@ fn journal_exists(output: &Mutex<Option<PathBuf>>) -> bool {
         .lock()
         .ok()
         .and_then(|path| path.clone())
-        .is_some_and(|path| umayado::app::state_path(&path).exists())
+        .is_some_and(|path| has_regular_state_file(&path))
 }
 
 fn report_spawn_failure(actions: &ActionSink, error: &io::Error, journal_exists: bool) {
@@ -176,18 +177,31 @@ impl WorkerHost for ProcessWorkerHost {
     }
 }
 
+const DEMO_TICKS: u64 = 44;
+const CAPTURE_TICKS: u64 = 120;
+
 pub(crate) struct DemoWorkerHost {
     actions: Option<ActionSink>,
     sender: Option<Sender<HostCommand>>,
     kill: Arc<AtomicBool>,
+    ticks: u64,
 }
 
 impl DemoWorkerHost {
     pub(crate) fn new() -> Self {
+        Self::with_ticks(DEMO_TICKS)
+    }
+
+    pub(crate) fn for_capture() -> Self {
+        Self::with_ticks(CAPTURE_TICKS)
+    }
+
+    fn with_ticks(ticks: u64) -> Self {
         Self {
             actions: None,
             sender: None,
             kill: Arc::new(AtomicBool::new(false)),
+            ticks,
         }
     }
 }
@@ -208,9 +222,10 @@ impl WorkerHost for DemoWorkerHost {
             self.sender = Some(sender);
             let kill = Arc::clone(&self.kill);
             let fallback = Arc::clone(&actions);
+            let ticks = self.ticks;
             let spawned = thread::Builder::new()
                 .name("umayado-demo-worker".to_owned())
-                .spawn(move || run_demo_worker(command, receiver, kill, actions));
+                .spawn(move || run_demo_worker(command, receiver, kill, actions, ticks));
             if spawned.is_err() {
                 fallback(UiAction::WorkerEvent(WorkerEvent::Refused(
                     "デモ用ワーカーを起動できませんでした。".to_owned(),
@@ -273,6 +288,7 @@ fn run_demo_worker(
     receiver: Receiver<HostCommand>,
     kill: Arc<AtomicBool>,
     sink: ActionSink,
+    ticks: u64,
 ) {
     let HostCommand::Start(spec) = start else {
         return;
@@ -299,7 +315,6 @@ fn run_demo_worker(
 
     let script = demo_data::live_script();
     let total = demo_data::live_total(&script);
-    let ticks: u64 = 44;
     let mut next_region = 0usize;
     let mut next_settled = 0usize;
 
@@ -325,7 +340,8 @@ fn run_demo_worker(
             },
         }
 
-        let decoded = SamplePos::new(total.index().saturating_mul(tick) / ticks);
+        let script_tick = tick.min(DEMO_TICKS);
+        let decoded = SamplePos::new(total.index().saturating_mul(script_tick) / DEMO_TICKS);
         emit(WorkerEvent::Progress(Progress {
             decoded,
             total: Some(total),
@@ -406,12 +422,16 @@ mod tests {
     #[test]
     fn journal_exists_checks_the_state_file_beside_the_output() {
         let dir = std::env::temp_dir().join(format!("umayado-gui-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let output = dir.join("audio.txt");
         let state = umayado::app::state_path(&output);
         let _ = std::fs::remove_file(&state);
         let slot = Mutex::new(Some(output));
         assert!(!journal_exists(&slot));
+        std::fs::create_dir(&state).unwrap();
+        assert!(!journal_exists(&slot));
+        std::fs::remove_dir(&state).unwrap();
         std::fs::write(&state, b"state").unwrap();
         assert!(journal_exists(&slot));
         assert!(!journal_exists(&Mutex::new(None)));

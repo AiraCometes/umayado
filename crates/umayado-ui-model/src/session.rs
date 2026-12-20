@@ -26,7 +26,7 @@ impl OutputNameError {
     pub const fn japanese(&self) -> &'static str {
         match self {
             Self::Empty => "出力ファイル名を入力してください。",
-            Self::ReservedName => "出力ファイル名に . や .. は使えません。",
+            Self::ReservedName => "出力ファイル名に . や ..、予約された名前は使えません。",
             Self::ForbiddenChar => "ファイル名に使えない文字が含まれています。",
             Self::TrailingDot => "ファイル名の末尾に . や空白は置けません。",
         }
@@ -36,6 +36,9 @@ impl OutputNameError {
 /// Joins a user-typed file name onto `dir` after checking it is a plain file
 /// name that Windows and the worker can both open.
 pub fn compose_output_path(dir: &Path, file_name: &str) -> Result<PathBuf, OutputNameError> {
+    if file_name.chars().any(|ch| ch <= '\u{001F}') {
+        return Err(OutputNameError::ForbiddenChar);
+    }
     let trimmed = file_name.trim();
     if trimmed.is_empty() {
         return Err(OutputNameError::Empty);
@@ -43,18 +46,37 @@ pub fn compose_output_path(dir: &Path, file_name: &str) -> Result<PathBuf, Outpu
     if trimmed == "." || trimmed == ".." {
         return Err(OutputNameError::ReservedName);
     }
-    if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+    if file_name.trim_end().len() != file_name.len() || trimmed.ends_with('.') {
         return Err(OutputNameError::TrailingDot);
     }
-    if trimmed.chars().any(|ch| {
-        matches!(
-            ch,
-            '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
-        )
-    }) {
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
         return Err(OutputNameError::ForbiddenChar);
     }
+    if is_reserved_device_name(trimmed) {
+        return Err(OutputNameError::ReservedName);
+    }
     Ok(dir.join(trimmed))
+}
+
+fn is_reserved_device_name(name: &str) -> bool {
+    let (stem, _) = name.split_once('.').unwrap_or((name, ""));
+    let stem = stem.trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let Some(rest) = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    matches!(
+        rest,
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{00B9}" | "\u{00B2}" | "\u{00B3}"
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,49 +367,55 @@ impl Session {
     /// Takes one action and returns what the shell must do for it. An action
     /// that makes no sense in the current state changes nothing.
     pub fn handle(&mut self, action: UiAction) -> Vec<SessionEffect> {
+        self.handle_with_acceptance(action).0
+    }
+
+    /// Like [`Self::handle`], and also says whether a `PickFile` or `DropFiles`
+    /// action replaced the chosen recording. Other actions report `false`.
+    pub fn handle_with_acceptance(&mut self, action: UiAction) -> (Vec<SessionEffect>, bool) {
         let was_active = self.state.active_job().is_some();
-        let mut effects = self.step(action);
+        let (mut effects, accepted) = self.step(action);
         let is_active = self.state.active_job().is_some();
         if was_active != is_active {
             effects.insert(0, SessionEffect::SetSleepInhibit(is_active));
         }
-        effects
+        (effects, accepted)
     }
 
-    fn step(&mut self, action: UiAction) -> Vec<SessionEffect> {
+    fn step(&mut self, action: UiAction) -> (Vec<SessionEffect>, bool) {
         match action {
             UiAction::DropFiles(mut paths) => match (paths.pop(), paths.is_empty()) {
-                (None, _) => Vec::new(),
+                (None, _) => (Vec::new(), false),
                 (Some(path), true) => self.choose(path),
-                (Some(_), false) if self.is_busy() => self.refuse(Banner::Busy),
-                (Some(_), false) => self.refuse(Banner::ManyFiles),
+                (Some(_), false) if self.is_busy() => (self.refuse(Banner::Busy), false),
+                (Some(_), false) => (self.refuse(Banner::ManyFiles), false),
             },
             UiAction::PickFile(path) => self.choose(path),
-            UiAction::SetOutput(path) => self.set_output(path),
+            UiAction::SetOutput(path) => (self.set_output(path), false),
             UiAction::SelectModels(models) => {
                 self.models = Some(models);
                 self.banner = self.banner.filter(|banner| *banner != Banner::NoModels);
-                Vec::new()
+                (Vec::new(), false)
             }
-            UiAction::Start => self.start(),
+            UiAction::Start => (self.start(), false),
             UiAction::Resume => match self.state.resumable_job().cloned() {
-                Some(spec) => self.run(spec),
-                None => Vec::new(),
+                Some(spec) => (self.run(spec), false),
+                None => (Vec::new(), false),
             },
             UiAction::Pause => match mem::take(&mut self.state) {
                 SessionState::Running(job) => {
                     self.state = SessionState::Pausing(job);
-                    vec![SessionEffect::SendCommand(HostCommand::Pause)]
+                    (vec![SessionEffect::SendCommand(HostCommand::Pause)], false)
                 }
-                other => self.stay(other),
+                other => (self.stay(other), false),
             },
-            UiAction::Cancel => self.cancel(),
-            UiAction::CancelTimedOut(id) => self.cancel_timed_out(id),
+            UiAction::Cancel => (self.cancel(), false),
+            UiAction::CancelTimedOut(id) => (self.cancel_timed_out(id), false),
             UiAction::WorkerEvent(event) => {
                 if let Some(job) = self.state.active_job_mut() {
                     hear(job, event);
                 }
-                Vec::new()
+                (Vec::new(), false)
             }
             UiAction::WorkerExited {
                 code,
@@ -399,7 +427,7 @@ impl Session {
                 if was_active && self.banner == Some(Banner::Busy) {
                     self.banner = None;
                 }
-                effects
+                (effects, false)
             }
             UiAction::JournalDiscarded(result) => match mem::take(&mut self.state) {
                 SessionState::Discarding(spec) => {
@@ -418,13 +446,13 @@ impl Session {
                             };
                         }
                     }
-                    Vec::new()
+                    (Vec::new(), false)
                 }
-                other => self.stay(other),
+                other => (self.stay(other), false),
             },
             UiAction::DismissBanner => {
                 self.banner = None;
-                Vec::new()
+                (Vec::new(), false)
             }
         }
     }
@@ -445,17 +473,17 @@ impl Session {
         self.state.active_job().is_some() || matches!(self.state, SessionState::Discarding(_))
     }
 
-    fn choose(&mut self, path: PathBuf) -> Vec<SessionEffect> {
+    fn choose(&mut self, path: PathBuf) -> (Vec<SessionEffect>, bool) {
         if self.is_busy() {
-            return self.refuse(Banner::Busy);
+            return (self.refuse(Banner::Busy), false);
         }
         match JobPath::try_from(path) {
-            Err(_) => self.refuse(Banner::PathNotUnicode),
+            Err(_) => (self.refuse(Banner::PathNotUnicode), false),
             Ok(input) => {
                 self.output = Some(input.default_output());
                 self.input = Some(input);
                 self.banner = None;
-                self.stay(SessionState::Idle)
+                (self.stay(SessionState::Idle), true)
             }
         }
     }

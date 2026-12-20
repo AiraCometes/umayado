@@ -27,7 +27,11 @@ fn main() {
         .and_then(|index| args.get(index + 1))
         .map(PathBuf::from);
     let capture_requested = capture_dir.is_some();
-    let host = app::host_for(demo || capture_requested);
+    let host: Box<dyn bridge::WorkerHost> = if capture_requested {
+        Box::new(bridge::DemoWorkerHost::for_capture())
+    } else {
+        app::host_for(demo)
+    };
     let models_folder = app::env_models_folder();
     let settings_path = if demo || capture_requested {
         None

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use rune::text::installed_families;
 use rune::{
     Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, KeepAwakeGuard, Key,
-    KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
+    KeyEvent, ScrollPos, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text,
+    text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -361,10 +362,14 @@ pub(crate) struct UiState {
     drag_hover: bool,
     selected: Option<RowKey>,
     visible: Range<usize>,
+    env_models_folder: Option<PathBuf>,
     models_folder: PathBuf,
+    models_folder_is_custom: bool,
     models_scan: Result<ModelOptions, String>,
     unusable_models: Vec<(String, String)>,
     demo_models: bool,
+    transcript_scroll_y: Option<f32>,
+    at_bottom: bool,
     panel_input: Option<JobPath>,
     output_name_edit: TextEdit,
     output_name_synced: String,
@@ -402,6 +407,25 @@ pub(crate) fn env_models_folder() -> Option<PathBuf> {
 
 fn default_models_folder() -> PathBuf {
     PathBuf::from("models")
+}
+
+fn resolve_models_folder(
+    saved: Option<&str>,
+    env_models: Option<&std::ffi::OsStr>,
+    default_dir: &Path,
+) -> (PathBuf, bool) {
+    if let Some(folder) = saved.filter(|folder| !folder.is_empty()) {
+        return (PathBuf::from(folder), true);
+    }
+    if let Some(folder) = env_models.filter(|folder| !folder.is_empty()) {
+        return (PathBuf::from(folder), false);
+    }
+    (default_dir.to_path_buf(), false)
+}
+
+pub(crate) fn has_regular_state_file(output: &Path) -> bool {
+    std::fs::symlink_metadata(umayado::app::state_path(output))
+        .is_ok_and(|meta| meta.file_type().is_file())
 }
 
 fn scan_models(folder: &Path) -> (Result<ModelOptions, String>, Vec<(String, String)>) {
@@ -480,7 +504,7 @@ impl UiState {
     pub(crate) fn new(
         handle: AppHandle<UiState>,
         host: Box<dyn WorkerHost>,
-        models_folder_override: Option<PathBuf>,
+        env_models: Option<PathBuf>,
         prepare_demo: bool,
         settings_path: Option<PathBuf>,
     ) -> Self {
@@ -494,9 +518,11 @@ impl UiState {
             },
             None => (Settings::default(), None),
         };
-        let models_folder = models_folder_override
-            .or_else(|| settings.models_folder.as_ref().map(PathBuf::from))
-            .unwrap_or_else(default_models_folder);
+        let (models_folder, models_folder_is_custom) = resolve_models_folder(
+            settings.models_folder.as_deref(),
+            env_models.as_ref().map(|path| path.as_os_str()),
+            &default_models_folder(),
+        );
         let (models_scan, unusable_models) = scan_models(&models_folder);
         let mut state = Self {
             handle,
@@ -514,10 +540,14 @@ impl UiState {
             drag_hover: false,
             selected: None,
             visible: 0..0,
+            env_models_folder: env_models,
             models_folder,
+            models_folder_is_custom,
             models_scan,
             unusable_models,
             demo_models: false,
+            transcript_scroll_y: None,
+            at_bottom: true,
             panel_input: None,
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
@@ -580,7 +610,7 @@ impl UiState {
         self.resume_checkpoint_exists = self
             .session
             .setup_output()
-            .is_some_and(|output| umayado::app::state_path(output.as_path()).exists());
+            .is_some_and(|output| has_regular_state_file(output.as_path()));
     }
 
     fn sync_output_name_from_edit(&mut self) -> bool {
@@ -620,16 +650,26 @@ impl UiState {
         self.dispatch(UiAction::SetOutput(path));
     }
 
+    fn apply_models_folder(&mut self) {
+        let (folder, is_custom) = resolve_models_folder(
+            self.settings.models_folder.as_deref(),
+            self.env_models_folder.as_ref().map(|path| path.as_os_str()),
+            &default_models_folder(),
+        );
+        self.models_folder = folder;
+        self.models_folder_is_custom = is_custom;
+    }
+
     fn set_models_folder(&mut self, folder: PathBuf) {
-        self.models_folder = folder.clone();
         self.settings.models_folder = Some(folder.to_string_lossy().into_owned());
+        self.apply_models_folder();
         self.persist_settings();
         self.rescan_models();
     }
 
     fn reset_models_folder(&mut self) {
-        self.models_folder = default_models_folder();
         self.settings.models_folder = None;
+        self.apply_models_folder();
         self.persist_settings();
         self.rescan_models();
     }
@@ -750,13 +790,10 @@ impl UiState {
     }
 
     fn dispatch_other(&mut self, action: UiAction) {
-        let refresh_checkpoint = matches!(
+        let is_selection = matches!(&action, UiAction::PickFile(_) | UiAction::DropFiles(_));
+        let refresh_checkpoint_other = matches!(
             &action,
-            UiAction::PickFile(_)
-                | UiAction::DropFiles(_)
-                | UiAction::SetOutput(_)
-                | UiAction::WorkerExited { .. }
-                | UiAction::JournalDiscarded(_)
+            UiAction::SetOutput(_) | UiAction::WorkerExited { .. } | UiAction::JournalDiscarded(_)
         );
         let flushed = if matches!(&action, UiAction::WorkerExited { .. }) {
             self.replay_batch.finish()
@@ -777,19 +814,20 @@ impl UiState {
         ) {
             self.failure_hidden = false;
         }
-        if matches!(&action, UiAction::PickFile(_) | UiAction::DropFiles(_)) {
-            self.panel_input = None;
-        }
         if let UiAction::Pause = &action
             && matches!(self.session.state(), SessionState::Running(_))
         {
             self.eta.on_paused(self.clock_ms());
         }
-        let effects = self.session.handle(action);
+        let (effects, selection_accepted) = self.session.handle_with_acceptance(action);
+        let refresh_checkpoint = refresh_checkpoint_other || (is_selection && selection_accepted);
         self.apply_effects(effects);
         if matches!(self.session.state(), SessionState::Idle) && !self.projection.rows().is_empty()
         {
             self.reset_transcript(Mode::Plain);
+        }
+        if selection_accepted {
+            self.panel_input = None;
         }
         let input_changed = self.sync_setup_panel();
         if input_changed || refresh_checkpoint {
@@ -804,6 +842,8 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
+        self.transcript_scroll_y = None;
+        self.at_bottom = true;
     }
 
     fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
@@ -1064,6 +1104,23 @@ impl UiState {
                 && self.projection.rows().is_empty())
     }
 
+    fn start_ready(&self) -> bool {
+        let has_input = self.session.setup_input().is_some();
+        let installed = self.installed_models();
+        let plan = self.settings.job.settle(&installed);
+        has_input && self.output_name_error.is_none() && matches!(plan, ModelPlan::Ready(_))
+    }
+
+    fn leave_settings(&mut self, tx: &mut Tx) {
+        self.screen = ActiveScreen::Workspace;
+        if !self.at_bottom
+            && let Some(y) = self.transcript_scroll_y
+        {
+            tx.release_stick_bottom("transcript");
+            tx.scroll_to_y("transcript", y);
+        }
+    }
+
     pub(crate) fn probe(&self) -> Probe {
         let rows = self.projection.rows();
         Probe {
@@ -1162,6 +1219,8 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
+        self.transcript_scroll_y = None;
+        self.at_bottom = true;
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
@@ -1195,6 +1254,8 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
+        self.transcript_scroll_y = None;
+        self.at_bottom = true;
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
@@ -1232,6 +1293,7 @@ impl UiState {
     }
 
     pub(crate) fn set_unusable_models_for_capture(&mut self, unusable: Vec<(String, String)>) {
+        self.install_demo_models(demo_data::demo_catalog());
         self.unusable_models = unusable;
     }
 
@@ -1247,6 +1309,8 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
+        self.transcript_scroll_y = None;
+        self.at_bottom = true;
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
@@ -1895,6 +1959,14 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
         .scroll_anchor()
+        .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, tx: &mut Tx| {
+            state.transcript_scroll_y = Some(pos.offset[1]);
+            tx.live_only();
+        })
+        .on_at_bottom_if(|state: &mut UiState, at| {
+            state.at_bottom = at;
+            false
+        })
         .child(list);
 
     el().key("list-pane")
@@ -2360,6 +2432,7 @@ fn nav_option(
     } else {
         resolved.flat(t.bg_surface, Interaction::Active).fill
     };
+    let accent = if selected { t.accent_primary } else { base };
     el().key(key)
         .role("tab")
         .label(label.to_owned())
@@ -2370,6 +2443,7 @@ fn nav_option(
         .px(10.0)
         .py(7.0)
         .radius(4.0)
+        .border_sides([0.0, 0.0, 0.0, 3.0], color(accent))
         .fill(color(base))
         .hover_fill(color(hover))
         .press_fill(color(press))
@@ -2792,7 +2866,7 @@ fn models_folder_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .gap(8.0)
         .child(change)
         .child(rescan);
-    if s.settings.models_folder.is_some() {
+    if s.models_folder_is_custom {
         let reset = secondary_button(
             "models-reset-folder",
             "既定に戻す",
@@ -2818,7 +2892,37 @@ fn models_folder_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .w_full()
                 .wrap(),
         )
+        .child(
+            text(models_folder_source_hint(s))
+                .key("models-folder-source")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
         .child(buttons)
+}
+
+fn models_folder_source_hint(s: &UiState) -> String {
+    let env = s
+        .env_models_folder
+        .as_ref()
+        .map(|path| path.display().to_string());
+    if s.models_folder_is_custom {
+        match env {
+            Some(env) => format!(
+                "設定で選んだフォルダーを使用中です。「既定に戻す」で UMAYADO_MODELS（{env}）に戻ります。"
+            ),
+            None => {
+                "設定で選んだフォルダーを使用中です。「既定に戻す」で既定のフォルダーに戻ります。"
+                    .to_owned()
+            }
+        }
+    } else if env.is_some() {
+        "環境変数 UMAYADO_MODELS で指定されたフォルダーを使用中です。".to_owned()
+    } else {
+        "既定のフォルダーを使用中です。".to_owned()
+    }
 }
 
 fn models_task_group_el(
@@ -3109,6 +3213,7 @@ fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .w_full()
         .h(34.0)
         .px(10.0)
+        .align_y(Align::Center)
         .radius(4.0)
         .fill(color(t.bg_base))
         .border(1.0, color(t.border_strong))
@@ -3181,7 +3286,8 @@ fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 }
 
 fn shows_resume_notice(s: &UiState) -> bool {
-    s.resume_checkpoint_exists
+    s.output_name_error.is_none()
+        && s.resume_checkpoint_exists
         && !s
             .notice()
             .is_some_and(|(notice, _)| notice == Notice::Failure)
@@ -3445,7 +3551,7 @@ fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let has_input = s.session.setup_input().is_some();
     let installed = s.installed_models();
     let plan = s.settings.job.settle(&installed);
-    let ready = has_input && s.output_name_error.is_none() && matches!(plan, ModelPlan::Ready(_));
+    let ready = s.start_ready();
     let (message, message_color) = if let Some(error) = s.output_name_error {
         (error.to_owned(), t.danger)
     } else if !has_input {
@@ -3610,9 +3716,7 @@ fn settings_header_el(resolved: &ResolvedTheme) -> El {
         resolved,
         text_style(MASTER_FONT),
     )
-    .on_press(|state: &mut UiState| {
-        state.screen = ActiveScreen::Workspace;
-    });
+    .on_press(|state: &mut UiState, tx: &mut Tx| state.leave_settings(tx));
     row()
         .key("settings-header")
         .w_full()
@@ -3695,7 +3799,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.screen != ActiveScreen::Workspace {
-            s.screen = ActiveScreen::Workspace;
+            s.leave_settings(tx);
             return true;
         }
         return false;
@@ -3773,7 +3877,10 @@ pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
 #[cfg(test)]
 mod tests {
     use umayado_core::Span;
-    use umayado_ui_model::theme::{TEXT_CONTRAST, ThemeMode, ThemeSelection, contrast_ratio};
+    use umayado_ui_model::session::Banner;
+    use umayado_ui_model::theme::{
+        NON_TEXT_CONTRAST, TEXT_CONTRAST, ThemeMode, ThemeSelection, contrast_ratio,
+    };
 
     use super::*;
 
@@ -3861,7 +3968,7 @@ mod tests {
         assert!(state.output_name_error.is_some());
         assert_eq!(state.session.setup_output(), before.as_ref());
 
-        state.output_name_edit.replace_text("  整った.txt  ");
+        state.output_name_edit.replace_text("  整った.txt");
         assert!(state.poll(Instant::now(), &mut tx));
         assert_eq!(state.output_name_error, None);
         assert_eq!(
@@ -3916,59 +4023,341 @@ mod tests {
     }
 
     #[test]
-    fn models_folder_precedence_and_overrides_are_remembered() {
-        let dir = std::env::temp_dir().join(format!("umayado-gui-models-{}", std::process::id()));
+    fn refused_drop_keeps_edited_output_name_and_disabled_start() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+        assert!(state.start_ready());
+        state.output_name_edit.replace_text("会議/不良.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.output_name_error.is_some());
+        assert!(!state.start_ready());
+
+        state.dispatch(UiAction::DropFiles(vec![
+            PathBuf::from("one.wav"),
+            PathBuf::from("two.wav"),
+        ]));
+        assert_eq!(state.session.banner(), Some(Banner::ManyFiles));
+        assert_eq!(state.output_name_edit.text, "会議/不良.txt");
+        assert!(state.output_name_error.is_some());
+        assert!(!state.start_ready());
+
+        state.dispatch(UiAction::PickFile(demo_data::demo_input_path()));
+        assert_eq!(state.session.banner(), None);
+        assert_eq!(
+            state.output_name_edit.text,
+            "2026-12-08_座談会_街の本屋.txt"
+        );
+        assert_eq!(state.output_name_error, None);
+        assert!(state.start_ready());
+    }
+
+    #[test]
+    fn accepted_drop_resets_invalid_output_name_and_starts_ready() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+        state.output_name_edit.replace_text("会議/不良.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.output_name_error.is_some());
+
+        state.dispatch(UiAction::DropFiles(vec![PathBuf::from("次の録音.wav")]));
+        assert_eq!(state.session.banner(), None);
+        assert_eq!(state.output_name_edit.text, "次の録音.txt");
+        assert_eq!(state.output_name_error, None);
+        assert!(state.start_ready());
+    }
+
+    #[test]
+    fn resume_notice_ignores_directories_and_hides_on_invalid_output_name() {
+        let dir =
+            std::env::temp_dir().join(format!("umayado-gui-resume-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("会議.wav");
+        let output = dir.join("会議.txt");
+        std::fs::write(&input, b"audio").unwrap();
+        let journal = umayado::app::state_path(&output);
+        std::fs::create_dir(&journal).unwrap();
+        assert!(!has_regular_state_file(&output));
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.dispatch(UiAction::PickFile(input.clone()));
+        assert!(!state.resume_checkpoint_exists);
+
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, b"state").unwrap();
+        assert!(has_regular_state_file(&output));
+        state.dispatch(UiAction::PickFile(input));
+        assert!(state.resume_checkpoint_exists);
+        assert!(shows_resume_notice(&state));
+
+        state.output_name_edit.replace_text("会議/不良.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.output_name_error.is_some());
+        assert!(!shows_resume_notice(&state));
+
+        state.output_name_edit.replace_text("会議.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert_eq!(state.output_name_error, None);
+        assert!(shows_resume_notice(&state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn transcript_scroll(runtime: &rune::Runtime<UiState>) -> (f64, f64) {
+        let index = runtime
+            .tree
+            .nodes
+            .iter()
+            .position(|node| node.named("transcript"))
+            .unwrap();
+        let id = runtime.tree.nodes[index].id;
+        let scroll = runtime.scroll.scrolls.get(&id).unwrap();
+        (scroll.offset, scroll.max)
+    }
+
+    fn settle_settings_frame(runtime: &mut rune::Runtime<UiState>) {
+        let mut unmounted = false;
+        for _ in 0..64 {
+            runtime.frame(1.0 / 60.0);
+            if !runtime
+                .tree
+                .nodes
+                .iter()
+                .any(|node| node.named("transcript"))
+            {
+                unmounted = true;
+                break;
+            }
+        }
+        assert!(unmounted, "settings did not unmount the transcript");
+    }
+
+    #[test]
+    fn returning_from_settings_restores_transcript_scroll_and_tail_follow() {
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (_, max) = transcript_scroll(&runtime);
+        assert!(max > 160.0, "fixture must overflow: max={max}");
+
+        let target = 140.0f32;
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", target));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (offset, _) = transcript_scroll(&runtime);
+        assert!(
+            (offset - f64::from(target)).abs() < 2.0,
+            "scrolled to {offset}"
+        );
+        assert!(!runtime.state.at_bottom);
+
+        runtime.update(|state, _| {
+            state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+        });
+        settle_settings_frame(&mut runtime);
+        assert_eq!(
+            runtime.state.screen,
+            ActiveScreen::Settings(SettingsSection::Appearance)
+        );
+
+        runtime.update(|state, tx| state.leave_settings(tx));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (restored, max_after) = transcript_scroll(&runtime);
+        assert!(
+            (restored - offset).abs() < 2.0,
+            "restored {restored} from {offset}"
+        );
+        assert!(
+            restored < max_after - 40.0,
+            "did not jump to bottom: {restored}/{max_after}"
+        );
+        assert!(!runtime.state.at_bottom);
+
+        let esc_target = 60.0f32;
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", esc_target));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (esc_saved, _) = transcript_scroll(&runtime);
+        runtime.update(|state, _| {
+            state.screen = ActiveScreen::Settings(SettingsSection::Models);
+        });
+        settle_settings_frame(&mut runtime);
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        runtime.update(|state, tx| {
+            assert!(on_key(state, &escape, tx));
+        });
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (esc_restored, esc_max) = transcript_scroll(&runtime);
+        assert!(
+            (esc_restored - esc_saved).abs() < 2.0,
+            "esc restored {esc_restored} from {esc_saved}"
+        );
+        assert!(esc_restored < esc_max - 40.0);
+
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (_, tail_max) = transcript_scroll(&runtime);
+        assert!(runtime.state.at_bottom, "tail max={tail_max}");
+        runtime.update(|state, _| {
+            state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+        });
+        settle_settings_frame(&mut runtime);
+        runtime.update(|state, tx| state.leave_settings(tx));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (tail_offset, tail_max_after) = transcript_scroll(&runtime);
+        assert!(runtime.state.at_bottom);
+        assert!(
+            (tail_offset - tail_max_after).abs() < 2.0,
+            "tail: {tail_offset}/{tail_max_after}"
+        );
+    }
+
+    #[test]
+    fn models_folder_precedence_is_shared_by_startup_change_restart_and_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "umayado-gui-models-precedence-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let settings_dir = dir.join("settings");
         let env_models = dir.join("env-models");
         let settings_models = dir.join("settings-models");
-        std::fs::create_dir_all(&settings_dir).unwrap();
-        std::fs::create_dir_all(&env_models).unwrap();
-        std::fs::create_dir_all(&settings_models).unwrap();
+        let changed = dir.join("changed-models");
+        for path in [&settings_dir, &env_models, &settings_models, &changed] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let default_dir = default_models_folder();
+        let saved = settings_models.to_string_lossy().into_owned();
+        let env_os = env_models.as_os_str();
+        assert_eq!(
+            resolve_models_folder(Some(&saved), Some(env_os), &default_dir),
+            (settings_models.clone(), true)
+        );
+        assert_eq!(
+            resolve_models_folder(Some(""), Some(env_os), &default_dir),
+            (env_models.clone(), false)
+        );
+        assert_eq!(
+            resolve_models_folder(Some(&saved), None, &default_dir),
+            (settings_models.clone(), true)
+        );
+        assert_eq!(
+            resolve_models_folder(None, Some(env_os), &default_dir),
+            (env_models.clone(), false)
+        );
+        assert_eq!(
+            resolve_models_folder(None, None, &default_dir),
+            (default_dir.clone(), false)
+        );
+        assert_eq!(
+            resolve_models_folder(Some(""), Some(std::ffi::OsStr::new("")), &default_dir),
+            (default_dir.clone(), false)
+        );
+
         let settings_path = settings_dir.join("settings.txt");
         let settings = Settings {
-            models_folder: Some(settings_models.to_string_lossy().into_owned()),
+            models_folder: Some(saved),
             ..Settings::default()
         };
         settings_file::save(&settings_path, &settings).unwrap();
 
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
-        let state = UiState::new(
-            handle,
-            host_for(true),
-            None,
-            false,
-            Some(settings_path.clone()),
-        );
-        assert_eq!(state.models_folder, settings_models);
-
-        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
-        let handle = rune::App::new(spec).handle();
-        let mut overridden = UiState::new(
+        let mut state = UiState::new(
             handle,
             host_for(true),
             Some(env_models.clone()),
             false,
             Some(settings_path.clone()),
         );
-        assert_eq!(overridden.models_folder, env_models);
+        assert_eq!(state.models_folder, settings_models);
+        assert!(state.models_folder_is_custom);
 
-        let changed = dir.join("changed-models");
-        std::fs::create_dir_all(&changed).unwrap();
-        overridden.set_models_folder(changed.clone());
-        assert_eq!(overridden.models_folder, changed);
+        state.set_models_folder(changed.clone());
+        assert_eq!(state.models_folder, changed);
+        assert!(state.models_folder_is_custom);
+        let persisted = settings_file::load(&settings_path).unwrap();
         assert_eq!(
-            settings_file::load(&settings_path).unwrap().models_folder,
+            persisted.models_folder,
             Some(changed.to_string_lossy().into_owned())
         );
-        overridden.reset_models_folder();
-        assert_eq!(overridden.models_folder, default_models_folder());
-        assert_eq!(overridden.settings.models_folder, None);
+        let restarted_settings = Settings::decode(&persisted.encode());
+        assert_eq!(
+            restarted_settings.models_folder,
+            Some(changed.to_string_lossy().into_owned())
+        );
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut restarted = UiState::new(
+            handle,
+            host_for(true),
+            Some(env_models.clone()),
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(restarted.models_folder, changed);
+        assert!(restarted.models_folder_is_custom);
+
+        restarted.reset_models_folder();
+        assert_eq!(restarted.models_folder, env_models);
+        assert!(!restarted.models_folder_is_custom);
+        assert_eq!(restarted.settings.models_folder, None);
         assert_eq!(
             settings_file::load(&settings_path).unwrap().models_folder,
             None
         );
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let after_reset = UiState::new(
+            handle,
+            host_for(true),
+            Some(env_models.clone()),
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(after_reset.models_folder, env_models);
+        assert!(!after_reset.models_folder_is_custom);
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut no_env = UiState::new(
+            handle,
+            host_for(true),
+            None,
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(no_env.models_folder, default_dir);
+        no_env.set_models_folder(changed);
+        no_env.reset_models_folder();
+        assert_eq!(no_env.models_folder, default_dir);
+        assert!(!no_env.models_folder_is_custom);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4030,6 +4419,15 @@ mod tests {
                 assert!(
                     ratio >= TEXT_CONTRAST,
                     "{:?} {:?} {name}: {ratio:.2}",
+                    theme.palette,
+                    theme.polarity
+                );
+            }
+            for background in [t.bg_surface, t.accent_surface] {
+                let ratio = contrast_ratio(t.accent_primary, background);
+                assert!(
+                    ratio >= NON_TEXT_CONTRAST,
+                    "{:?} {:?} nav indicator: {ratio:.2}",
                     theme.palette,
                     theme.polarity
                 );
