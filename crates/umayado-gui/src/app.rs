@@ -2747,7 +2747,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_notice_leaves_the_ones_behind_it() {
+    fn escape_closes_only_the_notice_on_screen() {
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), PathBuf::new(), false, None);
@@ -2755,10 +2755,16 @@ mod tests {
         state.settings_error = Some("保存できません".to_owned());
         state.local_error = Some("開けません".to_owned());
         let mut seen = Vec::new();
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        let mut tx = Tx::default();
         while let Some((notice, _)) = state.notice() {
             seen.push(notice);
-            state.dismiss(notice);
+            assert!(on_key(&mut state, &escape, &mut tx));
         }
+        assert!(!on_key(&mut state, &escape, &mut tx));
         assert_eq!(seen, [Notice::Failure, Notice::Settings, Notice::Local]);
     }
 
