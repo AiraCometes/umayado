@@ -9,6 +9,7 @@ pub mod layout;
 pub mod projection;
 pub mod protocol;
 pub mod session;
+pub mod settings;
 pub mod theme;
 
 /// Miri's isolation refuses proptest's on-disk failure file.

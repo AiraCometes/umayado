@@ -254,6 +254,27 @@ impl Session {
         self.input.as_ref()
     }
 
+    /// The chosen recording when a job can be set up: the session is idle, or
+    /// a failed job left no journal to resume, and a file is chosen.
+    #[must_use]
+    pub fn setup_input(&self) -> Option<&JobPath> {
+        match &self.state {
+            SessionState::Idle
+            | SessionState::Failed {
+                resumable: false, ..
+            } => self.input.as_ref(),
+            SessionState::Running(_)
+            | SessionState::Pausing(_)
+            | SessionState::Paused(_)
+            | SessionState::Discarding(_)
+            | SessionState::Cancelling { .. }
+            | SessionState::Completed { .. }
+            | SessionState::Failed {
+                resumable: true, ..
+            } => None,
+        }
+    }
+
     #[must_use]
     pub fn models(&self) -> Option<&ModelSelection> {
         self.models.as_ref()

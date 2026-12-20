@@ -508,6 +508,67 @@ fn spurious_worker_exit_while_discarding_keeps_busy_banner() {
     assert_eq!(session.banner(), Some(Banner::Busy));
 }
 
+#[test]
+fn setup_input_is_the_chosen_file_only_when_a_job_can_be_set_up() {
+    let input = path("会議.wav");
+    let mut idle = Session::new();
+    assert_eq!(idle.setup_input(), None, "idle without a file");
+    idle.handle(UiAction::PickFile(input.as_path().to_path_buf()));
+    assert_eq!(idle.setup_input(), Some(&input));
+
+    let running = running();
+    assert_eq!(running.setup_input(), None, "running");
+
+    let mut pausing = running.clone();
+    pausing.handle(UiAction::Pause);
+    assert_eq!(pausing.setup_input(), None, "pausing");
+
+    let mut cancelling = running.clone();
+    cancelling.handle(UiAction::Cancel);
+    assert_eq!(cancelling.setup_input(), None, "cancelling");
+
+    let mut paused = running.clone();
+    paused.handle(says(WorkerEvent::Paused));
+    paused.handle(exited(0));
+    assert_eq!(paused.state(), &SessionState::Paused(spec()));
+    assert_eq!(paused.setup_input(), None, "paused");
+
+    let mut discarding = paused.clone();
+    discarding.handle(UiAction::Cancel);
+    assert_eq!(discarding.state(), &SessionState::Discarding(spec()));
+    assert_eq!(discarding.setup_input(), None, "discarding");
+
+    let mut completed = running.clone();
+    completed.handle(says(WorkerEvent::Finished(SUMMARY)));
+    completed.handle(exited(0));
+    assert_eq!(completed.setup_input(), None, "completed");
+
+    let mut resumable = running.clone();
+    resumable.handle(exited(0));
+    assert!(matches!(
+        resumable.state(),
+        SessionState::Failed {
+            resumable: true,
+            ..
+        }
+    ));
+    assert_eq!(resumable.setup_input(), None, "failed but resumable");
+
+    let mut fresh = running;
+    fresh.handle(UiAction::WorkerExited {
+        code: None,
+        journal_exists: false,
+    });
+    assert!(matches!(
+        fresh.state(),
+        SessionState::Failed {
+            resumable: false,
+            ..
+        }
+    ));
+    assert_eq!(fresh.setup_input(), Some(&input), "failed with no journal");
+}
+
 fn action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
         Just(drop_files(&["会議.wav"])),
