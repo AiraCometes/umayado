@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use rune::text::installed_families;
 use rune::{
     Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, KeepAwakeGuard, Key,
-    KeyEvent, ScrollPos, ScrollSource, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer,
-    text, text_input,
+    KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -368,8 +367,6 @@ pub(crate) struct UiState {
     models_scan: Result<ModelOptions, String>,
     unusable_models: Vec<(String, String)>,
     demo_models: bool,
-    transcript_following_tail: bool,
-    transcript_max_scroll_y: Option<f32>,
     panel_input: Option<JobPath>,
     output_name_edit: TextEdit,
     output_name_synced: String,
@@ -544,8 +541,6 @@ impl UiState {
             models_scan,
             unusable_models,
             demo_models: false,
-            transcript_following_tail: true,
-            transcript_max_scroll_y: None,
             panel_input: None,
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
@@ -597,13 +592,20 @@ impl UiState {
                 .setup_output()
                 .map_or_else(String::new, |output| display_file_name(output.as_path()));
             self.set_output_name(name);
-            let dir = self
-                .session
-                .setup_output()
+            let output = self.session.setup_output().cloned();
+            let dir = output
+                .as_ref()
                 .and_then(|output| output.as_path().parent())
                 .map_or_else(PathBuf::new, Path::to_path_buf);
-            if let Err(error) = compose_output_path(&dir, &self.output_name_edit.text) {
-                self.output_name_error = Some(error.japanese());
+            match compose_output_path(&dir, &self.output_name_edit.text) {
+                Ok(normalized) => {
+                    if output.as_ref().map(|output| output.as_path()) != Some(normalized.as_path())
+                    {
+                        let _ = self.session.handle(UiAction::SetOutput(normalized.clone()));
+                        self.set_output_name(display_file_name(&normalized));
+                    }
+                }
+                Err(error) => self.output_name_error = Some(error.japanese()),
             }
         }
         true
@@ -851,8 +853,6 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
-        self.transcript_following_tail = true;
-        self.transcript_max_scroll_y = None;
     }
 
     fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
@@ -1295,8 +1295,6 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
-        self.transcript_following_tail = true;
-        self.transcript_max_scroll_y = None;
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
@@ -1941,32 +1939,6 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
-        .scroll_anchor()
-        .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, tx: &mut Tx| {
-            let at_tail = pos.offset[1] >= pos.max[1];
-            let max_shrank = state
-                .transcript_max_scroll_y
-                .is_some_and(|previous| pos.max[1] < previous - 0.01);
-            match pos.source {
-                ScrollSource::Direct | ScrollSource::Momentum | ScrollSource::EdgeReturn => {
-                    state.transcript_following_tail = at_tail;
-                }
-                _ if at_tail => {
-                    if !max_shrank {
-                        state.transcript_following_tail = true;
-                    }
-                }
-                _ => state.transcript_following_tail = false,
-            }
-            state.transcript_max_scroll_y = Some(pos.max[1]);
-            if !state.transcript_following_tail
-                && at_tail
-                && pos.source == ScrollSource::Programmatic
-            {
-                tx.release_stick_bottom("transcript");
-            }
-            tx.live_only();
-        })
         .child(list);
 
     el().key("list-pane")
@@ -3805,6 +3777,9 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if s.screen != ActiveScreen::Workspace {
+        return false;
+    }
     if ev.is_command('o') {
         open_dialog(tx);
         return true;
@@ -4110,6 +4085,35 @@ mod tests {
     }
 
     #[test]
+    fn leading_whitespace_default_output_name_is_normalized_before_it_can_overflow() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+
+        let input = format!("{}{}.wav", "\u{3000}".repeat(3), "a".repeat(246));
+        assert_eq!(input.encode_utf16().count(), 253);
+        state.dispatch(UiAction::PickFile(PathBuf::from(input)));
+        let output = state.session.setup_output().unwrap();
+        let name = display_file_name(output.as_path());
+        assert_eq!(state.output_name_error, None);
+        assert_eq!(name.encode_utf16().count(), 250);
+        assert!(name.starts_with('a'));
+        assert_eq!(state.output_name_edit.text, name);
+        assert!(format!("{name}.rsm").encode_utf16().count() <= 254);
+        assert!(state.start_ready());
+
+        let over = format!("{}{}.wav", "\u{3000}".repeat(3), "a".repeat(247));
+        assert_eq!(over.encode_utf16().count(), 254);
+        state.dispatch(UiAction::PickFile(PathBuf::from(over)));
+        assert_eq!(
+            state.output_name_error,
+            Some(umayado_ui_model::session::OutputNameError::TooLong.japanese())
+        );
+        assert!(!state.start_ready());
+    }
+
+    #[test]
     fn long_default_output_name_is_rejected_until_shortened() {
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
@@ -4366,6 +4370,142 @@ mod tests {
             follow_max > max_back + 5.0,
             "appended rows did not grow max: {max_back} -> {follow_max}"
         );
+    }
+
+    fn assert_tail_repin_survives_resize(
+        mut runtime: rune::Runtime<UiState>,
+        operation: impl FnOnce(&mut rune::Runtime<UiState>),
+    ) {
+        let (_, max_700) = transcript_scroll(&runtime);
+        assert!(max_700 > 160.0, "fixture must overflow: max={max_700}");
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        runtime.wheel(500.0, 400.0, 0.25);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        runtime.set_viewport((1000.0, 800.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let (clamped, max_800) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (clamped - max_800).abs() <= 0.05,
+            "resize should clamp detached offset to {max_800}, got {clamped}"
+        );
+
+        operation(&mut runtime);
+        settle_frames(&mut runtime, 4);
+        let (repinned, repinned_max) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        assert!(
+            (repinned - repinned_max).abs() <= 0.05,
+            "re-pinned offset did not reach tail: {repinned}/{repinned_max}"
+        );
+
+        runtime.set_viewport((1000.0, 810.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let (_, max_810) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        bump_rows(&mut runtime, 5);
+        let (follow, follow_max) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        assert!(
+            (follow - follow_max).abs() <= 0.05,
+            "tail follow stopped after resize: {follow}/{follow_max}"
+        );
+        assert!(
+            follow_max > max_810 + 5.0,
+            "appended rows did not grow max: {max_810} -> {follow_max}"
+        );
+    }
+
+    #[test]
+    fn reengaging_tail_follow_at_bottom_survives_resize_for_every_input() {
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.wheel(500.0, 400.0, -1.0);
+        });
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.key(KeyEvent {
+                key: Key::End,
+                mods: rune::Mods::default(),
+            });
+        });
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.key(KeyEvent {
+                key: Key::PageDown,
+                mods: rune::Mods::default(),
+            });
+        });
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        });
+    }
+
+    #[test]
+    fn detached_reading_offset_stays_put_while_rows_append() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 24.0));
+        settle_frames(&mut runtime, 4);
+        let (offset_before, max_before) = transcript_scroll(&runtime);
+        assert!(max_before > offset_before + 80.0);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        bump_rows(&mut runtime, 2);
+        let (offset_after, max_after) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (offset_after - offset_before).abs() <= 2.0,
+            "reading position jumped while rows appended: {offset_before} -> {offset_after}"
+        );
+        assert!(max_after > max_before);
+        assert!(offset_after < max_after - 0.5);
+    }
+
+    #[test]
+    fn workspace_shortcuts_do_not_touch_the_hidden_transcript_while_settings_is_open() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 240.0));
+        settle_frames(&mut runtime, 4);
+        let (saved, saved_max) = transcript_scroll(&runtime);
+        assert!(saved < saved_max - 40.0);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        let preset_before = runtime.state.settings.view.preset;
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        let keys = [
+            KeyEvent {
+                key: Key::Text("j".to_owned()),
+                mods: rune::Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Down,
+                mods: rune::Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Text(" ".to_owned()),
+                mods: rune::Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Text("1".to_owned()),
+                mods: rune::Mods::default(),
+            },
+        ];
+        for event in keys {
+            for _ in 0..22 {
+                let mut handled = true;
+                runtime.update(|state, tx| handled = on_key(state, &event, tx));
+                assert!(!handled, "settings leaked shortcut {:?}", event.key);
+                settle_frames(&mut runtime, 1);
+            }
+        }
+        close_settings(&mut runtime);
+
+        let (after, _) = transcript_scroll(&runtime);
+        assert!(
+            (after - saved).abs() <= 0.05,
+            "settings shortcuts scrolled hidden transcript: saved={saved} after={after}"
+        );
+        assert_eq!(runtime.state.selected, None);
+        assert_eq!(runtime.state.settings.view.preset, preset_before);
     }
 
     #[test]
