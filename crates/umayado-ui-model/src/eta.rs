@@ -1,10 +1,11 @@
 //! How far a job is and how long it has left.
 
-use umayado_core::SamplePos;
+use umayado_core::{RATE, SamplePos};
 
 const MIN_SAMPLE_WINDOW_MS: u64 = 1_000;
-/// One slow step right after a resume says little about the speed to come.
-const MIN_TIMED_MS: u64 = 3_000;
+/// Progress stops for about 2 s each time the diarizer runs. A window that
+/// held only such a stop would give an ETA some 30 times too long.
+const MIN_WINDOW_SAMPLES: u64 = 10 * RATE as u64;
 const EWMA_DECAY_DENOM: u64 = 8;
 const MAX_FOLD_CONTRIBUTION: u64 = u32::MAX as u64;
 
@@ -112,8 +113,9 @@ impl EtaEstimator {
         match self.window_start {
             Some(start) if !progress.replayed && start.decoded <= here.decoded => {
                 let ms = here.at_ms.saturating_sub(start.at_ms);
-                if ms >= MIN_SAMPLE_WINDOW_MS {
-                    self.pace = self.pace.fold(here.decoded.since(start.decoded), ms);
+                let samples = here.decoded.since(start.decoded);
+                if ms >= MIN_SAMPLE_WINDOW_MS && samples >= MIN_WINDOW_SAMPLES {
+                    self.pace = self.pace.fold(samples, ms);
                     self.window_start = Some(here);
                 }
             }
@@ -142,7 +144,6 @@ impl EtaEstimator {
             total: self.total,
             eta_seconds: self
                 .total
-                .filter(|_| self.pace.ms >= MIN_TIMED_MS)
                 .and_then(|total| self.pace.seconds_for(total.since(self.decoded))),
         }
     }
@@ -208,7 +209,6 @@ mod proofs {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use umayado_core::RATE;
 
     const HOUR: u64 = 3_600;
 
@@ -276,18 +276,18 @@ mod tests {
             assert_eq!(now.eta_seconds, None);
         }
         assert_eq!(eta.snapshot().fraction_permille, Some(666));
-        let now = eta.update(83_000, new_work(2_430, HOUR));
-        assert_eq!(now.eta_seconds, Some(117));
+        let now = eta.update(81_000, new_work(2_410, HOUR));
+        assert_eq!(now.eta_seconds, Some(119));
     }
 
     #[test]
-    fn one_slow_step_after_a_resume_promises_nothing() {
+    fn a_stop_for_the_diarizer_is_not_the_speed() {
         let mut eta = EtaEstimator::new();
         eta.update(0, replay(2_400, HOUR));
-        let now = eta.update(1_500, new_work(2_401, HOUR));
-        assert_eq!(now.eta_seconds, None, "29 minutes at that step's speed");
-        let now = eta.update(4_500, new_work(2_431, HOUR));
-        assert_eq!(now.eta_seconds, Some(163));
+        let now = eta.update(2_000, new_work(2_401, HOUR));
+        assert_eq!(now.eta_seconds, None, "40 minutes at that speed");
+        let now = eta.update(3_000, new_work(2_415, HOUR));
+        assert_eq!(now.eta_seconds, Some(237));
     }
 
     #[test]
@@ -300,11 +300,11 @@ mod tests {
             eta.on_paused(2_500 + pause / 2);
             eta.on_resumed(2_500 + pause);
             eta.on_resumed(2_600 + pause);
-            eta.update(4_000 + pause, new_work(25, HOUR)).eta_seconds
+            eta.update(4_000 + pause, new_work(30, HOUR)).eta_seconds
         };
         let left = run(0);
         assert!(
-            left.is_some_and(|left| left > 400),
+            left.is_some_and(|left| left > 357),
             "{left:?} at the slower pace"
         );
         assert_eq!(run(HOUR * 1_000), left);
@@ -314,9 +314,9 @@ mod tests {
     fn a_step_that_ends_during_a_pause_is_timed_up_to_the_pause() {
         let mut eta = EtaEstimator::new();
         eta.update(0, new_work(0, HOUR));
-        eta.on_paused(4_000);
-        let now = eta.update(60_000, new_work(40, HOUR));
-        assert_eq!(now.eta_seconds, Some(356));
+        eta.on_paused(2_000);
+        let now = eta.update(60_000, new_work(20, HOUR));
+        assert_eq!(now.eta_seconds, Some(358));
     }
 
     #[test]
@@ -355,7 +355,7 @@ mod tests {
     fn audio_past_the_stated_length_is_the_end() {
         let mut eta = EtaEstimator::new();
         eta.update(0, new_work(0, 10));
-        let now = eta.update(3_000, new_work(11, 10));
+        let now = eta.update(1_000, new_work(11, 10));
         assert_eq!(now.fraction_permille, Some(1_000));
         assert_eq!(now.eta_seconds, Some(0));
     }
