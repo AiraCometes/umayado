@@ -552,7 +552,23 @@ fn setup_input_is_the_chosen_file_only_when_a_job_can_be_set_up() {
             ..
         }
     ));
-    assert_eq!(resumable.setup_input(), None, "failed but resumable");
+    assert_eq!(resumable.setup_input(), None, "crashed but resumable");
+
+    let mut refused = running.clone();
+    refused.handle(says(WorkerEvent::Refused("話者分離が違います".into())));
+    refused.handle(exited(0));
+    assert!(matches!(
+        refused.state(),
+        SessionState::Failed {
+            resumable: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        refused.setup_input(),
+        Some(&input),
+        "refused with a journal"
+    );
 
     let mut fresh = running;
     fresh.handle(UiAction::WorkerExited {

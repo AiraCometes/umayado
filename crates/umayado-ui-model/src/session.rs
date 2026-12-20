@@ -255,13 +255,19 @@ impl Session {
     }
 
     /// The chosen recording when a job can be set up: the session is idle, or
-    /// a failed job left no journal to resume, and a file is chosen.
+    /// the last job failed and setting it up again can help. A refused job
+    /// needs its settings back even with a journal, since a journal made with
+    /// other models is one reason to refuse.
     #[must_use]
     pub fn setup_input(&self) -> Option<&JobPath> {
         match &self.state {
             SessionState::Idle
             | SessionState::Failed {
                 resumable: false, ..
+            }
+            | SessionState::Failed {
+                failure: Failure::Refused(_),
+                ..
             } => self.input.as_ref(),
             SessionState::Running(_)
             | SessionState::Pausing(_)
@@ -270,7 +276,9 @@ impl Session {
             | SessionState::Cancelling { .. }
             | SessionState::Completed { .. }
             | SessionState::Failed {
-                resumable: true, ..
+                failure: Failure::Crashed { .. },
+                resumable: true,
+                ..
             } => None,
         }
     }

@@ -1131,10 +1131,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
 
     let toolbar = toolbar_el(s, &resolved);
     let strip = strip_el(s, &resolved);
-    let central = if !s.projection.rows().is_empty() || s.session.is_busy() {
-        transcript_el(s, &resolved, &metrics)
-    } else if s.session.setup_input().is_some() {
+    let central = if s.session.setup_input().is_some() {
         setup_panel_el(s, &resolved)
+    } else if !s.projection.rows().is_empty() || s.session.is_busy() {
+        transcript_el(s, &resolved, &metrics)
     } else {
         empty_el(s, &resolved)
     };
@@ -1312,14 +1312,10 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
         SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
         SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-        SessionState::Failed {
-            resumable: true, ..
-        } => Some(("再開", Some(UiAction::Resume))),
-        SessionState::Idle
-        | SessionState::Completed { .. }
-        | SessionState::Failed {
-            resumable: false, ..
-        } => None,
+        SessionState::Failed { .. } if s.session.setup_input().is_none() => {
+            Some(("再開", Some(UiAction::Resume)))
+        }
+        SessionState::Idle | SessionState::Completed { .. } | SessionState::Failed { .. } => None,
     };
     let primary = primary.map(|(label, action)| match action {
         Some(action) => accent_button(
@@ -1497,9 +1493,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .on_press(|state: &mut UiState| state.dispatch(UiAction::DismissBanner));
         return danger_strip("strip-banner", banner.japanese(), &t, vec![close]);
     }
-    if let SessionState::Failed {
-        failure, resumable, ..
-    } = s.session.state()
+    if let SessionState::Failed { failure, .. } = s.session.state()
         && !s.failure_hidden
     {
         let message = match failure {
@@ -1510,7 +1504,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             },
         };
         let mut actions = Vec::new();
-        if *resumable {
+        if s.session.setup_input().is_none() {
             let resume = danger_strip_action("failure-resume", "再開", &t)
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
             actions.push(resume);
@@ -2136,23 +2130,20 @@ fn menu_option(
     key: &str,
     label: &str,
     selected: bool,
+    surface: Rgb,
     t: &SemanticTokens,
     resolved: &ResolvedTheme,
 ) -> El {
-    let base = if selected {
-        t.accent_surface
-    } else {
-        t.bg_elevated
-    };
+    let base = if selected { t.accent_surface } else { surface };
     let hover = if selected {
         t.accent_surface
     } else {
-        resolved.flat(t.bg_elevated, Interaction::Hover).fill
+        resolved.flat(surface, Interaction::Hover).fill
     };
     let press = if selected {
         t.accent_surface
     } else {
-        resolved.flat(t.bg_elevated, Interaction::Active).fill
+        resolved.flat(surface, Interaction::Active).fill
     };
     el().key(key)
         .role("option")
@@ -2317,6 +2308,7 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         "font-family-default",
         "既定（システムの日本語フォント）",
         selected_family.is_none(),
+        t.bg_elevated,
         &t,
         resolved,
     )
@@ -2330,7 +2322,7 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     let name = family.name();
                     let selected = selected_family.as_deref() == Some(name);
                     let key = format!("font-family-{index}");
-                    menu_option(&key, name, selected, &t, resolved).on_press(
+                    menu_option(&key, name, selected, t.bg_elevated, &t, resolved).on_press(
                         move |state: &mut UiState| state.set_font_family(Some(name.to_owned())),
                     )
                 }),
@@ -2433,7 +2425,7 @@ fn model_options_section(
             let is_selected = selected == Some(option.id.as_str());
             let id = option.id.clone();
             children.push(
-                menu_option(&key, &option.id, is_selected, &t, resolved)
+                menu_option(&key, &option.id, is_selected, t.bg_base, &t, resolved)
                     .on_press(move |state: &mut UiState| state.choose_model(slot, &id)),
             );
         }
@@ -2458,8 +2450,12 @@ fn diarization_section(s: &UiState, resolved: &ResolvedTheme) -> El {
             .focusable(false)
             .cursor(Cursor::Default)
     };
-    let off = segmented_option("diarize-off", "なし", !shown_on, &t, resolved)
-        .on_press(|state: &mut UiState| state.set_diarize(false));
+    let off = segmented_option("diarize-off", "なし", !shown_on, &t, resolved);
+    let off = if has_model {
+        off.on_press(|state: &mut UiState| state.set_diarize(false))
+    } else {
+        off
+    };
     let segmented = row()
         .w(220.0)
         .gap(2.0)
@@ -2482,7 +2478,7 @@ fn diarization_section(s: &UiState, resolved: &ResolvedTheme) -> El {
             let is_selected = selected == Some(option.id.as_str());
             let id = option.id.clone();
             children.push(
-                menu_option(&key, &option.id, is_selected, &t, resolved)
+                menu_option(&key, &option.id, is_selected, t.bg_base, &t, resolved)
                     .on_press(move |state: &mut UiState| state.choose_model(Slot::Diarizer, &id)),
             );
         }
@@ -2590,6 +2586,8 @@ fn setup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .aria_disabled(true)
             .px(14.0)
             .py(6.0)
+            .radius(5.0)
+            .fill(color(t.bg_chrome))
             .child(
                 text("開始")
                     .font(text_style(MASTER_FONT))
