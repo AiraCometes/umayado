@@ -21,7 +21,7 @@ use umayado_ui_model::layout::{
 use umayado_ui_model::projection::{
     DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
 };
-use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, WorkerEvent};
+use umayado_ui_model::protocol::{JobPath, JobSpec, ModelChoice, ModelSelection, WorkerEvent};
 use umayado_ui_model::session::{
     Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
 };
@@ -597,17 +597,19 @@ impl UiState {
         self.panel_input = shown;
         if self.panel_input.is_some() {
             self.rescan_models();
-            if let Some(output) = self.session.setup_output() {
-                let name = display_file_name(output.as_path());
-                self.output_name_edit.replace_text(name.clone());
-                self.output_name_synced = name;
-            } else {
-                self.output_name_edit.replace_text(String::new());
-                self.output_name_synced.clear();
-            }
+            let name = self
+                .session
+                .setup_output()
+                .map_or_else(String::new, |output| display_file_name(output.as_path()));
+            self.set_output_name(name);
         }
         self.output_name_error = None;
         true
+    }
+
+    fn set_output_name(&mut self, name: String) {
+        self.output_name_edit.replace_text(name.clone());
+        self.output_name_synced = name;
     }
 
     fn refresh_resume_checkpoint(&mut self) {
@@ -959,11 +961,12 @@ impl UiState {
             };
             return Some((Notice::Failure, message));
         }
-        let settings = self.settings_error.clone();
-        let local = self.local_error.clone();
-        settings
-            .map(|error| (Notice::Settings, error))
-            .or(local.map(|error| (Notice::Local, error)))
+        if let Some(error) = &self.settings_error {
+            return Some((Notice::Settings, error.clone()));
+        }
+        self.local_error
+            .as_ref()
+            .map(|error| (Notice::Local, error.clone()))
     }
 
     fn dismiss(&mut self, notice: Notice) {
@@ -1110,10 +1113,14 @@ impl UiState {
                 && self.projection.rows().is_empty())
     }
 
+    #[cfg(test)]
     fn start_ready(&self) -> bool {
-        let has_input = self.session.setup_input().is_some();
         let installed = self.installed_models();
         let plan = self.settings.job.settle(&installed);
+        self.can_start(self.session.setup_input().is_some(), &plan)
+    }
+
+    fn can_start(&self, has_input: bool, plan: &ModelPlan) -> bool {
         has_input && self.output_name_error.is_none() && matches!(plan, ModelPlan::Ready(_))
     }
 
@@ -1176,8 +1183,7 @@ impl UiState {
         let _ = self.session.handle(UiAction::SetOutput(path));
         if let Some(output) = self.session.setup_output() {
             let name = display_file_name(output.as_path());
-            self.output_name_edit.replace_text(name.clone());
-            self.output_name_synced = name;
+            self.set_output_name(name);
             self.output_name_error = None;
         }
     }
@@ -1219,24 +1225,10 @@ impl UiState {
             journal_exists: true,
         });
         self.session = session;
-        self.replay_batch = ReplayBatch::default();
         self.projection = projection;
         self.progress = eta.snapshot();
         self.eta = eta;
-        self.rows_version = self.rows_version.wrapping_add(1);
-        self.selected = None;
-        self.visible = 0..0;
-        self.transcript_scroll_y = None;
-        self.transcript_following_tail = true;
-        self.pending_release_stick_bottom = false;
-        self.at_bottom = true;
-        self.screen = ActiveScreen::Workspace;
-        self.drag_hover = false;
-        self.failure_hidden = false;
-        self.local_error = None;
-        self.panel_input = None;
-        let _ = self.sync_setup_panel();
-        self.refresh_resume_checkpoint();
+        self.reset_fixture_state();
     }
 
     pub(crate) fn load_failed_fixture(&mut self) {
@@ -1256,24 +1248,10 @@ impl UiState {
             journal_exists: false,
         });
         self.session = session;
-        self.replay_batch = ReplayBatch::default();
         self.projection = TranscriptProjection::new(Mode::Diarized);
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
-        self.rows_version = self.rows_version.wrapping_add(1);
-        self.selected = None;
-        self.visible = 0..0;
-        self.transcript_scroll_y = None;
-        self.transcript_following_tail = true;
-        self.pending_release_stick_bottom = false;
-        self.at_bottom = true;
-        self.screen = ActiveScreen::Workspace;
-        self.drag_hover = false;
-        self.failure_hidden = false;
-        self.local_error = None;
-        self.panel_input = None;
-        let _ = self.sync_setup_panel();
-        self.refresh_resume_checkpoint();
+        self.reset_fixture_state();
     }
 
     pub(crate) fn load_setup_fixture(&mut self) {
@@ -1313,10 +1291,14 @@ impl UiState {
         let mut session = Session::new();
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
         self.session = session;
-        self.replay_batch = ReplayBatch::default();
         self.projection = TranscriptProjection::new(Mode::Diarized);
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
+        self.reset_fixture_state();
+    }
+
+    fn reset_fixture_state(&mut self) {
+        self.replay_batch = ReplayBatch::default();
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
@@ -1589,7 +1571,7 @@ fn display_file_name(path: &Path) -> String {
     )
 }
 
-fn state_spec(state: &SessionState) -> Option<&umayado_ui_model::protocol::JobSpec> {
+fn state_spec(state: &SessionState) -> Option<&JobSpec> {
     match state {
         SessionState::Running(job)
         | SessionState::Pausing(job)
@@ -3308,9 +3290,7 @@ fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 fn shows_resume_notice(s: &UiState) -> bool {
     s.output_name_error.is_none()
         && s.resume_checkpoint_exists
-        && !s
-            .notice()
-            .is_some_and(|(notice, _)| notice == Notice::Failure)
+        && !matches!(s.notice(), Some((Notice::Failure, _)))
 }
 
 fn resume_notice_el(s: &UiState, resolved: &ResolvedTheme) -> El {
@@ -3405,7 +3385,6 @@ fn workbench_right_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .child(model_section_el(
             s,
             Slot::Asr,
-            "asr",
             "音声認識モデル（ASR）",
             &options.asr,
             resolved,
@@ -3413,7 +3392,6 @@ fn workbench_right_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .child(model_section_el(
             s,
             Slot::Vad,
-            "vad",
             "VAD モデル（音声区間検出）",
             &options.vad,
             resolved,
@@ -3471,36 +3449,51 @@ fn empty_models_el(s: &UiState, key_prefix: &str, resolved: &ResolvedTheme) -> E
         )
 }
 
-fn model_section_el(
+fn slot_key_prefix(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Asr => "asr",
+        Slot::Vad => "vad",
+        Slot::Diarizer => "diarization",
+    }
+}
+
+fn model_option_rows(
     s: &UiState,
     slot: Slot,
-    key_prefix: &str,
-    label: &str,
     options: &[ModelOption],
     resolved: &ResolvedTheme,
 ) -> El {
     let t = resolved.tokens;
     let installed = s.installed_models();
     let selected = s.settings.job.settled(slot, &installed).map(str::to_owned);
+    let prefix = slot_key_prefix(slot);
+    let mut rows = col().key(format!("{prefix}-options")).w_full().gap(1.0);
+    for (index, option) in options.iter().enumerate() {
+        let key = format!("{prefix}-option-{index}");
+        let is_selected = selected.as_deref() == Some(option.id.as_str());
+        let id = option.id.clone();
+        rows = rows.child(
+            radio_option(&key, &option.id, is_selected, &t, resolved)
+                .on_press(move |state: &mut UiState| state.choose_model(slot, &id)),
+        );
+    }
+    rows
+}
+
+fn model_section_el(
+    s: &UiState,
+    slot: Slot,
+    label: &str,
+    options: &[ModelOption],
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let key_prefix = slot_key_prefix(slot);
     let mut children = vec![section_label(label, &t)];
     if options.is_empty() {
         children.push(empty_models_el(s, key_prefix, resolved));
     } else {
-        let mut rows = col().key(format!("{key_prefix}-options")).w_full().gap(1.0);
-        for (index, option) in options.iter().enumerate() {
-            let key = match slot {
-                Slot::Asr => format!("asr-option-{index}"),
-                Slot::Vad => format!("vad-option-{index}"),
-                Slot::Diarizer => format!("diarization-option-{index}"),
-            };
-            let is_selected = selected.as_deref() == Some(option.id.as_str());
-            let id = option.id.clone();
-            rows = rows.child(
-                radio_option(&key, &option.id, is_selected, &t, resolved)
-                    .on_press(move |state: &mut UiState| state.choose_model(slot, &id)),
-            );
-        }
-        children.push(rows);
+        children.push(model_option_rows(s, slot, options, resolved));
     }
     col()
         .key(format!("{key_prefix}-section"))
@@ -3511,7 +3504,6 @@ fn model_section_el(
 
 fn diarization_section_el(s: &UiState, options: &[ModelOption], resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let installed = s.installed_models();
     let has_model = !options.is_empty();
     let shown_on = s.settings.job.diarize && has_model;
     let on = segmented_option("diarize-on", "あり", shown_on, &t, resolved);
@@ -3544,24 +3536,13 @@ fn diarization_section_el(s: &UiState, options: &[ModelOption], resolved: &Resol
         .gap(7.0)
         .child(header);
     if !has_model {
-        section = section.child(empty_models_el(s, "diarization", resolved));
+        section = section.child(empty_models_el(
+            s,
+            slot_key_prefix(Slot::Diarizer),
+            resolved,
+        ));
     } else if s.settings.job.diarize {
-        let selected = s
-            .settings
-            .job
-            .settled(Slot::Diarizer, &installed)
-            .map(str::to_owned);
-        let mut rows = col().key("diarization-options").w_full().gap(1.0);
-        for (index, option) in options.iter().enumerate() {
-            let key = format!("diarization-option-{index}");
-            let is_selected = selected.as_deref() == Some(option.id.as_str());
-            let id = option.id.clone();
-            rows = rows.child(
-                radio_option(&key, &option.id, is_selected, &t, resolved)
-                    .on_press(move |state: &mut UiState| state.choose_model(Slot::Diarizer, &id)),
-            );
-        }
-        section = section.child(rows);
+        section = section.child(model_option_rows(s, Slot::Diarizer, options, resolved));
     }
     section
 }
@@ -3571,7 +3552,7 @@ fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let has_input = s.session.setup_input().is_some();
     let installed = s.installed_models();
     let plan = s.settings.job.settle(&installed);
-    let ready = s.start_ready();
+    let ready = s.can_start(has_input, &plan);
     let (message, message_color) = if let Some(error) = s.output_name_error {
         (error.to_owned(), t.danger)
     } else if !has_input {

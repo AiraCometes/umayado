@@ -25,93 +25,58 @@ pub(crate) struct DemoCatalog {
     pub diarization: Vec<DemoModel>,
 }
 
+fn model(id: &'static str, file: &'static str) -> DemoModel {
+    DemoModel { id, file }
+}
+
 pub(crate) fn demo_catalog() -> DemoCatalog {
     DemoCatalog {
         asr: vec![
-            DemoModel {
-                id: "demo/parakeet-ja@v1.0:Q8_0",
-                file: "demo/parakeet-ja.gguf",
-            },
-            DemoModel {
-                id: "demo/haas-ja@v1.0:Q8_0",
-                file: "demo/haas-ja.gguf",
-            },
+            model("demo/parakeet-ja@v1.0:Q8_0", "demo/parakeet-ja.gguf"),
+            model("demo/haas-ja@v1.0:Q8_0", "demo/haas-ja.gguf"),
         ],
-        vad: vec![DemoModel {
-            id: "demo/silero-vad@v6.2:F32",
-            file: "demo/silero-vad.gguf",
-        }],
+        vad: vec![model("demo/silero-vad@v6.2:F32", "demo/silero-vad.gguf")],
         diarization: vec![
-            DemoModel {
-                id: "demo/pyannote-diarization@v1.0:Q8_0",
-                file: "demo/pyannote-diarization.gguf",
-            },
-            DemoModel {
-                id: "demo/nemotron-diarization@v1.0:Q8_0",
-                file: "demo/nemotron-diarization.gguf",
-            },
+            model(
+                "demo/pyannote-diarization@v1.0:Q8_0",
+                "demo/pyannote-diarization.gguf",
+            ),
+            model(
+                "demo/nemotron-diarization@v1.0:Q8_0",
+                "demo/nemotron-diarization.gguf",
+            ),
         ],
     }
 }
 
 pub(crate) fn demo_catalog_missing_asr() -> DemoCatalog {
-    let catalog = demo_catalog();
     DemoCatalog {
         asr: Vec::new(),
-        vad: catalog.vad,
-        diarization: catalog.diarization,
+        ..demo_catalog()
     }
 }
 
 pub(crate) fn demo_catalog_many() -> DemoCatalog {
-    DemoCatalog {
-        asr: vec![
-            DemoModel {
-                id: "demo/parakeet-ja@v1.0:Q8_0",
-                file: "demo/parakeet-ja.gguf",
-            },
-            DemoModel {
-                id: "demo/haas-ja@v1.0:Q8_0",
-                file: "demo/haas-ja.gguf",
-            },
-            DemoModel {
-                id: "demo/haas-ja-dialogue@v1.0:F16",
-                file: "demo/haas-ja-dialogue.gguf",
-            },
-            DemoModel {
-                id: "demo/whisper-large-ja-long-recording-finetune@v3.1:Q5_K_M",
-                file: "demo/whisper-large-ja.gguf",
-            },
-        ],
-        vad: vec![
-            DemoModel {
-                id: "demo/silero-vad@v6.2:F32",
-                file: "demo/silero-vad.gguf",
-            },
-            DemoModel {
-                id: "demo/silero-vad@v5.1:F32",
-                file: "demo/silero-vad-5.gguf",
-            },
-            DemoModel {
-                id: "demo/other-vad@v1.0:F16",
-                file: "demo/other-vad.gguf",
-            },
-        ],
-        diarization: vec![
-            DemoModel {
-                id: "demo/pyannote-diarization@v1.0:Q8_0",
-                file: "demo/pyannote-diarization.gguf",
-            },
-            DemoModel {
-                id: "demo/nemotron-diarization@v1.0:Q8_0",
-                file: "demo/nemotron-diarization.gguf",
-            },
-            DemoModel {
-                id: "demo/nemotron-diarization@v1.0:F16",
-                file: "demo/nemotron-diarization.gguf",
-            },
-        ],
-    }
+    let mut catalog = demo_catalog();
+    catalog.asr.extend([
+        model(
+            "demo/haas-ja-dialogue@v1.0:F16",
+            "demo/haas-ja-dialogue.gguf",
+        ),
+        model(
+            "demo/whisper-large-ja-long-recording-finetune@v3.1:Q5_K_M",
+            "demo/whisper-large-ja.gguf",
+        ),
+    ]);
+    catalog.vad.extend([
+        model("demo/silero-vad@v5.1:F32", "demo/silero-vad-5.gguf"),
+        model("demo/other-vad@v1.0:F16", "demo/other-vad.gguf"),
+    ]);
+    catalog.diarization.push(model(
+        "demo/nemotron-diarization@v1.0:F16",
+        "demo/nemotron-diarization.gguf",
+    ));
+    catalog
 }
 
 struct Line {

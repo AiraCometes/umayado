@@ -56,12 +56,7 @@ fn run_capture(
 
     resize(window, 1000.0, 700.0);
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
     });
     settle(170);
     shot(handle, out_dir, "w01-start-empty-light-1000x700.png")?;
@@ -71,12 +66,7 @@ fn run_capture(
     shot(handle, out_dir, "w02-start-empty-light-1280x800.png")?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Dark,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
     });
     settle(170);
     shot(handle, out_dir, "w03-start-empty-dark-1280x800.png")?;
@@ -86,24 +76,14 @@ fn run_capture(
     shot(handle, out_dir, "w04-start-empty-dark-1000x700.png")?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.set_drag_hover(true);
     });
     settle(170);
     shot(handle, out_dir, "w05-drop-hover-light-1000x700.png")?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Dark,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
         state.set_drag_hover(true);
     });
     settle(170);
@@ -111,47 +91,27 @@ fn run_capture(
 
     update(handle, |state| {
         state.set_drag_hover(false);
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.load_setup_ready_fixture();
     });
     settle(190);
     shot(handle, out_dir, "w07-setup-ready-light-1000x700.png")?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Dark,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
     });
     settle(170);
     shot(handle, out_dir, "w08-setup-ready-dark-1000x700.png")?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.load_setup_many_models_fixture();
     });
     settle(190);
     shot(handle, out_dir, "w09-setup-many-models-light-1000x700.png")?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.load_missing_model_fixture();
     });
     settle(190);
@@ -162,12 +122,7 @@ fn run_capture(
     )?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.load_setup_fixture();
         state.set_output_name_for_capture("会議/不良.txt");
     });
@@ -175,12 +130,7 @@ fn run_capture(
     shot(handle, out_dir, "w11-setup-invalid-name-light-1000x700.png")?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.load_failed_fixture();
     });
     settle(190);
@@ -191,12 +141,7 @@ fn run_capture(
     )?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.load_completed_fixture();
         state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
@@ -208,12 +153,7 @@ fn run_capture(
     )?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Dark,
-            PaletteId::Dracula,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Dracula);
         state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
     settle(190);
@@ -224,12 +164,7 @@ fn run_capture(
     )?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.load_models_settings_fixture();
         state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
     });
@@ -250,12 +185,7 @@ fn run_capture(
     )?;
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.set_drag_hover(false);
     });
     settle(120);
@@ -454,19 +384,14 @@ fn run_capture(
     ];
     for (palette, mode, name) in palettes {
         update(handle, move |state| {
-            state.set_capture_view(ViewPreset::Taku, mode, palette, FontConfig::default());
+            set_taku_appearance(state, mode, palette)
         });
         settle(150);
         shot(handle, out_dir, name)?;
     }
 
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
     });
     settle(120);
     load_fixture_top(handle);
@@ -498,12 +423,7 @@ fn run_capture(
 
     load_fixture_top(handle);
     update(handle, |state| {
-        state.set_capture_view(
-            ViewPreset::Taku,
-            ThemeMode::Light,
-            PaletteId::Standard,
-            FontConfig::default(),
-        );
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
     });
     settle(200);
     let handled = press_j(handle)?;
@@ -516,6 +436,10 @@ fn run_capture(
     settle(140);
     shot(handle, out_dir, "28-selected-row-taku-light-1000x700.png")?;
     Ok(())
+}
+
+fn set_taku_appearance(state: &mut UiState, mode: ThemeMode, palette: PaletteId) {
+    state.set_capture_view(ViewPreset::Taku, mode, palette, FontConfig::default());
 }
 
 fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {

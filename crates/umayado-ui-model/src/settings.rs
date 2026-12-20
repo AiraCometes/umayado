@@ -171,10 +171,11 @@ impl Settings {
     /// ignored, and a missing or invalid value gives that field's default.
     #[must_use]
     pub fn decode(text: &str) -> Self {
+        let defaults = FontConfig::default();
         let mut settings = Self::default();
         let mut family: Option<String> = None;
-        let mut size = FontConfig::default().size_px();
-        let mut line_height = FontConfig::default().line_height_percent();
+        let mut size = defaults.size_px();
+        let mut line_height = defaults.line_height_percent();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -182,26 +183,16 @@ impl Settings {
             match key {
                 "asr" => settings.job.asr = parse_value(value),
                 "vad" => settings.job.vad = parse_value(value),
-                "diarize" => {
-                    settings.job.diarize = value != "false";
-                }
+                "diarize" => settings.job.diarize = value != "false",
                 "diarizer" => settings.job.diarizer = parse_value(value),
-                "preset" => {
-                    settings.view.preset = parse_preset(value);
-                }
-                "mode" => {
-                    settings.view.theme.mode = parse_mode(value);
-                }
-                "palette" => {
-                    settings.view.theme.palette = parse_palette(value);
-                }
+                "preset" => settings.view.preset = parse_preset(value),
+                "mode" => settings.view.theme.mode = parse_mode(value),
+                "palette" => settings.view.theme.palette = parse_palette(value),
                 "font_family" => family = parse_value(value),
-                "font_size" => {
-                    size = parse_size(value).unwrap_or(FontConfig::default().size_px());
-                }
+                "font_size" => size = parse_size(value).unwrap_or(defaults.size_px()),
                 "line_height" => {
-                    line_height = parse_line_height(value)
-                        .unwrap_or(FontConfig::default().line_height_percent());
+                    line_height =
+                        parse_line_height(value).unwrap_or(defaults.line_height_percent());
                 }
                 "models_folder" => settings.models_folder = parse_value(value),
                 _ => {}
