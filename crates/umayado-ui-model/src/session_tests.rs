@@ -275,11 +275,11 @@ fn output_name_errors_explain_themselves_in_japanese() {
     );
     assert_eq!(
         OutputNameError::ReservedName.japanese(),
-        "出力ファイル名に . や ..、予約された名前は使えません。"
+        "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
     );
     assert_eq!(
         OutputNameError::ForbiddenChar.japanese(),
-        "ファイル名に使えない文字が含まれています。"
+        "ファイル名に扱えない文字が含まれています。"
     );
     assert_eq!(
         OutputNameError::TrailingDot.japanese(),

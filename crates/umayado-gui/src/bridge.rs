@@ -171,7 +171,7 @@ impl WorkerHost for ProcessWorkerHost {
             });
         if spawned.is_err() {
             fallback(UiAction::JournalDiscarded(Err(String::from(
-                "再開用ファイルを片付けるスレッドを起動できませんでした。",
+                "再開用ファイルを破棄するスレッドを起動できませんでした。",
             ))));
         }
     }

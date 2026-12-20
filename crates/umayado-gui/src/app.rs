@@ -861,7 +861,8 @@ impl UiState {
                 SessionEffect::SetSleepInhibit(on) => {
                     if on {
                         if self.sleep_guard.is_none() {
-                            self.sleep_guard = KeepAwakeGuard::system("umayado 文字起こし中").ok();
+                            self.sleep_guard =
+                                KeepAwakeGuard::system("umayado 文字起こし処理中").ok();
                         }
                     } else {
                         self.sleep_guard = None;
@@ -1798,7 +1799,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 t.ink_primary,
                 Some((fraction, t.accent_primary)),
                 times,
-                eta.unwrap_or_else(|| "残り計算中".to_owned()),
+                eta.unwrap_or_else(|| "残り時間を計算中".to_owned()),
             )
         }
         SessionState::Pausing(_) => (
@@ -2518,7 +2519,7 @@ fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     ));
     if view.theme.is_forced_dark() {
         palette_control = palette_control.child(
-            text("Dracula はダークテーマのみです。")
+            text("Dracula はダークテーマでのみ使用できます。")
                 .key("dracula-hint")
                 .font(text_style(SMALL_FONT))
                 .color(color(t.ink_secondary)),
@@ -2626,12 +2627,12 @@ fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             &t,
         ))
         .child(settings_row(
-            "文字サイズ・行間",
+            "フォントサイズ・行間",
             "size-row",
             size_control,
             &t,
         ))
-        .child(settings_row("書体", "font-row", family_list, &t))
+        .child(settings_row("フォント", "font-row", family_list, &t))
         .child(
             col()
                 .key("appearance-preview-section")
@@ -2639,7 +2640,7 @@ fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .pt(12.0)
                 .gap(8.0)
                 .child(
-                    text("見え方")
+                    text("プレビュー")
                         .font(TextStyle::new(12.5, 600.0))
                         .color(color(t.ink_primary)),
                 )
@@ -2883,10 +2884,10 @@ fn models_folder_source_hint(s: &UiState) -> String {
     if s.models_folder_is_custom {
         match env {
             Some(env) => format!(
-                "設定で選んだフォルダーを使用中です。「既定に戻す」で UMAYADO_MODELS（{env}）に戻ります。"
+                "設定で選択したフォルダーを使用中です。「既定に戻す」で UMAYADO_MODELS（{env}）に戻ります。"
             ),
             None => {
-                "設定で選んだフォルダーを使用中です。「既定に戻す」で既定のフォルダーに戻ります。"
+                "設定で選択したフォルダーを使用中です。「既定に戻す」で既定のフォルダーに戻ります。"
                     .to_owned()
             }
         }
@@ -3066,7 +3067,7 @@ fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .key("recording-section")
         .w_full()
         .gap(8.0)
-        .child(section_label("録音ファイル", &t));
+        .child(section_label("音声ファイル", &t));
     match s.session.setup_input() {
         Some(input) => {
             let path = input.as_path();
@@ -3117,7 +3118,7 @@ fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             section = section
                 .gap(10.0)
                 .child(
-                    text("録音ファイルを開く")
+                    text("音声ファイルを開く")
                         .font(TextStyle::new(19.0, 600.0))
                         .color(color(t.ink_primary))
                         .w_full()
@@ -3164,7 +3165,7 @@ fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .gap(8.0)
             .child(section_label("出力ファイル", &t))
             .child(
-                text("録音を選ぶと、出力ファイル名と保存場所を設定できます")
+                text("音声ファイルを選ぶと、出力ファイル名と保存場所を設定できます")
                     .font(TextStyle::new(12.0, 400.0))
                     .color(color(t.ink_secondary))
                     .w_full()
