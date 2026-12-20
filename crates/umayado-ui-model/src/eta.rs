@@ -2,10 +2,8 @@
 
 use umayado_core::{RATE, SamplePos};
 
-const MIN_SAMPLE_WINDOW_MS: u64 = 1_000;
-/// Progress stops for about 2 s each time the diarizer runs. A window that
-/// held only such a stop would give an ETA some 30 times too long.
-const MIN_WINDOW_SAMPLES: u64 = 10 * RATE as u64;
+const MIN_SPEED_WINDOW_MS: u64 = 1_000;
+const MIN_SPEED_WINDOW_AUDIO_SAMPLES: u64 = 10 * RATE as u64;
 const EWMA_DECAY_DENOM: u64 = 8;
 const MAX_FOLD_CONTRIBUTION: u64 = u32::MAX as u64;
 
@@ -114,7 +112,7 @@ impl EtaEstimator {
             Some(start) if !progress.replayed && start.decoded <= here.decoded => {
                 let ms = here.at_ms.saturating_sub(start.at_ms);
                 let samples = here.decoded.since(start.decoded);
-                if ms >= MIN_SAMPLE_WINDOW_MS && samples >= MIN_WINDOW_SAMPLES {
+                if ms >= MIN_SPEED_WINDOW_MS && samples >= MIN_SPEED_WINDOW_AUDIO_SAMPLES {
                     self.pace = self.pace.fold(samples, ms);
                     self.window_start = Some(here);
                 }

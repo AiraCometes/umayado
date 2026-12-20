@@ -357,8 +357,10 @@ fn setting_the_output_clears_output_notices_and_leaves_other_notices() {
     assert_eq!(session.output(), Some(&path("別名.txt")));
 
     let mut no_input = Session::new();
-    no_input.input = Some(path("会議.wav"));
-    no_input.output = Some(path("会議.txt"));
+    no_input.chosen = Some(ChosenPaths {
+        input: path("会議.wav"),
+        output: path("会議.txt"),
+    });
     no_input.banner = Some(Banner::NoInput);
     assert_eq!(no_input.handle(UiAction::SetOutput("別名.txt".into())), []);
     assert_eq!(no_input.banner(), None);

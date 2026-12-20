@@ -1,7 +1,3 @@
-//! What the app remembers between files and launches, and how it settles
-//! remembered model IDs against the installed ones. No file, clock or window
-//! lives here.
-
 use crate::layout::{FontConfig, ViewPreset};
 use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
 
@@ -9,8 +5,6 @@ use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
 pub struct Settings {
     pub job: JobSettings,
     pub view: ViewSettings,
-    /// The folder the user chose for managed models, when it overrides the
-    /// default.
     pub models_folder: Option<String>,
 }
 
@@ -50,7 +44,6 @@ impl Default for JobSettings {
     }
 }
 
-/// The installed model IDs for each task, in the order to show them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstalledModels {
     pub asr: Vec<String>,
@@ -65,7 +58,6 @@ pub enum Slot {
     Diarizer,
 }
 
-/// The models one job runs with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunModels {
     pub asr: String,
@@ -73,7 +65,6 @@ pub struct RunModels {
     pub diarization: Option<String>,
 }
 
-/// Either what a job will run, or the first slot still missing a model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelPlan {
     Ready(RunModels),

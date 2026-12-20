@@ -12,7 +12,6 @@ use crate::protocol::{HostCommand, JobPath, JobSpec, ModelSelection, Summary, Wo
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
 
-/// Why a typed output file name cannot be used as a file name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputNameError {
     Empty,
@@ -309,13 +308,17 @@ impl SessionState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChosenPaths {
+    input: JobPath,
+    output: JobPath,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     state: SessionState,
     next_job_id: u64,
-    input: Option<JobPath>,
-    /// Always set and cleared together with `input`.
-    output: Option<JobPath>,
+    chosen: Option<ChosenPaths>,
     models: Option<ModelSelection>,
     banner: Option<Banner>,
 }
@@ -333,13 +336,12 @@ impl Session {
 
     #[must_use]
     pub fn input(&self) -> Option<&JobPath> {
-        self.input.as_ref()
+        self.chosen.as_ref().map(|chosen| &chosen.input)
     }
 
-    /// The output path currently chosen for `input`.
     #[must_use]
     pub fn output(&self) -> Option<&JobPath> {
-        self.output.as_ref()
+        self.chosen.as_ref().map(|chosen| &chosen.output)
     }
 
     /// The chosen recording when a job can be set up: the session is idle, or
@@ -350,17 +352,16 @@ impl Session {
             SessionState::Idle | SessionState::Failed { .. }
                 if self.state.resumable_job().is_none() =>
             {
-                self.input.as_ref()
+                self.input()
             }
             _ => None,
         }
     }
 
-    /// The output path that goes with [`Self::setup_input`].
     #[must_use]
     pub fn setup_output(&self) -> Option<&JobPath> {
         self.setup_input()?;
-        self.output.as_ref()
+        self.output()
     }
 
     #[must_use]
@@ -489,8 +490,8 @@ impl Session {
         match JobPath::try_from(path) {
             Err(_) => (self.refuse(Banner::PathNotUnicode), false),
             Ok(input) => {
-                self.output = Some(input.default_output());
-                self.input = Some(input);
+                let output = input.default_output();
+                self.chosen = Some(ChosenPaths { input, output });
                 self.banner = None;
                 (self.stay(SessionState::Idle), true)
             }
@@ -501,13 +502,13 @@ impl Session {
         if self.is_busy() {
             return self.refuse(Banner::Busy);
         }
-        if self.input.is_none() {
+        let Some(chosen) = self.chosen.as_mut() else {
             return Vec::new();
-        }
+        };
         match JobPath::try_from(path) {
             Err(_) => self.refuse(Banner::PathNotUnicode),
             Ok(output) => {
-                self.output = Some(output);
+                chosen.output = output;
                 self.banner = self
                     .banner
                     .filter(|banner| !matches!(banner, Banner::PathNotUnicode | Banner::NoInput));
@@ -520,18 +521,15 @@ impl Session {
         if self.is_busy() {
             return Vec::new();
         }
-        let Some(input) = self.input.clone() else {
+        let Some(chosen) = self.chosen.clone() else {
             return self.refuse(Banner::NoInput);
         };
         let Some(models) = self.models.clone() else {
             return self.refuse(Banner::NoModels);
         };
         self.run(JobSpec {
-            output: self
-                .output
-                .clone()
-                .unwrap_or_else(|| input.default_output()),
-            input,
+            input: chosen.input,
+            output: chosen.output,
             models,
         })
     }

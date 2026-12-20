@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use umayado_ui_model::settings::Settings;
 
-/// `UMAYADO_SETTINGS` when set, else `%LOCALAPPDATA%\umayado\settings.txt`.
 pub(crate) fn path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("UMAYADO_SETTINGS").filter(|path| !path.is_empty()) {
         return Some(PathBuf::from(path));
@@ -15,8 +14,6 @@ pub(crate) fn path() -> Option<PathBuf> {
         .map(|base| PathBuf::from(base).join("umayado").join("settings.txt"))
 }
 
-/// Reads the settings. A missing file gives the defaults; another error is
-/// returned for the strip.
 pub(crate) fn load(path: &Path) -> Result<Settings, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Settings::decode(&text)),
@@ -27,9 +24,6 @@ pub(crate) fn load(path: &Path) -> Result<Settings, String> {
 
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
-/// Writes a temporary file beside `path` and renames it into place, creating
-/// the folder when needed. The temporary name is this save's own, so two open
-/// windows cannot publish each other's half-written settings.
 pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path
         .parent()
@@ -102,7 +96,6 @@ mod tests {
         }
     }
 
-    /// The name of the one file beside `path`, so a left temporary file fails.
     fn only_file_in(path: &Path) -> String {
         let names: Vec<String> = fs::read_dir(path.parent().unwrap())
             .unwrap()

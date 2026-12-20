@@ -379,12 +379,10 @@ pub(crate) struct UiState {
     resume_checkpoint_exists: bool,
     settings_path: Option<PathBuf>,
     settings_write_failed: bool,
-    /// Stays until it is closed or a save works. `local_error` goes with the
-    /// next action, which would hide that settings are not being kept.
-    settings_error: Option<String>,
+    persistent_settings_error: Option<String>,
     sleep_guard: Option<KeepAwakeGuard>,
     failure_hidden: bool,
-    local_error: Option<String>,
+    transient_error: Option<String>,
     queued_actions: Arc<Mutex<Vec<UiAction>>>,
 }
 
@@ -559,10 +557,10 @@ impl UiState {
             resume_checkpoint_exists: false,
             settings_path,
             settings_write_failed: false,
-            settings_error: load_error,
+            persistent_settings_error: load_error,
             sleep_guard: None,
             failure_hidden: false,
-            local_error: None,
+            transient_error: None,
             queued_actions: Arc::new(Mutex::new(Vec::new())),
         };
         if prepare_demo {
@@ -752,7 +750,7 @@ impl UiState {
         if events.is_empty() {
             return;
         }
-        self.local_error = None;
+        self.transient_error = None;
         let mut facts = Vec::with_capacity(events.len() + self.replay_batch.pending.len());
         let mut relayout = false;
         let now = Instant::now();
@@ -808,7 +806,7 @@ impl UiState {
         };
         self.ingest_events(flushed);
         if !matches!(&action, UiAction::DismissBanner) {
-            self.local_error = None;
+            self.transient_error = None;
         }
         if matches!(
             &action,
@@ -943,8 +941,6 @@ impl UiState {
         }
     }
 
-    /// The one notice the strip shows. Others wait behind it until it is
-    /// dismissed, so closing never drops one that was not on screen.
     fn notice(&self) -> Option<(Notice, String)> {
         if let Some(banner) = self.session.banner() {
             return Some((Notice::Banner, banner.japanese().to_owned()));
@@ -961,10 +957,10 @@ impl UiState {
             };
             return Some((Notice::Failure, message));
         }
-        if let Some(error) = &self.settings_error {
+        if let Some(error) = &self.persistent_settings_error {
             return Some((Notice::Settings, error.clone()));
         }
-        self.local_error
+        self.transient_error
             .as_ref()
             .map(|error| (Notice::Local, error.clone()))
     }
@@ -973,8 +969,8 @@ impl UiState {
         match notice {
             Notice::Banner => self.dispatch(UiAction::DismissBanner),
             Notice::Failure => self.failure_hidden = true,
-            Notice::Settings => self.settings_error = None,
-            Notice::Local => self.local_error = None,
+            Notice::Settings => self.persistent_settings_error = None,
+            Notice::Local => self.transient_error = None,
         }
     }
 
@@ -985,12 +981,13 @@ impl UiState {
         match settings_file::save(&path, &self.settings) {
             Ok(()) => {
                 self.settings_write_failed = false;
-                self.settings_error = None;
+                self.persistent_settings_error = None;
             }
             Err(error) => {
                 if !self.settings_write_failed {
                     self.settings_write_failed = true;
-                    self.settings_error = Some(format!("設定を保存できませんでした: {error}"));
+                    self.persistent_settings_error =
+                        Some(format!("設定を保存できませんでした: {error}"));
                 }
             }
         }
@@ -1309,7 +1306,7 @@ impl UiState {
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
-        self.local_error = None;
+        self.transient_error = None;
         self.panel_input = None;
         let _ = self.sync_setup_panel();
         self.refresh_resume_checkpoint();
@@ -1532,7 +1529,7 @@ fn open_dialog(tx: &mut Tx) {
             Ok(Some(path)) => state.dispatch(UiAction::PickFile(path)),
             Ok(None) => {}
             Err(error) => {
-                state.local_error = Some(format!("ファイル選択を開けませんでした: {error}"));
+                state.transient_error = Some(format!("ファイル選択を開けませんでした: {error}"));
             }
         },
     );
@@ -3657,7 +3654,7 @@ fn open_output_folder_dialog(directory: Option<PathBuf>, tx: &mut Tx) {
             }
             Ok(None) => {}
             Err(error) => {
-                state.local_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
+                state.transient_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
             }
         },
     );
@@ -3677,7 +3674,7 @@ fn open_models_folder_dialog(tx: &mut Tx) {
             }
             Ok(None) => {}
             Err(error) => {
-                state.local_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
+                state.transient_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
             }
         },
     );
@@ -3899,8 +3896,8 @@ mod tests {
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_failed_fixture();
-        state.settings_error = Some("保存できません".to_owned());
-        state.local_error = Some("開けません".to_owned());
+        state.persistent_settings_error = Some("保存できません".to_owned());
+        state.transient_error = Some("開けません".to_owned());
         let mut seen = Vec::new();
         let escape = KeyEvent {
             key: Key::Escape,
@@ -3922,7 +3919,7 @@ mod tests {
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_completed_fixture();
         state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
-        state.local_error = Some("開けません".to_owned());
+        state.transient_error = Some("開けません".to_owned());
         let escape = KeyEvent {
             key: Key::Escape,
             mods: rune::Mods::default(),
