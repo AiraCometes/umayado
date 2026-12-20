@@ -74,7 +74,7 @@ fn run_capture(
 
     update(handle, UiState::prepare_demo_and_start);
     wait_for(handle, Duration::from_secs(10), "streaming rows", |probe| {
-        probe.running && probe.rows >= 6 && probe.provisional >= 2 && probe.eta && probe.inhibited
+        probe.running && probe.rows >= 6 && probe.provisional >= 2 && probe.inhibited
     })?;
     resize(window, 1280.0, 800.0);
     wait_for(

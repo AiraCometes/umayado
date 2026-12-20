@@ -360,7 +360,9 @@ impl Session {
         Vec::new()
     }
 
-    fn is_busy(&self) -> bool {
+    /// Whether a job still holds the session, so a new file would be refused.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
         self.state.active_job().is_some() || matches!(self.state, SessionState::Discarding(_))
     }
 

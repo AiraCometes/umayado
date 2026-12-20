@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod bridge;
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 use rune::{App, AppSpec, FrameOutcome};
 
 fn main() {
+    // Without this, labels with no kana, such as 話者1, draw in a Chinese font.
+    rune::text::set_language(Some("ja"));
     rune::text::prewarm_system_fonts();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|arg| arg == "--demo");

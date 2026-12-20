@@ -204,7 +204,7 @@ impl fmt::Display for Refusal {
             }
             Self::OutputExists { path } => write!(
                 formatter,
-                "出力先が既に存在します: {}\n  上書きしません。別の -o を指定してください。",
+                "出力先が既に存在します: {}\n  上書きしません。そのファイルを別の名前に変えるか、移動してから、もう一度実行してください。",
                 path.display()
             ),
             Self::PartExists { path } => write!(

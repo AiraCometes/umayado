@@ -370,7 +370,6 @@ pub(crate) struct Probe {
     pub(crate) running: bool,
     pub(crate) paused: bool,
     pub(crate) banner: bool,
-    pub(crate) eta: bool,
     pub(crate) selected: bool,
     pub(crate) inhibited: bool,
     pub(crate) idle: bool,
@@ -574,6 +573,19 @@ impl UiState {
         }
         let effects = self.session.handle(action);
         self.apply_effects(effects);
+        if matches!(self.session.state(), SessionState::Idle) && !self.projection.rows().is_empty()
+        {
+            self.reset_transcript(Mode::Plain);
+        }
+    }
+
+    fn reset_transcript(&mut self, mode: Mode) {
+        self.projection = TranscriptProjection::new(mode);
+        self.eta = EtaEstimator::new();
+        self.progress = ProgressSnapshot::default();
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.selected = None;
+        self.visible = 0..0;
     }
 
     fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
@@ -602,12 +614,7 @@ impl UiState {
                         ),
                         None => (Mode::Plain, PathBuf::new()),
                     };
-                    self.projection = TranscriptProjection::new(mode);
-                    self.eta = EtaEstimator::new();
-                    self.progress = ProgressSnapshot::default();
-                    self.rows_version = self.rows_version.wrapping_add(1);
-                    self.selected = None;
-                    self.visible = 0..0;
+                    self.reset_transcript(mode);
                     let sink = self.action_sink();
                     self.host.spawn(job_id, output, sink);
                 }
@@ -690,7 +697,6 @@ impl UiState {
             running: matches!(self.session.state(), SessionState::Running(_)),
             paused: matches!(self.session.state(), SessionState::Paused(_)),
             banner: self.session.banner().is_some(),
-            eta: self.progress.eta_seconds.is_some(),
             selected: self.selected.is_some(),
             inhibited: self.sleep_guard.is_some(),
             idle: matches!(self.session.state(), SessionState::Idle),
@@ -890,7 +896,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
 
     let toolbar = toolbar_el(s, &resolved);
     let strip = strip_el(s, &resolved);
-    let central = if s.projection.rows().is_empty() {
+    let central = if s.projection.rows().is_empty() && !s.session.is_busy() {
         empty_el(s, &resolved)
     } else {
         transcript_el(s, &resolved, &metrics)
@@ -1050,38 +1056,44 @@ fn short_choice(choice: &ModelChoice) -> String {
 fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let state = s.session.state();
-    let (primary_label, primary_action) = match state {
-        SessionState::Idle => ("開始", Some(UiAction::Start)),
-        SessionState::Running(_) => ("一時停止", Some(UiAction::Pause)),
-        SessionState::Pausing(_) => ("一時停止中…", None),
-        SessionState::Paused(_) => ("再開", Some(UiAction::Resume)),
-        SessionState::Discarding(_) => ("一時データを破棄中…", None),
-        SessionState::Cancelling { .. } => ("中止しています…", None),
-        SessionState::Completed { .. } => ("もう一度", Some(UiAction::Start)),
-        SessionState::Failed { resumable, .. } => {
-            if *resumable {
-                ("再開", Some(UiAction::Resume))
-            } else {
-                ("再試行", Some(UiAction::Start))
-            }
-        }
+    let primary = match state {
+        SessionState::Idle => Some(("開始", Some(UiAction::Start))),
+        SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
+        SessionState::Pausing(_) => Some(("一時停止中…", None)),
+        SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
+        SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
+        SessionState::Cancelling { .. } => Some(("中止しています…", None)),
+        // A transcript is never overwritten, so this file cannot run again.
+        SessionState::Completed { .. } => None,
+        SessionState::Failed {
+            resumable: true, ..
+        } => Some(("再開", Some(UiAction::Resume))),
+        SessionState::Failed { .. } => Some(("再試行", Some(UiAction::Start))),
     };
-
-    let primary = match primary_action {
+    let primary = primary.map(|(label, action)| match action {
         Some(action) => accent_button(
             "primary-action",
-            primary_label,
+            label,
             &t,
             resolved,
             text_style(MASTER_FONT),
         )
         .on_press(move |state: &mut UiState| state.dispatch(action.clone())),
-        None => el().key("primary-status").px(14.0).py(6.0).child(
-            text(primary_label.to_owned())
-                .font(text_style(MASTER_FONT))
-                .color(color(t.ink_secondary)),
-        ),
-    };
+        // The same key keeps the focus here. Otherwise it moves on to 中止, and
+        // the next press of Space throws the job away.
+        None => el()
+            .key("primary-action")
+            .role("button")
+            .label(label.to_owned())
+            .focusable(true)
+            .px(14.0)
+            .py(6.0)
+            .child(
+                text(label.to_owned())
+                    .font(text_style(MASTER_FONT))
+                    .color(color(t.ink_secondary)),
+            ),
+    });
 
     let cancel_state = matches!(
         state,
@@ -1133,7 +1145,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
         .child(open_button)
         .child(vertical_separator(&t))
-        .child(primary);
+        .children(primary);
 
     if cancel_state {
         let cancel = flat_button(
@@ -1218,22 +1230,24 @@ fn danger_strip_action(key: &str, label: &str, t: &SemanticTokens) -> El {
 }
 
 fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) -> El {
+    let message: Vec<&str> = message.lines().map(str::trim).collect();
     let mut strip = row()
         .key(key)
         .w_full()
-        .h(STRIP_HEIGHT_PX as f32)
+        .min_h(STRIP_HEIGHT_PX as f32)
         .px(12.0)
+        .py(4.0)
         .gap(10.0)
         .items_center()
         .fill(color(t.danger_surface))
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
         .child(
-            text(message.to_owned())
+            text(message.join("\n"))
                 .font(text_style((12.0, 600.0)))
                 .color(color(t.danger))
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .wrap(),
         );
     for action in actions {
         strip = strip.child(action);
@@ -1330,24 +1344,23 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
-            eta,
+            String::new(),
         ),
         SessionState::Cancelling { .. } => (
             "中止しています…",
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
-            eta,
+            String::new(),
         ),
         SessionState::Completed { summary, .. } => {
             let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
-            let done_eta = snapshot.eta_seconds.map_or_else(|| fmt_eta(0), fmt_eta);
             (
                 "完了",
                 t.success,
                 Some((1.0, t.success)),
                 format!("{total} / {total}"),
-                done_eta,
+                String::new(),
             )
         }
         SessionState::Failed { .. } => (
@@ -2213,7 +2226,6 @@ fn model_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     body = body.child(match choice {
                         Some(choice) => item.on_press(move |state: &mut UiState| {
                             state.choose_model(slot, Some(choice.clone()));
-                            state.popover = None;
                         }),
                         None => item,
                     });
@@ -2230,7 +2242,6 @@ fn model_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         )
                         .on_press(|state: &mut UiState| {
                             state.choose_model(ModelSlot::Diarization, None);
-                            state.popover = None;
                         }),
                     );
                 }
