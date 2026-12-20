@@ -369,6 +369,8 @@ pub(crate) struct UiState {
     unusable_models: Vec<(String, String)>,
     demo_models: bool,
     transcript_scroll_y: Option<f32>,
+    transcript_following_tail: bool,
+    pending_release_stick_bottom: bool,
     at_bottom: bool,
     panel_input: Option<JobPath>,
     output_name_edit: TextEdit,
@@ -547,6 +549,8 @@ impl UiState {
             unusable_models,
             demo_models: false,
             transcript_scroll_y: None,
+            transcript_following_tail: true,
+            pending_release_stick_bottom: false,
             at_bottom: true,
             panel_input: None,
             output_name_edit: TextEdit::new(""),
@@ -843,6 +847,8 @@ impl UiState {
         self.selected = None;
         self.visible = 0..0;
         self.transcript_scroll_y = None;
+        self.transcript_following_tail = true;
+        self.pending_release_stick_bottom = false;
         self.at_bottom = true;
     }
 
@@ -1113,9 +1119,10 @@ impl UiState {
 
     fn leave_settings(&mut self, tx: &mut Tx) {
         self.screen = ActiveScreen::Workspace;
-        if !self.at_bottom
+        if (!self.at_bottom || !self.transcript_following_tail)
             && let Some(y) = self.transcript_scroll_y
         {
+            self.pending_release_stick_bottom = true;
             tx.release_stick_bottom("transcript");
             tx.scroll_to_y("transcript", y);
         }
@@ -1220,6 +1227,8 @@ impl UiState {
         self.selected = None;
         self.visible = 0..0;
         self.transcript_scroll_y = None;
+        self.transcript_following_tail = true;
+        self.pending_release_stick_bottom = false;
         self.at_bottom = true;
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
@@ -1255,6 +1264,8 @@ impl UiState {
         self.selected = None;
         self.visible = 0..0;
         self.transcript_scroll_y = None;
+        self.transcript_following_tail = true;
+        self.pending_release_stick_bottom = false;
         self.at_bottom = true;
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
@@ -1310,6 +1321,8 @@ impl UiState {
         self.selected = None;
         self.visible = 0..0;
         self.transcript_scroll_y = None;
+        self.transcript_following_tail = true;
+        self.pending_release_stick_bottom = false;
         self.at_bottom = true;
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
@@ -1961,6 +1974,13 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .scroll_anchor()
         .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, tx: &mut Tx| {
             state.transcript_scroll_y = Some(pos.offset[1]);
+            if state.pending_release_stick_bottom {
+                state.pending_release_stick_bottom = false;
+                state.transcript_following_tail = false;
+                tx.release_stick_bottom("transcript");
+            } else {
+                state.transcript_following_tail = pos.max[1] - pos.offset[1] <= 0.01;
+            }
             tx.live_only();
         })
         .on_at_bottom_if(|state: &mut UiState, at| {
@@ -4233,6 +4253,53 @@ mod tests {
         assert!(
             (tail_offset - tail_max_after).abs() < 2.0,
             "tail: {tail_offset}/{tail_max_after}"
+        );
+    }
+
+    #[test]
+    fn returning_from_settings_keeps_near_bottom_detached_offset_across_resize() {
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (_, max) = transcript_scroll(&runtime);
+        assert!(max > 160.0, "fixture must overflow: max={max}");
+
+        runtime.wheel(500.0, 400.0, 0.25);
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (saved, _) = transcript_scroll(&runtime);
+        assert!(
+            saved < max - 0.1,
+            "expected near-bottom detached offset below {max}, got {saved}"
+        );
+        assert!(!runtime.state.transcript_following_tail);
+
+        runtime.update(|state, _| {
+            state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+        });
+        settle_settings_frame(&mut runtime);
+        runtime.set_viewport((1000.0, 600.0), 1.0);
+        runtime.frame(1.0 / 60.0);
+
+        runtime.update(|state, tx| state.leave_settings(tx));
+        for _ in 0..2 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (restored, resized_max) = transcript_scroll(&runtime);
+        assert!(
+            resized_max > max + 50.0,
+            "shorter viewport should grow max scroll: {max} -> {resized_max}"
+        );
+        assert!(
+            (restored - saved).abs() < 1.0,
+            "near-bottom detached offset jumped: saved={saved} restored={restored} max={resized_max}"
         );
     }
 

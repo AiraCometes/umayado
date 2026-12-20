@@ -16,6 +16,7 @@ pub struct JobId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputNameError {
     Empty,
+    TooLong,
     ReservedName,
     ForbiddenChar,
     TrailingDot,
@@ -26,12 +27,17 @@ impl OutputNameError {
     pub const fn japanese(&self) -> &'static str {
         match self {
             Self::Empty => "出力ファイル名を入力してください。",
+            Self::TooLong => "出力ファイル名が長すぎます。",
             Self::ReservedName => "出力ファイル名に . や ..、予約された名前は使えません。",
             Self::ForbiddenChar => "ファイル名に使えない文字が含まれています。",
             Self::TrailingDot => "ファイル名の末尾に . や空白は置けません。",
         }
     }
 }
+
+/// Leaves 5 UTF-16 code units for the `.rsm` and `.part` sidecar suffixes
+/// within Windows' 255-unit file name component limit.
+const MAX_OUTPUT_NAME_UTF16: usize = 250;
 
 /// Joins a user-typed file name onto `dir` after checking it is a plain file
 /// name that Windows and the worker can both open.
@@ -42,6 +48,9 @@ pub fn compose_output_path(dir: &Path, file_name: &str) -> Result<PathBuf, Outpu
     let trimmed = file_name.trim();
     if trimmed.is_empty() {
         return Err(OutputNameError::Empty);
+    }
+    if trimmed.encode_utf16().count() > MAX_OUTPUT_NAME_UTF16 {
+        return Err(OutputNameError::TooLong);
     }
     if trimmed == "." || trimmed == ".." {
         return Err(OutputNameError::ReservedName);

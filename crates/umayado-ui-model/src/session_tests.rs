@@ -880,6 +880,42 @@ fn setup_input_is_the_chosen_file_only_when_a_job_can_be_set_up() {
     );
 }
 
+#[test]
+fn output_names_longer_than_250_utf16_units_are_refused() {
+    let dir = Path::new("保存先");
+    let at_limit = format!("{}.txt", "a".repeat(246));
+    assert_eq!(at_limit.encode_utf16().count(), 250);
+    assert_eq!(compose_output_path(dir, &at_limit), Ok(dir.join(&at_limit)));
+
+    let over_limit = format!("{}.txt", "a".repeat(247));
+    assert_eq!(over_limit.encode_utf16().count(), 251);
+    assert_eq!(
+        compose_output_path(dir, &over_limit),
+        Err(OutputNameError::TooLong)
+    );
+
+    let win_sidecar_overflow = format!("{}.txt", "a".repeat(248));
+    assert_eq!(win_sidecar_overflow.encode_utf16().count(), 252);
+    assert_eq!(
+        compose_output_path(dir, &win_sidecar_overflow),
+        Err(OutputNameError::TooLong)
+    );
+    assert!(!OutputNameError::TooLong.japanese().is_empty());
+
+    let surrogate_at_limit = format!("{}.txt", "\u{1F600}".repeat(123));
+    assert_eq!(surrogate_at_limit.encode_utf16().count(), 250);
+    assert_eq!(
+        compose_output_path(dir, &surrogate_at_limit),
+        Ok(dir.join(&surrogate_at_limit))
+    );
+    let surrogate_over = format!("{}a.txt", "\u{1F600}".repeat(123));
+    assert_eq!(surrogate_over.encode_utf16().count(), 251);
+    assert_eq!(
+        compose_output_path(dir, &surrogate_over),
+        Err(OutputNameError::TooLong)
+    );
+}
+
 fn action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
         Just(drop_files(&["会議.wav"])),
@@ -967,6 +1003,7 @@ proptest! {
                 prop_assert_eq!(path.parent(), Some(dir));
                 prop_assert_eq!(path.file_name().and_then(|name| name.to_str()), Some(trimmed));
                 prop_assert!(!trimmed.is_empty());
+                prop_assert!(trimmed.encode_utf16().count() <= 250);
                 prop_assert!(trimmed != "." && trimmed != "..");
                 prop_assert!(!trimmed.ends_with('.'));
                 let has_control = name.chars().any(|ch| ch <= '\u{001F}');

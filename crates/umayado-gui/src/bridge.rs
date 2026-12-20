@@ -178,7 +178,7 @@ impl WorkerHost for ProcessWorkerHost {
 }
 
 const DEMO_TICKS: u64 = 44;
-const CAPTURE_TICKS: u64 = 120;
+const CAPTURE_TICKS: u64 = 72;
 
 pub(crate) struct DemoWorkerHost {
     actions: Option<ActionSink>,
@@ -340,8 +340,7 @@ fn run_demo_worker(
             },
         }
 
-        let script_tick = tick.min(DEMO_TICKS);
-        let decoded = SamplePos::new(total.index().saturating_mul(script_tick) / DEMO_TICKS);
+        let decoded = SamplePos::new(total.index().saturating_mul(tick) / ticks);
         emit(WorkerEvent::Progress(Progress {
             decoded,
             total: Some(total),
