@@ -370,6 +370,7 @@ pub(crate) struct Probe {
     pub(crate) running: bool,
     pub(crate) paused: bool,
     pub(crate) banner: bool,
+    pub(crate) eta: bool,
     pub(crate) selected: bool,
     pub(crate) inhibited: bool,
     pub(crate) idle: bool,
@@ -697,6 +698,7 @@ impl UiState {
             running: matches!(self.session.state(), SessionState::Running(_)),
             paused: matches!(self.session.state(), SessionState::Paused(_)),
             banner: self.session.banner().is_some(),
+            eta: self.progress.eta_seconds.is_some(),
             selected: self.selected.is_some(),
             inhibited: self.sleep_guard.is_some(),
             idle: matches!(self.session.state(), SessionState::Idle),
@@ -1295,10 +1297,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let row_count = format!("{rows} 行");
     let snapshot = &s.progress;
     let times = progress_times(snapshot);
-    let eta = snapshot
-        .eta_seconds
-        .map(fmt_eta)
-        .unwrap_or_else(|| "残り計算中".to_owned());
+    let eta = snapshot.eta_seconds.map(fmt_eta);
     let fraction = snapshot
         .fraction_permille
         .map_or(0.0, |permille| f32::from(permille) / 1_000.0)
@@ -1322,7 +1321,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 t.ink_primary,
                 Some((fraction, t.accent_primary)),
                 times,
-                eta,
+                eta.unwrap_or_else(|| "残り計算中".to_owned()),
             )
         }
         SessionState::Pausing(_) => (
@@ -1330,14 +1329,14 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
-            eta,
+            eta.unwrap_or_default(),
         ),
         SessionState::Paused(_) => (
             "一時停止中",
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
-            eta,
+            eta.unwrap_or_default(),
         ),
         SessionState::Discarding(_) => (
             "一時データを破棄中…",
