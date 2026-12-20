@@ -1026,10 +1026,14 @@ proptest! {
 
     #[test]
     fn plain_names_join_under_the_chosen_folder(
-        stem in proptest::collection::vec(proptest::char::range('a', 'z'), 1..12),
+        stem in proptest::collection::vec(proptest::char::range('a', 'z'), 1..12)
+            .prop_map(|chars| chars.into_iter().collect::<String>())
+            .prop_filter(
+                "unreserved device name",
+                |stem| !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul"),
+            ),
         ext in proptest::collection::vec(proptest::char::range('a', 'z'), 1..5),
     ) {
-        let stem: String = stem.into_iter().collect();
         let ext: String = ext.into_iter().collect();
         let name = format!(" {stem}.{ext}");
         let dir = Path::new("保存先");
