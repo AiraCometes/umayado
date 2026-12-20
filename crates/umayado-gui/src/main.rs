@@ -5,6 +5,7 @@ mod app;
 mod bridge;
 mod capture;
 mod demo_data;
+mod settings_file;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +29,11 @@ fn main() {
     let capture_requested = capture_dir.is_some();
     let host = app::host_for(demo || capture_requested);
     let models_folder = app::models_folder();
+    let settings_path = if demo || capture_requested {
+        None
+    } else {
+        settings_file::path()
+    };
 
     let title = if capture_requested {
         "umayado (capture)"
@@ -45,7 +51,13 @@ fn main() {
     let handle = app.handle();
     let init_handle = handle.clone();
     let app = app.init(move || {
-        app::UiState::new(init_handle, host, models_folder, demo && !capture_requested)
+        app::UiState::new(
+            init_handle,
+            host,
+            models_folder,
+            demo && !capture_requested,
+            settings_path,
+        )
     });
 
     let first_drawn = Arc::new(AtomicBool::new(false));

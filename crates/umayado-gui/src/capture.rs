@@ -363,11 +363,44 @@ fn run_capture(
     settle(140);
     shot(handle, out_dir, "28-selected-row-taku-light-1000x700.png")?;
 
-    update(handle, |state| state.set_popover(Some(Popover::Models)));
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_setup_fixture();
+    });
     settle(180);
-    shot(handle, out_dir, "29-model-popover-taku-light-1000x700.png")?;
-    update(handle, |state| state.set_popover(None));
-    settle(120);
+    shot(handle, out_dir, "29-setup-taku-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(160);
+    shot(handle, out_dir, "30-setup-taku-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.load_missing_model_fixture();
+    });
+    settle(180);
+    shot(
+        handle,
+        out_dir,
+        "31-setup-missing-model-taku-light-1000x700.png",
+    )?;
     Ok(())
 }
 

@@ -4,7 +4,7 @@ use umayado_core::speakers::{Recognition, Turn};
 use umayado_core::{RATE, SamplePos, Span};
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
-use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, Summary, WorkerEvent};
+use umayado_ui_model::protocol::{Summary, WorkerEvent};
 
 pub(crate) const FIXTURE_OFFSET_S: u64 = 36 * 60 + 12;
 pub(crate) const FIXTURE_TOTAL_S: u64 = 60 * 60 + 32 * 60 + 18;
@@ -14,13 +14,52 @@ pub(crate) fn demo_input_path() -> PathBuf {
     PathBuf::from(DEMO_INPUT)
 }
 
-pub(crate) fn demo_models() -> ModelSelection {
-    ModelSelection {
-        asr: ModelChoice::File(JobPath::from("demo/parakeet-ja.gguf".to_owned())),
-        vad: ModelChoice::File(JobPath::from("demo/silero-vad.gguf".to_owned())),
-        diarization: Some(ModelChoice::File(JobPath::from(
-            "demo/pyannote-diarization.gguf".to_owned(),
-        ))),
+pub(crate) struct DemoModel {
+    pub id: &'static str,
+    pub file: &'static str,
+}
+
+pub(crate) struct DemoCatalog {
+    pub asr: Vec<DemoModel>,
+    pub vad: Vec<DemoModel>,
+    pub diarization: Vec<DemoModel>,
+}
+
+pub(crate) fn demo_catalog() -> DemoCatalog {
+    DemoCatalog {
+        asr: vec![
+            DemoModel {
+                id: "demo/parakeet-ja@v1.0:Q8_0",
+                file: "demo/parakeet-ja.gguf",
+            },
+            DemoModel {
+                id: "demo/haas-ja@v1.0:Q8_0",
+                file: "demo/haas-ja.gguf",
+            },
+        ],
+        vad: vec![DemoModel {
+            id: "demo/silero-vad@v6.2:F32",
+            file: "demo/silero-vad.gguf",
+        }],
+        diarization: vec![
+            DemoModel {
+                id: "demo/pyannote-diarization@v1.0:Q8_0",
+                file: "demo/pyannote-diarization.gguf",
+            },
+            DemoModel {
+                id: "demo/nemotron-diarization@v1.0:Q8_0",
+                file: "demo/nemotron-diarization.gguf",
+            },
+        ],
+    }
+}
+
+pub(crate) fn demo_catalog_missing_asr() -> DemoCatalog {
+    let catalog = demo_catalog();
+    DemoCatalog {
+        asr: Vec::new(),
+        vad: catalog.vad,
+        diarization: catalog.diarization,
     }
 }
 

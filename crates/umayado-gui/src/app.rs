@@ -22,12 +22,16 @@ use umayado_ui_model::projection::{
 };
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, WorkerEvent};
 use umayado_ui_model::session::{Failure, Session, SessionEffect, SessionState, Stage, UiAction};
+use umayado_ui_model::settings::{
+    InstalledModels, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
+};
 use umayado_ui_model::theme::{
     Interaction, PaletteId, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
 
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
 use crate::demo_data;
+use crate::settings_file;
 
 const MASTER_FONT: (f32, f32) = (13.0, 500.0);
 const CONTROL_FONT: (f32, f32) = (12.0, 500.0);
@@ -51,62 +55,45 @@ const MARKER_W: f32 = 34.0;
 const REPLAY_BATCH_LIMIT: usize = 128;
 const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Debug)]
-pub(crate) struct ViewSettings {
-    pub(crate) preset: ViewPreset,
-    pub(crate) theme: ThemeSelection,
-    pub(crate) font: FontConfig,
-}
-
-impl Default for ViewSettings {
-    fn default() -> Self {
-        Self {
-            preset: ViewPreset::Taku,
-            theme: ThemeSelection::default(),
-            font: FontConfig::default(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Popover {
-    Models,
     Settings,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ModelDraft {
-    asr: Option<ModelChoice>,
-    vad: Option<ModelChoice>,
-    diarization: Option<ModelChoice>,
+#[derive(Clone)]
+struct ModelOption {
+    id: String,
+    choice: ModelChoice,
 }
 
-impl ModelDraft {
-    fn from_selection(selection: Option<&ModelSelection>) -> Self {
-        match selection {
-            Some(selection) => Self {
-                asr: Some(selection.asr.clone()),
-                vad: Some(selection.vad.clone()),
-                diarization: selection.diarization.clone(),
-            },
-            None => Self::default(),
+#[derive(Clone, Default)]
+struct ModelOptions {
+    asr: Vec<ModelOption>,
+    vad: Vec<ModelOption>,
+    diarization: Vec<ModelOption>,
+}
+
+impl ModelOptions {
+    fn installed(&self) -> InstalledModels {
+        InstalledModels {
+            asr: self.asr.iter().map(|option| option.id.clone()).collect(),
+            vad: self.vad.iter().map(|option| option.id.clone()).collect(),
+            diarizer: self
+                .diarization
+                .iter()
+                .map(|option| option.id.clone())
+                .collect(),
         }
     }
-
-    fn selection(&self) -> Option<ModelSelection> {
-        Some(ModelSelection {
-            asr: self.asr.clone()?,
-            vad: self.vad.clone()?,
-            diarization: self.diarization.clone(),
-        })
-    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ModelSlot {
-    Asr,
-    Vad,
-    Diarization,
+fn set_choice(target: &mut Option<String>, id: &str) -> bool {
+    if target.as_deref() == Some(id) {
+        false
+    } else {
+        *target = Some(id.to_owned());
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -349,14 +336,17 @@ pub(crate) struct UiState {
     clock: Instant,
     rows_version: u64,
     heights: RefCell<HeightCache>,
-    view: ViewSettings,
+    settings: Settings,
     popover: Option<Popover>,
     drag_hover: bool,
     selected: Option<RowKey>,
     visible: Range<usize>,
     models_folder: PathBuf,
-    models_scan: Result<Catalog, String>,
-    drafts: ModelDraft,
+    models_scan: Result<ModelOptions, String>,
+    demo_models: bool,
+    panel_input: Option<JobPath>,
+    settings_path: Option<PathBuf>,
+    settings_write_failed: bool,
     sleep_guard: Option<KeepAwakeGuard>,
     failure_hidden: bool,
     local_error: Option<String>,
@@ -386,14 +376,83 @@ fn scan_models(folder: &Path) -> Result<Catalog, String> {
     Catalog::scan(folder).map_err(|error| error.to_string())
 }
 
+fn model_options(catalog: &Catalog, folder: &Path) -> ModelOptions {
+    let collect = |task: Task| {
+        let mut seen: Vec<String> = Vec::new();
+        let mut options = Vec::new();
+        for entry in catalog
+            .models
+            .iter()
+            .filter(|entry| entry.task() == Some(task))
+        {
+            let id = entry.id();
+            if seen.contains(&id) {
+                continue;
+            }
+            let Some(choice) = choice_for_entry(entry, folder) else {
+                continue;
+            };
+            seen.push(id.clone());
+            options.push(ModelOption { id, choice });
+        }
+        options
+    };
+    ModelOptions {
+        asr: collect(Task::Recognition),
+        vad: collect(Task::Detection),
+        diarization: collect(Task::Diarization),
+    }
+}
+
+fn demo_model_options(catalog: demo_data::DemoCatalog) -> ModelOptions {
+    let convert = |models: Vec<demo_data::DemoModel>| {
+        models
+            .into_iter()
+            .filter_map(|model| {
+                let path = JobPath::try_from(PathBuf::from(model.file)).ok()?;
+                Some(ModelOption {
+                    id: model.id.to_owned(),
+                    choice: ModelChoice::File(path),
+                })
+            })
+            .collect()
+    };
+    ModelOptions {
+        asr: convert(catalog.asr),
+        vad: convert(catalog.vad),
+        diarization: convert(catalog.diarization),
+    }
+}
+
+fn demo_job(options: &ModelOptions) -> JobSettings {
+    JobSettings {
+        asr: options.asr.first().map(|option| option.id.clone()),
+        vad: options.vad.first().map(|option| option.id.clone()),
+        diarize: true,
+        diarizer: options.diarization.first().map(|option| option.id.clone()),
+    }
+}
+
 impl UiState {
     pub(crate) fn new(
         handle: AppHandle<UiState>,
         host: Box<dyn WorkerHost>,
         models_folder: PathBuf,
         prepare_demo: bool,
+        settings_path: Option<PathBuf>,
     ) -> Self {
-        let models_scan = scan_models(&models_folder);
+        let models_scan =
+            scan_models(&models_folder).map(|catalog| model_options(&catalog, &models_folder));
+        let (settings, load_error) = match &settings_path {
+            Some(path) => match settings_file::load(path) {
+                Ok(settings) => (settings, None),
+                Err(error) => (
+                    Settings::default(),
+                    Some(format!("設定を読み込めませんでした: {error}")),
+                ),
+            },
+            None => (Settings::default(), None),
+        };
         let mut state = Self {
             handle,
             host,
@@ -405,17 +464,20 @@ impl UiState {
             clock: Instant::now(),
             rows_version: 0,
             heights: RefCell::new(HeightCache::default()),
-            view: ViewSettings::default(),
+            settings,
             popover: None,
             drag_hover: false,
             selected: None,
             visible: 0..0,
             models_folder,
             models_scan,
-            drafts: ModelDraft::default(),
+            demo_models: false,
+            panel_input: None,
+            settings_path,
+            settings_write_failed: false,
             sleep_guard: None,
             failure_hidden: false,
-            local_error: None,
+            local_error: load_error,
             queued_actions: Arc::new(Mutex::new(Vec::new())),
         };
         if prepare_demo {
@@ -425,12 +487,28 @@ impl UiState {
     }
 
     fn prepare_demo_inputs(&mut self) {
-        let models = demo_data::demo_models();
-        self.drafts = ModelDraft::from_selection(Some(&models));
-        let _ = self.session.handle(UiAction::SelectModels(models));
+        self.install_demo_models(demo_data::demo_catalog());
         let _ = self
             .session
             .handle(UiAction::PickFile(demo_data::demo_input_path()));
+        self.sync_setup_panel();
+    }
+
+    fn install_demo_models(&mut self, catalog: demo_data::DemoCatalog) {
+        let options = demo_model_options(catalog);
+        self.settings.job = demo_job(&options);
+        self.models_scan = Ok(options);
+        self.demo_models = true;
+    }
+
+    fn sync_setup_panel(&mut self) {
+        let shown = self.session.setup_input().cloned();
+        if shown != self.panel_input {
+            self.panel_input = shown;
+            if self.panel_input.is_some() {
+                self.rescan_models();
+            }
+        }
     }
 
     fn action_sink(&self) -> ActionSink {
@@ -578,6 +656,7 @@ impl UiState {
         {
             self.reset_transcript(Mode::Plain);
         }
+        self.sync_setup_panel();
     }
 
     fn reset_transcript(&mut self, mode: Mode) {
@@ -627,46 +706,160 @@ impl UiState {
     }
 
     fn rescan_models(&mut self) {
-        self.models_scan = scan_models(&self.models_folder);
+        if self.demo_models {
+            return;
+        }
+        self.models_scan = scan_models(&self.models_folder)
+            .map(|catalog| model_options(&catalog, &self.models_folder));
     }
 
-    fn choose_model(&mut self, slot: ModelSlot, choice: Option<ModelChoice>) {
-        match slot {
-            ModelSlot::Asr => self.drafts.asr = choice,
-            ModelSlot::Vad => self.drafts.vad = choice,
-            ModelSlot::Diarization => self.drafts.diarization = choice,
+    fn installed_models(&self) -> InstalledModels {
+        self.models_scan
+            .as_ref()
+            .map_or_else(|_| InstalledModels::default(), ModelOptions::installed)
+    }
+
+    fn ready_selection(&self) -> Option<(ModelSelection, RunModels)> {
+        let options = self.models_scan.as_ref().ok()?;
+        let installed = options.installed();
+        let ModelPlan::Ready(models) = self.settings.job.settle(&installed) else {
+            return None;
+        };
+        let find = |list: &[ModelOption], id: &str| {
+            list.iter()
+                .find(|option| option.id == id)
+                .map(|option| option.choice.clone())
+        };
+        let asr = find(&options.asr, &models.asr)?;
+        let vad = find(&options.vad, &models.vad)?;
+        let diarization = match &models.diarization {
+            Some(id) => Some(find(&options.diarization, id)?),
+            None => None,
+        };
+        Some((
+            ModelSelection {
+                asr,
+                vad,
+                diarization,
+            },
+            models,
+        ))
+    }
+
+    fn remember_models(&mut self, models: &RunModels) {
+        self.settings.job.asr = Some(models.asr.clone());
+        self.settings.job.vad = Some(models.vad.clone());
+        if self.settings.job.diarize
+            && let Some(id) = &models.diarization
+        {
+            self.settings.job.diarizer = Some(id.clone());
         }
-        if let Some(selection) = self.drafts.selection() {
-            self.dispatch(UiAction::SelectModels(selection));
+    }
+
+    fn persist_settings(&mut self) {
+        let Some(path) = self.settings_path.clone() else {
+            return;
+        };
+        match settings_file::save(&path, &self.settings) {
+            Ok(()) => {
+                if self.settings_write_failed {
+                    self.settings_write_failed = false;
+                    self.local_error = None;
+                }
+            }
+            Err(error) => {
+                if !self.settings_write_failed {
+                    self.settings_write_failed = true;
+                    self.local_error = Some(format!("設定を保存できませんでした: {error}"));
+                }
+            }
+        }
+    }
+
+    fn start_from_panel(&mut self, tx: &mut Tx) {
+        let Some((selection, models)) = self.ready_selection() else {
+            return;
+        };
+        self.remember_models(&models);
+        self.dispatch(UiAction::SelectModels(selection));
+        self.dispatch(UiAction::Start);
+        self.persist_settings();
+        if matches!(self.session.state(), SessionState::Running(_)) {
+            tx.focus("primary-action", true);
+        }
+    }
+
+    fn change_view(&mut self, change: impl FnOnce(&mut ViewSettings)) {
+        let mut view = self.settings.view.clone();
+        change(&mut view);
+        if view != self.settings.view {
+            self.settings.view = view;
+            self.persist_settings();
+        }
+    }
+
+    fn set_preset(&mut self, preset: ViewPreset) {
+        self.change_view(|view| view.preset = preset);
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.change_view(|view| view.theme.mode = mode);
+    }
+
+    fn set_palette(&mut self, palette: PaletteId) {
+        self.change_view(|view| view.theme.palette = palette);
+    }
+
+    fn choose_model(&mut self, slot: Slot, id: &str) {
+        let changed = match slot {
+            Slot::Asr => set_choice(&mut self.settings.job.asr, id),
+            Slot::Vad => set_choice(&mut self.settings.job.vad, id),
+            Slot::Diarizer => set_choice(&mut self.settings.job.diarizer, id),
+        };
+        if changed {
+            self.persist_settings();
+        }
+    }
+
+    fn set_diarize(&mut self, on: bool) {
+        if self.settings.job.diarize != on {
+            self.settings.job.diarize = on;
+            self.persist_settings();
         }
     }
 
     fn adjust_font_size(&mut self, delta: i32) {
-        let current = i32::from(self.view.font.size_px());
+        let size = self.settings.view.font.size_px();
+        let current = i32::from(size);
         let min = i32::from(FontConfig::MIN_SIZE_PX);
         let max = i32::from(FontConfig::MAX_SIZE_PX);
-        let next = (current + delta).clamp(min, max);
-        let next = u16::try_from(next).unwrap_or(self.view.font.size_px());
-        let family = self.view.font.body_family().map(str::to_owned);
-        self.view.font = FontConfig::new(family, next, self.view.font.line_height_percent());
+        let next = u16::try_from((current + delta).clamp(min, max)).unwrap_or(size);
+        let family = self.settings.view.font.body_family().map(str::to_owned);
+        let line_height = self.settings.view.font.line_height_percent();
+        self.change_view(|view| {
+            view.font = FontConfig::new(family, next, line_height);
+        });
     }
 
     fn adjust_line_height(&mut self, delta: i32) {
-        let current = i32::from(self.view.font.line_height_percent());
+        let percent = self.settings.view.font.line_height_percent();
+        let current = i32::from(percent);
         let min = i32::from(FontConfig::MIN_LINE_HEIGHT_PERCENT);
         let max = i32::from(FontConfig::MAX_LINE_HEIGHT_PERCENT);
-        let next = (current + delta).clamp(min, max);
-        let next = u16::try_from(next).unwrap_or(self.view.font.line_height_percent());
-        let family = self.view.font.body_family().map(str::to_owned);
-        self.view.font = FontConfig::new(family, self.view.font.size_px(), next);
+        let next = u16::try_from((current + delta).clamp(min, max)).unwrap_or(percent);
+        let family = self.settings.view.font.body_family().map(str::to_owned);
+        let size = self.settings.view.font.size_px();
+        self.change_view(|view| {
+            view.font = FontConfig::new(family, size, next);
+        });
     }
 
     fn set_font_family(&mut self, family: Option<String>) {
-        self.view.font = FontConfig::new(
-            family,
-            self.view.font.size_px(),
-            self.view.font.line_height_percent(),
-        );
+        let size = self.settings.view.font.size_px();
+        let line_height = self.settings.view.font.line_height_percent();
+        self.change_view(|view| {
+            view.font = FontConfig::new(family, size, line_height);
+        });
     }
 
     fn move_selection(&mut self, delta: i32, tx: &mut Tx) {
@@ -712,17 +905,16 @@ impl UiState {
         palette: PaletteId,
         font: FontConfig,
     ) {
-        self.view.preset = preset;
-        self.view.theme = ThemeSelection { mode, palette };
-        self.view.font = font;
+        self.settings.view = ViewSettings {
+            preset,
+            theme: ThemeSelection { mode, palette },
+            font,
+        };
         self.popover = None;
         self.drag_hover = false;
     }
 
     pub(crate) fn set_popover(&mut self, popover: Option<Popover>) {
-        if popover == Some(Popover::Models) {
-            self.rescan_models();
-        }
         self.popover = popover;
     }
 
@@ -732,13 +924,21 @@ impl UiState {
 
     pub(crate) fn prepare_demo_and_start(&mut self) {
         self.prepare_demo_inputs();
+        let Some((selection, models)) = self.ready_selection() else {
+            return;
+        };
+        self.remember_models(&models);
+        self.dispatch(UiAction::SelectModels(selection));
         self.dispatch(UiAction::Start);
     }
 
     pub(crate) fn load_completed_fixture(&mut self) {
-        let models = demo_data::demo_models();
+        self.install_demo_models(demo_data::demo_catalog());
+        let Some((selection, _)) = self.ready_selection() else {
+            return;
+        };
         let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(models.clone()));
+        let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
         let _ = session.handle(UiAction::Start);
         let mut projection = TranscriptProjection::new(Mode::Diarized);
@@ -764,19 +964,22 @@ impl UiState {
         self.progress = eta.snapshot();
         self.eta = eta;
         self.rows_version = self.rows_version.wrapping_add(1);
-        self.drafts = ModelDraft::from_selection(Some(&models));
         self.selected = None;
         self.visible = 0..0;
         self.popover = None;
         self.drag_hover = false;
         self.failure_hidden = false;
         self.local_error = None;
+        self.sync_setup_panel();
     }
 
     pub(crate) fn load_failed_fixture(&mut self) {
-        let models = demo_data::demo_models();
+        self.install_demo_models(demo_data::demo_catalog());
+        let Some((selection, _)) = self.ready_selection() else {
+            return;
+        };
         let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(models.clone()));
+        let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(PathBuf::from("demo/refuse.m4a")));
         let _ = session.handle(UiAction::Start);
         let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
@@ -792,13 +995,40 @@ impl UiState {
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
         self.rows_version = self.rows_version.wrapping_add(1);
-        self.drafts = ModelDraft::from_selection(Some(&models));
         self.selected = None;
         self.visible = 0..0;
         self.popover = None;
         self.drag_hover = false;
         self.failure_hidden = false;
         self.local_error = None;
+        self.sync_setup_panel();
+    }
+
+    pub(crate) fn load_setup_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog());
+    }
+
+    pub(crate) fn load_missing_model_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog_missing_asr());
+    }
+
+    fn load_setup(&mut self, catalog: demo_data::DemoCatalog) {
+        self.install_demo_models(catalog);
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        self.session = session;
+        self.replay_batch = ReplayBatch::default();
+        self.projection = TranscriptProjection::new(Mode::Diarized);
+        self.eta = EtaEstimator::new();
+        self.progress = ProgressSnapshot::default();
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.selected = None;
+        self.visible = 0..0;
+        self.popover = None;
+        self.drag_hover = false;
+        self.failure_hidden = false;
+        self.local_error = None;
+        self.sync_setup_panel();
     }
 }
 
@@ -887,21 +1117,26 @@ pub(crate) fn poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
 
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let system_dark = cx.system_dark();
-    let resolved = s.view.theme.resolve(system_dark);
+    let resolved = s.settings.view.theme.resolve(system_dark);
     let t = resolved.tokens;
-    let metrics = LayoutMetrics::new(s.view.preset, &s.view.font);
+    let metrics = LayoutMetrics::new(s.settings.view.preset, &s.settings.view.font);
     let window_size = cx.window_size();
-    let body_width = body_width_px(s.view.preset, &metrics, window_size.0);
-    s.heights
-        .borrow_mut()
-        .prepare(s.projection.rows(), s.view.preset, &metrics, body_width);
+    let body_width = body_width_px(s.settings.view.preset, &metrics, window_size.0);
+    s.heights.borrow_mut().prepare(
+        s.projection.rows(),
+        s.settings.view.preset,
+        &metrics,
+        body_width,
+    );
 
     let toolbar = toolbar_el(s, &resolved);
     let strip = strip_el(s, &resolved);
-    let central = if s.projection.rows().is_empty() && !s.session.is_busy() {
-        empty_el(s, &resolved)
-    } else {
+    let central = if !s.projection.rows().is_empty() || s.session.is_busy() {
         transcript_el(s, &resolved, &metrics)
+    } else if s.session.setup_input().is_some() {
+        setup_panel_el(s, &resolved)
+    } else {
+        empty_el(s, &resolved)
     };
 
     let mut root = col()
@@ -923,7 +1158,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
-    if let Some(popover) = s.popover {
+    if s.popover.is_some() {
         root = root.child(
             el().key("popover-backdrop")
                 .absolute(0.0, 0.0)
@@ -931,15 +1166,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 .fill(color(t.bg_base).alpha(0.002))
                 .on_press(|state: &mut UiState| state.popover = None),
         );
-        let panel = match popover {
-            Popover::Models => model_popover_el(s, &resolved),
-            Popover::Settings => settings_popover_el(s, &resolved),
-        };
-        let anchor = match popover {
-            Popover::Models => "model-trigger",
-            Popover::Settings => "settings-trigger",
-        };
-        root = root.child(panel.anchored_fit(anchor, Side::Bottom, Align::End, 4.0));
+        let panel = settings_popover_el(s, &resolved);
+        root = root.child(panel.anchored_fit("settings-trigger", Side::Bottom, Align::End, 4.0));
     }
 
     root.on_drop_files(|state: &mut UiState, files: &[PathBuf], _tx: &mut Tx| {
@@ -1055,22 +1283,43 @@ fn short_choice(choice: &ModelChoice) -> String {
     }
 }
 
+fn display_file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn state_spec(state: &SessionState) -> Option<&umayado_ui_model::protocol::JobSpec> {
+    match state {
+        SessionState::Running(job)
+        | SessionState::Pausing(job)
+        | SessionState::Cancelling { job, .. } => Some(&job.spec),
+        SessionState::Paused(spec)
+        | SessionState::Discarding(spec)
+        | SessionState::Completed { spec, .. }
+        | SessionState::Failed { spec, .. } => Some(spec),
+        SessionState::Idle => None,
+    }
+}
+
 fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let state = s.session.state();
     let primary = match state {
-        SessionState::Idle => Some(("開始", Some(UiAction::Start))),
         SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
         SessionState::Pausing(_) => Some(("一時停止中…", None)),
         SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
         SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
         SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-        // A transcript is never overwritten, so a second run would be refused.
-        SessionState::Completed { .. } => None,
         SessionState::Failed {
             resumable: true, ..
         } => Some(("再開", Some(UiAction::Resume))),
-        SessionState::Failed { .. } => Some(("再試行", Some(UiAction::Start))),
+        SessionState::Idle
+        | SessionState::Completed { .. }
+        | SessionState::Failed {
+            resumable: false, ..
+        } => None,
     };
     let primary = primary.map(|(label, action)| match action {
         Some(action) => accent_button(
@@ -1110,21 +1359,21 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         _ => "中止",
     };
 
-    let file_name = s.session.input().map(|path| {
-        path.as_path().file_name().map_or_else(
-            || path.as_path().display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        )
-    });
+    let file_name = s
+        .session
+        .input()
+        .map(|path| display_file_name(path.as_path()));
     let (file_text, file_color, file_weight) = match file_name {
         Some(name) => (name, t.ink_primary, 600.0),
         None => ("ファイル未選択".to_owned(), t.ink_secondary, 400.0),
     };
 
-    let model_label = match s.drafts.asr.as_ref() {
-        Some(asr) => format!("モデル: {}", clip_chars(&short_choice(asr), 20)),
-        None => "モデル: 未選択".to_owned(),
-    };
+    let job_model = state_spec(state).map(|spec| {
+        text(clip_chars(&short_choice(&spec.models.asr), 24))
+            .key("job-model")
+            .font(text_style(CONTROL_FONT))
+            .color(color(t.ink_secondary))
+    });
 
     let open_button = flat_button(
         "open-button",
@@ -1164,24 +1413,6 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         bar = bar.child(cancel);
     }
 
-    let model_button = flat_button(
-        "model-trigger",
-        &model_label,
-        t.bg_chrome,
-        t.ink_primary,
-        &t,
-        resolved,
-        text_style(CONTROL_FONT),
-    )
-    .on_press(|state: &mut UiState| {
-        if state.popover == Some(Popover::Models) {
-            state.popover = None;
-        } else {
-            state.rescan_models();
-            state.popover = Some(Popover::Models);
-        }
-    });
-
     let settings_button = flat_button(
         "settings-trigger",
         "表示",
@@ -1199,17 +1430,18 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         };
     });
 
-    bar.child(
-        text(file_text)
-            .key("file-name")
-            .font(TextStyle::new(14.0, file_weight))
-            .color(color(file_color))
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-    )
-    .child(model_button)
-    .child(settings_button)
+    bar = bar
+        .child(
+            text(file_text)
+                .key("file-name")
+                .font(TextStyle::new(14.0, file_weight))
+                .color(color(file_color))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(job_model);
+    bar.child(settings_button)
 }
 
 fn danger_strip_action(key: &str, label: &str, t: &SemanticTokens) -> El {
@@ -1478,9 +1710,9 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
     let t = resolved.tokens;
     let rows = s.projection.rows();
     let ctx = RowBuildCtx {
-        preset: s.view.preset,
+        preset: s.settings.view.preset,
         metrics: metrics.clone(),
-        font: s.view.font.clone(),
+        font: s.settings.view.font.clone(),
         resolved: *resolved,
     };
     let ctx_for_rows = ctx.clone();
@@ -1952,7 +2184,7 @@ fn menu_option(
 
 fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let view = &s.view;
+    let view = &s.settings.view;
 
     let preset_label = section_label("表示形式", &t);
     let preset_options: Vec<El> = ViewPreset::ALL
@@ -1964,7 +2196,7 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 ViewPreset::Taidan => "preset-taidan",
             };
             segmented_option(key, preset.japanese(), view.preset == preset, &t, resolved)
-                .on_press(move |state: &mut UiState| state.view.preset = preset)
+                .on_press(move |state: &mut UiState| state.set_preset(preset))
         })
         .collect();
     let preset_row = row()
@@ -1983,7 +2215,7 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     .into_iter()
     .map(|(mode, label, key)| {
         segmented_option(key, label, view.theme.mode == mode, &t, resolved)
-            .on_press(move |state: &mut UiState| state.view.theme.mode = mode)
+            .on_press(move |state: &mut UiState| state.set_theme_mode(mode))
     })
     .collect();
     let theme_row = row()
@@ -2010,7 +2242,7 @@ fn settings_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 &t,
                 resolved,
             )
-            .on_press(move |state: &mut UiState| state.view.theme.palette = palette)
+            .on_press(move |state: &mut UiState| state.set_palette(palette))
         })
         .collect();
     let palette_row = row()
@@ -2149,125 +2381,245 @@ fn choice_for_entry(entry: &Entry, folder: &Path) -> Option<ModelChoice> {
     }
 }
 
-fn task_label(task: Task) -> &'static str {
-    match task {
-        Task::Recognition => "音声認識",
-        Task::Detection => "音声区間検出",
-        Task::Diarization => "話者分離",
-    }
-}
-
-fn model_choice_selected(
-    draft: &ModelDraft,
-    slot: ModelSlot,
-    choice: &Option<ModelChoice>,
-) -> bool {
+fn missing_model_message(slot: Slot) -> &'static str {
     match slot {
-        ModelSlot::Asr => draft.asr.as_ref() == choice.as_ref(),
-        ModelSlot::Vad => draft.vad.as_ref() == choice.as_ref(),
-        ModelSlot::Diarization => draft.diarization.as_ref() == choice.as_ref(),
+        Slot::Asr => "音声認識のモデルを選んでください",
+        Slot::Vad => "音声区間検出のモデルを選んでください",
+        Slot::Diarizer => "話者分離のモデルを選んでください",
     }
 }
 
-fn model_popover_el(s: &UiState, resolved: &ResolvedTheme) -> El {
-    let t = resolved.tokens;
-    let mut body = col()
+fn setup_section(label: &str, t: &SemanticTokens, children: Vec<El>) -> El {
+    col()
         .w_full()
-        .gap(8.0)
-        .child(
-            text("モデル")
-                .font(text_style((13.0, 600.0)))
-                .color(color(t.ink_primary)),
-        )
-        .child(
-            text(format!("フォルダー: {}", s.models_folder.display()))
+        .gap(6.0)
+        .child(section_label(label, t))
+        .children(children)
+}
+
+fn folder_line(folder: &Path, t: &SemanticTokens) -> El {
+    text(format!("フォルダー: {}", folder.display()))
+        .font(text_style(SMALL_FONT))
+        .color(color(t.ink_secondary))
+        .w_full()
+        .wrap()
+}
+
+fn model_options_section(
+    s: &UiState,
+    slot: Slot,
+    label: &str,
+    options: &[ModelOption],
+    installed: &InstalledModels,
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let mut children = Vec::new();
+    if options.is_empty() {
+        children.push(
+            text("モデルが見つかりません")
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_secondary)),
+        );
+        children.push(folder_line(&s.models_folder, &t));
+    } else {
+        let selected = s.settings.job.settled(slot, installed);
+        for (index, option) in options.iter().enumerate() {
+            let key = match slot {
+                Slot::Asr => format!("asr-option-{index}"),
+                Slot::Vad => format!("vad-option-{index}"),
+                Slot::Diarizer => format!("diarization-option-{index}"),
+            };
+            let is_selected = selected == Some(option.id.as_str());
+            let id = option.id.clone();
+            children.push(
+                menu_option(&key, &option.id, is_selected, &t, resolved)
+                    .on_press(move |state: &mut UiState| state.choose_model(slot, &id)),
+            );
+        }
+    }
+    setup_section(label, &t, children)
+}
+
+fn diarization_section(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let options = match &s.models_scan {
+        Ok(options) => &options.diarization[..],
+        Err(_) => &[],
+    };
+    let installed = s.installed_models();
+    let has_model = !options.is_empty();
+    let shown_on = s.settings.job.diarize && has_model;
+    let on = segmented_option("diarize-on", "あり", shown_on, &t, resolved);
+    let on = if has_model {
+        on.on_press(|state: &mut UiState| state.set_diarize(true))
+    } else {
+        on.aria_disabled(true)
+            .focusable(false)
+            .cursor(Cursor::Default)
+    };
+    let off = segmented_option("diarize-off", "なし", !shown_on, &t, resolved)
+        .on_press(|state: &mut UiState| state.set_diarize(false));
+    let segmented = row()
+        .w(220.0)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .children(vec![on, off]);
+    let mut children = vec![segmented];
+    if !has_model {
+        children.push(
+            text("モデルが見つかりません")
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_secondary)),
+        );
+        children.push(folder_line(&s.models_folder, &t));
+    } else if s.settings.job.diarize && options.len() > 1 {
+        let selected = s.settings.job.settled(Slot::Diarizer, &installed);
+        for (index, option) in options.iter().enumerate() {
+            let key = format!("diarization-option-{index}");
+            let is_selected = selected == Some(option.id.as_str());
+            let id = option.id.clone();
+            children.push(
+                menu_option(&key, &option.id, is_selected, &t, resolved)
+                    .on_press(move |state: &mut UiState| state.choose_model(Slot::Diarizer, &id)),
+            );
+        }
+    }
+    setup_section(Task::Diarization.japanese(), &t, children)
+}
+
+fn setup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let Some(input) = s.session.setup_input() else {
+        return el();
+    };
+    let input_path = input.as_path();
+    let file_name = display_file_name(input_path);
+    let folder = input_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let output = input.default_output();
+    let output_name = display_file_name(output.as_path());
+
+    let mut recording_children = vec![
+        text(file_name)
+            .font(TextStyle::new(15.0, 600.0))
+            .color(color(t.ink_primary))
+            .w_full()
+            .min_w(0.0)
+            .truncate(),
+    ];
+    if let Some(folder) = &folder {
+        recording_children.push(
+            text(folder.display().to_string())
                 .font(text_style(SMALL_FONT))
                 .color(color(t.ink_secondary))
                 .w_full()
+                .min_w(0.0)
                 .truncate(),
         );
-
-    match &s.models_scan {
-        Err(error) => {
-            body = body.child(
-                text(format!("モデルを読み込めません: {error}"))
-                    .font(text_style(CONTROL_FONT))
-                    .color(color(t.ink_secondary))
-                    .w_full()
-                    .wrap(),
-            );
-        }
-        Ok(catalog) => {
-            let slots = [
-                (ModelSlot::Asr, Task::Recognition),
-                (ModelSlot::Vad, Task::Detection),
-                (ModelSlot::Diarization, Task::Diarization),
-            ];
-            for (slot, task) in slots {
-                body = body.child(section_label(task_label(task), &t));
-                let mut matching = catalog
-                    .models
-                    .iter()
-                    .filter(|entry| entry.task() == Some(task))
-                    .peekable();
-                if slot != ModelSlot::Diarization && matching.peek().is_none() {
-                    body = body.child(
-                        text("見つかりません")
-                            .font(text_style(CONTROL_FONT))
-                            .color(color(t.ink_secondary)),
-                    );
-                }
-                for (index, entry) in matching.enumerate() {
-                    let choice = choice_for_entry(entry, &s.models_folder);
-                    let selected = model_choice_selected(&s.drafts, slot, &choice);
-                    let label = entry.id();
-                    let key = format!("model-{}-{index}", task_label(task));
-                    let item = menu_option(&key, &label, selected, &t, resolved);
-                    body = body.child(match choice {
-                        Some(choice) => item.on_press(move |state: &mut UiState| {
-                            state.choose_model(slot, Some(choice.clone()));
-                        }),
-                        None => item,
-                    });
-                }
-                if slot == ModelSlot::Diarization {
-                    let none_selected = s.drafts.diarization.is_none();
-                    body = body.child(
-                        menu_option(
-                            "model-diarization-none",
-                            "なし",
-                            none_selected,
-                            &t,
-                            resolved,
-                        )
-                        .on_press(|state: &mut UiState| {
-                            state.choose_model(ModelSlot::Diarization, None);
-                        }),
-                    );
-                }
-            }
-        }
     }
+    let recording = setup_section("録音", &t, recording_children);
+    let output = setup_section(
+        "保存先",
+        &t,
+        vec![
+            text(output_name)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(color(t.ink_primary))
+                .w_full()
+                .min_w(0.0)
+                .truncate(),
+        ],
+    );
 
-    let list = col()
-        .key("model-list")
+    let empty = ModelOptions::default();
+    let options = match &s.models_scan {
+        Ok(options) => options,
+        Err(_) => &empty,
+    };
+    let installed = s.installed_models();
+
+    let mut panel = col()
+        .key("setup-panel")
+        .w(560.0)
+        .max_w_full()
+        .gap(18.0)
+        .child(recording)
+        .child(output);
+    if let Err(error) = &s.models_scan {
+        panel = panel.child(
+            text(format!("モデルを読み込めません: {error}"))
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        );
+    }
+    panel = panel
+        .child(model_options_section(
+            s,
+            Slot::Asr,
+            Task::Recognition.japanese(),
+            &options.asr,
+            &installed,
+            resolved,
+        ))
+        .child(model_options_section(
+            s,
+            Slot::Vad,
+            Task::Detection.japanese(),
+            &options.vad,
+            &installed,
+            resolved,
+        ))
+        .child(diarization_section(s, resolved));
+
+    let plan = s.settings.job.settle(&installed);
+    let start = if matches!(plan, ModelPlan::Ready(_)) {
+        accent_button("setup-start", "開始", &t, resolved, text_style(MASTER_FONT))
+            .on_press(|state: &mut UiState, tx: &mut Tx| state.start_from_panel(tx))
+    } else {
+        el().key("setup-start")
+            .role("button")
+            .label("開始")
+            .focusable(true)
+            .aria_disabled(true)
+            .px(14.0)
+            .py(6.0)
+            .child(
+                text("開始")
+                    .font(text_style(MASTER_FONT))
+                    .color(color(t.ink_secondary)),
+            )
+    };
+    let mut start_row = row().w_full().items_center().gap(12.0).child(start);
+    if let ModelPlan::Missing(slot) = plan {
+        start_row = start_row.child(
+            text(missing_model_message(slot))
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_secondary))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+    panel = panel.child(start_row);
+
+    let content = row().w_full().justify_center().padding(28.0).child(panel);
+    col()
+        .key("setup-scroll")
         .w_full()
-        .max_h(460.0)
-        .shrink()
+        .grow(1.0)
         .min_h(0.0)
+        .fill(color(t.bg_base))
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(body);
-
-    col()
-        .key("model-popover")
-        .w(380.0)
-        .padding(12.0)
-        .fill(color(t.bg_elevated))
-        .border(1.0, color(t.border_strong))
-        .radius(6.0)
-        .child(list)
+        .child(content)
 }
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2313,15 +2665,15 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => false,
         },
         Key::Text(label) if label == "1" => {
-            s.view.preset = ViewPreset::Taku;
+            s.set_preset(ViewPreset::Taku);
             true
         }
         Key::Text(label) if label == "2" => {
-            s.view.preset = ViewPreset::Standard;
+            s.set_preset(ViewPreset::Standard);
             true
         }
         Key::Text(label) if label == "3" => {
-            s.view.preset = ViewPreset::Taidan;
+            s.set_preset(ViewPreset::Taidan);
             true
         }
         Key::Down => {
