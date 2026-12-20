@@ -1,0 +1,4916 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rune::text::installed_families;
+use rune::{
+    Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, KeepAwakeGuard, Key,
+    KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
+};
+use umayado_core::{RATE, SamplePos, Span, Task};
+use umayado_models::{Catalog, Entry};
+use umayado_ui_model::eta::{EtaEstimator, ProgressSnapshot};
+use umayado_ui_model::layout::{
+    FontConfig, FontMetricsKey, LabelStyle, LayoutMetrics, RowLook, STRIP_HEIGHT_PX,
+    TOOLBAR_HEIGHT_PX, ViewPreset,
+};
+use umayado_ui_model::projection::{
+    DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
+};
+use umayado_ui_model::protocol::{JobPath, JobSpec, ModelChoice, ModelSelection, WorkerEvent};
+use umayado_ui_model::session::{
+    Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
+};
+use umayado_ui_model::settings::{
+    InstalledModels, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
+};
+use umayado_ui_model::theme::{
+    Interaction, PaletteId, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
+};
+
+use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
+use crate::demo_data;
+use crate::settings_file;
+
+const MASTER_FONT: (f32, f32) = (13.0, 500.0);
+const CONTROL_FONT: (f32, f32) = (12.0, 500.0);
+const SMALL_FONT: (f32, f32) = (11.0, 500.0);
+const HEADER_HEIGHT_PX: f32 = 42.0;
+const WORKBENCH_LEFT_FRAC: f32 = 0.43;
+const SETTINGS_SIDEBAR_WIDTH: f32 = 200.0;
+
+const TAKU_ROW_NUM_W: f32 = 44.0;
+const TAKU_TIME_W: f32 = 70.0;
+const TAKU_LANE_W: f32 = 48.0;
+const TAKU_SPEAKER_W: f32 = 146.0;
+const TAKU_GAP: f32 = 10.0;
+const STANDARD_TIME_W: f32 = 72.0;
+const STANDARD_SPEAKER_W: f32 = 152.0;
+const STANDARD_GAP: f32 = 12.0;
+const STANDARD_PAD_X: f32 = 18.0;
+const TAIDAN_SPEAKER_W: f32 = 150.0;
+const TAIDAN_GAP: f32 = 12.0;
+const TAIDAN_PAD_X: f32 = 20.0;
+const TAIDAN_FIXED_W: f32 = 208.0;
+const MARKER_W: f32 = 34.0;
+
+const REPLAY_BATCH_LIMIT: usize = 128;
+const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsSection {
+    Appearance,
+    Models,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveScreen {
+    Workspace,
+    Settings(SettingsSection),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notice {
+    Banner,
+    Failure,
+    Settings,
+    Local,
+}
+
+#[derive(Clone)]
+struct ModelOption {
+    id: String,
+    choice: ModelChoice,
+}
+
+#[derive(Clone, Default)]
+struct ModelOptions {
+    asr: Vec<ModelOption>,
+    vad: Vec<ModelOption>,
+    diarization: Vec<ModelOption>,
+}
+
+impl ModelOptions {
+    fn installed(&self) -> InstalledModels {
+        InstalledModels {
+            asr: self.asr.iter().map(|option| option.id.clone()).collect(),
+            vad: self.vad.iter().map(|option| option.id.clone()).collect(),
+            diarizer: self
+                .diarization
+                .iter()
+                .map(|option| option.id.clone())
+                .collect(),
+        }
+    }
+}
+
+fn set_choice(target: &mut Option<String>, id: &str) -> bool {
+    if target.as_deref() == Some(id) {
+        false
+    } else {
+        *target = Some(id.to_owned());
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowHeightSlot {
+    id: RowKey,
+    text_hash: u64,
+    opens_turn: bool,
+    height: f32,
+}
+
+#[derive(Default)]
+struct HeightCache {
+    key: Option<FontMetricsKey>,
+    body_width: u32,
+    slots: Vec<RowHeightSlot>,
+}
+
+impl HeightCache {
+    fn prepare(
+        &mut self,
+        rows: &[DisplayRow],
+        preset: ViewPreset,
+        metrics: &LayoutMetrics,
+        body_width: u32,
+    ) {
+        let invalid = self.key.as_ref() != Some(&metrics.key) || self.body_width != body_width;
+        if invalid {
+            self.key = Some(metrics.key.clone());
+            self.body_width = body_width;
+            self.slots.clear();
+        }
+        if self.slots.len() > rows.len() {
+            self.slots.truncate(rows.len());
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let above = index
+                .checked_sub(1)
+                .and_then(|previous| rows.get(previous))
+                .map(|previous| &previous.speaker);
+            let look = RowLook::new(preset, above, &row.speaker);
+            let text_hash = fnv1a(row.text.as_bytes());
+            let reusable = self.slots.get(index).is_some_and(|slot| {
+                slot.id == row.id
+                    && slot.text_hash == text_hash
+                    && slot.opens_turn == look.opens_turn
+            });
+            if reusable {
+                continue;
+            }
+            let height = estimate_row_height(&row.text, look, metrics, body_width);
+            let slot = RowHeightSlot {
+                id: row.id,
+                text_hash,
+                opens_turn: look.opens_turn,
+                height,
+            };
+            if let Some(existing) = self.slots.get_mut(index) {
+                *existing = slot;
+            } else {
+                self.slots.push(slot);
+            }
+        }
+    }
+
+    fn height(&self, index: usize) -> f32 {
+        self.slots.get(index).map_or(84.0, |slot| slot.height)
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn estimate_row_height(text: &str, look: RowLook, metrics: &LayoutMetrics, body_width: u32) -> f32 {
+    let lines = estimate_lines(text, metrics.body_size_px as f32, body_width as f32);
+    let gap = if look.opens_turn {
+        metrics.turn_gap_px
+    } else {
+        0
+    };
+    let height = metrics.line_height_px as f32 * lines as f32
+        + 2.0 * metrics.row_padding_px as f32
+        + gap as f32
+        + metrics.divider_px as f32;
+    height.max(18.0)
+}
+
+fn char_width(ch: char) -> f32 {
+    if ch.is_ascii() {
+        match ch {
+            ' ' => 0.32,
+            '.' | ',' | ':' | ';' | '!' | '\'' | '|' | 'i' | 'l' | 'I' => 0.3,
+            'm' | 'w' | 'M' | 'W' => 0.86,
+            _ => 0.56,
+        }
+    } else {
+        1.0
+    }
+}
+
+fn estimate_lines(text: &str, size_px: f32, width_px: f32) -> usize {
+    let width = width_px.max(size_px * 4.0);
+    let mut lines = 1usize;
+    let mut used = 0.0f32;
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines += 1;
+            used = 0.0;
+            continue;
+        }
+        let advance = char_width(ch) * size_px;
+        if used > 0.0 && used + advance > width {
+            lines += 1;
+            used = advance;
+        } else {
+            used += advance;
+        }
+    }
+    lines
+}
+
+fn body_width_px(preset: ViewPreset, metrics: &LayoutMetrics, window_width: f32) -> u32 {
+    let width = window_width.max(320.0);
+    let body = match preset {
+        ViewPreset::Taku => width - 402.0,
+        ViewPreset::Standard => {
+            let max = metrics.body_max_width_px.map_or(width, |max| max as f32);
+            (width - 330.0).min(max)
+        }
+        ViewPreset::Taidan => {
+            let max = metrics.body_max_width_px.map_or(600.0, |max| max as f32);
+            let inner = (TAIDAN_FIXED_W + max).min((width - 2.0 * TAIDAN_PAD_X).max(200.0));
+            inner - TAIDAN_FIXED_W
+        }
+    };
+    body.max(80.0).round() as u32
+}
+
+fn color(rgb: Rgb) -> Color {
+    Color::srgb_u8(rgb.r, rgb.g, rgb.b)
+}
+
+#[derive(Clone)]
+struct RowBuildCtx {
+    preset: ViewPreset,
+    metrics: LayoutMetrics,
+    font: FontConfig,
+    resolved: ResolvedTheme,
+}
+
+#[derive(Default)]
+struct ReplayBatch {
+    replaying: bool,
+    pending: Vec<WorkerEvent>,
+    since: Option<Instant>,
+}
+
+impl ReplayBatch {
+    fn accept(&mut self, event: WorkerEvent, now: Instant) -> Vec<WorkerEvent> {
+        let mut ready = Vec::new();
+        match event {
+            WorkerEvent::Progress(progress) => {
+                if progress.replayed {
+                    self.replaying = true;
+                } else if self.replaying {
+                    self.replaying = false;
+                    self.take_into(&mut ready);
+                }
+                if self.expired(now) {
+                    self.take_into(&mut ready);
+                }
+                ready.push(WorkerEvent::Progress(progress));
+            }
+            WorkerEvent::RegionHeard(_) | WorkerEvent::TurnsSettled(_) if self.replaying => {
+                if self.since.is_none() {
+                    self.since = Some(now);
+                }
+                self.pending.push(event);
+                if self.pending.len() >= REPLAY_BATCH_LIMIT || self.expired(now) {
+                    self.take_into(&mut ready);
+                }
+            }
+            event => {
+                self.replaying = false;
+                self.take_into(&mut ready);
+                ready.push(event);
+            }
+        }
+        ready
+    }
+
+    fn drain(&mut self) -> Vec<WorkerEvent> {
+        let mut ready = Vec::new();
+        self.take_into(&mut ready);
+        ready
+    }
+
+    fn flush_if_due(&mut self, now: Instant) -> Vec<WorkerEvent> {
+        if self.expired(now) {
+            self.drain()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn delay_until_due(&self, now: Instant) -> Option<Duration> {
+        self.since
+            .map(|since| REPLAY_BATCH_DELAY.saturating_sub(now.duration_since(since)))
+    }
+
+    fn finish(&mut self) -> Vec<WorkerEvent> {
+        self.replaying = false;
+        self.drain()
+    }
+
+    fn take_into(&mut self, ready: &mut Vec<WorkerEvent>) {
+        self.since = None;
+        ready.append(&mut self.pending);
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|since| now.duration_since(since) >= REPLAY_BATCH_DELAY)
+    }
+}
+
+pub(crate) struct UiState {
+    handle: AppHandle<UiState>,
+    host: Box<dyn WorkerHost>,
+    session: Session,
+    projection: TranscriptProjection,
+    replay_batch: ReplayBatch,
+    eta: EtaEstimator,
+    progress: ProgressSnapshot,
+    clock: Instant,
+    rows_version: u64,
+    heights: RefCell<HeightCache>,
+    settings: Settings,
+    screen: ActiveScreen,
+    drag_hover: bool,
+    selected: Option<RowKey>,
+    visible: Range<usize>,
+    env_models_folder: Option<PathBuf>,
+    models_folder: PathBuf,
+    models_folder_is_custom: bool,
+    models_scan: Result<ModelOptions, String>,
+    unusable_models: Vec<(String, String)>,
+    demo_models: bool,
+    panel_input: Option<JobPath>,
+    output_name_edit: TextEdit,
+    output_name_synced: String,
+    output_name_error: Option<&'static str>,
+    resume_checkpoint_exists: bool,
+    settings_path: Option<PathBuf>,
+    settings_write_failed: bool,
+    persistent_settings_error: Option<String>,
+    sleep_guard: Option<KeepAwakeGuard>,
+    failure_hidden: bool,
+    transient_error: Option<String>,
+    queued_actions: Arc<Mutex<Vec<UiAction>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Probe {
+    pub(crate) rows: usize,
+    pub(crate) provisional: usize,
+    pub(crate) running: bool,
+    pub(crate) paused: bool,
+    pub(crate) banner: bool,
+    pub(crate) eta: bool,
+    pub(crate) selected: bool,
+    pub(crate) inhibited: bool,
+    pub(crate) idle: bool,
+}
+
+pub(crate) fn env_models_folder() -> Option<PathBuf> {
+    std::env::var_os("UMAYADO_MODELS")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_models_folder() -> PathBuf {
+    PathBuf::from("models")
+}
+
+fn resolve_models_folder(
+    saved: Option<&str>,
+    env_models: Option<&std::ffi::OsStr>,
+    default_dir: &Path,
+) -> (PathBuf, bool) {
+    if let Some(folder) = saved.filter(|folder| !folder.is_empty()) {
+        return (PathBuf::from(folder), true);
+    }
+    if let Some(folder) = env_models.filter(|folder| !folder.is_empty()) {
+        return (PathBuf::from(folder), false);
+    }
+    (default_dir.to_path_buf(), false)
+}
+
+pub(crate) fn has_regular_state_file(output: &Path) -> bool {
+    std::fs::symlink_metadata(umayado::app::state_path(output))
+        .is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn scan_models(folder: &Path) -> (Result<ModelOptions, String>, Vec<(String, String)>) {
+    match Catalog::scan(folder) {
+        Ok(catalog) => {
+            let options = model_options(&catalog, folder);
+            let unusable = catalog
+                .unusable
+                .into_iter()
+                .map(|item| (display_file_name(&item.path), item.reason))
+                .collect();
+            (Ok(options), unusable)
+        }
+        Err(error) => (Err(error.to_string()), Vec::new()),
+    }
+}
+
+fn model_options(catalog: &Catalog, folder: &Path) -> ModelOptions {
+    let collect = |task: Task| {
+        let mut seen: Vec<String> = Vec::new();
+        let mut options = Vec::new();
+        for entry in catalog
+            .models
+            .iter()
+            .filter(|entry| entry.task() == Some(task))
+        {
+            let id = entry.id();
+            if seen.contains(&id) {
+                continue;
+            }
+            let Some(choice) = choice_for_entry(entry, folder) else {
+                continue;
+            };
+            seen.push(id.clone());
+            options.push(ModelOption { id, choice });
+        }
+        options
+    };
+    ModelOptions {
+        asr: collect(Task::Recognition),
+        vad: collect(Task::Detection),
+        diarization: collect(Task::Diarization),
+    }
+}
+
+fn demo_model_options(catalog: demo_data::DemoCatalog) -> ModelOptions {
+    let convert = |models: Vec<demo_data::DemoModel>| {
+        models
+            .into_iter()
+            .filter_map(|model| {
+                let path = JobPath::try_from(PathBuf::from(model.file)).ok()?;
+                Some(ModelOption {
+                    id: model.id.to_owned(),
+                    choice: ModelChoice::File(path),
+                })
+            })
+            .collect()
+    };
+    ModelOptions {
+        asr: convert(catalog.asr),
+        vad: convert(catalog.vad),
+        diarization: convert(catalog.diarization),
+    }
+}
+
+fn demo_job(options: &ModelOptions) -> JobSettings {
+    JobSettings {
+        asr: options.asr.first().map(|option| option.id.clone()),
+        vad: options.vad.first().map(|option| option.id.clone()),
+        diarize: true,
+        diarizer: options.diarization.first().map(|option| option.id.clone()),
+    }
+}
+
+impl UiState {
+    pub(crate) fn new(
+        handle: AppHandle<UiState>,
+        host: Box<dyn WorkerHost>,
+        env_models: Option<PathBuf>,
+        prepare_demo: bool,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
+        let (settings, load_error) = match &settings_path {
+            Some(path) => match settings_file::load(path) {
+                Ok(settings) => (settings, None),
+                Err(error) => (
+                    Settings::default(),
+                    Some(format!("設定を読み込めませんでした: {error}")),
+                ),
+            },
+            None => (Settings::default(), None),
+        };
+        let (models_folder, models_folder_is_custom) = resolve_models_folder(
+            settings.models_folder.as_deref(),
+            env_models.as_ref().map(|path| path.as_os_str()),
+            &default_models_folder(),
+        );
+        let (models_scan, unusable_models) = scan_models(&models_folder);
+        let mut state = Self {
+            handle,
+            host,
+            session: Session::new(),
+            projection: TranscriptProjection::new(Mode::Diarized),
+            replay_batch: ReplayBatch::default(),
+            eta: EtaEstimator::new(),
+            progress: ProgressSnapshot::default(),
+            clock: Instant::now(),
+            rows_version: 0,
+            heights: RefCell::new(HeightCache::default()),
+            settings,
+            screen: ActiveScreen::Workspace,
+            drag_hover: false,
+            selected: None,
+            visible: 0..0,
+            env_models_folder: env_models,
+            models_folder,
+            models_folder_is_custom,
+            models_scan,
+            unusable_models,
+            demo_models: false,
+            panel_input: None,
+            output_name_edit: TextEdit::new(""),
+            output_name_synced: String::new(),
+            output_name_error: None,
+            resume_checkpoint_exists: false,
+            settings_path,
+            settings_write_failed: false,
+            persistent_settings_error: load_error,
+            sleep_guard: None,
+            failure_hidden: false,
+            transient_error: None,
+            queued_actions: Arc::new(Mutex::new(Vec::new())),
+        };
+        if prepare_demo {
+            state.prepare_demo_inputs();
+        }
+        state
+    }
+
+    fn prepare_demo_inputs(&mut self) {
+        self.install_demo_models(demo_data::demo_catalog());
+        let _ = self
+            .session
+            .handle(UiAction::PickFile(demo_data::demo_input_path()));
+        self.panel_input = None;
+        let _ = self.sync_setup_panel();
+        self.refresh_resume_checkpoint();
+    }
+
+    fn install_demo_models(&mut self, catalog: demo_data::DemoCatalog) {
+        let options = demo_model_options(catalog);
+        self.settings.job = demo_job(&options);
+        self.models_scan = Ok(options);
+        self.unusable_models.clear();
+        self.demo_models = true;
+    }
+
+    fn sync_setup_panel(&mut self) -> bool {
+        let shown = self.session.setup_input().cloned();
+        if shown == self.panel_input {
+            return false;
+        }
+        self.panel_input = shown;
+        self.output_name_error = None;
+        if self.panel_input.is_some() {
+            self.rescan_models();
+            let name = self
+                .session
+                .setup_output()
+                .map_or_else(String::new, |output| display_file_name(output.as_path()));
+            self.set_output_name(name);
+            let output = self.session.setup_output().cloned();
+            let dir = output
+                .as_ref()
+                .and_then(|output| output.as_path().parent())
+                .map_or_else(PathBuf::new, Path::to_path_buf);
+            match compose_output_path(&dir, &self.output_name_edit.text) {
+                Ok(normalized) => {
+                    if output.as_ref().map(|output| output.as_path()) != Some(normalized.as_path())
+                    {
+                        let _ = self.session.handle(UiAction::SetOutput(normalized.clone()));
+                        self.set_output_name(display_file_name(&normalized));
+                    }
+                }
+                Err(error) => self.output_name_error = Some(error.japanese()),
+            }
+        }
+        true
+    }
+
+    fn set_output_name(&mut self, name: String) {
+        self.output_name_edit.replace_text(name.clone());
+        self.output_name_synced = name;
+    }
+
+    fn refresh_resume_checkpoint(&mut self) {
+        self.resume_checkpoint_exists = self.output_name_error.is_none()
+            && self
+                .session
+                .setup_output()
+                .is_some_and(|output| has_regular_state_file(output.as_path()));
+    }
+
+    fn sync_output_name_from_edit(&mut self) -> bool {
+        if self.output_name_edit.text == self.output_name_synced {
+            return false;
+        }
+        self.output_name_synced = self.output_name_edit.text.clone();
+        let Some(output) = self.session.setup_output().cloned() else {
+            self.output_name_error = None;
+            return false;
+        };
+        let dir = output
+            .as_path()
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        match compose_output_path(&dir, &self.output_name_edit.text) {
+            Ok(path) => {
+                self.output_name_error = None;
+                self.dispatch(UiAction::SetOutput(path));
+                true
+            }
+            Err(error) => {
+                self.output_name_error = Some(error.japanese());
+                true
+            }
+        }
+    }
+
+    fn change_output_folder(&mut self, folder: PathBuf) {
+        let Some(current) = self.session.setup_output().cloned() else {
+            return;
+        };
+        let Some(file_name) = current.as_path().file_name() else {
+            return;
+        };
+        let path = folder.join(file_name);
+        self.dispatch(UiAction::SetOutput(path));
+    }
+
+    fn apply_models_folder(&mut self) {
+        let (folder, is_custom) = resolve_models_folder(
+            self.settings.models_folder.as_deref(),
+            self.env_models_folder.as_ref().map(|path| path.as_os_str()),
+            &default_models_folder(),
+        );
+        self.models_folder = folder;
+        self.models_folder_is_custom = is_custom;
+    }
+
+    fn set_models_folder(&mut self, folder: PathBuf) {
+        self.settings.models_folder = Some(folder.to_string_lossy().into_owned());
+        self.apply_models_folder();
+        self.persist_settings();
+        self.rescan_models();
+    }
+
+    fn reset_models_folder(&mut self) {
+        self.settings.models_folder = None;
+        self.apply_models_folder();
+        self.persist_settings();
+        self.rescan_models();
+    }
+
+    fn action_sink(&self) -> ActionSink {
+        let handle = self.handle.clone();
+        let queued = Arc::clone(&self.queued_actions);
+        Arc::new(move |action| {
+            if let Ok(mut actions) = queued.lock() {
+                actions.push(action);
+            }
+            handle.update(move |state, tx| {
+                state.drain_actions();
+                state.arm_replay_wake(tx);
+            });
+        })
+    }
+
+    fn clock_ms(&self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn dispatch(&mut self, action: UiAction) {
+        match action {
+            UiAction::WorkerEvent(event) => self.dispatch_worker_events(vec![event]),
+            action => self.dispatch_other(action),
+        }
+    }
+
+    pub(crate) fn drain_actions(&mut self) {
+        let actions = {
+            let mut queued = match self.queued_actions.lock() {
+                Ok(queued) => queued,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *queued)
+        };
+        for group in group_actions(actions) {
+            match group {
+                ActionGroup::WorkerEvents(events) => self.dispatch_worker_events(events),
+                ActionGroup::Other(action) => self.dispatch_other(action),
+            }
+        }
+        self.flush_replay_if_due(Instant::now());
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let typed = self.sync_output_name_from_edit();
+        let changed = self.flush_replay_if_due(now);
+        self.arm_replay_wake_at(tx, now);
+        typed || changed
+    }
+
+    fn arm_replay_wake(&self, tx: &mut Tx) {
+        self.arm_replay_wake_at(tx, Instant::now());
+    }
+
+    fn arm_replay_wake_at(&self, tx: &mut Tx, now: Instant) {
+        if let Some(delay) = self.replay_batch.delay_until_due(now) {
+            tx.wake_after(delay);
+        }
+    }
+
+    fn flush_replay_if_due(&mut self, now: Instant) -> bool {
+        let flushed = self.replay_batch.flush_if_due(now);
+        if flushed.is_empty() {
+            return false;
+        }
+        self.ingest_events(flushed);
+        true
+    }
+
+    fn dispatch_worker_events(&mut self, events: Vec<WorkerEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        self.transient_error = None;
+        let mut facts = Vec::with_capacity(events.len() + self.replay_batch.pending.len());
+        let mut relayout = false;
+        let now = Instant::now();
+        for event in events {
+            if let WorkerEvent::Progress(progress) = &event {
+                let now_ms = self.clock_ms();
+                self.progress = self.eta.update(now_ms, *progress);
+            }
+            for ready in self.replay_batch.accept(event.clone(), now) {
+                if let Some(fact) = ready.into_fact() {
+                    relayout |= !matches!(&fact, Fact::RegionHeard(_));
+                    facts.push(fact);
+                }
+            }
+            let effects = self.session.handle(UiAction::WorkerEvent(event));
+            self.apply_effects(effects);
+        }
+        if !facts.is_empty() {
+            self.projection.ingest(facts);
+            if relayout {
+                self.rows_version = self.rows_version.wrapping_add(1);
+            }
+        }
+    }
+
+    fn ingest_events(&mut self, events: Vec<WorkerEvent>) {
+        let mut facts = Vec::new();
+        let mut relayout = false;
+        for event in events {
+            if let Some(fact) = event.into_fact() {
+                relayout |= !matches!(&fact, Fact::RegionHeard(_));
+                facts.push(fact);
+            }
+        }
+        if !facts.is_empty() {
+            self.projection.ingest(facts);
+            if relayout {
+                self.rows_version = self.rows_version.wrapping_add(1);
+            }
+        }
+    }
+
+    fn dispatch_other(&mut self, action: UiAction) {
+        let is_selection = matches!(&action, UiAction::PickFile(_) | UiAction::DropFiles(_));
+        let refresh_checkpoint_other = matches!(
+            &action,
+            UiAction::SetOutput(_) | UiAction::WorkerExited { .. } | UiAction::JournalDiscarded(_)
+        );
+        let flushed = if matches!(&action, UiAction::WorkerExited { .. }) {
+            self.replay_batch.finish()
+        } else {
+            self.replay_batch.drain()
+        };
+        self.ingest_events(flushed);
+        if !matches!(&action, UiAction::DismissBanner) {
+            self.transient_error = None;
+        }
+        if matches!(
+            &action,
+            UiAction::PickFile(_)
+                | UiAction::DropFiles(_)
+                | UiAction::Start
+                | UiAction::Resume
+                | UiAction::SelectModels(_)
+        ) {
+            self.failure_hidden = false;
+        }
+        if let UiAction::Pause = &action
+            && matches!(self.session.state(), SessionState::Running(_))
+        {
+            self.eta.on_paused(self.clock_ms());
+        }
+        let (effects, selection_accepted) = self.session.handle_with_acceptance(action);
+        let refresh_checkpoint = refresh_checkpoint_other || (is_selection && selection_accepted);
+        self.apply_effects(effects);
+        if matches!(self.session.state(), SessionState::Idle) && !self.projection.rows().is_empty()
+        {
+            self.reset_transcript(Mode::Plain);
+        }
+        if selection_accepted {
+            self.panel_input = None;
+        }
+        let input_changed = self.sync_setup_panel();
+        if input_changed || refresh_checkpoint {
+            self.refresh_resume_checkpoint();
+        }
+    }
+
+    fn reset_transcript(&mut self, mode: Mode) {
+        self.projection = TranscriptProjection::new(mode);
+        self.eta = EtaEstimator::new();
+        self.progress = ProgressSnapshot::default();
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.selected = None;
+        self.visible = 0..0;
+    }
+
+    fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
+        for effect in effects {
+            match effect {
+                SessionEffect::SetSleepInhibit(on) => {
+                    if on {
+                        if self.sleep_guard.is_none() {
+                            self.sleep_guard =
+                                KeepAwakeGuard::system("umayado 文字起こし処理中").ok();
+                        }
+                    } else {
+                        self.sleep_guard = None;
+                    }
+                }
+                SessionEffect::SpawnWorker(job_id) => {
+                    let leftover = self.replay_batch.finish();
+                    self.ingest_events(leftover);
+                    let (mode, output) = match self.session.state().active_job() {
+                        Some(job) => (
+                            if job.spec.models.diarization.is_some() {
+                                Mode::Diarized
+                            } else {
+                                Mode::Plain
+                            },
+                            job.spec.output.as_path().to_path_buf(),
+                        ),
+                        None => (Mode::Plain, PathBuf::new()),
+                    };
+                    self.reset_transcript(mode);
+                    let sink = self.action_sink();
+                    self.host.spawn(job_id, output, sink);
+                }
+                SessionEffect::SendCommand(command) => self.host.send(command),
+                SessionEffect::ForceKillWorker => self.host.force_kill(),
+                SessionEffect::DiscardJournal(spec) => self.host.discard_journal(spec),
+            }
+        }
+    }
+
+    fn rescan_models(&mut self) {
+        if self.demo_models {
+            return;
+        }
+        let (scan, unusable) = scan_models(&self.models_folder);
+        self.models_scan = scan;
+        self.unusable_models = unusable;
+    }
+
+    fn installed_models(&self) -> InstalledModels {
+        self.models_scan
+            .as_ref()
+            .map_or_else(|_| InstalledModels::default(), ModelOptions::installed)
+    }
+
+    fn ready_selection(&self) -> Option<(ModelSelection, RunModels)> {
+        let options = self.models_scan.as_ref().ok()?;
+        let installed = options.installed();
+        let ModelPlan::Ready(models) = self.settings.job.settle(&installed) else {
+            return None;
+        };
+        let find = |list: &[ModelOption], id: &str| {
+            list.iter()
+                .find(|option| option.id == id)
+                .map(|option| option.choice.clone())
+        };
+        let asr = find(&options.asr, &models.asr)?;
+        let vad = find(&options.vad, &models.vad)?;
+        let diarization = match &models.diarization {
+            Some(id) => Some(find(&options.diarization, id)?),
+            None => None,
+        };
+        Some((
+            ModelSelection {
+                asr,
+                vad,
+                diarization,
+            },
+            models,
+        ))
+    }
+
+    fn remember_models(&mut self, models: &RunModels) {
+        self.settings.job.asr = Some(models.asr.clone());
+        self.settings.job.vad = Some(models.vad.clone());
+        if self.settings.job.diarize
+            && let Some(id) = &models.diarization
+        {
+            self.settings.job.diarizer = Some(id.clone());
+        }
+    }
+
+    fn notice(&self) -> Option<(Notice, String)> {
+        if let Some(banner) = self.session.banner() {
+            return Some((Notice::Banner, banner.japanese().to_owned()));
+        }
+        if let SessionState::Failed { failure, .. } = self.session.state()
+            && !self.failure_hidden
+        {
+            let message = match failure {
+                Failure::Refused(reason) => reason.clone(),
+                Failure::Crashed { code: Some(code) } => {
+                    format!("処理が中断されました（終了コード {code}）。")
+                }
+                Failure::Crashed { code: None } => "処理が中断されました。".to_owned(),
+            };
+            return Some((Notice::Failure, message));
+        }
+        if let Some(error) = &self.persistent_settings_error {
+            return Some((Notice::Settings, error.clone()));
+        }
+        self.transient_error
+            .as_ref()
+            .map(|error| (Notice::Local, error.clone()))
+    }
+
+    fn dismiss(&mut self, notice: Notice) {
+        match notice {
+            Notice::Banner => self.dispatch(UiAction::DismissBanner),
+            Notice::Failure => self.failure_hidden = true,
+            Notice::Settings => self.persistent_settings_error = None,
+            Notice::Local => self.transient_error = None,
+        }
+    }
+
+    fn persist_settings(&mut self) {
+        let Some(path) = self.settings_path.clone() else {
+            return;
+        };
+        match settings_file::save(&path, &self.settings) {
+            Ok(()) => {
+                self.settings_write_failed = false;
+                self.persistent_settings_error = None;
+            }
+            Err(error) => {
+                if !self.settings_write_failed {
+                    self.settings_write_failed = true;
+                    self.persistent_settings_error =
+                        Some(format!("設定を保存できませんでした: {error}"));
+                }
+            }
+        }
+    }
+
+    fn start_from_panel(&mut self, tx: &mut Tx) {
+        let _ = self.sync_output_name_from_edit();
+        if self.output_name_error.is_some() || self.session.setup_input().is_none() {
+            return;
+        }
+        let Some((selection, models)) = self.ready_selection() else {
+            return;
+        };
+        self.remember_models(&models);
+        self.dispatch(UiAction::SelectModels(selection));
+        self.dispatch(UiAction::Start);
+        self.persist_settings();
+        if matches!(self.session.state(), SessionState::Running(_)) {
+            tx.focus("primary-action", true);
+        }
+    }
+
+    fn change_view(&mut self, change: impl FnOnce(&mut ViewSettings)) {
+        let mut view = self.settings.view.clone();
+        change(&mut view);
+        if view != self.settings.view {
+            self.settings.view = view;
+            self.persist_settings();
+        }
+    }
+
+    fn set_preset(&mut self, preset: ViewPreset) {
+        self.change_view(|view| view.preset = preset);
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.change_view(|view| view.theme.mode = mode);
+    }
+
+    fn set_palette(&mut self, palette: PaletteId) {
+        self.change_view(|view| view.theme.palette = palette);
+    }
+
+    fn choose_model(&mut self, slot: Slot, id: &str) {
+        let changed = match slot {
+            Slot::Asr => set_choice(&mut self.settings.job.asr, id),
+            Slot::Vad => set_choice(&mut self.settings.job.vad, id),
+            Slot::Diarizer => set_choice(&mut self.settings.job.diarizer, id),
+        };
+        if changed {
+            self.persist_settings();
+        }
+    }
+
+    fn set_diarize(&mut self, on: bool) {
+        if self.settings.job.diarize != on {
+            self.settings.job.diarize = on;
+            self.persist_settings();
+        }
+    }
+
+    fn adjust_font_size(&mut self, delta: i32) {
+        let size = self.settings.view.font.size_px();
+        let current = i32::from(size);
+        let min = i32::from(FontConfig::MIN_SIZE_PX);
+        let max = i32::from(FontConfig::MAX_SIZE_PX);
+        let next = u16::try_from((current + delta).clamp(min, max)).unwrap_or(size);
+        let family = self.settings.view.font.body_family().map(str::to_owned);
+        let line_height = self.settings.view.font.line_height_percent();
+        self.change_view(|view| {
+            view.font = FontConfig::new(family, next, line_height);
+        });
+    }
+
+    fn adjust_line_height(&mut self, delta: i32) {
+        let percent = self.settings.view.font.line_height_percent();
+        let current = i32::from(percent);
+        let min = i32::from(FontConfig::MIN_LINE_HEIGHT_PERCENT);
+        let max = i32::from(FontConfig::MAX_LINE_HEIGHT_PERCENT);
+        let next = u16::try_from((current + delta).clamp(min, max)).unwrap_or(percent);
+        let family = self.settings.view.font.body_family().map(str::to_owned);
+        let size = self.settings.view.font.size_px();
+        self.change_view(|view| {
+            view.font = FontConfig::new(family, size, next);
+        });
+    }
+
+    fn set_font_family(&mut self, family: Option<String>) {
+        let size = self.settings.view.font.size_px();
+        let line_height = self.settings.view.font.line_height_percent();
+        self.change_view(|view| {
+            view.font = FontConfig::new(family, size, line_height);
+        });
+    }
+
+    fn move_selection(&mut self, delta: i32, tx: &mut Tx) {
+        let rows = self.projection.rows();
+        if rows.is_empty() {
+            return;
+        }
+        let last = rows.len().saturating_sub(1);
+        let next = match self
+            .selected
+            .and_then(|id| rows.iter().position(|row| row.id == id))
+        {
+            Some(index) => {
+                let moved = index as i64 + i64::from(delta);
+                usize::try_from(moved.clamp(0, last as i64)).unwrap_or(0)
+            }
+            None => self.visible.start.min(last),
+        };
+        let id = rows[next].id;
+        self.selected = Some(id);
+        tx.scroll_into_view(row_widget_key(id));
+    }
+
+    fn shows_workbench(&self) -> bool {
+        self.session.setup_input().is_some()
+            || (matches!(self.session.state(), SessionState::Idle)
+                && self.projection.rows().is_empty())
+    }
+
+    #[cfg(test)]
+    fn start_ready(&self) -> bool {
+        let installed = self.installed_models();
+        let plan = self.settings.job.settle(&installed);
+        self.can_start(self.session.setup_input().is_some(), &plan)
+    }
+
+    fn can_start(&self, has_input: bool, plan: &ModelPlan) -> bool {
+        has_input && self.output_name_error.is_none() && matches!(plan, ModelPlan::Ready(_))
+    }
+
+    fn leave_settings(&mut self, _tx: &mut Tx) {
+        self.screen = ActiveScreen::Workspace;
+    }
+
+    pub(crate) fn probe(&self) -> Probe {
+        let rows = self.projection.rows();
+        Probe {
+            rows: rows.len(),
+            provisional: rows.iter().filter(|row| row.provisional).count(),
+            running: matches!(self.session.state(), SessionState::Running(_)),
+            paused: matches!(self.session.state(), SessionState::Paused(_)),
+            banner: self.session.banner().is_some(),
+            eta: self.progress.eta_seconds.is_some(),
+            selected: self.selected.is_some(),
+            inhibited: self.sleep_guard.is_some(),
+            idle: matches!(self.session.state(), SessionState::Idle),
+        }
+    }
+
+    pub(crate) fn set_capture_view(
+        &mut self,
+        preset: ViewPreset,
+        mode: ThemeMode,
+        palette: PaletteId,
+        font: FontConfig,
+    ) {
+        self.settings.view = ViewSettings {
+            preset,
+            theme: ThemeSelection { mode, palette },
+            font,
+        };
+        self.screen = ActiveScreen::Workspace;
+        self.drag_hover = false;
+    }
+
+    pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
+        self.screen = screen;
+    }
+
+    pub(crate) fn set_drag_hover(&mut self, hover: bool) {
+        self.drag_hover = hover;
+    }
+
+    pub(crate) fn set_output_name_for_capture(&mut self, text: &str) {
+        self.output_name_edit.replace_text(text);
+        let _ = self.sync_output_name_from_edit();
+    }
+
+    fn set_output_for_capture(&mut self, path: PathBuf) {
+        let _ = self.session.handle(UiAction::SetOutput(path));
+        if let Some(output) = self.session.setup_output() {
+            let name = display_file_name(output.as_path());
+            self.set_output_name(name);
+            self.output_name_error = None;
+        }
+    }
+
+    pub(crate) fn prepare_demo_and_start(&mut self) {
+        self.prepare_demo_inputs();
+        let Some((selection, models)) = self.ready_selection() else {
+            return;
+        };
+        self.remember_models(&models);
+        self.dispatch(UiAction::SelectModels(selection));
+        self.dispatch(UiAction::Start);
+    }
+
+    pub(crate) fn load_completed_fixture(&mut self) {
+        self.install_demo_models(demo_data::demo_catalog());
+        let Some((selection, _)) = self.ready_selection() else {
+            return;
+        };
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::SelectModels(selection));
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let _ = session.handle(UiAction::Start);
+        let mut projection = TranscriptProjection::new(Mode::Diarized);
+        let mut eta = EtaEstimator::new();
+        let mut now_ms = 0u64;
+        for event in demo_data::fixture_events() {
+            if let WorkerEvent::Progress(progress) = &event {
+                now_ms = now_ms.saturating_add(1_000);
+                let _ = eta.update(now_ms, *progress);
+            }
+            if let Some(fact) = event.clone().into_fact() {
+                projection.apply(fact);
+            }
+            let _ = session.handle(UiAction::WorkerEvent(event));
+        }
+        let _ = session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: true,
+        });
+        self.session = session;
+        self.projection = projection;
+        self.progress = eta.snapshot();
+        self.eta = eta;
+        self.reset_fixture_state();
+    }
+
+    pub(crate) fn load_failed_fixture(&mut self) {
+        self.install_demo_models(demo_data::demo_catalog());
+        let Some((selection, _)) = self.ready_selection() else {
+            return;
+        };
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::SelectModels(selection));
+        let _ = session.handle(UiAction::PickFile(PathBuf::from("demo/refuse.m4a")));
+        let _ = session.handle(UiAction::Start);
+        let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
+            "音声ファイルを開けませんでした（デモ）。".to_owned(),
+        )));
+        let _ = session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: false,
+        });
+        self.session = session;
+        self.projection = TranscriptProjection::new(Mode::Diarized);
+        self.eta = EtaEstimator::new();
+        self.progress = ProgressSnapshot::default();
+        self.reset_fixture_state();
+    }
+
+    pub(crate) fn load_setup_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog());
+    }
+
+    pub(crate) fn load_setup_ready_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog());
+        self.set_output_for_capture(PathBuf::from(
+            "D:\\録音\\2026-12\\2026-12-08_座談会_街の本屋.txt",
+        ));
+        self.resume_checkpoint_exists = true;
+    }
+
+    pub(crate) fn load_setup_many_models_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog_many());
+    }
+
+    pub(crate) fn load_missing_model_fixture(&mut self) {
+        self.load_setup(demo_data::demo_catalog_missing_asr());
+    }
+
+    pub(crate) fn load_models_settings_fixture(&mut self) {
+        self.demo_models = false;
+        self.rescan_models();
+        self.screen = ActiveScreen::Workspace;
+        self.drag_hover = false;
+    }
+
+    pub(crate) fn set_unusable_models_for_capture(&mut self, unusable: Vec<(String, String)>) {
+        self.install_demo_models(demo_data::demo_catalog());
+        self.unusable_models = unusable;
+    }
+
+    fn load_setup(&mut self, catalog: demo_data::DemoCatalog) {
+        self.install_demo_models(catalog);
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        self.session = session;
+        self.projection = TranscriptProjection::new(Mode::Diarized);
+        self.eta = EtaEstimator::new();
+        self.progress = ProgressSnapshot::default();
+        self.reset_fixture_state();
+    }
+
+    fn reset_fixture_state(&mut self) {
+        self.replay_batch = ReplayBatch::default();
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.selected = None;
+        self.visible = 0..0;
+        self.screen = ActiveScreen::Workspace;
+        self.drag_hover = false;
+        self.failure_hidden = false;
+        self.transient_error = None;
+        self.panel_input = None;
+        let _ = self.sync_setup_panel();
+        self.refresh_resume_checkpoint();
+    }
+}
+
+enum ActionGroup {
+    WorkerEvents(Vec<WorkerEvent>),
+    Other(UiAction),
+}
+
+fn group_actions(actions: impl IntoIterator<Item = UiAction>) -> Vec<ActionGroup> {
+    let mut groups = Vec::new();
+    let mut events = Vec::new();
+    for action in actions {
+        if let UiAction::WorkerEvent(event) = action {
+            events.push(event);
+        } else {
+            if !events.is_empty() {
+                groups.push(ActionGroup::WorkerEvents(std::mem::take(&mut events)));
+            }
+            groups.push(ActionGroup::Other(action));
+        }
+    }
+    if !events.is_empty() {
+        groups.push(ActionGroup::WorkerEvents(events));
+    }
+    groups
+}
+
+fn row_widget_key(id: RowKey) -> String {
+    format!("row-{}-{}", id.region, id.line)
+}
+
+fn body_family(font: &FontConfig) -> Family {
+    font.body_family().map_or(Family::Sans, Family::intern)
+}
+
+fn body_text_style(metrics: &LayoutMetrics, font: &FontConfig) -> TextStyle {
+    TextStyle::new(metrics.body_size_px as f32, 400.0)
+        .lh(metrics.line_height_px as f32)
+        .family(body_family(font))
+}
+
+fn fmt_timestamp(position: SamplePos) -> String {
+    let seconds = position.index() / u64::from(RATE);
+    let hours = seconds / 3_600;
+    let minutes = (seconds / 60) % 60;
+    let secs = seconds % 60;
+    format!("{hours:02}:{minutes:02}:{secs:02}")
+}
+
+fn fmt_elapsed(seconds: u64) -> String {
+    let hours = seconds / 3_600;
+    let minutes = (seconds / 60) % 60;
+    let secs = seconds % 60;
+    format!("{hours}:{minutes:02}:{secs:02}")
+}
+
+fn fmt_eta(seconds: u64) -> String {
+    if seconds >= 3_600 {
+        format!("残り約 {} 時間 {} 分", seconds / 3_600, (seconds / 60) % 60)
+    } else if seconds >= 60 {
+        format!("残り約 {} 分", seconds / 60)
+    } else {
+        format!("残り約 {seconds} 秒")
+    }
+}
+
+fn progress_times(snapshot: &ProgressSnapshot) -> String {
+    let decoded = fmt_elapsed(snapshot.decoded.index() / u64::from(RATE));
+    match snapshot.total {
+        Some(total) => format!(
+            "{decoded} / {}",
+            fmt_elapsed(total.index() / u64::from(RATE))
+        ),
+        None if snapshot.decoded.index() == 0 => String::new(),
+        None => decoded,
+    }
+}
+
+fn text_style((size, weight): (f32, f32)) -> TextStyle {
+    TextStyle::new(size, weight)
+}
+
+pub(crate) fn poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
+    s.poll(Instant::now(), tx)
+}
+
+pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
+    let system_dark = cx.system_dark();
+    let resolved = s.settings.view.theme.resolve(system_dark);
+    let t = resolved.tokens;
+    let metrics = LayoutMetrics::new(s.settings.view.preset, &s.settings.view.font);
+    let window_size = cx.window_size();
+    let body_width = body_width_px(s.settings.view.preset, &metrics, window_size.0);
+    s.heights.borrow_mut().prepare(
+        s.projection.rows(),
+        s.settings.view.preset,
+        &metrics,
+        body_width,
+    );
+
+    let mut root = col().key("root").w_full().h_full().fill(color(t.bg_base));
+
+    if s.shows_workbench() {
+        root = root.child(workbench_screen_el(s, &resolved));
+    } else {
+        let toolbar = toolbar_el(s, &resolved);
+        let strip = strip_el(s, &resolved);
+        let central = transcript_el(s, &resolved, &metrics);
+        root = root.child(toolbar).child(strip).child(central);
+        if s.drag_hover && s.screen == ActiveScreen::Workspace {
+            root = root.child(
+                el().key("drop-line")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .h(2.0)
+                    .fill(color(t.accent_primary))
+                    .a11y_hidden(),
+            );
+        }
+    }
+    if let ActiveScreen::Settings(section) = s.screen {
+        root = root.child(settings_screen_el(s, &resolved, section));
+    }
+
+    root.on_drop_files(|state: &mut UiState, files: &[PathBuf], _tx: &mut Tx| {
+        state.dispatch(UiAction::DropFiles(files.to_vec()));
+    })
+    .on_drop_hover(|state: &mut UiState, over: bool, _tx: &mut Tx| {
+        state.drag_hover = over;
+    })
+}
+
+fn flat_button(
+    key: &str,
+    label: &str,
+    base: Rgb,
+    fg: Rgb,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(10.0)
+        .py(6.0)
+        .radius(4.0)
+        .fill(color(base))
+        .hover_fill(color(resolved.flat(base, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(base, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(text(label.to_owned()).font(font).color(color(fg)))
+}
+
+fn accent_button(
+    key: &str,
+    label: &str,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
+    accent_button_with_padding(key, label, 14.0, 6.0, t, resolved, font)
+}
+
+fn accent_button_with_padding(
+    key: &str,
+    label: &str,
+    padding_x: f32,
+    padding_y: f32,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
+    let rest = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Rest);
+    let hover = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Hover);
+    let active = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Active);
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(padding_x)
+        .py(padding_y)
+        .radius(5.0)
+        .fill(color(rest.fill))
+        .hover_fill(color(hover.fill))
+        .press_fill(color(active.fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(text(label.to_owned()).font(font).color(color(rest.ink)))
+}
+
+fn vertical_separator(t: &SemanticTokens) -> El {
+    el().w(1.0)
+        .h(18.0)
+        .fill(color(t.border_subtle))
+        .a11y_hidden()
+}
+
+fn open_dialog(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "音声ファイルを開く".to_owned(),
+        ..Default::default()
+    }
+    .filter(
+        "音声ファイル",
+        &[
+            "wav", "mp3", "m4a", "mp4", "flac", "ogg", "oga", "opus", "aac", "mkv", "webm",
+        ],
+    );
+    tx.open_file(
+        options,
+        |state: &mut UiState, result, _tx: &mut Tx| match result {
+            Ok(Some(path)) => state.dispatch(UiAction::PickFile(path)),
+            Ok(None) => {}
+            Err(error) => {
+                state.transient_error = Some(format!("ファイル選択を開けませんでした: {error}"));
+            }
+        },
+    );
+}
+
+fn clip_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        return value.to_owned();
+    }
+    let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn short_choice(choice: &ModelChoice) -> String {
+    match choice {
+        ModelChoice::File(path) => path.as_path().file_stem().map_or_else(
+            || path.as_path().display().to_string(),
+            |stem| stem.to_string_lossy().into_owned(),
+        ),
+        ModelChoice::Managed { selector, .. } => selector
+            .rsplit('/')
+            .next()
+            .map_or_else(|| selector.clone(), str::to_owned)
+            .split(['@', ':'])
+            .next()
+            .unwrap_or(selector)
+            .to_owned(),
+    }
+}
+
+fn display_file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn state_spec(state: &SessionState) -> Option<&JobSpec> {
+    match state {
+        SessionState::Running(job)
+        | SessionState::Pausing(job)
+        | SessionState::Cancelling { job, .. } => Some(&job.spec),
+        SessionState::Paused(spec)
+        | SessionState::Discarding(spec)
+        | SessionState::Completed { spec, .. }
+        | SessionState::Failed { spec, .. } => Some(spec),
+        SessionState::Idle => None,
+    }
+}
+
+fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let state = s.session.state();
+    let primary = match state {
+        SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
+        SessionState::Pausing(_) => Some(("一時停止中…", None)),
+        SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
+        SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
+        SessionState::Cancelling { .. } => Some(("中止しています…", None)),
+        SessionState::Failed { .. } if state.resumable_job().is_some() => {
+            Some(("再開", Some(UiAction::Resume)))
+        }
+        SessionState::Idle | SessionState::Completed { .. } | SessionState::Failed { .. } => None,
+    };
+    let primary = primary.map(|(label, action)| match action {
+        Some(action) => accent_button(
+            "primary-action",
+            label,
+            &t,
+            resolved,
+            text_style(MASTER_FONT),
+        )
+        .on_press(move |state: &mut UiState| state.dispatch(action.clone())),
+        // The same key keeps the focus here. Otherwise it moves on to 中止, and
+        // the next press of Space throws the job away.
+        None => el()
+            .key("primary-action")
+            .role("button")
+            .label(label.to_owned())
+            .focusable(true)
+            .aria_disabled(true)
+            .px(14.0)
+            .py(6.0)
+            .child(
+                text(label.to_owned())
+                    .font(text_style(MASTER_FONT))
+                    .color(color(t.ink_secondary)),
+            ),
+    });
+
+    let cancel_state = matches!(
+        state,
+        SessionState::Running(_)
+            | SessionState::Pausing(_)
+            | SessionState::Paused(_)
+            | SessionState::Cancelling { .. }
+    );
+    let cancel_label = match state {
+        SessionState::Cancelling { .. } => "強制終了",
+        _ => "中止",
+    };
+
+    let file_name = s
+        .session
+        .input()
+        .map(|path| display_file_name(path.as_path()));
+    let (file_text, file_color, file_weight) = match file_name {
+        Some(name) => (name, t.ink_primary, 600.0),
+        None => ("ファイル未選択".to_owned(), t.ink_secondary, 400.0),
+    };
+
+    let shown_spec = state_spec(state).filter(|_| s.session.setup_input().is_none());
+    let job_model = shown_spec.map(|spec| {
+        text(clip_chars(&short_choice(&spec.models.asr), 24))
+            .key("job-model")
+            .font(text_style(CONTROL_FONT))
+            .color(color(t.ink_secondary))
+    });
+
+    let open_button = flat_button(
+        "open-button",
+        "開く",
+        t.bg_chrome,
+        t.ink_primary,
+        &t,
+        resolved,
+        text_style(MASTER_FONT),
+    )
+    .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx));
+
+    let mut bar = row()
+        .key("toolbar")
+        .w_full()
+        .h(TOOLBAR_HEIGHT_PX as f32)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(color(t.bg_chrome))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(open_button)
+        .child(vertical_separator(&t))
+        .children(primary);
+
+    if cancel_state {
+        let cancel = flat_button(
+            "cancel-button",
+            cancel_label,
+            t.bg_chrome,
+            t.danger,
+            &t,
+            resolved,
+            text_style(CONTROL_FONT),
+        )
+        .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
+        bar = bar.child(cancel);
+    }
+
+    let settings_button = flat_button(
+        "settings-trigger",
+        "詳細設定",
+        t.bg_chrome,
+        t.ink_primary,
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|state: &mut UiState| {
+        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+    });
+
+    bar = bar
+        .child(
+            text(file_text)
+                .key("file-name")
+                .font(TextStyle::new(14.0, file_weight))
+                .color(color(file_color))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(job_model);
+    bar.child(settings_button)
+}
+
+fn danger_strip_action(key: &str, label: &str, t: &SemanticTokens) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(8.0)
+        .py(3.0)
+        .radius(3.0)
+        .fill(color(t.danger_surface))
+        .hover_fill(color(t.danger_surface.mix(t.bg_base, 45)))
+        .press_fill(color(t.danger_surface.mix(t.bg_base, 75)))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.danger)),
+        )
+}
+
+fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) -> El {
+    let message: Vec<&str> = message.lines().map(str::trim).collect();
+    let mut strip = row()
+        .key(key)
+        .w_full()
+        .min_h(STRIP_HEIGHT_PX as f32)
+        .px(12.0)
+        .py(4.0)
+        .gap(10.0)
+        .items_center()
+        .fill(color(t.danger_surface))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(
+            text(message.join("\n"))
+                .font(text_style((12.0, 600.0)))
+                .color(color(t.danger))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    for action in actions {
+        strip = strip.child(action);
+    }
+    strip
+}
+
+fn notice_strip_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
+    let t = resolved.tokens;
+    let (notice, message) = s.notice()?;
+    let mut actions = Vec::new();
+    if notice == Notice::Failure && s.session.state().resumable_job().is_some() {
+        let resume = danger_strip_action("failure-resume", "再開", &t)
+            .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
+        actions.push(resume);
+    }
+    let close = danger_strip_action("notice-dismiss", "閉じる", &t)
+        .on_press(move |state: &mut UiState| state.dismiss(notice));
+    actions.push(close);
+    Some(danger_strip("strip-notice", &message, &t, actions))
+}
+
+fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    if let Some(notice) = notice_strip_el(s, resolved) {
+        return notice;
+    }
+    let t = resolved.tokens;
+    let rows = s.projection.rows().len();
+    let row_count = format!("{rows} 行");
+    let snapshot = &s.progress;
+    let times = progress_times(snapshot);
+    let eta = snapshot.eta_seconds.map(fmt_eta);
+    let fraction = snapshot
+        .fraction_permille
+        .map_or(0.0, |permille| f32::from(permille) / 1_000.0)
+        .clamp(0.0, 1.0);
+
+    let (label, label_color, bar, time_text, eta_text) = match s.session.state() {
+        SessionState::Idle => (
+            "待機中",
+            t.ink_secondary,
+            None,
+            String::new(),
+            String::new(),
+        ),
+        SessionState::Running(job) => {
+            let stage = match job.stage {
+                Stage::LoadingModels => "モデルを読み込み中",
+                Stage::Transcribing => "文字起こし中",
+            };
+            (
+                stage,
+                t.ink_primary,
+                Some((fraction, t.accent_primary)),
+                times,
+                eta.unwrap_or_else(|| "残り時間を計算中".to_owned()),
+            )
+        }
+        SessionState::Pausing(_) => (
+            "一時停止中…",
+            t.warning,
+            Some((fraction, t.ink_muted)),
+            times,
+            eta.unwrap_or_default(),
+        ),
+        SessionState::Paused(_) => (
+            "一時停止中",
+            t.warning,
+            Some((fraction, t.ink_muted)),
+            times,
+            eta.unwrap_or_default(),
+        ),
+        SessionState::Discarding(_) => (
+            "一時データを破棄中…",
+            t.warning,
+            Some((fraction, t.ink_muted)),
+            times,
+            String::new(),
+        ),
+        SessionState::Cancelling { .. } => (
+            "中止しています…",
+            t.warning,
+            Some((fraction, t.ink_muted)),
+            times,
+            String::new(),
+        ),
+        SessionState::Completed { summary, .. } => {
+            let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
+            (
+                "完了",
+                t.success,
+                Some((1.0, t.success)),
+                format!("{total} / {total}"),
+                String::new(),
+            )
+        }
+        SessionState::Failed { .. } => (
+            "待機中",
+            t.ink_secondary,
+            None,
+            String::new(),
+            String::new(),
+        ),
+    };
+
+    let mut strip = row()
+        .key("strip")
+        .w_full()
+        .h(STRIP_HEIGHT_PX as f32)
+        .px(12.0)
+        .gap(12.0)
+        .items_center()
+        .fill(color(t.bg_surface))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(
+            text(label.to_owned())
+                .font(text_style((12.0, 600.0)))
+                .color(color(label_color)),
+        );
+    if !time_text.is_empty() {
+        strip = strip.child(
+            text(time_text)
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(color(t.ink_muted)),
+        );
+    }
+    if let Some((fraction, fill)) = bar {
+        strip = strip.child(
+            el().grow(1.0)
+                .min_w(60.0)
+                .h(2.0)
+                .fill(color(t.border_subtle))
+                .child(el().w_frac(fraction).h(2.0).fill(color(fill))),
+        );
+    } else {
+        strip = strip.child(spacer());
+    }
+    if !eta_text.is_empty() {
+        strip = strip.child(
+            text(eta_text)
+                .font(text_style((12.0, 400.0)))
+                .color(color(t.ink_secondary)),
+        );
+    }
+    strip.child(
+        text(row_count)
+            .font(TextStyle::new(12.0, 500.0).mono())
+            .color(color(t.ink_secondary)),
+    )
+}
+
+fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
+    let t = resolved.tokens;
+    let rows = s.projection.rows();
+    let ctx = RowBuildCtx {
+        preset: s.settings.view.preset,
+        metrics: metrics.clone(),
+        font: s.settings.view.font.clone(),
+        resolved: *resolved,
+    };
+    let ctx_for_rows = ctx.clone();
+    let count = rows.len();
+    let body_width = s.heights.borrow().body_width.max(80);
+    let version = (metrics.key.clone(), body_width, s.rows_version, count);
+    let estimated = s.heights.borrow().height(0).max(18.0);
+
+    let list = col()
+        .key("rows")
+        .w_full()
+        .growth(rune::GrowthSpec::default())
+        .virtual_rows_version(s.rows_version)
+        .virtual_rows_append_only()
+        .virtual_rows(
+            count,
+            estimated,
+            |state: &UiState, index| {
+                state.projection.rows().get(index).map_or_else(
+                    || Cow::Borrowed("row-missing"),
+                    |row| Cow::Owned(row_widget_key(row.id)),
+                )
+            },
+            move |state: &UiState, index| row_el(state, &ctx_for_rows, index),
+        )
+        .virtual_row_heights(|state: &UiState, index| state.heights.borrow().height(index))
+        .virtual_row_heights_version(version)
+        .on_visible_rows(|state: &mut UiState, range: Range<usize>| {
+            state.visible = range;
+            false
+        });
+
+    let scroller = col()
+        .key("transcript")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .child(list);
+
+    el().key("list-pane")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(color(t.bg_base))
+        .child(scroller)
+}
+
+fn row_el(s: &UiState, ctx: &RowBuildCtx, index: usize) -> El {
+    let rows = s.projection.rows();
+    let Some(row) = rows.get(index) else {
+        return el();
+    };
+    let above = index
+        .checked_sub(1)
+        .and_then(|previous| rows.get(previous))
+        .map(|previous| &previous.speaker);
+    let look = RowLook::new(ctx.preset, above, &row.speaker);
+    let selected = s.selected == Some(row.id);
+    match ctx.preset {
+        ViewPreset::Taku => taku_row_el(row, look, selected, ctx),
+        ViewPreset::Standard => standard_row_el(row, look, selected, ctx),
+        ViewPreset::Taidan => taidan_row_el(row, look, selected, ctx),
+    }
+}
+
+fn row_surface(selected: bool, resolved: &ResolvedTheme) -> (Color, Color, Color) {
+    let t = resolved.tokens;
+    if selected {
+        let fill = color(t.accent_surface);
+        (fill, fill, fill)
+    } else {
+        (
+            color(t.bg_base),
+            color(resolved.flat(t.bg_base, Interaction::Hover).fill),
+            color(resolved.flat(t.bg_base, Interaction::Active).fill),
+        )
+    }
+}
+
+fn row_pad_top(look: RowLook, metrics: &LayoutMetrics) -> f32 {
+    let gap = if look.opens_turn {
+        metrics.turn_gap_px
+    } else {
+        0
+    };
+    (metrics.row_padding_px + gap) as f32
+}
+
+fn apply_row_surface(
+    mut element: El,
+    selected: bool,
+    metrics: &LayoutMetrics,
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let (fill, hover, press) = row_surface(selected, resolved);
+    element = element.fill(fill).hover_fill(hover).press_fill(press);
+    if metrics.divider_px > 0 {
+        element = element
+            .border_sides(
+                [0.0, 0.0, metrics.divider_px as f32, 0.0],
+                color(t.border_subtle),
+            )
+            .border_layout();
+    }
+    element
+}
+
+fn timestamp_cell(
+    position: SamplePos,
+    width: f32,
+    metrics: &LayoutMetrics,
+    t: &SemanticTokens,
+) -> El {
+    let style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
+        .lh(metrics.line_height_px as f32)
+        .mono();
+    text(fmt_timestamp(position))
+        .font(style)
+        .color(color(t.ink_muted))
+        .w(width)
+}
+
+fn marker_cell(row: &DisplayRow, ctx: &RowBuildCtx) -> El {
+    let t = ctx.resolved.tokens;
+    let style = TextStyle::new(ctx.metrics.timestamp_size_px as f32, 500.0)
+        .lh(ctx.metrics.line_height_px as f32)
+        .family(body_family(&ctx.font));
+    let marker = if row.provisional { "仮" } else { "" };
+    text(marker)
+        .font(style)
+        .color(color(t.ink_muted))
+        .w(MARKER_W)
+        .align(Align::End)
+}
+
+fn speaker_cell(
+    row: &DisplayRow,
+    look: RowLook,
+    width: f32,
+    strong_weight: f32,
+    muted_weight: f32,
+    ctx: &RowBuildCtx,
+    speaker_family: Family,
+) -> El {
+    let t = ctx.resolved.tokens;
+    if look.label == LabelStyle::Hidden {
+        return el().w(width);
+    }
+    let (weight, ink) = match look.label {
+        LabelStyle::Strong => (strong_weight, t.ink_primary),
+        LabelStyle::Muted | LabelStyle::Hidden => (muted_weight, t.ink_secondary),
+    };
+    let label = if matches!(row.speaker, RowSpeaker::Pending) {
+        "[判定中]".to_owned()
+    } else {
+        row.speaker.to_string()
+    };
+    let style = TextStyle::new(ctx.metrics.timestamp_size_px as f32, weight)
+        .lh(ctx.metrics.line_height_px as f32)
+        .family(speaker_family);
+    text(label)
+        .font(style)
+        .color(color(ink))
+        .w(width)
+        .truncate()
+}
+
+fn body_cell(row: &DisplayRow, ctx: &RowBuildCtx, max_width: Option<f32>) -> El {
+    let t = ctx.resolved.tokens;
+    let style = body_text_style(&ctx.metrics, &ctx.font);
+    let ink = if row.provisional {
+        t.ink_secondary
+    } else {
+        t.ink_primary
+    };
+    let mut cell = text(row.text.as_str())
+        .font(style)
+        .color(color(ink))
+        .wrap()
+        .grow(1.0)
+        .min_w(0.0);
+    if let Some(max) = max_width {
+        cell = cell.max_w(max);
+    }
+    cell
+}
+
+fn speaker_slots(speaker: &RowSpeaker) -> Vec<u8> {
+    let mut slots: Vec<u8> = match speaker {
+        RowSpeaker::Single(number) => {
+            let slot = ((*number as u64).wrapping_sub(1) % 8) as u8;
+            vec![slot]
+        }
+        RowSpeaker::Overlap(numbers) => numbers
+            .iter()
+            .take(2)
+            .map(|&number| ((number as u64).wrapping_sub(1) % 8) as u8)
+            .collect(),
+        RowSpeaker::Plain | RowSpeaker::Unknown | RowSpeaker::Pending => Vec::new(),
+    };
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+fn lane_cell(speaker: &RowSpeaker, t: &SemanticTokens) -> El {
+    let mut lane = row().w(TAKU_LANE_W);
+    let slots = speaker_slots(speaker);
+    let mut cursor = 0.0f32;
+    for slot in slots {
+        let x = f32::from(slot) * 6.0 + 2.0;
+        let margin = (x - cursor).max(0.0);
+        lane = lane.child(el().w(2.0).ml(margin).fill(color(t.speaker_lane)));
+        cursor = x + 2.0;
+    }
+    lane
+}
+
+fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+    let t = ctx.resolved.tokens;
+    let metrics = &ctx.metrics;
+    let base_row = row()
+        .key(row_widget_key(line.id))
+        .role("listitem")
+        .w_full()
+        .gap(TAKU_GAP)
+        .pr(10.0)
+        .pt(row_pad_top(look, metrics))
+        .pb(metrics.row_padding_px as f32);
+    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved);
+    let number_style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
+        .lh(metrics.line_height_px as f32)
+        .mono();
+    styled
+        .child(
+            text(format!("{}", line.ordinal_index + 1))
+                .font(number_style)
+                .color(color(t.ink_muted))
+                .w(TAKU_ROW_NUM_W)
+                .align(Align::End),
+        )
+        .child(timestamp_cell(line.span.start(), TAKU_TIME_W, metrics, &t))
+        .child(lane_cell(&line.speaker, &t))
+        .child(speaker_cell(
+            line,
+            look,
+            TAKU_SPEAKER_W,
+            500.0,
+            500.0,
+            ctx,
+            body_family(&ctx.font),
+        ))
+        .child(body_cell(line, ctx, None))
+        .child(marker_cell(line, ctx))
+}
+
+fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+    let t = ctx.resolved.tokens;
+    let metrics = &ctx.metrics;
+    let body_max = metrics
+        .body_max_width_px
+        .map_or(50.0 * metrics.body_size_px as f32, |max| max as f32);
+    let base_row = row()
+        .key(row_widget_key(line.id))
+        .role("listitem")
+        .w_full()
+        .px(STANDARD_PAD_X)
+        .gap(STANDARD_GAP)
+        .pt(row_pad_top(look, metrics))
+        .pb(metrics.row_padding_px as f32);
+    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved);
+    styled
+        .child(timestamp_cell(
+            line.span.start(),
+            STANDARD_TIME_W,
+            metrics,
+            &t,
+        ))
+        .child(speaker_cell(
+            line,
+            look,
+            STANDARD_SPEAKER_W,
+            600.0,
+            400.0,
+            ctx,
+            body_family(&ctx.font),
+        ))
+        .child(body_cell(line, ctx, Some(body_max)))
+        .child(marker_cell(line, ctx))
+}
+
+fn taidan_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+    let metrics = &ctx.metrics;
+    let body_max = metrics
+        .body_max_width_px
+        .map_or(40.0 * metrics.body_size_px as f32, |max| max as f32);
+    let inner = row()
+        .gap(TAIDAN_GAP)
+        .w(TAIDAN_FIXED_W + body_max)
+        .max_w_full()
+        .shrink()
+        .min_w(0.0)
+        .child(speaker_cell(
+            line,
+            look,
+            TAIDAN_SPEAKER_W,
+            700.0,
+            500.0,
+            ctx,
+            body_family(&ctx.font),
+        ))
+        .child(body_cell(line, ctx, Some(body_max)))
+        .child(marker_cell(line, ctx));
+    let base_row = row()
+        .key(row_widget_key(line.id))
+        .role("listitem")
+        .w_full()
+        .justify_center()
+        .px(TAIDAN_PAD_X)
+        .pt(row_pad_top(look, metrics))
+        .pb(metrics.row_padding_px as f32);
+    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved);
+    styled.child(inner)
+}
+
+fn segmented_option(
+    key: &str,
+    label: &str,
+    selected: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = if selected {
+        t.accent_surface
+    } else {
+        t.bg_chrome
+    };
+    let hover = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Hover).fill
+    };
+    let press = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Active).fill
+    };
+    el().key(key)
+        .role("radio")
+        .label(label.to_owned())
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .grow(1.0)
+        .px(6.0)
+        .py(5.0)
+        .radius(3.0)
+        .center()
+        .fill(color(base))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(text_style(if selected {
+                    (12.0, 600.0)
+                } else {
+                    (12.0, 500.0)
+                }))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn section_label(label: &str, t: &SemanticTokens) -> El {
+    text(label.to_owned())
+        .font(TextStyle::new(11.5, 600.0))
+        .color(color(t.ink_secondary))
+}
+
+fn step_button(
+    key: &str,
+    label: &str,
+    text_label: &str,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .size(24.0, 24.0)
+        .center()
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(text_label.to_owned())
+                .font(TextStyle::new(14.0, 500.0))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn secondary_button(
+    key: &str,
+    label: &str,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(12.0)
+        .py(6.0)
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .border(1.0, color(t.border_subtle))
+        .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .center()
+        .child(
+            text(label.to_owned())
+                .font(font)
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn radio_option(
+    key: &str,
+    label: &str,
+    selected: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = t.bg_base;
+    let dot = if selected { "●" } else { "○" };
+    let dot_color = if selected {
+        t.accent_primary
+    } else {
+        t.ink_muted
+    };
+    el().key(key)
+        .role("radio")
+        .label(label.to_owned())
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .radius(4.0)
+        .gap(8.0)
+        .items_center()
+        .fill(color(base))
+        .hover_fill(color(resolved.flat(base, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(base, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(dot)
+                .font(TextStyle::new(13.0, 500.0))
+                .color(color(dot_color))
+                .w(14.0),
+        )
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, if selected { 600.0 } else { 400.0 }))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn nav_option(
+    key: &str,
+    label: &str,
+    selected: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = if selected {
+        t.accent_surface
+    } else {
+        t.bg_surface
+    };
+    let hover = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_surface, Interaction::Hover).fill
+    };
+    let press = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_surface, Interaction::Active).fill
+    };
+    let accent = if selected { t.accent_primary } else { base };
+    el().key(key)
+        .role("tab")
+        .label(label.to_owned())
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .radius(4.0)
+        .border_sides([0.0, 0.0, 0.0, 3.0], color(accent))
+        .fill(color(base))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, if selected { 600.0 } else { 500.0 }))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn segmented_group(key: &str, width: f32, options: Vec<El>, t: &SemanticTokens) -> El {
+    row()
+        .key(key)
+        .w(width)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .children(options)
+}
+
+fn settings_row(label: &str, key: &str, control: El, t: &SemanticTokens) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .py(7.0)
+        .gap(16.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(color(t.ink_primary))
+                .w(132.0)
+                .shrink(),
+        )
+        .child(control)
+}
+
+fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let view = &s.settings.view;
+    let metrics = LayoutMetrics::new(view.preset, &view.font);
+
+    let preset_options = ViewPreset::ALL
+        .into_iter()
+        .map(|preset| {
+            let key = match preset {
+                ViewPreset::Taku => "preset-taku",
+                ViewPreset::Standard => "preset-standard",
+                ViewPreset::Taidan => "preset-taidan",
+            };
+            segmented_option(key, preset.japanese(), view.preset == preset, &t, resolved)
+                .on_press(move |state: &mut UiState| state.set_preset(preset))
+        })
+        .collect();
+    let preset_control = segmented_group("preset-group", 264.0, preset_options, &t);
+
+    let theme_options = [
+        (ThemeMode::System, "システム", "mode-system"),
+        (ThemeMode::Light, "ライト", "mode-light"),
+        (ThemeMode::Dark, "ダーク", "mode-dark"),
+    ]
+    .into_iter()
+    .map(|(mode, label, key)| {
+        segmented_option(key, label, view.theme.mode == mode, &t, resolved)
+            .on_press(move |state: &mut UiState| state.set_theme_mode(mode))
+    })
+    .collect();
+    let theme_control = segmented_group("theme-group", 264.0, theme_options, &t);
+
+    let palette_options = PaletteId::ALL
+        .into_iter()
+        .map(|palette| {
+            let key = match palette {
+                PaletteId::Standard => "palette-standard",
+                PaletteId::Catppuccin => "palette-catppuccin",
+                PaletteId::RosePine => "palette-rosepine",
+                PaletteId::Dracula => "palette-dracula",
+            };
+            segmented_option(
+                key,
+                palette.name(),
+                view.theme.palette == palette,
+                &t,
+                resolved,
+            )
+            .on_press(move |state: &mut UiState| state.set_palette(palette))
+        })
+        .collect();
+    let mut palette_control = col().key("palette-control").gap(5.0).child(segmented_group(
+        "palette-group",
+        432.0,
+        palette_options,
+        &t,
+    ));
+    if view.theme.is_forced_dark() {
+        palette_control = palette_control.child(
+            text("Dracula はダークテーマでのみ使用できます。")
+                .key("dracula-hint")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary)),
+        );
+    }
+
+    let size_control = row()
+        .key("size-control")
+        .items_center()
+        .gap(8.0)
+        .child(
+            step_button("font-size-dec", "文字を小さく", "-", &t, resolved)
+                .on_press(|state: &mut UiState| state.adjust_font_size(-1)),
+        )
+        .child(
+            text(format!("{} px", view.font.size_px()))
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(color(t.ink_primary))
+                .w(52.0)
+                .align(Align::Center),
+        )
+        .child(
+            step_button("font-size-inc", "文字を大きく", "+", &t, resolved)
+                .on_press(|state: &mut UiState| state.adjust_font_size(1)),
+        )
+        .child(el().w(18.0))
+        .child(
+            text("行間")
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_primary)),
+        )
+        .child(
+            step_button("font-lh-dec", "行間を狭く", "-", &t, resolved)
+                .on_press(|state: &mut UiState| state.adjust_line_height(-5)),
+        )
+        .child(
+            text(format!("{}%", view.font.line_height_percent()))
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(color(t.ink_primary))
+                .w(52.0)
+                .align(Align::Center),
+        )
+        .child(
+            step_button("font-lh-inc", "行間を広く", "+", &t, resolved)
+                .on_press(|state: &mut UiState| state.adjust_line_height(5)),
+        );
+
+    let selected_family = view.font.body_family().map(str::to_owned);
+    let mut family_rows = col().key("font-family-options").w_full().gap(1.0).child(
+        radio_option(
+            "font-family-default",
+            "既定（システムの日本語フォント）",
+            selected_family.is_none(),
+            &t,
+            resolved,
+        )
+        .on_press(|state: &mut UiState| state.set_font_family(None)),
+    );
+    for (index, family) in installed_families().iter().enumerate() {
+        let name = family.name();
+        let selected = selected_family.as_deref() == Some(name);
+        let key = format!("font-family-{index}");
+        family_rows = family_rows.child(
+            radio_option(&key, name, selected, &t, resolved)
+                .on_press(move |state: &mut UiState| state.set_font_family(Some(name.to_owned()))),
+        );
+    }
+    let family_list = col()
+        .key("font-family-list")
+        .w(460.0)
+        .min_w(0.0)
+        .h(124.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(family_rows);
+
+    col()
+        .key("appearance-settings")
+        .w_full()
+        .padding(28.0)
+        .child(
+            col()
+                .key("appearance-heading")
+                .w_full()
+                .gap(4.0)
+                .pb(14.0)
+                .child(
+                    text("表示とフォント")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text("文字起こしの見え方を調整します。")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary)),
+                ),
+        )
+        .child(settings_row("表示形式", "preset-row", preset_control, &t))
+        .child(settings_row("明暗テーマ", "theme-row", theme_control, &t))
+        .child(settings_row(
+            "カラーテーマ",
+            "palette-row",
+            palette_control,
+            &t,
+        ))
+        .child(settings_row(
+            "フォントサイズ・行間",
+            "size-row",
+            size_control,
+            &t,
+        ))
+        .child(settings_row("フォント", "font-row", family_list, &t))
+        .child(
+            col()
+                .key("appearance-preview-section")
+                .w_full()
+                .pt(12.0)
+                .gap(8.0)
+                .child(
+                    text("プレビュー")
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(preview_el(s, resolved, &metrics)),
+        )
+}
+
+fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
+    let t = resolved.tokens;
+    let ctx = RowBuildCtx {
+        preset: s.settings.view.preset,
+        metrics: metrics.clone(),
+        font: s.settings.view.font.clone(),
+        resolved: *resolved,
+    };
+    let specs = [
+        (
+            1usize,
+            12u64,
+            17u64,
+            "はい。棚はですね、うちは開店したときから古い棚をそのまま使っていて、高さが微妙に揃ってなくて、文庫の段だけちょっと余るんです。",
+        ),
+        (
+            1usize,
+            20u64,
+            25u64,
+            "でもその余ったところに、小さい札を置いてあるじゃないですか。",
+        ),
+        (
+            2usize,
+            28u64,
+            33u64,
+            "それを読むのが好きで通ってる、というお客さんもいます。",
+        ),
+    ];
+    let mut preview = col()
+        .key("appearance-preview")
+        .w_full()
+        .padding(10.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_subtle))
+        .radius(4.0);
+    let mut above: Option<RowSpeaker> = None;
+    for (index, (speaker, start_s, end_s, body)) in specs.into_iter().enumerate() {
+        let Some(span) = Span::new(
+            SamplePos::new(start_s * u64::from(RATE)),
+            SamplePos::new(end_s * u64::from(RATE)),
+        ) else {
+            continue;
+        };
+        let row = DisplayRow {
+            id: RowKey {
+                region: index,
+                line: 0,
+            },
+            ordinal_index: index,
+            span,
+            speaker: RowSpeaker::Single(speaker),
+            text: body.to_owned(),
+            provisional: false,
+        };
+        let look = RowLook::new(ctx.preset, above.as_ref(), &row.speaker);
+        let row_el = match ctx.preset {
+            ViewPreset::Taku => taku_row_el(&row, look, false, &ctx),
+            ViewPreset::Standard => standard_row_el(&row, look, false, &ctx),
+            ViewPreset::Taidan => taidan_row_el(&row, look, false, &ctx),
+        };
+        preview = preview.child(row_el);
+        above = Some(row.speaker);
+    }
+    preview
+}
+
+fn models_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut content = col()
+        .key("models-settings")
+        .w_full()
+        .padding(28.0)
+        .gap(18.0)
+        .child(
+            col()
+                .key("models-heading")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("モデル管理")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text(
+                        "音声認識・音声区間検出・話者分離に使うモデルファイル（.gguf）を選べます。",
+                    )
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(color(t.ink_secondary))
+                    .w_full()
+                    .wrap(),
+                ),
+        )
+        .child(models_folder_el(s, resolved));
+    match &s.models_scan {
+        Ok(options) => {
+            content = content
+                .child(models_task_group_el(
+                    "models-asr",
+                    Task::Recognition,
+                    &options.asr,
+                    resolved,
+                ))
+                .child(models_task_group_el(
+                    "models-vad",
+                    Task::Detection,
+                    &options.vad,
+                    resolved,
+                ))
+                .child(models_task_group_el(
+                    "models-diarization",
+                    Task::Diarization,
+                    &options.diarization,
+                    resolved,
+                ));
+        }
+        Err(error) => {
+            content = content.child(
+                text(format!("モデルを読み込めません: {error}"))
+                    .key("models-scan-error")
+                    .font(text_style(CONTROL_FONT))
+                    .color(color(t.danger))
+                    .w_full()
+                    .wrap(),
+            );
+        }
+    }
+    if !s.unusable_models.is_empty() {
+        let mut unusable = col().key("models-unusable").w_full().gap(8.0).child(
+            text(format!(
+                "読み込めなかったモデル（{} 件）",
+                s.unusable_models.len()
+            ))
+            .font(TextStyle::new(12.5, 600.0))
+            .color(color(t.warning))
+            .w_full(),
+        );
+        for (index, (name, reason)) in s.unusable_models.iter().enumerate() {
+            unusable = unusable.child(
+                col()
+                    .key(format!("models-unusable-{index}"))
+                    .w_full()
+                    .gap(2.0)
+                    .child(
+                        text(name.clone())
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(color(t.ink_primary))
+                            .w_full()
+                            .wrap(),
+                    )
+                    .child(
+                        text(reason.clone())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(color(t.ink_secondary))
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        content = content.child(unusable);
+    }
+    content
+}
+
+fn models_folder_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let change = secondary_button(
+        "models-change-folder",
+        "フォルダーを変更…",
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|_state: &mut UiState, tx: &mut Tx| open_models_folder_dialog(tx));
+    let rescan = secondary_button(
+        "models-rescan",
+        "再読み込み",
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|state: &mut UiState, tx: &mut Tx| {
+        state.rescan_models();
+        tx.instant();
+    });
+    let mut buttons = row()
+        .key("models-folder-actions")
+        .items_center()
+        .gap(8.0)
+        .child(change)
+        .child(rescan);
+    if s.models_folder_is_custom {
+        let reset = secondary_button(
+            "models-reset-folder",
+            "既定に戻す",
+            &t,
+            resolved,
+            text_style(CONTROL_FONT),
+        )
+        .on_press(|state: &mut UiState, tx: &mut Tx| {
+            state.reset_models_folder();
+            tx.instant();
+        });
+        buttons = buttons.child(reset);
+    }
+    col()
+        .key("models-folder")
+        .w_full()
+        .gap(8.0)
+        .child(section_label("現在のモデルフォルダー", &t))
+        .child(
+            text(s.models_folder.display().to_string())
+                .font(TextStyle::new(12.5, 500.0))
+                .color(color(t.ink_primary))
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(models_folder_source_hint(s))
+                .key("models-folder-source")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
+        .child(buttons)
+}
+
+fn models_folder_source_hint(s: &UiState) -> String {
+    let env = s
+        .env_models_folder
+        .as_ref()
+        .map(|path| path.display().to_string());
+    if s.models_folder_is_custom {
+        match env {
+            Some(env) => format!(
+                "設定で選択したフォルダーを使用中です。「既定に戻す」で UMAYADO_MODELS（{env}）に戻ります。"
+            ),
+            None => {
+                "設定で選択したフォルダーを使用中です。「既定に戻す」で既定のフォルダーに戻ります。"
+                    .to_owned()
+            }
+        }
+    } else if env.is_some() {
+        "環境変数 UMAYADO_MODELS で指定されたフォルダーを使用中です。".to_owned()
+    } else {
+        "既定のフォルダーを使用中です。".to_owned()
+    }
+}
+
+fn models_task_group_el(
+    key: &str,
+    task: Task,
+    options: &[ModelOption],
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let mut group = col().key(key).w_full().gap(6.0).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(task.japanese().to_owned())
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(color(t.ink_primary)),
+            )
+            .child(
+                text(format!("{} 件", options.len()))
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(color(t.ink_secondary)),
+            ),
+    );
+    if options.is_empty() {
+        group = group.child(
+            text("モデルが見つかりません")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(color(t.ink_secondary)),
+        );
+    } else {
+        for (index, option) in options.iter().enumerate() {
+            group = group.child(
+                row()
+                    .key(format!("{key}-item-{index}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .child(
+                        text(option.id.clone())
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(color(t.ink_primary))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+    group
+}
+
+fn choice_for_entry(entry: &Entry, folder: &Path) -> Option<ModelChoice> {
+    if let Ok(folder) = JobPath::try_from(folder.to_path_buf()) {
+        Some(ModelChoice::Managed {
+            folder,
+            selector: entry.id(),
+        })
+    } else {
+        JobPath::try_from(entry.path().to_path_buf())
+            .ok()
+            .map(ModelChoice::File)
+    }
+}
+
+fn missing_model_message(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Asr => "音声認識のモデルを選んでください",
+        Slot::Vad => "音声区間検出のモデルを選んでください",
+        Slot::Diarizer => "話者分離のモデルを選んでください",
+    }
+}
+
+fn workbench_screen_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut screen = col()
+        .key("workbench-screen")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(color(t.bg_base))
+        .child(workbench_header_el(resolved));
+    if let Some(notice) = notice_strip_el(s, resolved) {
+        screen = screen.child(notice);
+    }
+    screen.child(if s.drag_hover && !s.session.is_busy() {
+        drag_overlay_el(resolved)
+    } else {
+        workbench_body_el(s, resolved)
+    })
+}
+
+fn workbench_header_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let settings = flat_button(
+        "settings-trigger",
+        "詳細設定",
+        t.bg_chrome,
+        t.ink_primary,
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|state: &mut UiState| {
+        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+    });
+    row()
+        .key("workbench-header")
+        .w_full()
+        .h(HEADER_HEIGHT_PX)
+        .px(16.0)
+        .gap(10.0)
+        .items_center()
+        .fill(color(t.bg_chrome))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(
+            text("umayado")
+                .font(TextStyle::new(14.0, 600.0))
+                .color(color(t.ink_primary)),
+        )
+        .child(
+            text("音声文字起こし")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary)),
+        )
+        .child(spacer())
+        .child(settings)
+}
+
+fn workbench_body_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    row()
+        .key("workbench-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(workbench_left_el(s, resolved))
+        .child(workbench_right_el(s, resolved))
+}
+
+fn workbench_left_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut content = col()
+        .key("workbench-left-content")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(28.0)
+        .gap(24.0)
+        .child(recording_section_el(s, resolved))
+        .child(output_section_el(s, resolved));
+    if shows_resume_notice(s) {
+        content = content.child(resume_notice_el(s, resolved));
+    }
+    content = content.child(spacer()).child(formats_note_el(resolved));
+    col()
+        .key("workbench-left")
+        .w_frac(WORKBENCH_LEFT_FRAC)
+        .h_full()
+        .min_h(0.0)
+        .fill(color(t.bg_surface))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(t.border_subtle))
+        .child(content)
+}
+
+fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut section = col()
+        .key("recording-section")
+        .w_full()
+        .gap(8.0)
+        .child(section_label("音声ファイル", &t));
+    match s.session.setup_input() {
+        Some(input) => {
+            let path = input.as_path();
+            let name = display_file_name(path);
+            section = section.child(
+                text(name)
+                    .font(TextStyle::new(17.0, 600.0))
+                    .color(color(t.ink_primary))
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
+            );
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                section = section.child(
+                    text(parent.display().to_string())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+            section = section
+                .child(
+                    row().w_full().child(
+                        secondary_button(
+                            "workbench-open",
+                            "別の録音を参照…",
+                            &t,
+                            resolved,
+                            text_style(CONTROL_FONT),
+                        )
+                        .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx)),
+                    ),
+                )
+                .child(
+                    text("別の録音をドロップして差し替えられます")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .wrap(),
+                );
+        }
+        None => {
+            section = section
+                .gap(10.0)
+                .child(
+                    text("音声ファイルを開く")
+                        .font(TextStyle::new(19.0, 600.0))
+                        .color(color(t.ink_primary))
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text("音声ファイルをここへドロップ、または参照して選びます")
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    row().w_full().child(
+                        secondary_button(
+                            "workbench-open",
+                            "ファイルを参照…",
+                            &t,
+                            resolved,
+                            text_style(CONTROL_FONT),
+                        )
+                        .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx)),
+                    ),
+                );
+        }
+    }
+    section
+}
+
+fn display_folder(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        "現在のフォルダー".to_owned()
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let Some(output) = s.session.setup_output() else {
+        return col()
+            .key("output-section")
+            .w_full()
+            .gap(8.0)
+            .child(section_label("出力ファイル", &t))
+            .child(
+                text("音声ファイルを選ぶと、出力ファイル名と保存場所を設定できます")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(color(t.ink_secondary))
+                    .w_full()
+                    .wrap(),
+            );
+    };
+    let dir = output
+        .as_path()
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    let dir_for_dialog = dir.clone();
+    let input = text_input(&s.output_name_edit, TextStyle::new(13.0, 500.0))
+        .key("output-name-input")
+        .single_line()
+        .label("出力ファイル名")
+        .placeholder("出力ファイル名", color(t.ink_muted))
+        .color(color(t.ink_primary))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .align_y(Align::Center)
+        .radius(4.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_strong))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .on_edit(|state: &mut UiState| &mut state.output_name_edit);
+    let mut section = col()
+        .key("output-section")
+        .w_full()
+        .gap(8.0)
+        .child(section_label("出力ファイル", &t))
+        .child(
+            col()
+                .key("output-file-name")
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("ファイル名")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(color(t.ink_secondary)),
+                )
+                .child(input),
+        );
+    if let Some(error) = s.output_name_error {
+        section = section.child(
+            text(error.to_owned())
+                .key("output-name-error")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(color(t.danger))
+                .w_full()
+                .wrap(),
+        );
+    }
+    let folder_button = secondary_button(
+        "output-folder-button",
+        "変更…",
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(move |_state: &mut UiState, tx: &mut Tx| {
+        open_output_folder_dialog(Some(dir_for_dialog.clone()), tx);
+    });
+    section.child(
+        row()
+            .key("output-folder-row")
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("保存場所")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(color(t.ink_secondary)),
+                    )
+                    .child(
+                        text(display_folder(&dir))
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(color(t.ink_secondary))
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            )
+            .child(folder_button),
+    )
+}
+
+fn shows_resume_notice(s: &UiState) -> bool {
+    s.output_name_error.is_none()
+        && s.resume_checkpoint_exists
+        && !matches!(s.notice(), Some((Notice::Failure, _)))
+}
+
+fn resume_notice_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let file_name = s
+        .session
+        .setup_output()
+        .map(|output| format!("{}.rsm", display_file_name(output.as_path())))
+        .unwrap_or_else(|| ".rsm".to_owned());
+    col()
+        .key("resume-notice")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(3.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_subtle))
+        .radius(4.0)
+        .child(
+            text("途中までの記録があります")
+                .font(TextStyle::new(12.5, 600.0))
+                .color(color(t.ink_primary))
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(file_name)
+                .font(TextStyle::new(11.0, 500.0).mono())
+                .color(color(t.ink_secondary))
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            text("同じ設定なら続きから再開します")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn formats_note_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    col()
+        .key("formats-note")
+        .w_full()
+        .gap(3.0)
+        .child(
+            text("読み込める形式")
+                .font(text_style(SMALL_FONT))
+                .color(color(t.ink_secondary)),
+        )
+        .child(
+            text("wav / mp3 / m4a / mp4 / flac / ogg / opus / aac / mkv / webm")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn workbench_right_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let empty = ModelOptions::default();
+    let options = match &s.models_scan {
+        Ok(options) => options,
+        Err(_) => &empty,
+    };
+    let content = col()
+        .key("workbench-settings-content")
+        .w_full()
+        .px(32.0)
+        .py(26.0)
+        .gap(20.0)
+        .child(
+            col()
+                .key("workbench-settings-heading")
+                .w_full()
+                .gap(3.0)
+                .child(
+                    text("書き起こし設定")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text("録音を選ぶ前でも変更できます")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary)),
+                ),
+        )
+        .child(model_section_el(
+            s,
+            Slot::Asr,
+            "音声認識モデル（ASR）",
+            &options.asr,
+            resolved,
+        ))
+        .child(model_section_el(
+            s,
+            Slot::Vad,
+            "VAD モデル（音声区間検出）",
+            &options.vad,
+            resolved,
+        ))
+        .child(diarization_section_el(s, &options.diarization, resolved));
+    let scroller = col()
+        .key("workbench-settings-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content);
+    col()
+        .key("workbench-right")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(color(t.bg_base))
+        .child(scroller)
+        .child(workbench_action_bar_el(s, resolved))
+}
+
+fn empty_models_el(s: &UiState, key_prefix: &str, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let message = match &s.models_scan {
+        Err(error) => format!("モデルを読み込めません: {error}"),
+        Ok(_) => "モデルが見つかりません".to_owned(),
+    };
+    col()
+        .key(format!("{key_prefix}-empty"))
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(message)
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row().w_full().child(
+                secondary_button(
+                    &format!("{key_prefix}-open-models"),
+                    "モデル管理を開く",
+                    &t,
+                    resolved,
+                    text_style(CONTROL_FONT),
+                )
+                .on_press(|state: &mut UiState| {
+                    state.screen = ActiveScreen::Settings(SettingsSection::Models);
+                }),
+            ),
+        )
+}
+
+fn slot_key_prefix(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Asr => "asr",
+        Slot::Vad => "vad",
+        Slot::Diarizer => "diarization",
+    }
+}
+
+fn model_option_rows(
+    s: &UiState,
+    slot: Slot,
+    options: &[ModelOption],
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let installed = s.installed_models();
+    let selected = s.settings.job.settled(slot, &installed).map(str::to_owned);
+    let prefix = slot_key_prefix(slot);
+    let mut rows = col().key(format!("{prefix}-options")).w_full().gap(1.0);
+    for (index, option) in options.iter().enumerate() {
+        let key = format!("{prefix}-option-{index}");
+        let is_selected = selected.as_deref() == Some(option.id.as_str());
+        let id = option.id.clone();
+        rows = rows.child(
+            radio_option(&key, &option.id, is_selected, &t, resolved)
+                .on_press(move |state: &mut UiState| state.choose_model(slot, &id)),
+        );
+    }
+    rows
+}
+
+fn model_section_el(
+    s: &UiState,
+    slot: Slot,
+    label: &str,
+    options: &[ModelOption],
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let key_prefix = slot_key_prefix(slot);
+    let mut children = vec![section_label(label, &t)];
+    if options.is_empty() {
+        children.push(empty_models_el(s, key_prefix, resolved));
+    } else {
+        children.push(model_option_rows(s, slot, options, resolved));
+    }
+    col()
+        .key(format!("{key_prefix}-section"))
+        .w_full()
+        .gap(7.0)
+        .children(children)
+}
+
+fn diarization_section_el(s: &UiState, options: &[ModelOption], resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let has_model = !options.is_empty();
+    let shown_on = s.settings.job.diarize && has_model;
+    let on = segmented_option("diarize-on", "あり", shown_on, &t, resolved);
+    let on = if has_model {
+        on.on_press(|state: &mut UiState| state.set_diarize(true))
+    } else {
+        on.aria_disabled(true)
+            .focusable(false)
+            .cursor(Cursor::Default)
+    };
+    let off = segmented_option("diarize-off", "なし", !shown_on, &t, resolved)
+        .on_press(|state: &mut UiState| state.set_diarize(false));
+    let segmented = row()
+        .key("diarize-toggle")
+        .w(196.0)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .children(vec![on, off]);
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .child(section_label("話者分離", &t).grow(1.0))
+        .child(segmented);
+    let mut section = col()
+        .key("diarization-section")
+        .w_full()
+        .gap(7.0)
+        .child(header);
+    if !has_model {
+        section = section.child(empty_models_el(
+            s,
+            slot_key_prefix(Slot::Diarizer),
+            resolved,
+        ));
+    } else if s.settings.job.diarize {
+        section = section.child(model_option_rows(s, Slot::Diarizer, options, resolved));
+    }
+    section
+}
+
+fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let has_input = s.session.setup_input().is_some();
+    let installed = s.installed_models();
+    let plan = s.settings.job.settle(&installed);
+    let ready = s.can_start(has_input, &plan);
+    let (message, message_color) = if let Some(error) = s.output_name_error {
+        (error.to_owned(), t.danger)
+    } else if !has_input {
+        ("録音を入れると開始できます".to_owned(), t.ink_secondary)
+    } else if let ModelPlan::Missing(slot) = plan {
+        (missing_model_message(slot).to_owned(), t.ink_secondary)
+    } else {
+        ("準備ができました".to_owned(), t.ink_secondary)
+    };
+    let start = if ready {
+        accent_button_with_padding(
+            "setup-start",
+            "開始",
+            22.0,
+            8.0,
+            &t,
+            resolved,
+            text_style(MASTER_FONT),
+        )
+        .min_w(96.0)
+        .h(34.0)
+        .center()
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.start_from_panel(tx))
+    } else {
+        el().key("setup-start")
+            .role("button")
+            .label("開始")
+            .focusable(true)
+            .aria_disabled(true)
+            .cursor(Cursor::Default)
+            .min_w(96.0)
+            .h(34.0)
+            .px(22.0)
+            .py(8.0)
+            .radius(5.0)
+            .fill(color(t.bg_chrome))
+            .border(1.0, color(t.border_subtle))
+            .center()
+            .child(
+                text("開始")
+                    .font(text_style(MASTER_FONT))
+                    .color(color(t.ink_secondary)),
+            )
+    };
+    row()
+        .key("workbench-action-bar")
+        .w_full()
+        .px(28.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .fill(color(t.bg_base))
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle))
+        .child(
+            text(message)
+                .key("workbench-readiness")
+                .font(text_style(CONTROL_FONT))
+                .color(color(message_color))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(start)
+}
+
+fn drag_overlay_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    col()
+        .key("workbench-drop-overlay")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .justify_center()
+        .gap(8.0)
+        .fill(color(t.accent_surface))
+        .border(2.0, color(t.accent_primary))
+        .child(
+            text("離すとこの録音を読み込みます")
+                .font(TextStyle::new(18.0, 600.0))
+                .color(color(t.ink_primary)),
+        )
+        .child(
+            text("すぐには始まりません。設定を確認してから開始します")
+                .font(TextStyle::new(12.5, 400.0))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn open_output_folder_dialog(directory: Option<PathBuf>, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "保存先フォルダーを選ぶ".to_owned(),
+        directory,
+        ..Default::default()
+    };
+    tx.open_folder(
+        options,
+        |state: &mut UiState, result, tx: &mut Tx| match result {
+            Ok(Some(folder)) => {
+                state.change_output_folder(folder);
+                tx.instant();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                state.transient_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
+            }
+        },
+    );
+}
+
+fn open_models_folder_dialog(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "モデルフォルダーを選ぶ".to_owned(),
+        ..Default::default()
+    };
+    tx.open_folder(
+        options,
+        |state: &mut UiState, result, tx: &mut Tx| match result {
+            Ok(Some(folder)) => {
+                state.set_models_folder(folder);
+                tx.instant();
+            }
+            Ok(None) => {}
+            Err(error) => {
+                state.transient_error = Some(format!("フォルダー選択を開けませんでした: {error}"));
+            }
+        },
+    );
+}
+
+fn settings_screen_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsSection) -> El {
+    let t = resolved.tokens;
+    let mut screen = col()
+        .key("settings-screen")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(color(t.bg_base))
+        .modal_trap()
+        .child(settings_header_el(resolved));
+    if let Some(notice) = notice_strip_el(s, resolved) {
+        screen = screen.child(notice);
+    }
+    screen.child(
+        row()
+            .key("settings-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(settings_sidebar_el(resolved, section))
+            .child(settings_content_el(s, resolved, section)),
+    )
+}
+
+fn settings_header_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let back = flat_button(
+        "settings-back",
+        "← 戻る",
+        t.bg_chrome,
+        t.ink_primary,
+        &t,
+        resolved,
+        text_style(MASTER_FONT),
+    )
+    .on_press(|state: &mut UiState, tx: &mut Tx| state.leave_settings(tx));
+    row()
+        .key("settings-header")
+        .w_full()
+        .h(HEADER_HEIGHT_PX)
+        .px(16.0)
+        .gap(12.0)
+        .items_center()
+        .fill(color(t.bg_chrome))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(back)
+        .child(vertical_separator(&t))
+        .child(
+            text("詳細設定")
+                .font(TextStyle::new(14.0, 600.0))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El {
+    let t = resolved.tokens;
+    col()
+        .key("settings-sidebar")
+        .w(SETTINGS_SIDEBAR_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .px(12.0)
+        .py(18.0)
+        .gap(2.0)
+        .fill(color(t.bg_surface))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(t.border_subtle))
+        .child(
+            nav_option(
+                "settings-nav-appearance",
+                "表示とフォント",
+                section == SettingsSection::Appearance,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+            }),
+        )
+        .child(
+            nav_option(
+                "settings-nav-models",
+                "モデル管理",
+                section == SettingsSection::Models,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.screen = ActiveScreen::Settings(SettingsSection::Models);
+            }),
+        )
+}
+
+fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsSection) -> El {
+    let t = resolved.tokens;
+    let content = match section {
+        SettingsSection::Appearance => appearance_settings_el(s, resolved),
+        SettingsSection::Models => models_settings_el(s, resolved),
+    };
+    col()
+        .key("settings-content")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(color(t.bg_base))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+}
+
+pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        if let Some((notice, _)) = s.notice() {
+            s.dismiss(notice);
+            return true;
+        }
+        if s.screen != ActiveScreen::Workspace {
+            s.leave_settings(tx);
+            return true;
+        }
+        return false;
+    }
+    if s.screen != ActiveScreen::Workspace {
+        return false;
+    }
+    if ev.is_command('o') {
+        open_dialog(tx);
+        return true;
+    }
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return false;
+    }
+    match &ev.key {
+        Key::Text(label) if label == " " => match s.session.state() {
+            SessionState::Running(_) => {
+                s.dispatch(UiAction::Pause);
+                true
+            }
+            state if state.resumable_job().is_some() => {
+                s.dispatch(UiAction::Resume);
+                true
+            }
+            _ => false,
+        },
+        Key::Text(label) if label == "1" => {
+            s.set_preset(ViewPreset::Taku);
+            true
+        }
+        Key::Text(label) if label == "2" => {
+            s.set_preset(ViewPreset::Standard);
+            true
+        }
+        Key::Text(label) if label == "3" => {
+            s.set_preset(ViewPreset::Taidan);
+            true
+        }
+        Key::Down => {
+            s.move_selection(1, tx);
+            !s.projection.rows().is_empty()
+        }
+        Key::Up => {
+            s.move_selection(-1, tx);
+            !s.projection.rows().is_empty()
+        }
+        Key::Text(label) if label.eq_ignore_ascii_case("j") => {
+            s.move_selection(1, tx);
+            !s.projection.rows().is_empty()
+        }
+        Key::Text(label) if label.eq_ignore_ascii_case("k") => {
+            s.move_selection(-1, tx);
+            !s.projection.rows().is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn worker_program() -> PathBuf {
+    if let Some(path) = std::env::var_os("UMAYADO_WORKER_EXE").filter(|path| !path.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let name = format!("umayado{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| folder.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
+    if demo {
+        Box::new(DemoWorkerHost::new())
+    } else {
+        Box::new(ProcessWorkerHost::new(worker_program()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use umayado_core::Span;
+    use umayado_ui_model::session::Banner;
+    use umayado_ui_model::theme::{
+        NON_TEXT_CONTRAST, TEXT_CONTRAST, ThemeMode, ThemeSelection, contrast_ratio,
+    };
+
+    use super::*;
+
+    fn themes() -> impl Iterator<Item = ResolvedTheme> {
+        PaletteId::ALL.into_iter().flat_map(|palette| {
+            [ThemeMode::Light, ThemeMode::Dark]
+                .into_iter()
+                .map(move |mode| ThemeSelection { mode, palette }.resolve(false))
+        })
+    }
+
+    #[test]
+    fn escape_closes_only_the_notice_on_screen() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_failed_fixture();
+        state.persistent_settings_error = Some("保存できません".to_owned());
+        state.transient_error = Some("開けません".to_owned());
+        let mut seen = Vec::new();
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        let mut tx = Tx::default();
+        while let Some((notice, _)) = state.notice() {
+            seen.push(notice);
+            assert!(on_key(&mut state, &escape, &mut tx));
+        }
+        assert!(!on_key(&mut state, &escape, &mut tx));
+        assert_eq!(seen, [Notice::Failure, Notice::Settings, Notice::Local]);
+    }
+
+    #[test]
+    fn escape_leaves_settings_only_after_the_notice_on_screen() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
+        state.transient_error = Some("開けません".to_owned());
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        let mut tx = Tx::default();
+        assert!(on_key(&mut state, &escape, &mut tx));
+        assert_eq!(state.notice().map(|(notice, _)| notice), None);
+        assert_eq!(
+            state.screen,
+            ActiveScreen::Settings(SettingsSection::Models)
+        );
+        assert!(on_key(&mut state, &escape, &mut tx));
+        assert_eq!(state.screen, ActiveScreen::Workspace);
+        assert!(matches!(
+            state.session.state(),
+            SessionState::Completed { .. }
+        ));
+        assert!(!on_key(&mut state, &escape, &mut tx));
+    }
+
+    #[test]
+    fn editing_the_output_name_validates_and_updates_the_session() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+        assert!(state.session.setup_output().is_some());
+        let mut tx = Tx::default();
+
+        state.output_name_edit.replace_text("別名.txt");
+        assert!(state.poll(Instant::now(), &mut tx));
+        assert_eq!(state.output_name_error, None);
+        assert_eq!(
+            state
+                .session
+                .setup_output()
+                .map(|output| display_file_name(output.as_path())),
+            Some("別名.txt".to_owned())
+        );
+
+        let before = state.session.setup_output().cloned();
+        state.output_name_edit.replace_text("bad/name.txt");
+        assert!(state.poll(Instant::now(), &mut tx));
+        assert!(state.output_name_error.is_some());
+        assert_eq!(state.session.setup_output(), before.as_ref());
+
+        state.output_name_edit.replace_text("  整った.txt");
+        assert!(state.poll(Instant::now(), &mut tx));
+        assert_eq!(state.output_name_error, None);
+        assert_eq!(
+            state
+                .session
+                .setup_output()
+                .map(|output| display_file_name(output.as_path())),
+            Some("整った.txt".to_owned())
+        );
+
+        state.change_output_folder(PathBuf::from("別フォルダー"));
+        assert_eq!(
+            state
+                .session
+                .setup_output()
+                .map(|output| output.as_path().to_path_buf()),
+            Some(PathBuf::from("別フォルダー").join("整った.txt"))
+        );
+    }
+
+    #[test]
+    fn resume_checkpoint_cache_refreshes_when_the_output_changes_or_the_worker_exits() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let dir = std::env::temp_dir().join(format!("umayado-gui-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("会議.wav");
+        let output = dir.join("会議.txt");
+        std::fs::write(&input, b"audio").unwrap();
+        state.dispatch(UiAction::PickFile(input));
+        assert_eq!(state.output_name_edit.text, "会議.txt");
+        assert!(!state.resume_checkpoint_exists);
+
+        let journal = umayado::app::state_path(&output);
+        std::fs::write(&journal, b"state").unwrap();
+        state.output_name_edit.replace_text("会議2.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(!state.resume_checkpoint_exists);
+        state.output_name_edit.replace_text("会議.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.resume_checkpoint_exists);
+
+        std::fs::remove_file(&journal).unwrap();
+        state.dispatch(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: false,
+        });
+        assert!(!state.resume_checkpoint_exists);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_drop_keeps_edited_output_name_and_disabled_start() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+        assert!(state.start_ready());
+        state.output_name_edit.replace_text("会議/不良.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.output_name_error.is_some());
+        assert!(!state.start_ready());
+
+        state.dispatch(UiAction::DropFiles(vec![
+            PathBuf::from("one.wav"),
+            PathBuf::from("two.wav"),
+        ]));
+        assert_eq!(state.session.banner(), Some(Banner::ManyFiles));
+        assert_eq!(state.output_name_edit.text, "会議/不良.txt");
+        assert!(state.output_name_error.is_some());
+        assert!(!state.start_ready());
+
+        state.dispatch(UiAction::PickFile(demo_data::demo_input_path()));
+        assert_eq!(state.session.banner(), None);
+        assert_eq!(
+            state.output_name_edit.text,
+            "2026-12-08_座談会_街の本屋.txt"
+        );
+        assert_eq!(state.output_name_error, None);
+        assert!(state.start_ready());
+    }
+
+    #[test]
+    fn accepted_drop_resets_invalid_output_name_and_starts_ready() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+        state.output_name_edit.replace_text("会議/不良.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.output_name_error.is_some());
+
+        state.dispatch(UiAction::DropFiles(vec![PathBuf::from("次の録音.wav")]));
+        assert_eq!(state.session.banner(), None);
+        assert_eq!(state.output_name_edit.text, "次の録音.txt");
+        assert_eq!(state.output_name_error, None);
+        assert!(state.start_ready());
+    }
+
+    #[test]
+    fn resume_notice_ignores_directories_and_hides_on_invalid_output_name() {
+        let dir =
+            std::env::temp_dir().join(format!("umayado-gui-resume-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("会議.wav");
+        let output = dir.join("会議.txt");
+        std::fs::write(&input, b"audio").unwrap();
+        let journal = umayado::app::state_path(&output);
+        std::fs::create_dir(&journal).unwrap();
+        assert!(!has_regular_state_file(&output));
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.dispatch(UiAction::PickFile(input.clone()));
+        assert!(!state.resume_checkpoint_exists);
+
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, b"state").unwrap();
+        assert!(has_regular_state_file(&output));
+        state.dispatch(UiAction::PickFile(input));
+        assert!(state.resume_checkpoint_exists);
+        assert!(shows_resume_notice(&state));
+
+        state.output_name_edit.replace_text("会議/不良.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert!(state.output_name_error.is_some());
+        assert!(!shows_resume_notice(&state));
+
+        state.output_name_edit.replace_text("会議.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert_eq!(state.output_name_error, None);
+        assert!(shows_resume_notice(&state));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leading_whitespace_default_output_name_is_normalized_before_it_can_overflow() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+
+        let input = format!("{}{}.wav", "\u{3000}".repeat(3), "a".repeat(246));
+        assert_eq!(input.encode_utf16().count(), 253);
+        state.dispatch(UiAction::PickFile(PathBuf::from(input)));
+        let output = state.session.setup_output().unwrap();
+        let name = display_file_name(output.as_path());
+        assert_eq!(state.output_name_error, None);
+        assert_eq!(name.encode_utf16().count(), 250);
+        assert!(name.starts_with('a'));
+        assert_eq!(state.output_name_edit.text, name);
+        assert!(format!("{name}.rsm").encode_utf16().count() <= 254);
+        assert!(state.start_ready());
+
+        let over = format!("{}{}.wav", "\u{3000}".repeat(3), "a".repeat(247));
+        assert_eq!(over.encode_utf16().count(), 254);
+        state.dispatch(UiAction::PickFile(PathBuf::from(over)));
+        assert_eq!(
+            state.output_name_error,
+            Some(umayado_ui_model::session::OutputNameError::TooLong.japanese())
+        );
+        assert!(!state.start_ready());
+    }
+
+    #[test]
+    fn long_default_output_name_is_rejected_until_shortened() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_setup_fixture();
+        state.resume_checkpoint_exists = true;
+
+        let input = format!("{}.wav", "a".repeat(248));
+        assert_eq!(input.encode_utf16().count(), 252);
+        state.dispatch(UiAction::PickFile(PathBuf::from(input)));
+        let output_name = state
+            .session
+            .setup_output()
+            .map(|output| display_file_name(output.as_path()))
+            .unwrap();
+        assert_eq!(output_name.encode_utf16().count(), 252);
+        assert_eq!(
+            state.output_name_error,
+            Some(umayado_ui_model::session::OutputNameError::TooLong.japanese())
+        );
+        assert!(!state.start_ready());
+        assert!(!state.resume_checkpoint_exists);
+        assert!(!shows_resume_notice(&state));
+
+        state.output_name_edit.replace_text("短い.txt");
+        assert!(state.poll(Instant::now(), &mut Tx::default()));
+        assert_eq!(state.output_name_error, None);
+        assert!(state.start_ready());
+    }
+
+    fn transcript_index(runtime: &rune::Runtime<UiState>) -> Option<usize> {
+        runtime
+            .tree
+            .nodes
+            .iter()
+            .position(|node| node.named("transcript"))
+    }
+
+    fn transcript_scroll(runtime: &rune::Runtime<UiState>) -> (f64, f64) {
+        let index = transcript_index(runtime).unwrap();
+        let id = runtime.tree.nodes[index].id;
+        let scroll = runtime.scroll.scrolls.get(&id).unwrap();
+        (scroll.offset, scroll.max)
+    }
+
+    fn settle_frames(runtime: &mut rune::Runtime<UiState>, count: usize) {
+        for _ in 0..count {
+            runtime.frame(1.0 / 60.0);
+        }
+    }
+
+    fn open_settings(runtime: &mut rune::Runtime<UiState>, section: SettingsSection) {
+        runtime.update(|state, _| state.screen = ActiveScreen::Settings(section));
+        settle_frames(runtime, 4);
+        assert!(
+            transcript_index(runtime).is_some(),
+            "settings unmounted the transcript"
+        );
+    }
+
+    fn close_settings(runtime: &mut rune::Runtime<UiState>) {
+        runtime.update(|state, tx| state.leave_settings(tx));
+        settle_frames(runtime, 4);
+    }
+
+    fn append_fixture_rows(state: &mut UiState, count: usize) {
+        use umayado_core::speakers::Recognition;
+        use umayado_ui_model::projection::HeardRegion;
+
+        let base = demo_data::fixture_script()
+            .last()
+            .unwrap()
+            .span
+            .end()
+            .index();
+        for index in 0..count {
+            let start = base + (index as u64 + 1) * 32_000;
+            let span = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
+            state.projection.apply(Fact::RegionHeard(HeardRegion {
+                span,
+                heard: Recognition::from(format!("追加の発話{}", index + 1)),
+            }));
+        }
+        state.rows_version = state.rows_version.wrapping_add(1);
+    }
+
+    fn bump_rows(runtime: &mut rune::Runtime<UiState>, count: usize) {
+        runtime.update(|state, _| append_fixture_rows(state, count));
+        settle_frames(runtime, 4);
+    }
+
+    fn scroll_fixture() -> rune::Runtime<UiState> {
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut runtime, 4);
+        runtime
+    }
+
+    #[test]
+    fn same_height_settings_round_trip_keeps_transcript_detached_without_shift() {
+        let mut runtime = scroll_fixture();
+        let (_, max) = transcript_scroll(&runtime);
+        assert!(max > 160.0, "fixture must overflow: max={max}");
+
+        runtime.wheel(500.0, 400.0, 0.25);
+        settle_frames(&mut runtime, 4);
+        let (saved, max_before) = transcript_scroll(&runtime);
+        assert!(
+            saved < max_before - 0.1,
+            "expected near-bottom detached offset below {max_before}, got {saved}"
+        );
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        let (during, _) = transcript_scroll(&runtime);
+        assert!(
+            (during - saved).abs() <= 0.05,
+            "settings shifted detached offset: saved={saved} during={during}"
+        );
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        close_settings(&mut runtime);
+        let (restored, restored_max) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (restored - saved).abs() <= 0.05,
+            "same-height round-trip shifted offset: saved={saved} restored={restored}"
+        );
+        assert!((restored_max - max_before).abs() <= 0.05);
+    }
+
+    #[test]
+    fn resized_settings_round_trips_keep_detached_offset_and_never_repin() {
+        let mut runtime = scroll_fixture();
+        let (_, max_700) = transcript_scroll(&runtime);
+        runtime.wheel(500.0, 400.0, 0.25);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        runtime.set_viewport((1000.0, 800.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        close_settings(&mut runtime);
+        let (after_first, max_800) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            max_800 < max_700 - 50.0,
+            "taller viewport should shrink max scroll: {max_700} -> {max_800}"
+        );
+        assert!(
+            (after_first - max_800).abs() <= 0.05,
+            "resize should clamp detached offset to {max_800}, got {after_first}"
+        );
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        runtime.set_viewport((1000.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        close_settings(&mut runtime);
+        let (after_second, max_back) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (max_back - max_700).abs() <= 0.05,
+            "returning to 700 should restore max {max_700}, got {max_back}"
+        );
+        assert!(
+            (after_second - after_first).abs() <= 0.05,
+            "second round-trip jumped offset: {after_first} -> {after_second}"
+        );
+        assert!(
+            after_second < max_back - 50.0,
+            "detached offset jumped back to bottom: {after_second}/{max_back}"
+        );
+
+        bump_rows(&mut runtime, 5);
+        let (after_append, max_append) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (after_append - after_first).abs() <= 0.05,
+            "append moved detached offset: {after_first} -> {after_append}"
+        );
+        assert!(
+            max_append > max_back + 5.0,
+            "appended rows did not grow max: {max_back} -> {max_append}"
+        );
+    }
+
+    #[test]
+    fn sub_epsilon_detach_survives_settings_and_append() {
+        let mut runtime = scroll_fixture();
+        let (_, max_before) = transcript_scroll(&runtime);
+        runtime.wheel(500.0, 400.0, 0.005);
+        settle_frames(&mut runtime, 4);
+        let (saved, _) = transcript_scroll(&runtime);
+        assert!(
+            (saved - max_before).abs() < 0.05,
+            "sub-epsilon wheel should stay near {max_before}, got {saved}"
+        );
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        close_settings(&mut runtime);
+        let (restored, max_restored) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (restored - saved).abs() <= 0.05,
+            "sub-epsilon offset jumped: saved={saved} restored={restored}"
+        );
+
+        bump_rows(&mut runtime, 5);
+        let (after_append, max_append) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (after_append - saved).abs() <= 0.05,
+            "sub-epsilon offset moved on append: saved={saved} after={after_append}"
+        );
+        assert!(
+            max_append > max_restored + 5.0,
+            "appended rows did not grow max: {max_restored} -> {max_append}"
+        );
+        assert!(
+            after_append < max_append - 20.0,
+            "sub-epsilon viewport jumped to tail: {after_append}/{max_append}"
+        );
+    }
+
+    #[test]
+    fn tail_follow_survives_settings_resize_and_appended_rows() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        settle_frames(&mut runtime, 4);
+        let (tail, tail_max) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        assert!((tail - tail_max).abs() <= 0.05);
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        runtime.set_viewport((1000.0, 800.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        runtime.set_viewport((1000.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        close_settings(&mut runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+
+        let (_, max_back) = transcript_scroll(&runtime);
+        bump_rows(&mut runtime, 5);
+        let (follow, follow_max) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        assert!((follow - follow_max).abs() <= 0.05);
+        assert!(
+            follow_max > max_back + 5.0,
+            "appended rows did not grow max: {max_back} -> {follow_max}"
+        );
+    }
+
+    fn assert_tail_repin_survives_resize(
+        mut runtime: rune::Runtime<UiState>,
+        operation: impl FnOnce(&mut rune::Runtime<UiState>),
+    ) {
+        let (_, max_700) = transcript_scroll(&runtime);
+        assert!(max_700 > 160.0, "fixture must overflow: max={max_700}");
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        runtime.wheel(500.0, 400.0, 0.25);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        runtime.set_viewport((1000.0, 800.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let (clamped, max_800) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (clamped - max_800).abs() <= 0.05,
+            "resize should clamp detached offset to {max_800}, got {clamped}"
+        );
+
+        operation(&mut runtime);
+        settle_frames(&mut runtime, 4);
+        let (repinned, repinned_max) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        assert!(
+            (repinned - repinned_max).abs() <= 0.05,
+            "re-pinned offset did not reach tail: {repinned}/{repinned_max}"
+        );
+
+        runtime.set_viewport((1000.0, 810.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let (_, max_810) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        bump_rows(&mut runtime, 5);
+        let (follow, follow_max) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        assert!(
+            (follow - follow_max).abs() <= 0.05,
+            "tail follow stopped after resize: {follow}/{follow_max}"
+        );
+        assert!(
+            follow_max > max_810 + 5.0,
+            "appended rows did not grow max: {max_810} -> {follow_max}"
+        );
+    }
+
+    #[test]
+    fn reengaging_tail_follow_at_bottom_survives_resize_for_every_input() {
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.wheel(500.0, 400.0, -1.0);
+        });
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.key(KeyEvent {
+                key: Key::End,
+                mods: rune::Mods::default(),
+            });
+        });
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.key(KeyEvent {
+                key: Key::PageDown,
+                mods: rune::Mods::default(),
+            });
+        });
+        assert_tail_repin_survives_resize(scroll_fixture(), |runtime| {
+            runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        });
+    }
+
+    #[test]
+    fn detached_reading_offset_stays_put_while_rows_append() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 24.0));
+        settle_frames(&mut runtime, 4);
+        let (offset_before, max_before) = transcript_scroll(&runtime);
+        assert!(max_before > offset_before + 80.0);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        bump_rows(&mut runtime, 2);
+        let (offset_after, max_after) = transcript_scroll(&runtime);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        assert!(
+            (offset_after - offset_before).abs() <= 2.0,
+            "reading position jumped while rows appended: {offset_before} -> {offset_after}"
+        );
+        assert!(max_after > max_before);
+        assert!(offset_after < max_after - 0.5);
+    }
+
+    #[test]
+    fn workspace_shortcuts_do_not_touch_the_hidden_transcript_while_settings_is_open() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 240.0));
+        settle_frames(&mut runtime, 4);
+        let (saved, saved_max) = transcript_scroll(&runtime);
+        assert!(saved < saved_max - 40.0);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        let preset_before = runtime.state.settings.view.preset;
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        let keys = [
+            KeyEvent {
+                key: Key::Text("j".to_owned()),
+                mods: rune::Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Down,
+                mods: rune::Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Text(" ".to_owned()),
+                mods: rune::Mods::default(),
+            },
+            KeyEvent {
+                key: Key::Text("1".to_owned()),
+                mods: rune::Mods::default(),
+            },
+        ];
+        for event in keys {
+            for _ in 0..22 {
+                let mut handled = true;
+                runtime.update(|state, tx| handled = on_key(state, &event, tx));
+                assert!(!handled, "settings leaked shortcut {:?}", event.key);
+                settle_frames(&mut runtime, 1);
+            }
+        }
+        close_settings(&mut runtime);
+
+        let (after, _) = transcript_scroll(&runtime);
+        assert!(
+            (after - saved).abs() <= 0.05,
+            "settings shortcuts scrolled hidden transcript: saved={saved} after={after}"
+        );
+        assert_eq!(runtime.state.selected, None);
+        assert_eq!(runtime.state.settings.view.preset, preset_before);
+    }
+
+    #[test]
+    fn wheel_over_settings_does_not_scroll_transcript() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 240.0));
+        settle_frames(&mut runtime, 4);
+        let (saved, max_before) = transcript_scroll(&runtime);
+        assert!(
+            saved < max_before - 40.0,
+            "expected detached transcript: {saved}/{max_before}"
+        );
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        open_settings(&mut runtime, SettingsSection::Appearance);
+        runtime.wheel(500.0, 400.0, -200.0);
+        settle_frames(&mut runtime, 4);
+        let (during, _) = transcript_scroll(&runtime);
+        assert!(
+            (during - saved).abs() <= 0.05,
+            "wheel over settings scrolled transcript: saved={saved} during={during}"
+        );
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+
+        close_settings(&mut runtime);
+        let (after, _) = transcript_scroll(&runtime);
+        assert!((after - saved).abs() <= 0.05);
+    }
+
+    #[test]
+    fn models_folder_precedence_is_shared_by_startup_change_restart_and_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "umayado-gui-models-precedence-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings_dir = dir.join("settings");
+        let env_models = dir.join("env-models");
+        let settings_models = dir.join("settings-models");
+        let changed = dir.join("changed-models");
+        for path in [&settings_dir, &env_models, &settings_models, &changed] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let default_dir = default_models_folder();
+        let saved = settings_models.to_string_lossy().into_owned();
+        let env_os = env_models.as_os_str();
+        assert_eq!(
+            resolve_models_folder(Some(&saved), Some(env_os), &default_dir),
+            (settings_models.clone(), true)
+        );
+        assert_eq!(
+            resolve_models_folder(Some(""), Some(env_os), &default_dir),
+            (env_models.clone(), false)
+        );
+        assert_eq!(
+            resolve_models_folder(Some(&saved), None, &default_dir),
+            (settings_models.clone(), true)
+        );
+        assert_eq!(
+            resolve_models_folder(None, Some(env_os), &default_dir),
+            (env_models.clone(), false)
+        );
+        assert_eq!(
+            resolve_models_folder(None, None, &default_dir),
+            (default_dir.clone(), false)
+        );
+        assert_eq!(
+            resolve_models_folder(Some(""), Some(std::ffi::OsStr::new("")), &default_dir),
+            (default_dir.clone(), false)
+        );
+
+        let settings_path = settings_dir.join("settings.txt");
+        let settings = Settings {
+            models_folder: Some(saved),
+            ..Settings::default()
+        };
+        settings_file::save(&settings_path, &settings).unwrap();
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(
+            handle,
+            host_for(true),
+            Some(env_models.clone()),
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(state.models_folder, settings_models);
+        assert!(state.models_folder_is_custom);
+
+        state.set_models_folder(changed.clone());
+        assert_eq!(state.models_folder, changed);
+        assert!(state.models_folder_is_custom);
+        let persisted = settings_file::load(&settings_path).unwrap();
+        assert_eq!(
+            persisted.models_folder,
+            Some(changed.to_string_lossy().into_owned())
+        );
+        let restarted_settings = Settings::decode(&persisted.encode());
+        assert_eq!(
+            restarted_settings.models_folder,
+            Some(changed.to_string_lossy().into_owned())
+        );
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut restarted = UiState::new(
+            handle,
+            host_for(true),
+            Some(env_models.clone()),
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(restarted.models_folder, changed);
+        assert!(restarted.models_folder_is_custom);
+
+        restarted.reset_models_folder();
+        assert_eq!(restarted.models_folder, env_models);
+        assert!(!restarted.models_folder_is_custom);
+        assert_eq!(restarted.settings.models_folder, None);
+        assert_eq!(
+            settings_file::load(&settings_path).unwrap().models_folder,
+            None
+        );
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let after_reset = UiState::new(
+            handle,
+            host_for(true),
+            Some(env_models.clone()),
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(after_reset.models_folder, env_models);
+        assert!(!after_reset.models_folder_is_custom);
+
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut no_env = UiState::new(
+            handle,
+            host_for(true),
+            None,
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(no_env.models_folder, default_dir);
+        no_env.set_models_folder(changed);
+        no_env.reset_models_folder();
+        assert_eq!(no_env.models_folder, default_dir);
+        assert!(!no_env.models_folder_is_custom);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn used_token_pairs_keep_text_readable() {
+        for theme in themes() {
+            let t = theme.tokens;
+            let hover_base = theme.flat(t.bg_base, Interaction::Hover).fill;
+            let active_base = theme.flat(t.bg_base, Interaction::Active).fill;
+            let hover_surface = theme.flat(t.bg_surface, Interaction::Hover).fill;
+            let hover_chrome = theme.flat(t.bg_chrome, Interaction::Hover).fill;
+            let active_chrome = theme.flat(t.bg_chrome, Interaction::Active).fill;
+            let hover_elevated = theme.flat(t.bg_elevated, Interaction::Hover).fill;
+            let active_elevated = theme.flat(t.bg_elevated, Interaction::Active).fill;
+            let mut pairs = vec![
+                ("timestamp rest", t.ink_muted, t.bg_base),
+                ("timestamp base hover", t.ink_muted, hover_base),
+                ("timestamp base active", t.ink_muted, active_base),
+                ("timestamp surface", t.ink_muted, t.bg_surface),
+                ("timestamp surface hover", t.ink_muted, hover_surface),
+                ("timestamp selected", t.ink_muted, t.accent_surface),
+                ("muted rest", t.ink_secondary, t.bg_base),
+                ("muted base hover", t.ink_secondary, hover_base),
+                ("muted base active", t.ink_secondary, active_base),
+                ("muted surface", t.ink_secondary, t.bg_surface),
+                ("muted chrome", t.ink_secondary, t.bg_chrome),
+                ("muted elevated", t.ink_secondary, t.bg_elevated),
+                ("primary selected", t.ink_primary, t.accent_surface),
+                ("pending on selected", t.ink_secondary, t.accent_surface),
+                ("radio dot", t.accent_primary, t.bg_base),
+                ("danger base", t.danger, t.bg_base),
+                ("warning base", t.warning, t.bg_base),
+                ("danger on surface", t.danger, t.danger_surface),
+                (
+                    "danger hover",
+                    t.danger,
+                    t.danger_surface.mix(t.bg_base, 45),
+                ),
+                (
+                    "danger press",
+                    t.danger,
+                    t.danger_surface.mix(t.bg_base, 75),
+                ),
+                ("warning on surface", t.warning, t.bg_surface),
+                ("success on surface", t.success, t.bg_surface),
+                ("primary chrome", t.ink_primary, t.bg_chrome),
+                ("primary chrome hover", t.ink_primary, hover_chrome),
+                ("primary chrome active", t.ink_primary, active_chrome),
+                ("danger chrome", t.danger, t.bg_chrome),
+                ("primary elevated hover", t.ink_primary, hover_elevated),
+                ("primary elevated active", t.ink_primary, active_elevated),
+            ];
+            for state in [Interaction::Rest, Interaction::Hover, Interaction::Active] {
+                let control = theme.filled(t.accent_primary, t.accent_on_primary, state);
+                pairs.push(("accent button", control.ink, control.fill));
+            }
+            for (name, ink, background) in pairs {
+                let ratio = contrast_ratio(ink, background);
+                assert!(
+                    ratio >= TEXT_CONTRAST,
+                    "{:?} {:?} {name}: {ratio:.2}",
+                    theme.palette,
+                    theme.polarity
+                );
+            }
+            for background in [t.bg_surface, t.accent_surface] {
+                let ratio = contrast_ratio(t.accent_primary, background);
+                assert!(
+                    ratio >= NON_TEXT_CONTRAST,
+                    "{:?} {:?} nav indicator: {ratio:.2}",
+                    theme.palette,
+                    theme.polarity
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_worker_events_share_one_projection_batch() {
+        let actions = [
+            UiAction::WorkerEvent(WorkerEvent::Ready),
+            UiAction::WorkerEvent(WorkerEvent::Progress(umayado_ui_model::eta::Progress {
+                decoded: SamplePos::new(16_000),
+                total: None,
+                replayed: false,
+            })),
+            UiAction::Pause,
+            UiAction::WorkerEvent(WorkerEvent::Refused("理由".to_owned())),
+            UiAction::WorkerEvent(WorkerEvent::Paused),
+            UiAction::DismissBanner,
+        ];
+        let groups = group_actions(actions);
+        assert_eq!(groups.len(), 4);
+        assert!(matches!(&groups[0], ActionGroup::WorkerEvents(events) if events.len() == 2));
+        assert!(matches!(&groups[1], ActionGroup::Other(UiAction::Pause)));
+        assert!(matches!(&groups[2], ActionGroup::WorkerEvents(events) if events.len() == 2));
+        assert!(matches!(
+            &groups[3],
+            ActionGroup::Other(UiAction::DismissBanner)
+        ));
+    }
+
+    #[test]
+    fn height_cache_invalidates_when_font_metrics_change() {
+        let small = LayoutMetrics::new(ViewPreset::Taku, &FontConfig::new(None, 15, 160));
+        let large = LayoutMetrics::new(
+            ViewPreset::Taku,
+            &FontConfig::new(Some("Yu Mincho".to_owned()), 22, 190),
+        );
+        let talk = LayoutMetrics::new(ViewPreset::Taidan, &FontConfig::new(None, 15, 160));
+        let Some(span) = Span::new(SamplePos::ZERO, SamplePos::new(16_000)) else {
+            return;
+        };
+        let rows = vec![DisplayRow {
+            id: RowKey { region: 0, line: 0 },
+            ordinal_index: 0,
+            span,
+            speaker: RowSpeaker::Single(1),
+            text: "長い本文を何度か繰り返して折り返しの行数を作ります。".repeat(8),
+            provisional: false,
+        }];
+
+        let mut cache = HeightCache::default();
+        cache.prepare(&rows, ViewPreset::Taku, &small, 600);
+        let small_height = cache.height(0);
+        assert_eq!(cache.key.as_ref(), Some(&small.key));
+        cache.prepare(&rows, ViewPreset::Taku, &small, 600);
+        assert_eq!(cache.height(0), small_height);
+
+        cache.prepare(&rows, ViewPreset::Taku, &large, 600);
+        assert_eq!(cache.key.as_ref(), Some(&large.key));
+        let large_height = cache.height(0);
+        assert!(large_height > small_height);
+
+        cache.prepare(&rows, ViewPreset::Taku, &large, 300);
+        assert!(cache.height(0) > large_height);
+
+        cache.prepare(&rows, ViewPreset::Taidan, &talk, 600);
+        assert_eq!(cache.key.as_ref(), Some(&talk.key));
+        assert!(cache.height(0) > small_height);
+    }
+
+    #[test]
+    fn replay_batches_flush_on_cap_deadline_end_and_finished() {
+        use umayado_core::speakers::Recognition;
+        use umayado_ui_model::eta::Progress;
+        use umayado_ui_model::projection::HeardRegion;
+
+        let heard = |index: u64| {
+            let start = index * 16_000;
+            WorkerEvent::RegionHeard(HeardRegion {
+                span: Span::new(SamplePos::new(start), SamplePos::new(start + 8_000)).unwrap(),
+                heard: Recognition::from(format!("発話{index}")),
+            })
+        };
+        let progress = |replayed: bool| {
+            WorkerEvent::Progress(Progress {
+                decoded: SamplePos::ZERO,
+                total: None,
+                replayed,
+            })
+        };
+
+        let start = Instant::now();
+        let mut batch = ReplayBatch::default();
+        let ready = batch.accept(progress(true), start);
+        assert_eq!(ready.len(), 1);
+        for index in 0..REPLAY_BATCH_LIMIT as u64 - 1 {
+            assert!(batch.accept(heard(index), start).is_empty());
+        }
+        let flushed = batch.accept(heard(REPLAY_BATCH_LIMIT as u64 - 1), start);
+        assert_eq!(flushed.len(), REPLAY_BATCH_LIMIT);
+        assert!(
+            flushed
+                .iter()
+                .all(|event| matches!(event, WorkerEvent::RegionHeard(_)))
+        );
+
+        assert!(batch.accept(heard(20), start).is_empty());
+        let flushed = batch.accept(progress(false), start);
+        assert_eq!(flushed.len(), 2);
+        assert!(matches!(flushed.first(), Some(WorkerEvent::RegionHeard(_))));
+        assert!(matches!(flushed.last(), Some(WorkerEvent::Progress(_))));
+
+        batch.accept(progress(true), start);
+        let mut projection = TranscriptProjection::new(Mode::Plain);
+        assert!(batch.accept(heard(40), start).is_empty());
+        assert!(batch.accept(heard(41), start).is_empty());
+        let flushed = batch.accept(
+            WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            }),
+            start,
+        );
+        assert_eq!(flushed.len(), 3);
+        let facts: Vec<Fact> = flushed
+            .into_iter()
+            .filter_map(WorkerEvent::into_fact)
+            .collect();
+        assert!(matches!(facts.first(), Some(Fact::RegionHeard(_))));
+        assert!(matches!(facts.last(), Some(Fact::Finished)));
+        projection.ingest(facts);
+        assert_eq!(projection.rows().len(), 2);
+        assert!(projection.is_finished());
+
+        let mut batch = ReplayBatch::default();
+        batch.accept(progress(true), start);
+        assert!(batch.accept(heard(60), start).is_empty());
+        let flushed = batch.accept(heard(61), start + Duration::from_millis(50));
+        assert_eq!(flushed.len(), 2);
+    }
+
+    #[test]
+    fn buffered_replay_events_flush_after_deadline_without_new_events() {
+        use umayado_core::speakers::Recognition;
+        use umayado_ui_model::eta::Progress;
+        use umayado_ui_model::projection::HeardRegion;
+
+        let start = Instant::now();
+        let mut batch = ReplayBatch::default();
+        let progress = WorkerEvent::Progress(Progress {
+            decoded: SamplePos::ZERO,
+            total: Some(SamplePos::new(16_000)),
+            replayed: true,
+        });
+        assert_eq!(batch.accept(progress, start).len(), 1);
+        let heard = WorkerEvent::RegionHeard(HeardRegion {
+            span: Span::new(SamplePos::ZERO, SamplePos::new(8_000)).unwrap(),
+            heard: Recognition::from("発話0".to_owned()),
+        });
+        assert!(batch.accept(heard, start).is_empty());
+        assert_eq!(
+            batch.delay_until_due(start),
+            Some(Duration::from_millis(50))
+        );
+        assert!(
+            batch
+                .flush_if_due(start + Duration::from_millis(49))
+                .is_empty()
+        );
+        assert_eq!(
+            batch.delay_until_due(start + Duration::from_millis(49)),
+            Some(Duration::from_millis(1))
+        );
+        let flushed = batch.flush_if_due(start + Duration::from_millis(50));
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed.first(), Some(WorkerEvent::RegionHeard(_))));
+        assert!(!batch.expired(start + Duration::from_millis(50)));
+        assert_eq!(
+            batch.delay_until_due(start + Duration::from_millis(50)),
+            None
+        );
+    }
+}

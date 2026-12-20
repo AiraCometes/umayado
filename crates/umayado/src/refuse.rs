@@ -8,7 +8,7 @@ use crate::models::SelectError;
 use crate::pipeline::PipelineError;
 use crate::resume::{self, StateError};
 
-const DAMAGED: &str = "\n  ファイルに読めない箇所がありました。壊れている可能性があります。";
+const DAMAGED: &str = "\n  ファイルが破損している可能性があります。";
 
 /// Why no transcript was written.
 #[derive(Debug)]
@@ -89,6 +89,9 @@ impl Refusal {
                     }
                 }
             }
+            PipelineError::Cancelled => Self::Internal {
+                detail: String::from("文字起こし処理が中断されました"),
+            },
         }
     }
 
@@ -191,7 +194,7 @@ impl fmt::Display for Refusal {
             Self::NoSpeech { path, damaged } => {
                 write!(
                     formatter,
-                    "発話を検出できませんでした（無音か、話し声がない音声です）: {}",
+                    "発話を検出できませんでした（無音または発話がない音声の可能性があります）: {}",
                     path.display()
                 )?;
                 if *damaged {
@@ -201,7 +204,7 @@ impl fmt::Display for Refusal {
             }
             Self::OutputExists { path } => write!(
                 formatter,
-                "出力先が既に存在します: {}\n  上書きしません。別の -o を指定してください。",
+                "出力先が既に存在します: {}\n  当該ファイルの名前の変更または移動をしてからもう一度実行してください。",
                 path.display()
             ),
             Self::PartExists { path } => write!(
@@ -228,7 +231,7 @@ impl fmt::Display for Refusal {
             Self::Engine { detail } => write!(formatter, "音声認識エンジンのエラー: {detail}"),
             Self::RegionUnfinished { seconds } => write!(
                 formatter,
-                "音声区間検出が区間を終えませんでした: {seconds} 秒を超えて 1 つの区間が続いています\n  音声を捨てずに、ここで処理を止めました。"
+                "音声区間検出の上限を超過しています: {seconds} 秒を超えて 1 つの区間が続いています\n  音声を削除せず、処理を停止しました。"
             ),
             Self::Internal { detail } => write!(formatter, "内部エラー: {detail}"),
         }
@@ -252,7 +255,7 @@ mod tests {
     fn an_empty_audio_refusal_says_when_the_file_may_be_broken() {
         let text = empty(true).to_string();
         assert!(text.contains("音声が入っていません"), "{text}");
-        assert!(text.contains("壊れている可能性があります"), "{text}");
+        assert!(text.contains("破損している可能性があります"), "{text}");
         assert_eq!(empty(true).exit_code(), 2);
     }
 
@@ -265,7 +268,7 @@ mod tests {
         );
         let text = refusal.to_string();
         assert!(
-            text.contains("音声区間検出が区間を終えませんでした"),
+            text.contains("音声区間検出の上限を超過しています"),
             "{text}"
         );
         assert!(text.contains("60 秒"), "{text}");
@@ -276,7 +279,7 @@ mod tests {
     fn an_empty_audio_refusal_without_damage_says_nothing_about_breaking() {
         let text = empty(false).to_string();
         assert!(text.contains("音声が入っていません"), "{text}");
-        assert!(!text.contains("壊れている"), "{text}");
+        assert!(!text.contains("破損している"), "{text}");
     }
 
     #[test]

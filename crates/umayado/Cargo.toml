@@ -18,9 +18,17 @@ umayado-core.workspace = true
 umayado-decode.workspace = true
 umayado-engine.workspace = true
 umayado-models.workspace = true
+umayado-ui-model.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 proptest.workspace = true

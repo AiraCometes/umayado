@@ -5,8 +5,10 @@ members = [
   "crates/umayado-decode",
   "crates/umayado-engine",
   "crates/umayado-models",
+  "crates/umayado-ui-model",
   "crates/umayado",
 ]
+exclude = ["crates/umayado-gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -42,3 +44,4 @@ umayado-core = { path = "crates/umayado-core" }
 umayado-decode = { path = "crates/umayado-decode" }
 umayado-engine = { path = "crates/umayado-engine" }
 umayado-models = { path = "crates/umayado-models" }
+umayado-ui-model = { path = "crates/umayado-ui-model" }

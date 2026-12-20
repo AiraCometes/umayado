@@ -10,3 +10,5 @@ pub mod pipeline;
 pub mod refuse;
 mod resume;
 mod speakers;
+pub mod supervisor;
+pub mod worker;

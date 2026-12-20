@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 use crate::app::move_without_replacing;
 use crate::core::{SamplePos, Span};
 use crate::decode::Damage;
-use crate::engine::STREAMING_MODE;
+use crate::engine::{CancelFlag, STREAMING_MODE};
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
-use crate::speakers::{Labels, Recognition, Token, Turn};
+use crate::speakers::{Labels, Recognition, Token, Turn, single_line};
 
 type Hash = [u8; 32];
 const MAGIC: &[u8; 8] = b"UMAYADO1";
@@ -189,13 +189,23 @@ fn create_journal(path: &Path, identity: Hash) -> Result<(), StateError> {
     }
 }
 
+#[cfg(windows)]
+const JOURNAL_ACCESS: u32 = 0x0012_0089 | 0x0012_0116 | 0x0001_0000;
+
+fn open_journal_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(JOURNAL_ACCESS);
+    }
+    options.open(path)
+}
+
 fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
     if is_regular(path)? {
-        return OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(StateError::Io);
+        return open_journal_file(path).map_err(StateError::Io);
     }
     create_journal(path, identity)?;
     if !is_regular(path)? {
@@ -203,11 +213,7 @@ fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
             "復旧ファイルが通常のファイルではありません",
         )));
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(StateError::Io)
+    open_journal_file(path).map_err(StateError::Io)
 }
 
 struct LockedFile(File);
@@ -540,14 +546,17 @@ impl Journal {
     }
 
     fn probe(path: &Path, Key { identity, layout }: Key) -> Result<Option<Self>, StateError> {
-        if !is_regular(path)? {
-            return Ok(None);
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(StateError::Unusable(String::from(
+                    "復旧ファイルが通常のファイルではありません",
+                )));
+            }
+            Err(error) => return Err(StateError::Io(error)),
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(StateError::Io)?;
+        let file = open_journal_file(path).map_err(StateError::Io)?;
         let mut file = LockedFile::lock(file)?;
         let nonce = read_header(&mut file, identity)?;
         Self::new(file, path.to_path_buf(), nonce, layout)
@@ -562,6 +571,7 @@ impl Journal {
         layout: Layout,
     ) -> io::Result<Self> {
         let known_written_end = end_without_zero_padding(&mut file)?;
+        let replaying = known_written_end > HEADER_LEN;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
         Ok(Self {
             file,
@@ -569,7 +579,7 @@ impl Journal {
             nonce,
             layout,
             audio: Sha256::new(),
-            replaying: true,
+            replaying,
             replayed: 0,
             pending_turns: VecDeque::new(),
             ending: None,
@@ -579,6 +589,10 @@ impl Journal {
 
     pub(crate) fn replayed(&self) -> usize {
         self.replayed
+    }
+
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.replaying
     }
 
     fn plain_checksum(&self, bytes: &[u8]) -> Hash {
@@ -787,7 +801,8 @@ impl Journal {
         Ok(None)
     }
 
-    fn text(
+    #[cfg(all(test, not(miri)))]
+    pub(crate) fn text(
         &mut self,
         region: Region<'_>,
         recognise: impl FnOnce(&[f32]) -> Result<String, PipelineError>,
@@ -797,11 +812,21 @@ impl Journal {
         })
     }
 
+    #[cfg(all(test, not(miri)))]
     fn heard(
         &mut self,
         region: &Region<'_>,
         recognise: impl FnOnce(&Region<'_>) -> Result<Recognition, PipelineError>,
     ) -> Result<bool, PipelineError> {
+        self.heard_recognition(region, recognise)
+            .map(|heard| !heard.is_blank())
+    }
+
+    fn heard_recognition(
+        &mut self,
+        region: &Region<'_>,
+        recognise: impl FnOnce(&Region<'_>) -> Result<Recognition, PipelineError>,
+    ) -> Result<Recognition, PipelineError> {
         let boundary = Boundary {
             ordinal: region.ordinal as u64,
             span: region.span,
@@ -816,7 +841,7 @@ impl Journal {
         match self.replay()? {
             Some(Frame::Record(record)) if record.boundary == boundary => {
                 self.replayed += 1;
-                return Ok(!record.heard.is_blank());
+                return Ok(record.heard);
             }
             Some(_) => {
                 return Err(mismatch("復旧ファイルと再検出した音声区間が一致しません").into());
@@ -833,7 +858,7 @@ impl Journal {
             self.write_frame(Kind::Timed, &body)?;
             self.file.sync_all()?;
         }
-        Ok(!heard.is_blank())
+        Ok(heard)
     }
 
     fn replay_or_append_turns(&mut self, turns: &[Settled]) -> io::Result<()> {
@@ -992,7 +1017,7 @@ impl Journal {
                 .open(&stage)?,
         );
         let count = self.transcript_lines(|text| {
-            writer.write_all(text.replace(['\n', '\r'], " ").as_bytes())?;
+            writer.write_all(single_line(text).as_bytes())?;
             writer.write_all(b"\n")
         })?;
         if let Some(ending) = self.ending {
@@ -1007,50 +1032,103 @@ impl Journal {
         Ok(stage)
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn publish(mut self, output: &Path) -> io::Result<()> {
         let stage = self.render_stage(output)?;
         move_without_replacing(&stage, output)?;
         sync_directory(output)?;
-        self.discard();
+        let _ = self.discard();
         Ok(())
     }
 
-    pub(crate) fn discard(self) {
-        let _ = fs::remove_file(&self.path);
-        let _ = sync_directory(&self.path);
+    pub(crate) fn discard(self) -> io::Result<()> {
+        #[cfg(all(windows, not(miri)))]
+        {
+            crate::supervisor::delete_open_file(&self.file)?;
+            Ok(())
+        }
+        #[cfg(any(not(windows), miri))]
+        {
+            let removed = match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+            let _ = sync_directory(&self.path);
+            removed
+        }
     }
+}
+
+impl fmt::Debug for Journal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Journal")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn discard_matching(path: &Path, key: Key) -> Result<(), StateError> {
+    match Journal::probe(path, key)? {
+        Some(journal) => journal.discard().map_err(StateError::Io),
+        None => Ok(()),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SettleOutcome {
+    Settled(Ending, usize),
+    NotReady,
+    Stopped(Box<Journal>),
 }
 
 pub(crate) fn settle(
     path: &Path,
     key: impl Into<Key>,
     output: &Path,
-) -> Result<Option<(Ending, usize)>, StateError> {
+    observer: Option<&dyn StreamObserver>,
+) -> Result<SettleOutcome, StateError> {
     let Some(mut journal) = Journal::probe(path, key.into())? else {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
     };
     let Some(ending) = journal.scan_ending().map_err(state_read)? else {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
     };
     let (count, rendered) = journal.render_digest().map_err(state_read)?;
     if count as u64 != ending.count {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
     }
     let visible = match file_hash(output) {
         Ok(hash) => hash,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(SettleOutcome::NotReady),
     };
     if rendered != visible {
-        return Ok(None);
+        return Ok(SettleOutcome::NotReady);
+    }
+    if let Some(observer) = observer {
+        if observer.stopped() {
+            return Ok(SettleOutcome::Stopped(Box::new(journal)));
+        }
+        observer.ready();
+        if observer.stopped() {
+            return Ok(SettleOutcome::Stopped(Box::new(journal)));
+        }
+        observer.set_replaying(true);
+        observer.progress(SamplePos::ZERO, Some(ending.length));
+        let replayed = journal.replay_observer(observer, &ending);
+        observer.set_replaying(false);
+        match replayed.map_err(state_read)? {
+            ReplayOutcome::Completed => {}
+            ReplayOutcome::Stopped => return Ok(SettleOutcome::Stopped(Box::new(journal))),
+        }
     }
     let _ = fs::remove_file(journal.stage_path(output));
-    match fs::remove_file(&journal.path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(StateError::Io(error)),
-    }
-    let _ = sync_directory(&journal.path);
-    Ok(Some((ending, count)))
+    journal.discard().map_err(StateError::Io)?;
+    Ok(SettleOutcome::Settled(ending, count))
 }
 
 impl Journal {
@@ -1077,17 +1155,79 @@ impl Journal {
     fn render_digest(&mut self) -> io::Result<(usize, Hash)> {
         let mut hash = Sha256::new();
         let count = self.transcript_lines(|text| {
-            hash.update(text.replace(['\n', '\r'], " ").as_bytes());
+            hash.update(single_line(text).as_bytes());
             hash.update(b"\n");
             Ok(())
         })?;
         Ok((count, hash.finalize().into()))
+    }
+
+    fn replay_observer(
+        &mut self,
+        observer: &dyn StreamObserver,
+        ending: &Ending,
+    ) -> io::Result<ReplayOutcome> {
+        self.file.seek(SeekFrom::Start(HEADER_LEN))?;
+        loop {
+            if observer.stopped() {
+                return Ok(ReplayOutcome::Stopped);
+            }
+            match self.read_frame()? {
+                Frame::Record(record) => {
+                    observer.region_heard(record.boundary.span, record.heard);
+                    if observer.stopped() {
+                        return Ok(ReplayOutcome::Stopped);
+                    }
+                }
+                Frame::Turns(batch) => {
+                    let turns = batch.into_iter().map(|settled| settled.turn).collect();
+                    observer.turns_settled(turns, SamplePos::ZERO);
+                    if observer.stopped() {
+                        return Ok(ReplayOutcome::Stopped);
+                    }
+                }
+                Frame::Ending(_) | Frame::Eof => break,
+                Frame::Torn => {
+                    return Err(mismatch("公開する復旧ファイルの末尾が途中です"));
+                }
+            }
+        }
+        if self.layout == Layout::Speakers {
+            observer.turns_settled(Vec::new(), ending.length);
+            if observer.stopped() {
+                return Ok(ReplayOutcome::Stopped);
+            }
+        }
+        Ok(ReplayOutcome::Completed)
+    }
+}
+
+enum ReplayOutcome {
+    Completed,
+    Stopped,
+}
+
+pub(crate) trait StreamObserver {
+    fn ready(&self) {}
+
+    fn progress(&self, _decoded: SamplePos, _total: Option<SamplePos>) {}
+
+    fn region_heard(&self, span: Span, heard: Recognition);
+
+    fn turns_settled(&self, turns: Vec<Turn>, watermark: SamplePos);
+
+    fn set_replaying(&self, replayed: bool);
+
+    fn stopped(&self) -> bool {
+        false
     }
 }
 
 pub(crate) struct Resume<'a, F> {
     pub journal: &'a mut Journal,
     pub recognise: F,
+    pub observer: Option<&'a dyn StreamObserver>,
+    pub cancel: Option<&'a CancelFlag>,
 }
 
 impl<F> Regions for Resume<'_, F>
@@ -1096,15 +1236,42 @@ where
 {
     fn pushed(&mut self, samples: &[f32]) -> Result<(), PipelineError> {
         self.journal.pushed(samples);
+        self.note_replay();
         Ok(())
     }
 
+    fn stopped(&self) -> bool {
+        self.cancel.is_some_and(CancelFlag::is_cancelled)
+    }
+
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
-        self.journal.text(region, &mut self.recognise)
+        let span = region.span;
+        let heard = {
+            let recognise = &mut self.recognise;
+            self.journal.heard_recognition(&region, |region| {
+                recognise(region.samples).map(Recognition::from)
+            })?
+        };
+        let blank = heard.is_blank();
+        if let Some(observer) = self.observer {
+            observer.region_heard(span, heard);
+        }
+        self.note_replay();
+        Ok(!blank)
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.journal.finish()
+        let result = self.journal.finish();
+        self.note_replay();
+        result
+    }
+}
+
+impl<F> Resume<'_, F> {
+    fn note_replay(&self) {
+        if let Some(observer) = self.observer {
+            observer.set_replaying(self.journal.is_replaying());
+        }
     }
 }
 
@@ -1112,18 +1279,41 @@ pub(crate) struct ResumeSpeakers<'a, D, F> {
     journal: &'a mut Journal,
     diarizer: D,
     recognise: F,
+    observer: Option<&'a dyn StreamObserver>,
+    cancel: Option<&'a CancelFlag>,
     next_turn: usize,
     pushed: SamplePos,
+    watermark: SamplePos,
 }
 
 impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
+    #[cfg(all(test, not(miri)))]
     pub(crate) fn new(journal: &'a mut Journal, diarizer: D, recognise: F) -> Self {
+        Self::with_observer(journal, diarizer, recognise, None, None)
+    }
+
+    pub(crate) fn with_observer(
+        journal: &'a mut Journal,
+        diarizer: D,
+        recognise: F,
+        observer: Option<&'a dyn StreamObserver>,
+        cancel: Option<&'a CancelFlag>,
+    ) -> Self {
         Self {
             journal,
             diarizer,
             recognise,
+            observer,
+            cancel,
             next_turn: 0,
             pushed: SamplePos::ZERO,
+            watermark: SamplePos::ZERO,
+        }
+    }
+
+    fn note_replay(&self) {
+        if let Some(observer) = self.observer {
+            observer.set_replaying(self.journal.is_replaying());
         }
     }
 
@@ -1148,6 +1338,25 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
             self.next_turn = index + 1;
         }
         self.journal.replay_or_append_turns(&settled)?;
+        let next_watermark = if at_end {
+            self.pushed
+        } else {
+            let settled_at = self.diarizer.settled().map(|at| at.min(self.pushed));
+            let safe = match (settled_at, self.diarizer.earliest_speaking()) {
+                (Some(at), Some(open)) => Some(at.min(open)),
+                (Some(at), None) => Some(at),
+                (None, _) => None,
+            };
+            safe.map_or(self.watermark, |at| self.watermark.max(at))
+        };
+        let advanced = next_watermark > self.watermark;
+        self.watermark = next_watermark;
+        if let Some(observer) = self.observer {
+            if advanced || at_end || !settled.is_empty() {
+                let turns = settled.iter().map(|settled| settled.turn).collect();
+                observer.turns_settled(turns, self.watermark);
+            }
+        }
         Ok(())
     }
 }
@@ -1161,20 +1370,40 @@ where
         self.journal.pushed(samples);
         self.pushed = self.pushed.after(samples.len() as u64);
         self.diarizer.push(samples)?;
-        self.save_settled(false)
+        self.save_settled(false)?;
+        self.note_replay();
+        Ok(())
     }
 
     fn ended(&mut self) -> Result<(), PipelineError> {
         self.diarizer.end()?;
-        self.save_settled(true)
+        self.save_settled(true)?;
+        self.note_replay();
+        Ok(())
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.is_some_and(CancelFlag::is_cancelled)
     }
 
     fn region(&mut self, region: Region<'_>) -> Result<bool, PipelineError> {
-        self.journal.heard(&region, &mut self.recognise)
+        let span = region.span;
+        let heard = {
+            let recognise = &mut self.recognise;
+            self.journal.heard_recognition(&region, recognise)?
+        };
+        let blank = heard.is_blank();
+        if let Some(observer) = self.observer {
+            observer.region_heard(span, heard);
+        }
+        self.note_replay();
+        Ok(!blank)
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.journal.finish()
+        let result = self.journal.finish();
+        self.note_replay();
+        result
     }
 }
 

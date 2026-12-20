@@ -1,0 +1,650 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rune::text::installed_families;
+use rune::{AppHandle, FramePixels, Key, KeyEvent, Mods, Tx, WindowHandle};
+use umayado_ui_model::layout::{FontConfig, ViewPreset};
+use umayado_ui_model::session::UiAction;
+use umayado_ui_model::theme::{PaletteId, ThemeMode};
+
+use crate::app::{ActiveScreen, Probe, SettingsSection, UiState};
+use crate::bridge::CaptureGate;
+
+pub(crate) fn spawn_coordinator(
+    handle: AppHandle<UiState>,
+    window: WindowHandle,
+    first_drawn: Arc<AtomicBool>,
+    out_dir: PathBuf,
+    gate: Arc<CaptureGate>,
+) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("umayado-capture".to_owned())
+        .spawn(
+            move || match run_capture(&handle, &window, &first_drawn, &out_dir, &gate) {
+                Ok(()) => {
+                    println!("CAPTURE_SUITE_OK {}", out_dir.display());
+                    handle.quit();
+                }
+                Err(error) => {
+                    eprintln!("CAPTURE_SUITE_ERROR {error}");
+                    std::process::exit(1);
+                }
+            },
+        )
+        .map(|_| ())
+}
+
+fn run_capture(
+    handle: &AppHandle<UiState>,
+    window: &WindowHandle,
+    first_drawn: &AtomicBool,
+    out_dir: &Path,
+    gate: &CaptureGate,
+) -> Result<(), String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
+    let start = Instant::now();
+    while !first_drawn.load(Ordering::Acquire) {
+        if start.elapsed() > Duration::from_secs(20) {
+            return Err("timeout waiting for first drawn frame".to_owned());
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    thread::sleep(Duration::from_millis(650));
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    settle(170);
+    shot(handle, out_dir, "w01-start-empty-light-1000x700.png")?;
+
+    resize(window, 1280.0, 800.0);
+    settle(150);
+    shot(handle, out_dir, "w02-start-empty-light-1280x800.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot(handle, out_dir, "w03-start-empty-dark-1280x800.png")?;
+
+    resize(window, 1000.0, 700.0);
+    settle(150);
+    shot(handle, out_dir, "w04-start-empty-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.set_drag_hover(true);
+    });
+    settle(170);
+    shot(handle, out_dir, "w05-drop-hover-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+        state.set_drag_hover(true);
+    });
+    settle(170);
+    shot(handle, out_dir, "w06-drop-hover-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_drag_hover(false);
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_setup_ready_fixture();
+    });
+    settle(190);
+    shot(handle, out_dir, "w07-setup-ready-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot(handle, out_dir, "w08-setup-ready-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_setup_many_models_fixture();
+    });
+    settle(190);
+    shot(handle, out_dir, "w09-setup-many-models-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_missing_model_fixture();
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w10-setup-missing-model-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_setup_fixture();
+        state.set_output_name_for_capture("会議/不良.txt");
+    });
+    settle(190);
+    shot(handle, out_dir, "w11-setup-invalid-name-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_failed_fixture();
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w12-setup-refusal-notice-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_completed_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w13-settings-appearance-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Dracula);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w14-settings-appearance-dracula-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_models_settings_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
+    });
+    settle(190);
+    shot(handle, out_dir, "w15-settings-models-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_unusable_models_for_capture(vec![(
+            "broken-model.gguf".to_owned(),
+            "GGUF ヘッダーを読み取れませんでした。".to_owned(),
+        )]);
+    });
+    settle(160);
+    shot(
+        handle,
+        out_dir,
+        "w16-settings-models-unusable-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.set_drag_hover(false);
+    });
+    settle(120);
+    update(handle, UiState::prepare_demo_and_start);
+    wait_for(handle, Duration::from_secs(10), "streaming rows", |probe| {
+        probe.running && probe.rows >= 6 && probe.provisional >= 2 && probe.eta && probe.inhibited
+    })?;
+    resize(window, 1280.0, 800.0);
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "streaming at 1280",
+        |probe| probe.running && probe.provisional >= 1,
+    )?;
+    shot(handle, out_dir, "03-streaming-taku-light-1280x800.png")?;
+
+    resize(window, 1000.0, 700.0);
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "streaming at 1000",
+        |probe| probe.running && probe.provisional >= 1,
+    )?;
+    shot(handle, out_dir, "04-streaming-taku-light-1000x700.png")?;
+
+    check_scroll_behavior(handle, gate)?;
+
+    update(handle, |state| {
+        state.dispatch(UiAction::DropFiles(vec![PathBuf::from(
+            "demo/別の録音.m4a",
+        )]));
+    });
+    wait_for(handle, Duration::from_secs(5), "busy banner", |probe| {
+        probe.banner
+    })?;
+    settle(140);
+    shot(handle, out_dir, "05-refusal-banner-taku-light-1000x700.png")?;
+
+    update(handle, |state| state.dispatch(UiAction::DismissBanner));
+    settle(100);
+    update(handle, |state| state.dispatch(UiAction::Pause));
+    wait_for(handle, Duration::from_secs(6), "paused state", |probe| {
+        probe.paused && !probe.inhibited
+    })?;
+    settle(140);
+    shot(handle, out_dir, "06-paused-taku-light-1000x700.png")?;
+
+    update(handle, |state| state.dispatch(UiAction::Resume));
+    let resumed = wait_for(handle, Duration::from_secs(6), "resumed run", |probe| {
+        probe.running && probe.rows >= 3 && probe.inhibited
+    })?;
+    println!(
+        "RESUME_OK rows={} provisional={} inhibited={}",
+        resumed.rows, resumed.provisional, resumed.inhibited
+    );
+    update(handle, |state| state.dispatch(UiAction::Cancel));
+    let stopped = wait_for(handle, Duration::from_secs(5), "cancelled run", |probe| {
+        probe.idle && !probe.inhibited
+    })?;
+    println!(
+        "CANCEL_OK idle={} inhibited={}",
+        stopped.idle, stopped.inhibited
+    );
+    settle(120);
+    load_fixture_top(handle);
+    settle(220);
+
+    let matrix: [(ViewPreset, ThemeMode, f32, f32, &str); 12] = [
+        (
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            1280.0,
+            800.0,
+            "07-taku-light-1280x800.png",
+        ),
+        (
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            1280.0,
+            800.0,
+            "08-taku-dark-1280x800.png",
+        ),
+        (
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            1000.0,
+            700.0,
+            "09-taku-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            1000.0,
+            700.0,
+            "10-taku-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Light,
+            1280.0,
+            800.0,
+            "11-standard-light-1280x800.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Dark,
+            1280.0,
+            800.0,
+            "12-standard-dark-1280x800.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Light,
+            1000.0,
+            700.0,
+            "13-standard-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Dark,
+            1000.0,
+            700.0,
+            "14-standard-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Light,
+            1280.0,
+            800.0,
+            "15-taidan-light-1280x800.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Dark,
+            1280.0,
+            800.0,
+            "16-taidan-dark-1280x800.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Light,
+            1000.0,
+            700.0,
+            "17-taidan-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Dark,
+            1000.0,
+            700.0,
+            "18-taidan-dark-1000x700.png",
+        ),
+    ];
+    let mut current_size = (1000.0f32, 700.0f32);
+    for (preset, mode, width, height, name) in matrix {
+        if current_size != (width, height) {
+            resize(window, width, height);
+            current_size = (width, height);
+        }
+        update(handle, move |state| {
+            state.set_capture_view(preset, mode, PaletteId::Standard, FontConfig::default());
+        });
+        settle(160);
+        shot(handle, out_dir, name)?;
+    }
+
+    if current_size != (1000.0, 700.0) {
+        resize(window, 1000.0, 700.0);
+    }
+    let palettes: [(PaletteId, ThemeMode, &str); 5] = [
+        (
+            PaletteId::Catppuccin,
+            ThemeMode::Light,
+            "19-palette-catppuccin-latte-1000x700.png",
+        ),
+        (
+            PaletteId::Catppuccin,
+            ThemeMode::Dark,
+            "20-palette-catppuccin-mocha-1000x700.png",
+        ),
+        (
+            PaletteId::RosePine,
+            ThemeMode::Light,
+            "21-palette-rosepine-dawn-1000x700.png",
+        ),
+        (
+            PaletteId::RosePine,
+            ThemeMode::Dark,
+            "22-palette-rosepine-main-1000x700.png",
+        ),
+        (
+            PaletteId::Dracula,
+            ThemeMode::Dark,
+            "23-palette-dracula-1000x700.png",
+        ),
+    ];
+    for (palette, mode, name) in palettes {
+        update(handle, move |state| {
+            set_taku_appearance(state, mode, palette)
+        });
+        settle(150);
+        shot(handle, out_dir, name)?;
+    }
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    settle(120);
+    load_fixture_top(handle);
+    let family = installed_families()
+        .iter()
+        .find(|family| {
+            let name = family.name();
+            name.contains("Mincho")
+                || name.contains("明朝")
+                || name.contains("Yu Gothic")
+                || name.contains("Meiryo")
+                || name.contains("BIZ UDP")
+        })
+        .map(|family| family.name().to_owned());
+    update(handle, move |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::new(family, 19, 180),
+        );
+    });
+    settle(260);
+    shot(
+        handle,
+        out_dir,
+        "27-font-19px-180pct-taku-light-1000x700.png",
+    )?;
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    settle(200);
+    let handled = press_j(handle)?;
+    if !handled {
+        return Err("keyboard J was not handled".to_owned());
+    }
+    wait_for(handle, Duration::from_secs(3), "selected row", |probe| {
+        probe.selected
+    })?;
+    settle(140);
+    shot(handle, out_dir, "28-selected-row-taku-light-1000x700.png")?;
+    Ok(())
+}
+
+fn set_taku_appearance(state: &mut UiState, mode: ThemeMode, palette: PaletteId) {
+    state.set_capture_view(ViewPreset::Taku, mode, palette, FontConfig::default());
+}
+
+fn check_scroll_behavior(handle: &AppHandle<UiState>, gate: &CaptureGate) -> Result<(), String> {
+    gate.raise_to(18);
+    wait_for(handle, Duration::from_secs(5), "overflow rows", |probe| {
+        probe.running && probe.rows >= 18 && probe.provisional >= 1
+    })?;
+    update_tx(handle, |_state, tx| {
+        tx.scroll_to_y("transcript", 24.0);
+    });
+    pump_frame(handle)?;
+    let (offset_before, max_before) = read_scroll(handle)?;
+    if max_before <= offset_before + 80.0 {
+        return Err(format!(
+            "transcript did not overflow: offset={offset_before} max={max_before}"
+        ));
+    }
+    let rows_before = probe(handle).map_or(0, |probe| probe.rows);
+    let target_rows = rows_before + 2;
+    gate.raise_to(rows_before + 2);
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "append while reading",
+        |probe| probe.running && probe.rows >= target_rows,
+    )?;
+    pump_frame(handle)?;
+    let (offset_after, max_after) = read_scroll(handle)?;
+    println!(
+        "SCROLL_ANCHOR before=({offset_before:.2},{max_before:.2}) after=({offset_after:.2},{max_after:.2})"
+    );
+    if (offset_after - offset_before).abs() > 2.0 {
+        return Err(format!(
+            "reading position jumped while rows appended: {offset_before:.2} -> {offset_after:.2}"
+        ));
+    }
+    if offset_after >= max_after - 0.5 {
+        return Err(format!(
+            "detached viewport snapped to bottom: offset={offset_after:.2} max={max_after:.2}"
+        ));
+    }
+
+    update_tx(handle, |_state, tx| {
+        tx.scroll_to_bottom_instant("transcript");
+    });
+    pump_frame(handle)?;
+    let (offset_tail, max_tail) = read_scroll(handle)?;
+    if (offset_tail - max_tail).abs() > 2.0 {
+        return Err(format!(
+            "did not land at the tail: offset={offset_tail:.2} max={max_tail:.2}"
+        ));
+    }
+    let current = probe(handle).map_or(target_rows, |probe| probe.rows);
+    let follow_rows = current + 2;
+    gate.raise_to(current + 2);
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "append while at tail",
+        |probe| probe.running && probe.rows >= follow_rows,
+    )?;
+    pump_frame(handle)?;
+    let (offset_follow, max_follow) = read_scroll(handle)?;
+    println!(
+        "SCROLL_FOLLOW tail=({offset_tail:.2},{max_tail:.2}) follow=({offset_follow:.2},{max_follow:.2})"
+    );
+    if max_follow <= max_tail {
+        return Err(format!(
+            "tail did not grow: max {max_tail:.2} -> {max_follow:.2}"
+        ));
+    }
+    if (offset_follow - max_follow).abs() > 2.0 || offset_follow <= offset_tail {
+        return Err(format!(
+            "tail follow stopped: offset {offset_tail:.2} -> {offset_follow:.2}, max={max_follow:.2}"
+        ));
+    }
+    Ok(())
+}
+
+fn pump_frame(handle: &AppHandle<UiState>) -> Result<(), String> {
+    let (sender, receiver) = mpsc::channel::<Result<(), String>>();
+    handle.update(move |_state, tx| {
+        tx.capture_frame(move |_state: &mut UiState, result, _tx| {
+            let _ = sender.send(result.map_err(|error| error.to_string()).map(|_| ()));
+        });
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|error| format!("pump frame: {error}"))?
+}
+
+fn read_scroll(handle: &AppHandle<UiState>) -> Result<(f32, f32), String> {
+    let (sender, receiver) = mpsc::channel();
+    handle.update(move |_state, tx| {
+        tx.read_scroll_offset("transcript", move |_state: &mut UiState, position, _tx| {
+            let _ = sender.send(position.map(|position| (position.offset[1], position.max[1])));
+        });
+    });
+    let value = receiver
+        .recv_timeout(Duration::from_secs(4))
+        .map_err(|error| format!("read scroll offset: {error}"))?;
+    value.ok_or_else(|| "transcript scroll viewport not found".to_owned())
+}
+
+fn press_j(handle: &AppHandle<UiState>) -> Result<bool, String> {
+    let (sender, receiver) = mpsc::channel();
+    handle.update(move |state, tx| {
+        let event = KeyEvent {
+            key: Key::Text("j".to_owned()),
+            mods: Mods::default(),
+        };
+        let handled = crate::app::on_key(state, &event, tx);
+        let _ = sender.send(handled);
+        tx.instant();
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|error| format!("keyboard check: {error}"))
+}
+
+fn update(handle: &AppHandle<UiState>, f: impl FnOnce(&mut UiState) + Send + 'static) {
+    handle.update(move |state, tx| {
+        f(state);
+        tx.instant();
+    });
+}
+
+fn update_tx(handle: &AppHandle<UiState>, f: impl FnOnce(&mut UiState, &mut Tx) + Send + 'static) {
+    handle.update(move |state, tx| {
+        f(state, tx);
+        tx.instant();
+    });
+}
+
+fn load_fixture_top(handle: &AppHandle<UiState>) {
+    update_tx(handle, |state, tx| {
+        state.load_completed_fixture();
+        tx.scroll_to_y("transcript", 0.0);
+    });
+}
+
+fn resize(window: &WindowHandle, width: f32, height: f32) {
+    window.resize_instant((width, height));
+    thread::sleep(Duration::from_millis(230));
+}
+
+fn settle(milliseconds: u64) {
+    thread::sleep(Duration::from_millis(milliseconds));
+}
+
+fn probe(handle: &AppHandle<UiState>) -> Option<Probe> {
+    let (sender, receiver) = mpsc::channel();
+    handle.update_if(move |state, _tx| {
+        let _ = sender.send(state.probe());
+        false
+    });
+    receiver.recv_timeout(Duration::from_secs(3)).ok()
+}
+
+fn wait_for(
+    handle: &AppHandle<UiState>,
+    timeout: Duration,
+    what: &str,
+    predicate: impl Fn(&Probe) -> bool,
+) -> Result<Probe, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(current) = probe(handle)
+            && predicate(&current)
+        {
+            return Ok(current);
+        }
+        if start.elapsed() > timeout {
+            return Err(format!("timeout waiting for {what}"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn shot(handle: &AppHandle<UiState>, out_dir: &Path, name: &str) -> Result<(), String> {
+    thread::sleep(Duration::from_millis(110));
+    let (sender, receiver) = mpsc::channel::<Result<FramePixels, String>>();
+    handle.update(move |_state, tx| {
+        tx.capture_frame(move |_state: &mut UiState, result, _tx| {
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+        });
+    });
+    let pixels = receiver
+        .recv_timeout(Duration::from_secs(20))
+        .map_err(|error| format!("capture {name}: {error}"))?
+        .map_err(|error| format!("capture {name}: {error}"))?;
+    let png = pixels
+        .to_png()
+        .ok_or_else(|| format!("capture {name}: PNG encoding failed"))?;
+    let path = out_dir.join(name);
+    fs::write(&path, &png).map_err(|error| format!("write {}: {error}", path.display()))?;
+    println!(
+        "CAPTURE {name} {}x{} scale={} bytes={}",
+        pixels.width,
+        pixels.height,
+        pixels.scale,
+        png.len()
+    );
+    Ok(())
+}

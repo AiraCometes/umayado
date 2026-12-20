@@ -1,0 +1,281 @@
+use crate::layout::{FontConfig, ViewPreset};
+use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub job: JobSettings,
+    pub view: ViewSettings,
+    pub models_folder: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewSettings {
+    pub preset: ViewPreset,
+    pub theme: ThemeSelection,
+    pub font: FontConfig,
+}
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self {
+            preset: ViewPreset::Taku,
+            theme: ThemeSelection::default(),
+            font: FontConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobSettings {
+    pub asr: Option<String>,
+    pub vad: Option<String>,
+    pub diarize: bool,
+    pub diarizer: Option<String>,
+}
+
+impl Default for JobSettings {
+    fn default() -> Self {
+        Self {
+            asr: None,
+            vad: None,
+            diarize: true,
+            diarizer: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstalledModels {
+    pub asr: Vec<String>,
+    pub vad: Vec<String>,
+    pub diarizer: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Asr,
+    Vad,
+    Diarizer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunModels {
+    pub asr: String,
+    pub vad: String,
+    pub diarization: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelPlan {
+    Ready(RunModels),
+    Missing(Slot),
+}
+
+impl JobSettings {
+    /// The model a slot settles on: the remembered ID when it is installed,
+    /// else the only installed one when there is exactly one, else `None`.
+    #[must_use]
+    pub fn settled<'a>(&self, slot: Slot, installed: &'a InstalledModels) -> Option<&'a str> {
+        let (remembered, available) = match slot {
+            Slot::Asr => (self.asr.as_deref(), &installed.asr),
+            Slot::Vad => (self.vad.as_deref(), &installed.vad),
+            Slot::Diarizer => (self.diarizer.as_deref(), &installed.diarizer),
+        };
+        if let Some(id) = remembered {
+            if let Some(found) = available.iter().find(|candidate| candidate.as_str() == id) {
+                return Some(found.as_str());
+            }
+        }
+        match available.as_slice() {
+            [only] => Some(only.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Settles every slot against `installed` and says what to run, or the
+    /// first slot missing a model. With no diarizer installed, diarization is
+    /// effectively off; the remembered `diarize` and `diarizer` are untouched.
+    #[must_use]
+    pub fn settle(&self, installed: &InstalledModels) -> ModelPlan {
+        let Some(asr) = self.settled(Slot::Asr, installed) else {
+            return ModelPlan::Missing(Slot::Asr);
+        };
+        let Some(vad) = self.settled(Slot::Vad, installed) else {
+            return ModelPlan::Missing(Slot::Vad);
+        };
+        let diarization = if self.diarize {
+            match self.settled(Slot::Diarizer, installed) {
+                Some(id) => Some(id.to_owned()),
+                None if installed.diarizer.is_empty() => None,
+                None => return ModelPlan::Missing(Slot::Diarizer),
+            }
+        } else {
+            None
+        };
+        ModelPlan::Ready(RunModels {
+            asr: asr.to_owned(),
+            vad: vad.to_owned(),
+            diarization,
+        })
+    }
+}
+
+impl Settings {
+    /// One `key=value` per line, UTF-8. A value that is empty or contains a
+    /// line break is left out so it reads back as that field's default.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        if let Some(asr) = &self.job.asr {
+            push_line(&mut out, "asr", asr);
+        }
+        if let Some(vad) = &self.job.vad {
+            push_line(&mut out, "vad", vad);
+        }
+        push_line(
+            &mut out,
+            "diarize",
+            if self.job.diarize { "true" } else { "false" },
+        );
+        if let Some(diarizer) = &self.job.diarizer {
+            push_line(&mut out, "diarizer", diarizer);
+        }
+        push_line(&mut out, "preset", preset_word(self.view.preset));
+        push_line(&mut out, "mode", mode_word(self.view.theme.mode));
+        push_line(&mut out, "palette", palette_word(self.view.theme.palette));
+        if let Some(family) = self.view.font.body_family() {
+            push_line(&mut out, "font_family", family);
+        }
+        push_line(&mut out, "font_size", &self.view.font.size_px().to_string());
+        push_line(
+            &mut out,
+            "line_height",
+            &self.view.font.line_height_percent().to_string(),
+        );
+        if let Some(folder) = &self.models_folder {
+            push_line(&mut out, "models_folder", folder);
+        }
+        out
+    }
+
+    /// Reads text written by [`Self::encode`]. Never fails: unknown keys are
+    /// ignored, and a missing or invalid value gives that field's default.
+    #[must_use]
+    pub fn decode(text: &str) -> Self {
+        let defaults = FontConfig::default();
+        let mut settings = Self::default();
+        let mut family: Option<String> = None;
+        let mut size = defaults.size_px();
+        let mut line_height = defaults.line_height_percent();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "asr" => settings.job.asr = parse_value(value),
+                "vad" => settings.job.vad = parse_value(value),
+                "diarize" => settings.job.diarize = value != "false",
+                "diarizer" => settings.job.diarizer = parse_value(value),
+                "preset" => settings.view.preset = parse_preset(value),
+                "mode" => settings.view.theme.mode = parse_mode(value),
+                "palette" => settings.view.theme.palette = parse_palette(value),
+                "font_family" => family = parse_value(value),
+                "font_size" => size = parse_size(value).unwrap_or(defaults.size_px()),
+                "line_height" => {
+                    line_height =
+                        parse_line_height(value).unwrap_or(defaults.line_height_percent());
+                }
+                "models_folder" => settings.models_folder = parse_value(value),
+                _ => {}
+            }
+        }
+        settings.view.font = FontConfig::new(family, size, line_height);
+        settings
+    }
+}
+
+fn push_line(out: &mut String, key: &str, value: &str) {
+    if value.is_empty() || value.contains('\n') || value.contains('\r') {
+        return;
+    }
+    out.push_str(key);
+    out.push('=');
+    out.push_str(value);
+    out.push('\n');
+}
+
+fn parse_value(value: &str) -> Option<String> {
+    if value.is_empty() || value.contains('\r') {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn preset_word(preset: ViewPreset) -> &'static str {
+    match preset {
+        ViewPreset::Taku => "taku",
+        ViewPreset::Standard => "standard",
+        ViewPreset::Taidan => "taidan",
+    }
+}
+
+fn parse_preset(word: &str) -> ViewPreset {
+    match word {
+        "standard" => ViewPreset::Standard,
+        "taidan" => ViewPreset::Taidan,
+        _ => ViewPreset::Taku,
+    }
+}
+
+fn mode_word(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::System => "system",
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+    }
+}
+
+fn parse_mode(word: &str) -> ThemeMode {
+    match word {
+        "light" => ThemeMode::Light,
+        "dark" => ThemeMode::Dark,
+        _ => ThemeMode::System,
+    }
+}
+
+fn palette_word(palette: PaletteId) -> &'static str {
+    match palette {
+        PaletteId::Standard => "standard",
+        PaletteId::Catppuccin => "catppuccin",
+        PaletteId::RosePine => "rosepine",
+        PaletteId::Dracula => "dracula",
+    }
+}
+
+fn parse_palette(word: &str) -> PaletteId {
+    match word {
+        "catppuccin" => PaletteId::Catppuccin,
+        "rosepine" => PaletteId::RosePine,
+        "dracula" => PaletteId::Dracula,
+        _ => PaletteId::Standard,
+    }
+}
+
+fn parse_size(value: &str) -> Option<u16> {
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|size| (FontConfig::MIN_SIZE_PX..=FontConfig::MAX_SIZE_PX).contains(size))
+}
+
+fn parse_line_height(value: &str) -> Option<u16> {
+    value.parse::<u16>().ok().filter(|percent| {
+        (FontConfig::MIN_LINE_HEIGHT_PERCENT..=FontConfig::MAX_LINE_HEIGHT_PERCENT)
+            .contains(percent)
+    })
+}
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;

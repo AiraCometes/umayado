@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+pub mod speakers;
+
 /// What a model must be able to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
@@ -25,6 +27,9 @@ impl Task {
 
 /// The one rate every stage after the decoder works at, in Hz.
 pub const RATE: u32 = 16_000;
+
+/// Padding the VAD adds before and after each region.
+pub const SPEECH_PAD_MS: i32 = 200;
 
 const SAMPLES_LIMIT: f64 = 18_446_744_073_709_551_616.0;
 

@@ -5,8 +5,15 @@ examine_globs = [
   "crates/umayado-decode/src/resample.rs",
   "crates/umayado-models/src/gguf.rs",
   "crates/umayado-models/src/lib.rs",
-  "crates/umayado/src/speakers.rs",
+  "crates/umayado-core/src/speakers.rs",
   "crates/umayado/src/resume.rs",
+  "crates/umayado-ui-model/src/eta.rs",
+  "crates/umayado-ui-model/src/layout.rs",
+  "crates/umayado-ui-model/src/projection.rs",
+  "crates/umayado-ui-model/src/protocol.rs",
+  "crates/umayado-ui-model/src/session.rs",
+  "crates/umayado-ui-model/src/settings.rs",
+  "crates/umayado-ui-model/src/theme.rs",
 ]
 
 exclude_re = [

@@ -42,7 +42,20 @@ const USAGE: &str = "\
 ";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
+    match umayado::supervisor::adopt_inherited_worker_pipes() {
+        Ok(Some((commands, events))) => return worker_pipes(commands, events),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("worker のパイプを使えません: {error}");
+            return if error.kind() == std::io::ErrorKind::InvalidInput {
+                ExitCode::from(2)
+            } else {
+                ExitCode::from(1)
+            };
+        }
+    }
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut args = args.into_iter();
     match parse(&mut args) {
         Ok(Command::Help) => {
             print!("{USAGE}");
@@ -53,6 +66,20 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn worker_pipes(commands: std::fs::File, events: std::fs::File) -> ExitCode {
+    let dll = match program_folder() {
+        Ok(folder) => folder.join("speech.dll"),
+        Err(refusal) => return fail(&refusal),
+    };
+    match umayado::worker::serve(commands, events, &dll) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("worker が失敗しました: {error}");
+            ExitCode::from(1)
         }
     }
 }
