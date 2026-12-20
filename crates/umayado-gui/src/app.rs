@@ -60,6 +60,14 @@ pub(crate) enum Popover {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notice {
+    Banner,
+    Failure,
+    Settings,
+    Local,
+}
+
 #[derive(Clone)]
 struct ModelOption {
     id: String,
@@ -760,6 +768,40 @@ impl UiState {
             && let Some(id) = &models.diarization
         {
             self.settings.job.diarizer = Some(id.clone());
+        }
+    }
+
+    /// The one notice the strip shows. Others wait behind it until it is
+    /// dismissed, so closing never drops one that was not on screen.
+    fn notice(&self) -> Option<(Notice, String)> {
+        if let Some(banner) = self.session.banner() {
+            return Some((Notice::Banner, banner.japanese().to_owned()));
+        }
+        if let SessionState::Failed { failure, .. } = self.session.state()
+            && !self.failure_hidden
+        {
+            let message = match failure {
+                Failure::Refused(reason) => reason.clone(),
+                Failure::Crashed { code: Some(code) } => {
+                    format!("処理が中断されました（終了コード {code}）。")
+                }
+                Failure::Crashed { code: None } => "処理が中断されました。".to_owned(),
+            };
+            return Some((Notice::Failure, message));
+        }
+        let settings = self.settings_error.clone();
+        let local = self.local_error.clone();
+        settings
+            .map(|error| (Notice::Settings, error))
+            .or(local.map(|error| (Notice::Local, error)))
+    }
+
+    fn dismiss(&mut self, notice: Notice) {
+        match notice {
+            Notice::Banner => self.dispatch(UiAction::DismissBanner),
+            Notice::Failure => self.failure_hidden = true,
+            Notice::Settings => self.settings_error = None,
+            Notice::Local => self.local_error = None,
         }
     }
 
@@ -1494,41 +1536,17 @@ fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) 
 
 fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    if let Some(banner) = s.session.banner() {
-        let close = danger_strip_action("banner-dismiss", "閉じる", &t)
-            .on_press(|state: &mut UiState| state.dispatch(UiAction::DismissBanner));
-        return danger_strip("strip-banner", banner.japanese(), &t, vec![close]);
-    }
-    if let SessionState::Failed { failure, .. } = s.session.state()
-        && !s.failure_hidden
-    {
-        let message = match failure {
-            Failure::Refused(reason) => reason.clone(),
-            Failure::Crashed { code } => match code {
-                Some(code) => format!("処理が中断されました（終了コード {code}）。"),
-                None => "処理が中断されました。".to_owned(),
-            },
-        };
+    if let Some((notice, message)) = s.notice() {
         let mut actions = Vec::new();
-        if s.session.state().resumable_job().is_some() {
+        if notice == Notice::Failure && s.session.state().resumable_job().is_some() {
             let resume = danger_strip_action("failure-resume", "再開", &t)
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
             actions.push(resume);
         }
-        let close = danger_strip_action("failure-dismiss", "閉じる", &t)
-            .on_press(|state: &mut UiState| state.failure_hidden = true);
+        let close = danger_strip_action("notice-dismiss", "閉じる", &t)
+            .on_press(move |state: &mut UiState| state.dismiss(notice));
         actions.push(close);
-        return danger_strip("strip-failure", &message, &t, actions);
-    }
-    if let Some(error) = &s.settings_error {
-        let close = danger_strip_action("settings-error-dismiss", "閉じる", &t)
-            .on_press(|state: &mut UiState| state.settings_error = None);
-        return danger_strip("strip-settings-error", error, &t, vec![close]);
-    }
-    if let Some(error) = &s.local_error {
-        let close = danger_strip_action("local-error-dismiss", "閉じる", &t)
-            .on_press(|state: &mut UiState| state.local_error = None);
-        return danger_strip("strip-local-error", error, &t, vec![close]);
+        return danger_strip("strip-notice", &message, &t, actions);
     }
 
     let rows = s.projection.rows().len();
@@ -2637,20 +2655,8 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.popover = None;
             return true;
         }
-        if s.session.banner().is_some() {
-            s.dispatch(UiAction::DismissBanner);
-            return true;
-        }
-        if s.settings_error.is_some() {
-            s.settings_error = None;
-            return true;
-        }
-        if s.local_error.is_some() {
-            s.local_error = None;
-            return true;
-        }
-        if matches!(s.session.state(), SessionState::Failed { .. }) && !s.failure_hidden {
-            s.failure_hidden = true;
+        if let Some((notice, _)) = s.notice() {
+            s.dismiss(notice);
             return true;
         }
         return false;
@@ -2738,6 +2744,22 @@ mod tests {
                 .into_iter()
                 .map(move |mode| ThemeSelection { mode, palette }.resolve(false))
         })
+    }
+
+    #[test]
+    fn closing_a_notice_leaves_the_ones_behind_it() {
+        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), PathBuf::new(), false, None);
+        state.load_failed_fixture();
+        state.settings_error = Some("保存できません".to_owned());
+        state.local_error = Some("開けません".to_owned());
+        let mut seen = Vec::new();
+        while let Some((notice, _)) = state.notice() {
+            seen.push(notice);
+            state.dismiss(notice);
+        }
+        assert_eq!(seen, [Notice::Failure, Notice::Settings, Notice::Local]);
     }
 
     #[test]
