@@ -177,23 +177,17 @@ impl Settings {
                 "asr" => settings.job.asr = parse_value(value),
                 "vad" => settings.job.vad = parse_value(value),
                 "diarize" => {
-                    settings.job.diarize = match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => JobSettings::default().diarize,
-                    };
+                    settings.job.diarize = value != "false";
                 }
                 "diarizer" => settings.job.diarizer = parse_value(value),
                 "preset" => {
-                    settings.view.preset = parse_preset(value).unwrap_or_default();
+                    settings.view.preset = parse_preset(value);
                 }
                 "mode" => {
-                    settings.view.theme.mode =
-                        parse_mode(value).unwrap_or(ThemeSelection::default().mode);
+                    settings.view.theme.mode = parse_mode(value);
                 }
                 "palette" => {
-                    settings.view.theme.palette =
-                        parse_palette(value).unwrap_or(ThemeSelection::default().palette);
+                    settings.view.theme.palette = parse_palette(value);
                 }
                 "font_family" => family = parse_value(value),
                 "font_size" => {
@@ -237,12 +231,11 @@ fn preset_word(preset: ViewPreset) -> &'static str {
     }
 }
 
-fn parse_preset(word: &str) -> Option<ViewPreset> {
+fn parse_preset(word: &str) -> ViewPreset {
     match word {
-        "taku" => Some(ViewPreset::Taku),
-        "standard" => Some(ViewPreset::Standard),
-        "taidan" => Some(ViewPreset::Taidan),
-        _ => None,
+        "standard" => ViewPreset::Standard,
+        "taidan" => ViewPreset::Taidan,
+        _ => ViewPreset::Taku,
     }
 }
 
@@ -254,12 +247,11 @@ fn mode_word(mode: ThemeMode) -> &'static str {
     }
 }
 
-fn parse_mode(word: &str) -> Option<ThemeMode> {
+fn parse_mode(word: &str) -> ThemeMode {
     match word {
-        "system" => Some(ThemeMode::System),
-        "light" => Some(ThemeMode::Light),
-        "dark" => Some(ThemeMode::Dark),
-        _ => None,
+        "light" => ThemeMode::Light,
+        "dark" => ThemeMode::Dark,
+        _ => ThemeMode::System,
     }
 }
 
@@ -272,13 +264,12 @@ fn palette_word(palette: PaletteId) -> &'static str {
     }
 }
 
-fn parse_palette(word: &str) -> Option<PaletteId> {
+fn parse_palette(word: &str) -> PaletteId {
     match word {
-        "standard" => Some(PaletteId::Standard),
-        "catppuccin" => Some(PaletteId::Catppuccin),
-        "rosepine" => Some(PaletteId::RosePine),
-        "dracula" => Some(PaletteId::Dracula),
-        _ => None,
+        "catppuccin" => PaletteId::Catppuccin,
+        "rosepine" => PaletteId::RosePine,
+        "dracula" => PaletteId::Dracula,
+        _ => PaletteId::Standard,
     }
 }
 
