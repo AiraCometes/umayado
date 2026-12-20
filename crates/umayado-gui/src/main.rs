@@ -27,8 +27,13 @@ fn main() {
         .and_then(|index| args.get(index + 1))
         .map(PathBuf::from);
     let capture_requested = capture_dir.is_some();
-    let host: Box<dyn bridge::WorkerHost> = if capture_requested {
-        Box::new(bridge::DemoWorkerHost::for_capture())
+    let capture_gate = capture_requested.then(|| {
+        Arc::new(bridge::CaptureGate::new(
+            bridge::CAPTURE_INITIAL_REGION_LIMIT,
+        ))
+    });
+    let host: Box<dyn bridge::WorkerHost> = if let Some(gate) = capture_gate.as_ref() {
+        Box::new(bridge::DemoWorkerHost::for_capture(Arc::clone(gate)))
     } else {
         app::host_for(demo)
     };
@@ -76,11 +81,16 @@ fn main() {
         })
         .on_ready(move |window| {
             if let Some(dir) = capture_dir.clone() {
+                let Some(gate) = capture_gate.as_ref() else {
+                    eprintln!("CAPTURE_SUITE_ERROR missing capture gate");
+                    std::process::exit(1);
+                };
                 if let Err(error) = capture::spawn_coordinator(
                     handle_ready.clone(),
                     window.clone(),
                     Arc::clone(&first_drawn),
                     dir,
+                    Arc::clone(gate),
                 ) {
                     eprintln!("CAPTURE_SUITE_ERROR spawn coordinator: {error}");
                     std::process::exit(1);

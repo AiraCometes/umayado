@@ -13,17 +13,19 @@ use umayado_ui_model::session::UiAction;
 use umayado_ui_model::theme::{PaletteId, ThemeMode};
 
 use crate::app::{ActiveScreen, Probe, SettingsSection, UiState};
+use crate::bridge::CaptureGate;
 
 pub(crate) fn spawn_coordinator(
     handle: AppHandle<UiState>,
     window: WindowHandle,
     first_drawn: Arc<AtomicBool>,
     out_dir: PathBuf,
+    gate: Arc<CaptureGate>,
 ) -> std::io::Result<()> {
     thread::Builder::new()
         .name("umayado-capture".to_owned())
         .spawn(
-            move || match run_capture(&handle, &window, &first_drawn, &out_dir) {
+            move || match run_capture(&handle, &window, &first_drawn, &out_dir, &gate) {
                 Ok(()) => {
                     println!("CAPTURE_SUITE_OK {}", out_dir.display());
                     handle.quit();
@@ -42,6 +44,7 @@ fn run_capture(
     window: &WindowHandle,
     first_drawn: &AtomicBool,
     out_dir: &Path,
+    gate: &CaptureGate,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir)
         .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
@@ -211,7 +214,7 @@ fn run_capture(
     )?;
     shot(handle, out_dir, "04-streaming-taku-light-1000x700.png")?;
 
-    check_scroll_behavior(handle)?;
+    check_scroll_behavior(handle, gate)?;
 
     update(handle, |state| {
         state.dispatch(UiAction::DropFiles(vec![PathBuf::from(
@@ -442,7 +445,8 @@ fn set_taku_appearance(state: &mut UiState, mode: ThemeMode, palette: PaletteId)
     state.set_capture_view(ViewPreset::Taku, mode, palette, FontConfig::default());
 }
 
-fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
+fn check_scroll_behavior(handle: &AppHandle<UiState>, gate: &CaptureGate) -> Result<(), String> {
+    gate.raise_to(18);
     wait_for(handle, Duration::from_secs(5), "overflow rows", |probe| {
         probe.running && probe.rows >= 18 && probe.provisional >= 1
     })?;
@@ -458,6 +462,7 @@ fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
     }
     let rows_before = probe(handle).map_or(0, |probe| probe.rows);
     let target_rows = rows_before + 2;
+    gate.raise_to(rows_before + 2);
     wait_for(
         handle,
         Duration::from_secs(5),
@@ -492,6 +497,7 @@ fn check_scroll_behavior(handle: &AppHandle<UiState>) -> Result<(), String> {
     }
     let current = probe(handle).map_or(target_rows, |probe| probe.rows);
     let follow_rows = current + 2;
+    gate.raise_to(current + 2);
     wait_for(
         handle,
         Duration::from_secs(5),

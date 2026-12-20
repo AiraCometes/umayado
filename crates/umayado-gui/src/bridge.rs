@@ -2,7 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -179,29 +179,52 @@ impl WorkerHost for ProcessWorkerHost {
 
 const DEMO_TICKS: u64 = 44;
 const CAPTURE_TICKS: u64 = 72;
+pub(crate) const CAPTURE_INITIAL_REGION_LIMIT: usize = 14;
+
+pub(crate) struct CaptureGate {
+    limit: AtomicUsize,
+}
+
+impl CaptureGate {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit: AtomicUsize::new(limit),
+        }
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn raise_to(&self, limit: usize) {
+        self.limit.fetch_max(limit, Ordering::AcqRel);
+    }
+}
 
 pub(crate) struct DemoWorkerHost {
     actions: Option<ActionSink>,
     sender: Option<Sender<HostCommand>>,
     kill: Arc<AtomicBool>,
     ticks: u64,
+    gate: Option<Arc<CaptureGate>>,
 }
 
 impl DemoWorkerHost {
     pub(crate) fn new() -> Self {
-        Self::with_ticks(DEMO_TICKS)
+        Self::with_ticks(DEMO_TICKS, None)
     }
 
-    pub(crate) fn for_capture() -> Self {
-        Self::with_ticks(CAPTURE_TICKS)
+    pub(crate) fn for_capture(gate: Arc<CaptureGate>) -> Self {
+        Self::with_ticks(CAPTURE_TICKS, Some(gate))
     }
 
-    fn with_ticks(ticks: u64) -> Self {
+    fn with_ticks(ticks: u64, gate: Option<Arc<CaptureGate>>) -> Self {
         Self {
             actions: None,
             sender: None,
             kill: Arc::new(AtomicBool::new(false)),
             ticks,
+            gate,
         }
     }
 }
@@ -223,9 +246,10 @@ impl WorkerHost for DemoWorkerHost {
             let kill = Arc::clone(&self.kill);
             let fallback = Arc::clone(&actions);
             let ticks = self.ticks;
+            let gate = self.gate.clone();
             let spawned = thread::Builder::new()
                 .name("umayado-demo-worker".to_owned())
-                .spawn(move || run_demo_worker(command, receiver, kill, actions, ticks));
+                .spawn(move || run_demo_worker(command, receiver, kill, actions, ticks, gate));
             if spawned.is_err() {
                 fallback(UiAction::WorkerEvent(WorkerEvent::Refused(
                     "デモ用ワーカーを起動できませんでした。".to_owned(),
@@ -283,12 +307,32 @@ fn wait_for_command(
     }
 }
 
+fn wait_for_gate(
+    receiver: &Receiver<HostCommand>,
+    kill: &AtomicBool,
+    gate: &CaptureGate,
+    next_region: usize,
+) -> WaitOutcome {
+    loop {
+        if next_region < gate.limit() {
+            return WaitOutcome::Elapsed;
+        }
+        match wait_for_command(receiver, kill, Duration::from_millis(20)) {
+            WaitOutcome::Elapsed => {}
+            WaitOutcome::Killed => return WaitOutcome::Killed,
+            WaitOutcome::Command(HostCommand::Start(_)) => {}
+            WaitOutcome::Command(command) => return WaitOutcome::Command(command),
+        }
+    }
+}
+
 fn run_demo_worker(
     start: HostCommand,
     receiver: Receiver<HostCommand>,
     kill: Arc<AtomicBool>,
     sink: ActionSink,
     ticks: u64,
+    gate: Option<Arc<CaptureGate>>,
 ) {
     let HostCommand::Start(spec) = start else {
         return;
@@ -299,6 +343,26 @@ fn run_demo_worker(
             code,
             journal_exists,
         });
+    };
+    let handle_wait = |outcome: WaitOutcome| -> bool {
+        match outcome {
+            WaitOutcome::Elapsed => false,
+            WaitOutcome::Killed => {
+                exit(None, false);
+                true
+            }
+            WaitOutcome::Command(HostCommand::Pause) => {
+                emit(WorkerEvent::Paused);
+                exit(Some(0), true);
+                true
+            }
+            WaitOutcome::Command(HostCommand::Cancel) => {
+                emit(WorkerEvent::Cancelled);
+                exit(Some(0), true);
+                true
+            }
+            WaitOutcome::Command(HostCommand::Start(_)) => false,
+        }
     };
 
     let lower = spec.input.as_path().to_string_lossy().to_lowercase();
@@ -317,8 +381,15 @@ fn run_demo_worker(
     let total = demo_data::live_total(&script);
     let mut next_region = 0usize;
     let mut next_settled = 0usize;
+    let mut tick = 0u64;
 
-    for tick in 1..=ticks {
+    while tick < ticks {
+        if let Some(gate) = gate.as_deref() {
+            let outcome = wait_for_gate(&receiver, &kill, gate, next_region);
+            if handle_wait(outcome) {
+                return;
+            }
+        }
         match wait_for_command(&receiver, &kill, Duration::from_millis(140)) {
             WaitOutcome::Elapsed => {}
             WaitOutcome::Killed => {
@@ -340,13 +411,20 @@ fn run_demo_worker(
             },
         }
 
+        tick += 1;
         let decoded = SamplePos::new(total.index().saturating_mul(tick) / ticks);
         emit(WorkerEvent::Progress(Progress {
             decoded,
             total: Some(total),
             replayed: false,
         }));
-        while next_region < script.len() && script[next_region].span.end() <= decoded {
+        let limit = gate
+            .as_deref()
+            .map_or(script.len(), |gate| gate.limit().min(script.len()));
+        while next_region < script.len()
+            && next_region < limit
+            && script[next_region].span.end() <= decoded
+        {
             emit(WorkerEvent::RegionHeard(demo_data::heard_region(
                 next_region,
                 &script,
@@ -367,6 +445,12 @@ fn run_demo_worker(
     }
 
     while next_region < script.len() {
+        if let Some(gate) = gate.as_deref() {
+            let outcome = wait_for_gate(&receiver, &kill, gate, next_region);
+            if handle_wait(outcome) {
+                return;
+            }
+        }
         emit(WorkerEvent::RegionHeard(demo_data::heard_region(
             next_region,
             &script,
@@ -387,6 +471,14 @@ fn run_demo_worker(
         total: Some(total),
         replayed: false,
     }));
+    if let Some(gate) = gate.as_deref()
+        && next_region >= gate.limit()
+    {
+        let outcome = wait_for_gate(&receiver, &kill, gate, next_region);
+        if handle_wait(outcome) {
+            return;
+        }
+    }
     emit(WorkerEvent::Finished(Summary {
         lines: script.len() as u64,
         length: total,
