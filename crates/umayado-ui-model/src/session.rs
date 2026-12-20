@@ -163,14 +163,17 @@ impl SessionState {
         }
     }
 
+    /// The job that can go on with the settings it had. A refused one cannot,
+    /// even with a journal: a journal made with other models is one reason to
+    /// refuse, so its settings have to be open to change.
     #[must_use]
     pub fn resumable_job(&self) -> Option<&JobSpec> {
         match self {
             Self::Paused(spec)
             | Self::Failed {
                 spec,
+                failure: Failure::Crashed { .. },
                 resumable: true,
-                ..
             } => Some(spec),
             _ => None,
         }
@@ -255,31 +258,16 @@ impl Session {
     }
 
     /// The chosen recording when a job can be set up: the session is idle, or
-    /// the last job failed and setting it up again can help. A refused job
-    /// needs its settings back even with a journal, since a journal made with
-    /// other models is one reason to refuse.
+    /// the last job failed and cannot simply go on.
     #[must_use]
     pub fn setup_input(&self) -> Option<&JobPath> {
         match &self.state {
-            SessionState::Idle
-            | SessionState::Failed {
-                resumable: false, ..
+            SessionState::Idle | SessionState::Failed { .. }
+                if self.state.resumable_job().is_none() =>
+            {
+                self.input.as_ref()
             }
-            | SessionState::Failed {
-                failure: Failure::Refused(_),
-                ..
-            } => self.input.as_ref(),
-            SessionState::Running(_)
-            | SessionState::Pausing(_)
-            | SessionState::Paused(_)
-            | SessionState::Discarding(_)
-            | SessionState::Cancelling { .. }
-            | SessionState::Completed { .. }
-            | SessionState::Failed {
-                failure: Failure::Crashed { .. },
-                resumable: true,
-                ..
-            } => None,
+            _ => None,
         }
     }
 

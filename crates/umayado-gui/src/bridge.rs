@@ -809,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn gui_discard_failure_keeps_the_job_resumable_with_the_reason() {
+    fn gui_discard_failure_lets_the_job_be_set_up_again() {
         let mut host = ScriptedHost::new(Err("消せません".to_owned()));
         let (mut session, sink, queue) = started_session(&mut host);
         apply_action(&mut session, &mut host, &sink, &queue, UiAction::Pause);
@@ -847,7 +847,7 @@ mod tests {
                 resumable: true,
             }
         );
-        assert!(session.state().resumable_job().is_some());
+        assert!(session.setup_input().is_some());
     }
 
     #[cfg(windows)]

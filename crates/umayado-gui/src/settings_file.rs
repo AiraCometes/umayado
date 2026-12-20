@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use umayado_ui_model::settings::Settings;
 
@@ -24,8 +25,11 @@ pub(crate) fn load(path: &Path) -> Result<Settings, String> {
     }
 }
 
+static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
 /// Writes a temporary file beside `path` and renames it into place, creating
-/// the folder when needed.
+/// the folder when needed. The temporary name is this save's own, so two open
+/// windows cannot publish each other's half-written settings.
 pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path
         .parent()
@@ -34,7 +38,8 @@ pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(".tmp");
+    let serial = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    temporary.push(format!(".{}-{serial}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
     fs::write(&temporary, settings.encode()).map_err(|error| error.to_string())?;
     if let Err(error) = fs::rename(&temporary, path) {
@@ -46,8 +51,6 @@ pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use umayado_ui_model::layout::{FontConfig, ViewPreset};
     use umayado_ui_model::settings::{JobSettings, Settings, ViewSettings};
     use umayado_ui_model::theme::{PaletteId, ThemeMode, ThemeSelection};
@@ -98,6 +101,34 @@ mod tests {
         }
     }
 
+    /// The name of the one file beside `path`, so a left temporary file fails.
+    fn only_file_in(path: &Path) -> String {
+        let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        names.concat()
+    }
+
+    #[test]
+    fn two_savers_never_publish_each_others_settings() {
+        let dir = TempDir::new();
+        let path = dir.join("settings.txt");
+        for _ in 0..100 {
+            let (first, second) = (sample("first"), sample("second"));
+            let (saved_first, saved_second) = std::thread::scope(|scope| {
+                let one = scope.spawn(|| save(&path, &first).is_ok());
+                let two = scope.spawn(|| save(&path, &second).is_ok());
+                (one.join().unwrap(), two.join().unwrap())
+            });
+            let kept = load(&path).unwrap();
+            assert!(saved_first || saved_second);
+            assert!((saved_first && kept == first) || (saved_second && kept == second));
+        }
+        assert_eq!(only_file_in(&path), "settings.txt");
+    }
+
     #[test]
     fn a_missing_file_gives_the_defaults() {
         let dir = TempDir::new();
@@ -111,7 +142,7 @@ mod tests {
         let settings = sample("demo/parakeet@v1:Q8_0");
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), Ok(settings));
-        assert!(!PathBuf::from(format!("{}.tmp", path.display())).exists());
+        assert_eq!(only_file_in(&path), "settings.txt");
     }
 
     #[test]

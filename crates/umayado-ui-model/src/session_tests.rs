@@ -440,7 +440,7 @@ fn discarding_refuses_files_and_ignores_job_controls_until_done() {
 }
 
 #[test]
-fn a_failed_discard_keeps_the_job_resumable_with_the_reason() {
+fn a_failed_discard_can_be_set_up_again_and_says_the_reason() {
     let mut session = running();
     session.handle(says(WorkerEvent::Paused));
     session.handle(exited(0));
@@ -457,9 +457,9 @@ fn a_failed_discard_keeps_the_job_resumable_with_the_reason() {
             resumable: true,
         }
     );
-    assert_eq!(session.state().resumable_job(), Some(&spec()));
+    assert_eq!(session.handle(UiAction::Resume), []);
     assert_eq!(
-        session.handle(UiAction::Resume),
+        session.handle(UiAction::Start),
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(2)),
@@ -568,6 +568,11 @@ fn setup_input_is_the_chosen_file_only_when_a_job_can_be_set_up() {
         refused.setup_input(),
         Some(&input),
         "refused with a journal"
+    );
+    assert_eq!(
+        refused.handle(UiAction::Resume),
+        [],
+        "the settings on screen may differ from the refused job's"
     );
 
     let mut fresh = running;

@@ -347,6 +347,9 @@ pub(crate) struct UiState {
     panel_input: Option<JobPath>,
     settings_path: Option<PathBuf>,
     settings_write_failed: bool,
+    /// Stays until it is closed or a save works. `local_error` goes with the
+    /// next action, which would hide that settings are not being kept.
+    settings_error: Option<String>,
     sleep_guard: Option<KeepAwakeGuard>,
     failure_hidden: bool,
     local_error: Option<String>,
@@ -475,9 +478,10 @@ impl UiState {
             panel_input: None,
             settings_path,
             settings_write_failed: false,
+            settings_error: load_error,
             sleep_guard: None,
             failure_hidden: false,
-            local_error: load_error,
+            local_error: None,
             queued_actions: Arc::new(Mutex::new(Vec::new())),
         };
         if prepare_demo {
@@ -645,6 +649,9 @@ impl UiState {
         ) {
             self.failure_hidden = false;
         }
+        if matches!(&action, UiAction::PickFile(_) | UiAction::DropFiles(_)) {
+            self.panel_input = None;
+        }
         if let UiAction::Pause = &action
             && matches!(self.session.state(), SessionState::Running(_))
         {
@@ -762,15 +769,13 @@ impl UiState {
         };
         match settings_file::save(&path, &self.settings) {
             Ok(()) => {
-                if self.settings_write_failed {
-                    self.settings_write_failed = false;
-                    self.local_error = None;
-                }
+                self.settings_write_failed = false;
+                self.settings_error = None;
             }
             Err(error) => {
                 if !self.settings_write_failed {
                     self.settings_write_failed = true;
-                    self.local_error = Some(format!("設定を保存できませんでした: {error}"));
+                    self.settings_error = Some(format!("設定を保存できませんでした: {error}"));
                 }
             }
         }
@@ -1312,7 +1317,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
         SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
         SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-        SessionState::Failed { .. } if s.session.setup_input().is_none() => {
+        SessionState::Failed { .. } if state.resumable_job().is_some() => {
             Some(("再開", Some(UiAction::Resume)))
         }
         SessionState::Idle | SessionState::Completed { .. } | SessionState::Failed { .. } => None,
@@ -1505,7 +1510,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             },
         };
         let mut actions = Vec::new();
-        if s.session.setup_input().is_none() {
+        if s.session.state().resumable_job().is_some() {
             let resume = danger_strip_action("failure-resume", "再開", &t)
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
             actions.push(resume);
@@ -1514,6 +1519,11 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .on_press(|state: &mut UiState| state.failure_hidden = true);
         actions.push(close);
         return danger_strip("strip-failure", &message, &t, actions);
+    }
+    if let Some(error) = &s.settings_error {
+        let close = danger_strip_action("settings-error-dismiss", "閉じる", &t)
+            .on_press(|state: &mut UiState| state.settings_error = None);
+        return danger_strip("strip-settings-error", error, &t, vec![close]);
     }
     if let Some(error) = &s.local_error {
         let close = danger_strip_action("local-error-dismiss", "閉じる", &t)
@@ -2472,7 +2482,7 @@ fn diarization_section(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .color(color(t.ink_secondary)),
         );
         children.push(folder_line(&s.models_folder, &t));
-    } else if s.settings.job.diarize && options.len() > 1 {
+    } else if s.settings.job.diarize {
         let selected = s.settings.job.settled(Slot::Diarizer, &installed);
         for (index, option) in options.iter().enumerate() {
             let key = format!("diarization-option-{index}");
@@ -2631,6 +2641,10 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.dispatch(UiAction::DismissBanner);
             return true;
         }
+        if s.settings_error.is_some() {
+            s.settings_error = None;
+            return true;
+        }
         if s.local_error.is_some() {
             s.local_error = None;
             return true;
@@ -2654,10 +2668,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.dispatch(UiAction::Pause);
                 true
             }
-            SessionState::Paused(_)
-            | SessionState::Failed {
-                resumable: true, ..
-            } => {
+            state if state.resumable_job().is_some() => {
                 s.dispatch(UiAction::Resume);
                 true
             }
