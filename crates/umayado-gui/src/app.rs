@@ -1364,7 +1364,8 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         None => ("ファイル未選択".to_owned(), t.ink_secondary, 400.0),
     };
 
-    let job_model = state_spec(state).map(|spec| {
+    let shown_spec = state_spec(state).filter(|_| s.session.setup_input().is_none());
+    let job_model = shown_spec.map(|spec| {
         text(clip_chars(&short_choice(&spec.models.asr), 24))
             .key("job-model")
             .font(text_style(CONTROL_FONT))
