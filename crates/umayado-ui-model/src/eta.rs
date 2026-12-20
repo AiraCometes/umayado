@@ -286,6 +286,8 @@ mod tests {
         eta.update(0, replay(2_400, HOUR));
         let now = eta.update(2_000, new_work(2_401, HOUR));
         assert_eq!(now.eta_seconds, None, "40 minutes at that speed");
+        let now = eta.update(2_900, new_work(2_409, HOUR));
+        assert_eq!(now.eta_seconds, None, "still under ten seconds of audio");
         let now = eta.update(3_000, new_work(2_415, HOUR));
         assert_eq!(now.eta_seconds, Some(237));
     }
