@@ -5,17 +5,63 @@
 //! second worker can start while the first still holds the journal.
 
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::protocol::{HostCommand, JobPath, JobSpec, ModelSelection, Summary, WorkerEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
 
+/// Why a typed output file name cannot be used as a file name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputNameError {
+    Empty,
+    ReservedName,
+    ForbiddenChar,
+    TrailingDot,
+}
+
+impl OutputNameError {
+    #[must_use]
+    pub const fn japanese(&self) -> &'static str {
+        match self {
+            Self::Empty => "出力ファイル名を入力してください。",
+            Self::ReservedName => "出力ファイル名に . や .. は使えません。",
+            Self::ForbiddenChar => "ファイル名に使えない文字が含まれています。",
+            Self::TrailingDot => "ファイル名の末尾に . や空白は置けません。",
+        }
+    }
+}
+
+/// Joins a user-typed file name onto `dir` after checking it is a plain file
+/// name that Windows and the worker can both open.
+pub fn compose_output_path(dir: &Path, file_name: &str) -> Result<PathBuf, OutputNameError> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty() {
+        return Err(OutputNameError::Empty);
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(OutputNameError::ReservedName);
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err(OutputNameError::TrailingDot);
+    }
+    if trimmed.chars().any(|ch| {
+        matches!(
+            ch,
+            '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+        )
+    }) {
+        return Err(OutputNameError::ForbiddenChar);
+    }
+    Ok(dir.join(trimmed))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     DropFiles(Vec<PathBuf>),
     PickFile(PathBuf),
+    SetOutput(PathBuf),
     SelectModels(ModelSelection),
     Start,
     Pause,
@@ -237,6 +283,8 @@ pub struct Session {
     state: SessionState,
     next_job_id: u64,
     input: Option<JobPath>,
+    /// Always set and cleared together with `input`.
+    output: Option<JobPath>,
     models: Option<ModelSelection>,
     banner: Option<Banner>,
 }
@@ -257,6 +305,12 @@ impl Session {
         self.input.as_ref()
     }
 
+    /// The output path currently chosen for `input`.
+    #[must_use]
+    pub fn output(&self) -> Option<&JobPath> {
+        self.output.as_ref()
+    }
+
     /// The chosen recording when a job can be set up: the session is idle, or
     /// the last job failed and cannot simply go on.
     #[must_use]
@@ -269,6 +323,13 @@ impl Session {
             }
             _ => None,
         }
+    }
+
+    /// The output path that goes with [`Self::setup_input`].
+    #[must_use]
+    pub fn setup_output(&self) -> Option<&JobPath> {
+        self.setup_input()?;
+        self.output.as_ref()
     }
 
     #[must_use]
@@ -302,6 +363,7 @@ impl Session {
                 (Some(_), false) => self.refuse(Banner::ManyFiles),
             },
             UiAction::PickFile(path) => self.choose(path),
+            UiAction::SetOutput(path) => self.set_output(path),
             UiAction::SelectModels(models) => {
                 self.models = Some(models);
                 self.banner = self.banner.filter(|banner| *banner != Banner::NoModels);
@@ -390,9 +452,29 @@ impl Session {
         match JobPath::try_from(path) {
             Err(_) => self.refuse(Banner::PathNotUnicode),
             Ok(input) => {
+                self.output = Some(input.default_output());
                 self.input = Some(input);
                 self.banner = None;
                 self.stay(SessionState::Idle)
+            }
+        }
+    }
+
+    fn set_output(&mut self, path: PathBuf) -> Vec<SessionEffect> {
+        if self.is_busy() {
+            return self.refuse(Banner::Busy);
+        }
+        if self.input.is_none() {
+            return Vec::new();
+        }
+        match JobPath::try_from(path) {
+            Err(_) => self.refuse(Banner::PathNotUnicode),
+            Ok(output) => {
+                self.output = Some(output);
+                self.banner = self
+                    .banner
+                    .filter(|banner| !matches!(banner, Banner::PathNotUnicode | Banner::NoInput));
+                Vec::new()
             }
         }
     }
@@ -408,7 +490,10 @@ impl Session {
             return self.refuse(Banner::NoModels);
         };
         self.run(JobSpec {
-            output: input.default_output(),
+            output: self
+                .output
+                .clone()
+                .unwrap_or_else(|| input.default_output()),
             input,
             models,
         })

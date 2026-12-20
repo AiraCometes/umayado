@@ -47,9 +47,22 @@ fn settings() -> impl Strategy<Value = Settings> {
         proptest::option::of(clean_text()),
         any::<u16>(),
         any::<u16>(),
+        proptest::option::of(clean_text()),
     )
         .prop_map(
-            |(asr, vad, diarize, diarizer, preset, mode, palette, family, size, line_height)| {
+            |(
+                asr,
+                vad,
+                diarize,
+                diarizer,
+                preset,
+                mode,
+                palette,
+                family,
+                size,
+                line_height,
+                models_folder,
+            )| {
                 Settings {
                     job: JobSettings {
                         asr,
@@ -62,6 +75,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                         theme: ThemeSelection { mode, palette },
                         font: FontConfig::new(family, size, line_height),
                     },
+                    models_folder,
                 }
             },
         )
@@ -80,6 +94,7 @@ fn defaults_are_taku_system_standard_and_diarize_on() {
     assert_eq!(settings.view.font.body_family(), None);
     assert_eq!(settings.view.font.size_px(), 15);
     assert_eq!(settings.view.font.line_height_percent(), 160);
+    assert_eq!(settings.models_folder, None);
     assert_eq!(Settings::decode(""), settings);
 }
 
@@ -204,13 +219,43 @@ fn empty_values_are_not_written_and_read_as_missing() {
             diarizer: Some(String::new()),
         },
         view: ViewSettings::default(),
+        models_folder: Some(String::new()),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("asr="));
     assert!(!encoded.contains("diarizer="));
+    assert!(!encoded.contains("models_folder="));
     let decoded = Settings::decode(&encoded);
     assert_eq!(decoded.job.asr, None);
     assert_eq!(decoded.job.diarizer, None);
+    assert_eq!(decoded.models_folder, None);
+}
+
+#[test]
+fn a_models_folder_round_trips_and_bad_values_are_dropped() {
+    let settings = Settings {
+        models_folder: Some("D:\\models\\gguf".to_owned()),
+        ..Settings::default()
+    };
+    let encoded = settings.encode();
+    assert!(encoded.contains("models_folder=D:\\models\\gguf\n"));
+    assert_eq!(
+        Settings::decode(&encoded).models_folder.as_deref(),
+        Some("D:\\models\\gguf")
+    );
+    assert_eq!(
+        Settings::decode("models_folder=a=b\n")
+            .models_folder
+            .as_deref(),
+        Some("a=b")
+    );
+    for text in [
+        "models_folder=\n",
+        "models_folder=bad\rvalue\n",
+        "models_folder=bad\rcarriage\r\n",
+    ] {
+        assert_eq!(Settings::decode(text).models_folder, None, "{text:?}");
+    }
 }
 
 #[test]
@@ -238,6 +283,7 @@ fn values_with_a_line_break_are_not_written() {
             theme: ThemeSelection::default(),
             font: FontConfig::new(Some("Fam\nily".to_owned()), 18, 170),
         },
+        models_folder: Some("folder\nbreak".to_owned()),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("break"));
@@ -254,6 +300,7 @@ fn values_with_a_line_break_are_not_written() {
     assert_eq!(decoded.job.diarizer, None);
     assert_eq!(decoded.view.preset, ViewPreset::Taidan);
     assert_eq!(decoded.view.font.body_family(), None);
+    assert_eq!(decoded.models_folder, None);
 }
 
 #[test]
@@ -267,6 +314,7 @@ fn a_diarizer_survives_an_off_and_on_round_trip() {
     let settings = Settings {
         job: job.clone(),
         view: ViewSettings::default(),
+        models_folder: None,
     };
     let encoded = settings.encode();
     assert!(encoded.contains("diarize=false\n"));

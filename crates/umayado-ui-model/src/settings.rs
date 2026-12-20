@@ -9,6 +9,9 @@ use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
 pub struct Settings {
     pub job: JobSettings,
     pub view: ViewSettings,
+    /// The folder the user chose for managed models, when it overrides the
+    /// default.
+    pub models_folder: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +161,9 @@ impl Settings {
             "line_height",
             &self.view.font.line_height_percent().to_string(),
         );
+        if let Some(folder) = &self.models_folder {
+            push_line(&mut out, "models_folder", folder);
+        }
         out
     }
 
@@ -197,6 +203,7 @@ impl Settings {
                     line_height = parse_line_height(value)
                         .unwrap_or(FontConfig::default().line_height_percent());
                 }
+                "models_folder" => settings.models_folder = parse_value(value),
                 _ => {}
             }
         }
