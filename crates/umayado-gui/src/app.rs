@@ -1065,7 +1065,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
         SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
         SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-        // A transcript is never overwritten, so this file cannot run again.
+        // A transcript is never overwritten, so a second run would be refused.
         SessionState::Completed { .. } => None,
         SessionState::Failed {
             resumable: true, ..
@@ -1088,6 +1088,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .role("button")
             .label(label.to_owned())
             .focusable(true)
+            .aria_disabled(true)
             .px(14.0)
             .py(6.0)
             .child(
