@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use rune::text::installed_families;
 use rune::{
-    Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, HasPopup, KeepAwakeGuard,
-    Key, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row, spacer, text,
-    text_input,
+    Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, HasPopup, HelpLook,
+    KeepAwakeGuard, Key, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row, spacer,
+    text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -30,7 +30,7 @@ use umayado_ui_model::settings::{
 };
 use umayado_ui_model::shown::{SpeakerFilter, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
-    Interaction, PaletteId, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
+    Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
 
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
@@ -1511,6 +1511,7 @@ pub(crate) fn poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let system_dark = cx.system_dark();
     let resolved = s.settings.view.theme.resolve(system_dark);
+    cx.help_look(help_look(&resolved));
     let t = resolved.tokens;
     let metrics = LayoutMetrics::new(s.settings.view.preset, &s.settings.view.font);
     let window_size = cx.window_size();
@@ -1839,6 +1840,18 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     bar.child(settings_button)
 }
 
+fn help_look(resolved: &ResolvedTheme) -> HelpLook {
+    let t = resolved.tokens;
+    HelpLook::system(matches!(resolved.polarity, Polarity::Dark))
+        .fill(color(t.bg_elevated))
+        .ink(color(t.ink_primary))
+        .ring(1.0, color(t.border_strong))
+        .radius(4.0)
+        .padding(7.0, 4.0)
+        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+        .max_width(None)
+}
+
 fn filter_label(s: &UiState) -> String {
     let picked: Vec<usize> = s.speaker_filter.selected().collect();
     match picked.as_slice() {
@@ -1849,6 +1862,18 @@ fn filter_label(s: &UiState) -> String {
     }
 }
 
+fn filter_full_label(s: &UiState) -> String {
+    let picked: Vec<usize> = s.speaker_filter.selected().collect();
+    if picked.is_empty() {
+        return "全員".to_owned();
+    }
+    picked
+        .iter()
+        .map(|speaker| format!("話者{speaker}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn filter_trigger_el(
     s: &UiState,
     t: &SemanticTokens,
@@ -1856,11 +1881,12 @@ fn filter_trigger_el(
     font: TextStyle,
 ) -> El {
     let label = filter_label(s);
-    row()
+    let full_label = filter_full_label(s);
+    let mut trigger = row()
         .key("filter-trigger")
         .role("combobox")
         .label("話者で絞り込み")
-        .a11y_value(label.clone())
+        .a11y_value(full_label.clone())
         .expanded(s.filter_list_shown())
         .has_popup(HasPopup::Listbox)
         .controls("filter-list")
@@ -1882,7 +1908,11 @@ fn filter_trigger_el(
                 state.filter_menu_open = false;
             }
         })
-        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_filter_menu(tx))
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_filter_menu(tx));
+    if !s.speaker_filter.is_all() && !s.filter_list_shown() {
+        trigger = trigger.help(full_label).description("");
+    }
+    trigger
         .child(
             text(label)
                 .key("filter-label")
@@ -4735,6 +4765,16 @@ mod tests {
             .and_then(|element| element.key)
     }
 
+    fn rest_on(runtime: &mut rune::Runtime<UiState>, key: &str) -> Option<(String, [f32; 4])> {
+        let rect = element(runtime, key)?.rect;
+        runtime.pointer_move(rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(runtime.help_delay + 0.1);
+        runtime
+            .help_tooltip()
+            .map(|(text, rect)| (text.to_owned(), rect))
+    }
+
     fn a11y_find<'a>(
         value: &'a rune::rune_json::Value,
         key: &str,
@@ -5383,6 +5423,107 @@ mod tests {
         });
         settle_frames(&mut runtime, 4);
         assert_eq!(filter_label_text(&runtime), "話者10, 話者11");
+    }
+
+    #[test]
+    fn speaker_filter_help_lists_all_selected_speakers_and_hides_while_open() {
+        let mut runtime = scroll_fixture();
+        assert!(rest_on(&mut runtime, "filter-trigger").is_none());
+        assert!(element(&runtime, "filter-trigger").unwrap().help.is_none());
+
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().help.as_deref(),
+            Some("話者2")
+        );
+        let (text, _) = rest_on(&mut runtime, "filter-trigger").expect("one speaker tooltip");
+        assert_eq!(text, "話者2");
+
+        runtime.update(|state, _| {
+            state.toggle_speaker(1);
+            state.toggle_speaker(3);
+        });
+        settle_frames(&mut runtime, 4);
+        let (text, _) = rest_on(&mut runtime, "filter-trigger").expect("many speaker tooltip");
+        assert_eq!(text, "話者1, 話者2, 話者3");
+
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "filter-list").is_some());
+        assert!(element(&runtime, "filter-trigger").unwrap().help.is_none());
+        assert!(rest_on(&mut runtime, "filter-trigger").is_none());
+    }
+
+    #[test]
+    fn speaker_filter_help_wraps_many_speakers_inside_the_window() {
+        let mut runtime = running_dropdown_fixture();
+        runtime.update(|state, _| {
+            append_speaker_turns(state, &(4..=40).collect::<Vec<_>>());
+            for speaker in 1..=40 {
+                state.toggle_speaker(speaker);
+            }
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.set_viewport((640.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let (text, rect) = rest_on(&mut runtime, "filter-trigger").expect("tooltip");
+        assert!(text.starts_with("話者1, 話者2,"), "{text}");
+        assert!(text.ends_with("話者40"), "{text}");
+        assert!(rect[0] >= 0.0 && rect[1] >= 0.0, "{rect:?}");
+        assert!(rect[0] + rect[2] <= 640.0, "{rect:?}");
+        assert!(rect[1] + rect[3] <= 700.0, "{rect:?}");
+        assert!(rect[3] > 30.0, "many speakers did not wrap: {rect:?}");
+    }
+
+    #[test]
+    fn speaker_filter_a11y_value_is_the_full_list_without_a_duplicate_description() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| {
+            state.toggle_speaker(1);
+            state.toggle_speaker(2);
+            state.toggle_speaker(3);
+        });
+        settle_frames(&mut runtime, 4);
+        let tree = runtime.accessibility_json();
+        let trigger = a11y_find(&tree, "filter-trigger").expect("trigger");
+        assert_eq!(trigger["name"], "話者で絞り込み");
+        assert_eq!(trigger["value"], "話者1, 話者2, 話者3");
+        assert!(
+            trigger["description"]
+                .as_str()
+                .is_none_or(|description| description.is_empty()),
+            "{trigger:?}"
+        );
+
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let tree = runtime.accessibility_json();
+        let trigger = a11y_find(&tree, "filter-trigger").expect("trigger");
+        assert_eq!(trigger["value"], "話者1, 話者2, 話者3");
+        assert!(
+            trigger["description"]
+                .as_str()
+                .is_none_or(|description| description.is_empty()),
+            "{trigger:?}"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_help_look_uses_the_app_theme_tokens() {
+        let mut runtime = scroll_fixture();
+        let theme = ThemeSelection {
+            mode: ThemeMode::Light,
+            palette: PaletteId::Standard,
+        };
+        runtime.update(|state, _| state.settings.view.theme = theme);
+        settle_frames(&mut runtime, 4);
+        let resolved = theme.resolve(true);
+        let t = resolved.tokens;
+        let look = runtime.core().help_look();
+        assert_eq!(look.fill, color(t.bg_elevated));
+        assert_eq!(look.ink, color(t.ink_primary));
+        assert_eq!(look.font, TextStyle::new(12.0, 500.0).lh(16.0));
     }
 
     #[test]
