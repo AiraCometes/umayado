@@ -62,7 +62,7 @@ const MARKER_W: f32 = 34.0;
 const REPLAY_BATCH_LIMIT: usize = 128;
 const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
 
-const FILTER_TRIGGER_WIDTH: f32 = 120.0;
+const FILTER_TRIGGER_WIDTH: f32 = 160.0;
 const FILTER_PANEL_WIDTH: f32 = 176.0;
 const FILTER_LIST_MAX_HEIGHT: f32 = 248.0;
 
@@ -1845,7 +1845,7 @@ fn filter_label(s: &UiState) -> String {
         [] => "全員".to_owned(),
         [speaker] => format!("話者{speaker}"),
         [first, second] => format!("話者{first}, 話者{second}"),
-        many => format!("{}人", many.len()),
+        [first, second, ..] => format!("話者{first}, 話者{second}, 他"),
     }
 }
 
@@ -4598,6 +4598,37 @@ mod tests {
         settle_frames(runtime, 4);
     }
 
+    fn append_speaker_turns(state: &mut UiState, speakers: &[usize]) {
+        use umayado_core::speakers::{Recognition, Turn};
+        use umayado_ui_model::projection::{HeardRegion, SettledTurns};
+
+        let base = state
+            .projection
+            .rows()
+            .last()
+            .map(|row| row.span.end())
+            .unwrap();
+        let mut facts = Vec::new();
+        let mut turns = Vec::new();
+        for (index, &speaker) in speakers.iter().enumerate() {
+            let start = base.index() + (index as u64 + 1) * 32_000;
+            let span = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
+            facts.push(Fact::RegionHeard(HeardRegion {
+                span,
+                heard: Recognition::from(format!("追加の発話{}", index + 1)),
+            }));
+            turns.push(Turn {
+                span,
+                speaker: u32::try_from(speaker).unwrap(),
+            });
+        }
+        let watermark = turns.last().unwrap().span.end();
+        facts.push(Fact::TurnsSettled(SettledTurns { turns, watermark }));
+        state.projection.ingest(facts);
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+    }
+
     fn scroll_fixture() -> rune::Runtime<UiState> {
         let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
         let handle = rune::App::new(spec).handle();
@@ -5140,7 +5171,7 @@ mod tests {
 
         runtime.click("filter-option-speaker-3");
         settle_frames(&mut runtime, 4);
-        assert_eq!(filter_label_text(&runtime), "3人");
+        assert_eq!(filter_label_text(&runtime), "話者1, 話者2, 他");
         runtime.click("filter-option-all");
         settle_frames(&mut runtime, 4);
         assert!(
@@ -5311,6 +5342,47 @@ mod tests {
             option_ring_inside(&runtime, &focused),
             "last option ring clipped"
         );
+    }
+
+    #[test]
+    fn speaker_filter_short_label_fits_two_digit_speakers_at_640_while_running() {
+        let mut runtime = running_dropdown_fixture();
+        runtime.update(|state, _| {
+            append_speaker_turns(state, &(4..=15).collect::<Vec<_>>());
+            state.toggle_speaker(10);
+            state.toggle_speaker(11);
+            state.toggle_speaker(12);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者10, 話者11, 他");
+        runtime.set_viewport((640.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert_eq!(trigger.rect[2], FILTER_TRIGGER_WIDTH);
+        assert!(trigger.rect[0] + trigger.rect[2] <= 640.0);
+        let label = element(&runtime, "filter-label").expect("label");
+        assert_eq!(label.text.as_deref(), Some("話者10, 話者11, 他"));
+        assert!(!label.text_cut, "two-digit speaker label was cut off");
+
+        runtime.update(|state, _| {
+            state.clear_speaker_filter();
+            state.toggle_speaker(1);
+            state.toggle_speaker(2);
+            state.toggle_speaker(10);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者1, 話者2, 他");
+        runtime.update(|state, _| {
+            state.clear_speaker_filter();
+            state.toggle_speaker(11);
+            state.toggle_speaker(10);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者10, 話者11");
     }
 
     #[test]
