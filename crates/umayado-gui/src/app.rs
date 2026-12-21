@@ -359,7 +359,6 @@ pub(crate) struct UiState {
     host: Box<dyn WorkerHost>,
     session: Session,
     projection: TranscriptProjection,
-    transcript_input: Option<JobPath>,
     speaker_filter: SpeakerFilter,
     filter_menu_open: bool,
     shown: Vec<usize>,
@@ -537,7 +536,6 @@ impl UiState {
             host,
             session: Session::new(),
             projection: TranscriptProjection::new(Mode::Diarized),
-            transcript_input: None,
             speaker_filter: SpeakerFilter::default(),
             filter_menu_open: false,
             shown: Vec::new(),
@@ -849,12 +847,25 @@ impl UiState {
         {
             self.eta.on_paused(self.clock_ms());
         }
+        let resumes = matches!(&action, UiAction::Resume);
+        let was_active = self.session.state().active_job().is_some();
+        let was_idle = matches!(self.session.state(), SessionState::Idle);
         let (effects, selection_accepted) = self.session.handle_with_acceptance(action);
         let refresh_checkpoint = refresh_checkpoint_other || (is_selection && selection_accepted);
+        let spawns = effects
+            .iter()
+            .any(|effect| matches!(effect, SessionEffect::SpawnWorker(_)));
+        if spawns && !resumes {
+            self.speaker_filter.clear();
+        }
         self.apply_effects(effects);
-        if matches!(self.session.state(), SessionState::Idle) && !self.projection.rows().is_empty()
-        {
-            self.reset_transcript(Mode::Plain, None);
+        let state = self.session.state();
+        let discarded = (!was_idle && matches!(state, SessionState::Idle))
+            || (was_active
+                && matches!(state, SessionState::Failed { .. })
+                && state.resumable_job().is_none());
+        if selection_accepted || discarded {
+            self.reset_transcript(Mode::Plain);
         }
         if selection_accepted {
             self.panel_input = None;
@@ -865,11 +876,12 @@ impl UiState {
         }
     }
 
-    fn reset_transcript(&mut self, mode: Mode, input: Option<JobPath>) {
-        if self.transcript_input != input {
-            self.speaker_filter.clear();
-        }
-        self.transcript_input = input;
+    fn reset_transcript(&mut self, mode: Mode) {
+        self.speaker_filter.clear();
+        self.restart_transcript(mode);
+    }
+
+    fn restart_transcript(&mut self, mode: Mode) {
         self.projection = TranscriptProjection::new(mode);
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
@@ -947,19 +959,18 @@ impl UiState {
                 SessionEffect::SpawnWorker(job_id) => {
                     let leftover = self.replay_batch.finish();
                     self.ingest_events(leftover);
-                    let (mode, input, output) = match self.session.state().active_job() {
+                    let (mode, output) = match self.session.state().active_job() {
                         Some(job) => (
                             if job.spec.models.diarization.is_some() {
                                 Mode::Diarized
                             } else {
                                 Mode::Plain
                             },
-                            Some(job.spec.input.clone()),
                             job.spec.output.as_path().to_path_buf(),
                         ),
-                        None => (Mode::Plain, None, PathBuf::new()),
+                        None => (Mode::Plain, PathBuf::new()),
                     };
-                    self.reset_transcript(mode, input);
+                    self.restart_transcript(mode);
                     let sink = self.action_sink();
                     self.host.spawn(job_id, output, sink);
                 }
@@ -1380,12 +1391,6 @@ impl UiState {
         self.visible = 0..0;
         self.filter_menu_open = false;
         self.speaker_filter.clear();
-        let has_rows = !self.projection.rows().is_empty();
-        self.transcript_input = if has_rows {
-            self.session.input().cloned()
-        } else {
-            None
-        };
         self.refresh_shown();
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
@@ -5197,6 +5202,52 @@ mod tests {
     }
 
     #[test]
+    fn discarding_before_the_first_line_drops_the_filter_for_the_same_recording() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        assert!(runtime.state.projection.rows().is_empty());
+        assert!(!runtime.state.speaker_filter.is_all());
+
+        runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::WorkerExited {
+                code: Some(0),
+                journal_exists: true,
+            });
+        });
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Discarding(_)
+        ));
+        runtime.update(|state, _| state.dispatch(UiAction::JournalDiscarded(Ok(()))));
+        settle_frames(&mut runtime, 4);
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "filter survived discarding an empty resumed transcript"
+        );
+
+        runtime.update(|state, _| state.dispatch(UiAction::Start));
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "new run of the same recording kept the old filter"
+        );
+    }
+
+    #[test]
     fn speaker_filter_control_appears_with_speakers_or_a_filter() {
         let runtime = scroll_fixture();
         assert!(element(&runtime, "filter-trigger").is_some());
@@ -5204,7 +5255,7 @@ mod tests {
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_completed_fixture();
-        state.reset_transcript(Mode::Diarized, None);
+        state.reset_transcript(Mode::Diarized);
         let mut empty = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
         settle_frames(&mut empty, 4);
         assert!(element(&empty, "filter-trigger").is_none());
@@ -5260,7 +5311,7 @@ mod tests {
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_completed_fixture();
-        state.reset_transcript(Mode::Diarized, None);
+        state.reset_transcript(Mode::Diarized);
         state.toggle_speaker(2);
         let mut runtime =
             rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
