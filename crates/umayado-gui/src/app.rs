@@ -2056,8 +2056,12 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         return notice;
     }
     let t = resolved.tokens;
-    let rows = s.shown.len();
-    let row_count = format!("{rows} 行");
+    let total = s.projection.rows().len();
+    let row_count = if s.speaker_filter.is_all() {
+        format!("{total} 行")
+    } else {
+        format!("{} / {total} 行", s.shown.len())
+    };
     let snapshot = &s.progress;
     let times = progress_times(snapshot);
     let eta = snapshot.eta_seconds.map(fmt_eta);
@@ -2175,6 +2179,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     }
     strip.child(
         text(row_count)
+            .key("row-count")
             .font(TextStyle::new(12.0, 500.0).mono())
             .color(color(t.ink_secondary)),
     )
@@ -2182,6 +2187,22 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
 fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
     let t = resolved.tokens;
+    if s.shown.is_empty() && !s.speaker_filter.is_all() {
+        return el().key("list-pane")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(color(t.bg_base))
+            .child(
+                col().w_full().px(18.0).py(16.0).child(
+                    text("選んだ話者の行はまだありません")
+                        .key("filter-empty")
+                        .font(text_style(CONTROL_FONT))
+                        .color(color(t.ink_secondary))
+                        .wrap(),
+                ),
+            );
+    }
     let ctx = RowBuildCtx {
         preset: s.settings.view.preset,
         metrics: metrics.clone(),
@@ -5153,6 +5174,67 @@ mod tests {
         settle_frames(&mut empty, 4);
         assert!(element(&empty, "filter-trigger").is_some());
         assert_eq!(filter_label_text(&empty), "話者2");
+    }
+
+    #[test]
+    fn toolbar_shows_one_separator_without_primary_or_cancel() {
+        let runtime = scroll_fixture();
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Completed { .. }
+        ));
+        let separators = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                (element.rect[2] - 1.0).abs() < 0.05
+                    && (element.rect[3] - 18.0).abs() < 0.05
+                    && element.rect[1] < TOOLBAR_HEIGHT_PX as f32
+            })
+            .count();
+        assert_eq!(separators, 1, "expected one toolbar separator");
+    }
+
+    #[test]
+    fn filtered_transcript_strip_shows_shown_of_total_lines() {
+        let mut runtime = scroll_fixture();
+        let total = runtime.state.projection.rows().len();
+        let expected_all = format!("{total} 行");
+        assert_eq!(
+            element(&runtime, "row-count").unwrap().text.as_deref(),
+            Some(expected_all.as_str())
+        );
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let shown = runtime.state.shown.len();
+        assert!(shown < total);
+        let expected_filtered = format!("{shown} / {total} 行");
+        assert_eq!(
+            element(&runtime, "row-count").unwrap().text.as_deref(),
+            Some(expected_filtered.as_str())
+        );
+    }
+
+    #[test]
+    fn filtered_empty_transcript_shows_one_plain_line() {
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized, None);
+        state.toggle_speaker(2);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.shown.is_empty());
+        assert_eq!(
+            element(&runtime, "filter-empty").unwrap().text.as_deref(),
+            Some("選んだ話者の行はまだありません")
+        );
+        assert!(element(&runtime, "filter-trigger").is_some());
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "filter-empty").is_none());
     }
 
     #[test]
