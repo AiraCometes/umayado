@@ -438,6 +438,51 @@ fn run_capture(
     })?;
     settle(140);
     shot(handle, out_dir, "28-selected-row-taku-light-1000x700.png")?;
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        state.clear_speaker_filter();
+        state.toggle_speaker(2);
+    });
+    let filtered: [(ViewPreset, ThemeMode, &str); 6] = [
+        (
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            "29-filtered-taku-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            "30-filtered-taku-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Light,
+            "31-filtered-standard-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Dark,
+            "32-filtered-standard-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Light,
+            "33-filtered-taidan-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Dark,
+            "34-filtered-taidan-dark-1000x700.png",
+        ),
+    ];
+    for (preset, mode, name) in filtered {
+        update(handle, move |state| {
+            state.set_capture_view(preset, mode, PaletteId::Standard, FontConfig::default());
+        });
+        settle(160);
+        shot(handle, out_dir, name)?;
+    }
     Ok(())
 }
 
