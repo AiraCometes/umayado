@@ -909,6 +909,9 @@ impl UiState {
         };
         self.selected = next_selected;
         self.shown = shown;
+        if !self.filter_control_visible() {
+            self.filter_menu_open = false;
+        }
     }
 
     fn filter_changed(&mut self) {
@@ -929,9 +932,9 @@ impl UiState {
     }
 
     pub(crate) fn toggle_filter_menu(&mut self, tx: &mut Tx) {
-        if self.filter_menu_open {
+        if self.filter_list_shown() {
             self.dismiss_filter_menu(tx);
-        } else {
+        } else if self.screen == ActiveScreen::Workspace && self.filter_control_visible() {
             self.filter_menu_open = true;
             tx.focus("filter-option-all", true);
         }
@@ -942,10 +945,23 @@ impl UiState {
     }
 
     fn dismiss_filter_menu(&mut self, tx: &mut Tx) {
-        if self.filter_menu_open {
-            self.filter_menu_open = false;
+        let was_shown = self.filter_list_shown();
+        self.filter_menu_open = false;
+        if was_shown {
             tx.focus("filter-trigger", true);
         }
+    }
+
+    fn filter_control_visible(&self) -> bool {
+        !self.shows_workbench()
+            && (!self.speaker_filter.is_all()
+                || !speakers_present(self.projection.rows()).is_empty())
+    }
+
+    fn filter_list_shown(&self) -> bool {
+        self.screen == ActiveScreen::Workspace
+            && self.filter_control_visible()
+            && self.filter_menu_open
     }
 
     fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
@@ -1221,7 +1237,7 @@ impl UiState {
     }
 
     fn leave_settings(&mut self, _tx: &mut Tx) {
-        self.screen = ActiveScreen::Workspace;
+        self.set_screen(ActiveScreen::Workspace);
     }
 
     pub(crate) fn probe(&self) -> Probe {
@@ -1251,7 +1267,7 @@ impl UiState {
             theme: ThemeSelection { mode, palette },
             font,
         };
-        self.screen = ActiveScreen::Workspace;
+        self.set_screen(ActiveScreen::Workspace);
         self.drag_hover = false;
     }
 
@@ -1369,7 +1385,7 @@ impl UiState {
     pub(crate) fn load_models_settings_fixture(&mut self) {
         self.demo_models = false;
         self.rescan_models();
-        self.screen = ActiveScreen::Workspace;
+        self.set_screen(ActiveScreen::Workspace);
         self.drag_hover = false;
     }
 
@@ -1397,7 +1413,7 @@ impl UiState {
         self.filter_menu_open = false;
         self.speaker_filter.clear();
         self.refresh_shown();
-        self.screen = ActiveScreen::Workspace;
+        self.set_screen(ActiveScreen::Workspace);
         self.drag_hover = false;
         self.failure_hidden = false;
         self.transient_error = None;
@@ -1524,7 +1540,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             );
         }
     }
-    if s.screen == ActiveScreen::Workspace && s.filter_menu_open && filter_control_visible(s) {
+    if s.filter_list_shown() {
         root = root
             .child(filter_scrim_el())
             .child(filter_panel_el(s, &resolved));
@@ -1787,7 +1803,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         bar = bar.child(cancel);
     }
 
-    if filter_control_visible(s) {
+    if s.filter_control_visible() {
         if has_primary || cancel_state {
             bar = bar.child(vertical_separator(&t));
         }
@@ -1804,7 +1820,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         text_style(CONTROL_FONT),
     )
     .on_press(|state: &mut UiState| {
-        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
 
     bar = bar
@@ -1819,10 +1835,6 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         )
         .children(job_model);
     bar.child(settings_button)
-}
-
-fn filter_control_visible(s: &UiState) -> bool {
-    !s.speaker_filter.is_all() || !speakers_present(s.projection.rows()).is_empty()
 }
 
 fn filter_label(s: &UiState) -> String {
@@ -1847,7 +1859,7 @@ fn filter_trigger_el(
         .role("combobox")
         .label("話者で絞り込み")
         .a11y_value(label.clone())
-        .expanded(s.filter_menu_open)
+        .expanded(s.filter_list_shown())
         .has_popup(HasPopup::Listbox)
         .controls("filter-list")
         .focusable(true)
@@ -3334,7 +3346,7 @@ fn workbench_header_el(resolved: &ResolvedTheme) -> El {
         text_style(CONTROL_FONT),
     )
     .on_press(|state: &mut UiState| {
-        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
     row()
         .key("workbench-header")
@@ -3747,7 +3759,7 @@ fn empty_models_el(s: &UiState, key_prefix: &str, resolved: &ResolvedTheme) -> E
                     text_style(CONTROL_FONT),
                 )
                 .on_press(|state: &mut UiState| {
-                    state.screen = ActiveScreen::Settings(SettingsSection::Models);
+                    state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
                 }),
             ),
         )
@@ -4063,7 +4075,7 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
                 resolved,
             )
             .on_press(|state: &mut UiState| {
-                state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
             }),
         )
         .child(
@@ -4075,7 +4087,7 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
                 resolved,
             )
             .on_press(|state: &mut UiState| {
-                state.screen = ActiveScreen::Settings(SettingsSection::Models);
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
             }),
         )
 }
@@ -4100,7 +4112,7 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
 }
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.filter_menu_open {
+    if s.filter_list_shown() {
         if matches!(ev.key, Key::Escape) {
             s.dismiss_filter_menu(tx);
             return true;
@@ -4516,7 +4528,7 @@ mod tests {
     }
 
     fn open_settings(runtime: &mut rune::Runtime<UiState>, section: SettingsSection) {
-        runtime.update(|state, _| state.screen = ActiveScreen::Settings(section));
+        runtime.update(|state, _| state.set_screen(ActiveScreen::Settings(section)));
         settle_frames(runtime, 4);
         assert!(
             transcript_index(runtime).is_some(),
@@ -5022,10 +5034,17 @@ mod tests {
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
         let _ = session.handle(UiAction::Start);
         runtime.state.session = session;
-        let selected = runtime.state.projection.rows()[2].id;
-        runtime.update(|state, _| state.selected = Some(selected));
+        let ids = shown_ids(&runtime);
+        assert!(ids.len() >= 3);
+        runtime.update(|state, _| state.selected = Some(ids[0]));
         settle_frames(&mut runtime, 4);
         let preset = runtime.state.settings.view.preset;
+
+        assert!(press(&mut runtime, Key::Text("j".into())));
+        assert_eq!(runtime.state.selected, Some(ids[1]));
+        assert!(press(&mut runtime, Key::Text("k".into())));
+        assert_eq!(runtime.state.selected, Some(ids[0]));
+
         runtime.update(|_, tx| tx.focus("filter-trigger", true));
         settle_frames(&mut runtime, 4);
         runtime_press(&mut runtime, Key::Enter);
@@ -5039,17 +5058,29 @@ mod tests {
             Key::Text("1".into()),
             Key::Text("2".into()),
             Key::Text("3".into()),
+            Key::Text(" ".into()),
         ] {
-            runtime_press(&mut runtime, key);
+            assert!(
+                press(&mut runtime, key.clone()),
+                "{key:?} was not consumed while the filter list was open"
+            );
         }
-        runtime_press(&mut runtime, Key::Text(" ".into()));
         assert!(
             matches!(runtime.state.session.state(), SessionState::Running(_)),
             "Space paused the transcript while the filter list was open"
         );
-        assert_eq!(runtime.state.selected, Some(selected));
+        assert_eq!(runtime.state.selected, Some(ids[0]));
         assert_eq!(runtime.state.settings.view.preset, preset);
         assert!(element(&runtime, "filter-list").is_some());
+
+        assert!(press(&mut runtime, Key::Escape));
+        assert!(element(&runtime, "filter-list").is_none());
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(false)
+        );
+        assert!(press(&mut runtime, Key::Text("j".into())));
+        assert_eq!(runtime.state.selected, Some(ids[1]));
     }
 
     #[test]
@@ -5314,6 +5345,106 @@ mod tests {
         assert!(
             runtime.state.speaker_filter.is_all(),
             "new run of the same recording kept the old filter"
+        );
+    }
+
+    #[test]
+    fn choosing_everyone_with_no_decided_speakers_closes_the_list_and_restores_shortcuts() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        runtime.update(|state, _| {
+            let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
+            state.projection.apply(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from("未判定".to_owned()),
+                },
+            ));
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.shown.is_empty());
+        assert!(!runtime.state.speaker_filter.is_all());
+
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+        runtime.click("filter-option-all");
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.speaker_filter.is_all());
+        assert!(
+            element(&runtime, "filter-trigger").is_none(),
+            "control stayed with no speakers and no filter"
+        );
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "list stayed on screen with no control"
+        );
+        assert_eq!(runtime.state.shown.len(), 1);
+        assert!(
+            press(&mut runtime, Key::Text("j".into())),
+            "j was not handled after the list vanished"
+        );
+        assert!(
+            runtime.state.selected.is_some(),
+            "j stayed dead after the list vanished"
+        );
+        assert!(press(&mut runtime, Key::Text("k".into())));
+        assert!(press(&mut runtime, Key::Text(" ".into())));
+        assert!(
+            matches!(runtime.state.session.state(), SessionState::Pausing(_)),
+            "Space stayed dead after the list vanished"
+        );
+    }
+
+    #[test]
+    fn worker_failure_without_a_journal_closes_the_list_and_returns_to_setup() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::WorkerExited {
+                code: Some(1),
+                journal_exists: false,
+            });
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.shows_workbench());
+        assert!(element(&runtime, "workbench-screen").is_some());
+        assert!(element(&runtime, "filter-trigger").is_none());
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed over the setup screen"
+        );
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "abandoned transcript kept the filter"
         );
     }
 
