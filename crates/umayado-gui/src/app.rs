@@ -1284,6 +1284,44 @@ impl UiState {
         self.drag_hover = hover;
     }
 
+    pub(crate) fn add_speaker_turns_for_capture(&mut self, speakers: &[usize]) {
+        let Some(base) = self.projection.rows().last().map(|row| row.span.end()) else {
+            return;
+        };
+        let mut facts = Vec::new();
+        let mut turns = Vec::new();
+        for (index, &speaker) in speakers.iter().enumerate() {
+            let start = base.index() + (index as u64 + 1) * 32_000;
+            let Some(span) = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000))
+            else {
+                continue;
+            };
+            let Ok(speaker) = u32::try_from(speaker) else {
+                continue;
+            };
+            facts.push(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from(format!(
+                        "追加の発話{}",
+                        index + 1
+                    )),
+                },
+            ));
+            turns.push(umayado_core::speakers::Turn { span, speaker });
+        }
+        let Some(last) = turns.last() else {
+            return;
+        };
+        let watermark = last.span.end();
+        facts.push(Fact::TurnsSettled(
+            umayado_ui_model::projection::SettledTurns { turns, watermark },
+        ));
+        self.projection.ingest(facts);
+        self.refresh_shown();
+        self.rows_version = self.rows_version.wrapping_add(1);
+    }
+
     pub(crate) fn set_output_name_for_capture(&mut self, text: &str) {
         self.output_name_edit.replace_text(text);
         let _ = self.sync_output_name_from_edit();
@@ -4629,34 +4667,7 @@ mod tests {
     }
 
     fn append_speaker_turns(state: &mut UiState, speakers: &[usize]) {
-        use umayado_core::speakers::{Recognition, Turn};
-        use umayado_ui_model::projection::{HeardRegion, SettledTurns};
-
-        let base = state
-            .projection
-            .rows()
-            .last()
-            .map(|row| row.span.end())
-            .unwrap();
-        let mut facts = Vec::new();
-        let mut turns = Vec::new();
-        for (index, &speaker) in speakers.iter().enumerate() {
-            let start = base.index() + (index as u64 + 1) * 32_000;
-            let span = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
-            facts.push(Fact::RegionHeard(HeardRegion {
-                span,
-                heard: Recognition::from(format!("追加の発話{}", index + 1)),
-            }));
-            turns.push(Turn {
-                span,
-                speaker: u32::try_from(speaker).unwrap(),
-            });
-        }
-        let watermark = turns.last().unwrap().span.end();
-        facts.push(Fact::TurnsSettled(SettledTurns { turns, watermark }));
-        state.projection.ingest(facts);
-        state.refresh_shown();
-        state.rows_version = state.rows_version.wrapping_add(1);
+        state.add_speaker_turns_for_capture(speakers);
     }
 
     fn scroll_fixture() -> rune::Runtime<UiState> {
