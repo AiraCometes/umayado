@@ -1877,6 +1877,11 @@ fn filter_trigger_el(
         .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
         .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
         .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .on_focus_change(|state: &mut UiState, focused, tx: &mut Tx| {
+            if !focused && state.filter_list_shown() && !tx.focus_within("filter-list") {
+                state.filter_menu_open = false;
+            }
+        })
         .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_filter_menu(tx))
         .child(
             text(label)
@@ -2009,6 +2014,20 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .label("話者で絞り込み")
         .multiselectable(true)
         .focus_group()
+        .on_focus_within_change(|state: &mut UiState, within, _tx: &mut Tx| {
+            if !within && state.filter_list_shown() {
+                state.filter_menu_open = false;
+            }
+        })
+        .on_key(|state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+            if matches!(ev.key, Key::Tab)
+                && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
+            {
+                state.dismiss_filter_menu(tx);
+                return true;
+            }
+            false
+        })
         .w(FILTER_PANEL_WIDTH)
         .padding(4.0)
         .radius(4.0)
@@ -4633,11 +4652,32 @@ mod tests {
     }
 
     fn runtime_press(runtime: &mut rune::Runtime<UiState>, key: Key) {
-        runtime.key(KeyEvent {
-            key,
-            mods: rune::Mods::default(),
-        });
+        runtime_press_mods(runtime, key, rune::Mods::default());
+    }
+
+    fn runtime_press_mods(runtime: &mut rune::Runtime<UiState>, key: Key, mods: rune::Mods) {
+        runtime.key(KeyEvent { key, mods });
         settle_frames(runtime, 2);
+    }
+
+    fn running_dropdown_fixture() -> rune::Runtime<UiState> {
+        let mut runtime = scroll_fixture();
+        let (selection, _) = runtime.state.ready_selection().expect("demo models");
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::SelectModels(selection));
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let _ = session.handle(UiAction::Start);
+        runtime.state.session = session;
+        settle_frames(&mut runtime, 4);
+        runtime
+    }
+
+    fn open_filter_dropdown(runtime: &mut rune::Runtime<UiState>) {
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(runtime, 4);
+        runtime_press(runtime, Key::Enter);
+        assert!(element(runtime, "filter-list").is_some());
+        assert_eq!(focused_key(runtime).as_deref(), Some("filter-option-all"));
     }
 
     fn element(runtime: &rune::Runtime<UiState>, key: &str) -> Option<rune::ElementInfo> {
@@ -5143,6 +5183,91 @@ mod tests {
             element(&runtime, "filter-trigger").unwrap().expanded,
             Some(false)
         );
+    }
+
+    #[test]
+    fn speaker_filter_tab_and_shift_tab_close_list_and_return_focus() {
+        for mods in [rune::Mods::default(), rune::Mods::SHIFT] {
+            let mut runtime = running_dropdown_fixture();
+            open_filter_dropdown(&mut runtime);
+            runtime_press_mods(&mut runtime, Key::Tab, mods);
+            assert!(
+                element(&runtime, "filter-list").is_none(),
+                "Tab ({mods:?}) left the filter list open"
+            );
+            assert_eq!(
+                focused_key(&runtime).as_deref(),
+                Some("filter-trigger"),
+                "Tab ({mods:?}) did not focus the filter control"
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_filter_tab_three_times_and_space_keep_job_running() {
+        let mut runtime = running_dropdown_fixture();
+        open_filter_dropdown(&mut runtime);
+        for _ in 0..3 {
+            runtime_press(&mut runtime, Key::Tab);
+        }
+        runtime_press(&mut runtime, Key::Text(" ".into()));
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open after Tab x3 and Space"
+        );
+        assert!(
+            matches!(runtime.state.session.state(), SessionState::Running(_)),
+            "Tab x3 and Space stopped the running job"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_shift_tab_three_times_and_space_do_not_cancel_job() {
+        let mut runtime = running_dropdown_fixture();
+        open_filter_dropdown(&mut runtime);
+        for _ in 0..3 {
+            runtime_press_mods(&mut runtime, Key::Tab, rune::Mods::SHIFT);
+        }
+        runtime_press(&mut runtime, Key::Text(" ".into()));
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open after Shift+Tab x3 and Space"
+        );
+        assert!(
+            !matches!(
+                runtime.state.session.state(),
+                SessionState::Cancelling { .. } | SessionState::Idle
+            ),
+            "Shift+Tab x3 and Space cancelled the running job"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_closes_when_focus_leaves_the_list() {
+        let mut runtime = running_dropdown_fixture();
+        open_filter_dropdown(&mut runtime);
+        runtime.update(|_, tx| tx.focus("settings-trigger", true));
+        settle_frames(&mut runtime, 4);
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open with focus outside"
+        );
+        assert_eq!(focused_key(&runtime).as_deref(), Some("settings-trigger"));
+
+        let mut runtime = running_dropdown_fixture();
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.set_filter_menu_open(true));
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "filter-list").is_some());
+        assert_eq!(focused_key(&runtime).as_deref(), Some("filter-trigger"));
+        runtime.update(|_, tx| tx.focus("settings-trigger", true));
+        settle_frames(&mut runtime, 4);
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open after its control lost focus"
+        );
+        assert_eq!(focused_key(&runtime).as_deref(), Some("settings-trigger"));
     }
 
     #[test]
