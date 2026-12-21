@@ -27,6 +27,7 @@ use umayado_ui_model::session::{
 use umayado_ui_model::settings::{
     InstalledModels, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
+use umayado_ui_model::shown::{SpeakerFilter, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
     Interaction, PaletteId, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
@@ -135,6 +136,7 @@ impl HeightCache {
     fn prepare(
         &mut self,
         rows: &[DisplayRow],
+        shown: &[usize],
         preset: ViewPreset,
         metrics: &LayoutMetrics,
         body_width: u32,
@@ -145,13 +147,15 @@ impl HeightCache {
             self.body_width = body_width;
             self.slots.clear();
         }
-        if self.slots.len() > rows.len() {
-            self.slots.truncate(rows.len());
+        if self.slots.len() > shown.len() {
+            self.slots.truncate(shown.len());
         }
-        for (index, row) in rows.iter().enumerate() {
+        for (index, &row_index) in shown.iter().enumerate() {
+            let row = &rows[row_index];
             let above = index
                 .checked_sub(1)
-                .and_then(|previous| rows.get(previous))
+                .and_then(|previous| shown.get(previous))
+                .and_then(|&previous_index| rows.get(previous_index))
                 .map(|previous| &previous.speaker);
             let look = RowLook::new(preset, above, &row.speaker);
             let text_hash = fnv1a(row.text.as_bytes());
@@ -350,6 +354,8 @@ pub(crate) struct UiState {
     host: Box<dyn WorkerHost>,
     session: Session,
     projection: TranscriptProjection,
+    speaker_filter: SpeakerFilter,
+    shown: Vec<usize>,
     replay_batch: ReplayBatch,
     eta: EtaEstimator,
     progress: ProgressSnapshot,
@@ -524,6 +530,8 @@ impl UiState {
             host,
             session: Session::new(),
             projection: TranscriptProjection::new(Mode::Diarized),
+            speaker_filter: SpeakerFilter::default(),
+            shown: Vec::new(),
             replay_batch: ReplayBatch::default(),
             eta: EtaEstimator::new(),
             progress: ProgressSnapshot::default(),
@@ -777,6 +785,7 @@ impl UiState {
         }
         if !facts.is_empty() {
             self.projection.ingest(facts);
+            self.refresh_shown();
             if relayout {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
@@ -794,6 +803,7 @@ impl UiState {
         }
         if !facts.is_empty() {
             self.projection.ingest(facts);
+            self.refresh_shown();
             if relayout {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
@@ -853,6 +863,43 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
+        self.refresh_shown();
+    }
+
+    fn refresh_shown(&mut self) {
+        let rows = self.projection.rows();
+        let shown = shown_rows(rows, &self.speaker_filter);
+        let next_selected = match self.selected {
+            None => None,
+            Some(selected) => match rows.iter().position(|row| row.id == selected) {
+                Some(index) if shown.contains(&index) => Some(selected),
+                Some(index) => shown
+                    .iter()
+                    .rev()
+                    .find(|&&shown_index| shown_index < index)
+                    .map(|&shown_index| rows[shown_index].id),
+                None => None,
+            },
+        };
+        self.selected = next_selected;
+        self.shown = shown;
+    }
+
+    fn filter_changed(&mut self) {
+        self.refresh_shown();
+        self.rows_version = self.rows_version.wrapping_add(1);
+    }
+
+    pub(crate) fn toggle_speaker(&mut self, speaker: usize) {
+        self.speaker_filter.toggle(speaker);
+        self.filter_changed();
+    }
+
+    pub(crate) fn clear_speaker_filter(&mut self) {
+        if !self.speaker_filter.is_all() {
+            self.speaker_filter.clear();
+            self.filter_changed();
+        }
     }
 
     fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
@@ -1088,22 +1135,24 @@ impl UiState {
     }
 
     fn move_selection(&mut self, delta: i32, tx: &mut Tx) {
-        let rows = self.projection.rows();
-        if rows.is_empty() {
+        if self.shown.is_empty() {
             return;
         }
-        let last = rows.len().saturating_sub(1);
-        let next = match self
-            .selected
-            .and_then(|id| rows.iter().position(|row| row.id == id))
-        {
+        let rows = self.projection.rows();
+        let last = self.shown.len().saturating_sub(1);
+        let current = self.selected.and_then(|id| {
+            self.shown
+                .iter()
+                .position(|&row_index| rows.get(row_index).is_some_and(|row| row.id == id))
+        });
+        let next = match current {
             Some(index) => {
                 let moved = index as i64 + i64::from(delta);
                 usize::try_from(moved.clamp(0, last as i64)).unwrap_or(0)
             }
             None => self.visible.start.min(last),
         };
-        let id = rows[next].id;
+        let id = rows[self.shown[next]].id;
         self.selected = Some(id);
         tx.scroll_into_view(row_widget_key(id));
     }
@@ -1296,6 +1345,7 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
+        self.refresh_shown();
         self.screen = ActiveScreen::Workspace;
         self.drag_hover = false;
         self.failure_hidden = false;
@@ -1398,6 +1448,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let body_width = body_width_px(s.settings.view.preset, &metrics, window_size.0);
     s.heights.borrow_mut().prepare(
         s.projection.rows(),
+        &s.shown,
         s.settings.view.preset,
         &metrics,
         body_width,
@@ -1456,6 +1507,49 @@ fn flat_button(
         .press_fill(color(resolved.flat(base, Interaction::Active).fill))
         .focus_ring(2.0, 1.0, color(t.focus_ring))
         .child(text(label.to_owned()).font(font).color(color(fg)))
+}
+
+fn toolbar_toggle(
+    key: &str,
+    label: &str,
+    selected: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
+    let base = if selected {
+        t.accent_surface
+    } else {
+        t.bg_chrome
+    };
+    let hover = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Hover).fill
+    };
+    let press = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Active).fill
+    };
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(10.0)
+        .py(6.0)
+        .radius(4.0)
+        .fill(color(base))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(font)
+                .color(color(t.ink_primary)),
+        )
 }
 
 fn accent_button(
@@ -1678,6 +1772,34 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         bar = bar.child(cancel);
     }
 
+    let speakers = speakers_present(s.projection.rows());
+    if !speakers.is_empty() {
+        let all = toolbar_toggle(
+            "filter-all",
+            "全員",
+            s.speaker_filter.is_all(),
+            &t,
+            resolved,
+            text_style(CONTROL_FONT),
+        )
+        .on_press(|state: &mut UiState| state.clear_speaker_filter());
+        bar = bar.child(vertical_separator(&t)).child(all);
+        for speaker in speakers {
+            let selected =
+                !s.speaker_filter.is_all() && s.speaker_filter.admits(&RowSpeaker::Single(speaker));
+            let toggle = toolbar_toggle(
+                &format!("filter-speaker-{speaker}"),
+                &format!("話者{speaker}"),
+                selected,
+                &t,
+                resolved,
+                text_style(CONTROL_FONT),
+            )
+            .on_press(move |state: &mut UiState| state.toggle_speaker(speaker));
+            bar = bar.child(toggle);
+        }
+    }
+
     let settings_button = flat_button(
         "settings-trigger",
         "詳細設定",
@@ -1771,7 +1893,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         return notice;
     }
     let t = resolved.tokens;
-    let rows = s.projection.rows().len();
+    let rows = s.shown.len();
     let row_count = format!("{rows} 行");
     let snapshot = &s.progress;
     let times = progress_times(snapshot);
@@ -1897,7 +2019,6 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
 fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
     let t = resolved.tokens;
-    let rows = s.projection.rows();
     let ctx = RowBuildCtx {
         preset: s.settings.view.preset,
         metrics: metrics.clone(),
@@ -1905,7 +2026,7 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         resolved: *resolved,
     };
     let ctx_for_rows = ctx.clone();
-    let count = rows.len();
+    let count = s.shown.len();
     let body_width = s.heights.borrow().body_width.max(80);
     let version = (metrics.key.clone(), body_width, s.rows_version, count);
     let estimated = s.heights.borrow().height(0).max(18.0);
@@ -1920,10 +2041,14 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
             count,
             estimated,
             |state: &UiState, index| {
-                state.projection.rows().get(index).map_or_else(
-                    || Cow::Borrowed("row-missing"),
-                    |row| Cow::Owned(row_widget_key(row.id)),
-                )
+                state
+                    .shown
+                    .get(index)
+                    .and_then(|&row_index| state.projection.rows().get(row_index))
+                    .map_or_else(
+                        || Cow::Borrowed("row-missing"),
+                        |row| Cow::Owned(row_widget_key(row.id)),
+                    )
             },
             move |state: &UiState, index| row_el(state, &ctx_for_rows, index),
         )
@@ -1952,12 +2077,16 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
 
 fn row_el(s: &UiState, ctx: &RowBuildCtx, index: usize) -> El {
     let rows = s.projection.rows();
-    let Some(row) = rows.get(index) else {
+    let Some(&row_index) = s.shown.get(index) else {
+        return el();
+    };
+    let Some(row) = rows.get(row_index) else {
         return el();
     };
     let above = index
         .checked_sub(1)
-        .and_then(|previous| rows.get(previous))
+        .and_then(|previous| s.shown.get(previous))
+        .and_then(|&previous_index| rows.get(previous_index))
         .map(|previous| &previous.speaker);
     let look = RowLook::new(ctx.preset, above, &row.speaker);
     let selected = s.selected == Some(row.id);
@@ -3814,19 +3943,19 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Down => {
             s.move_selection(1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         Key::Up => {
             s.move_selection(-1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         Key::Text(label) if label.eq_ignore_ascii_case("j") => {
             s.move_selection(1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         Key::Text(label) if label.eq_ignore_ascii_case("k") => {
             s.move_selection(-1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         _ => false,
     }
@@ -4198,6 +4327,7 @@ mod tests {
                 heard: Recognition::from(format!("追加の発話{}", index + 1)),
             }));
         }
+        state.refresh_shown();
         state.rows_version = state.rows_version.wrapping_add(1);
     }
 
@@ -4215,6 +4345,242 @@ mod tests {
             rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
         settle_frames(&mut runtime, 4);
         runtime
+    }
+
+    fn shown_ids(runtime: &rune::Runtime<UiState>) -> Vec<RowKey> {
+        let rows = runtime.state.projection.rows();
+        runtime
+            .state
+            .shown
+            .iter()
+            .map(|&index| rows[index].id)
+            .collect()
+    }
+
+    fn press(runtime: &mut rune::Runtime<UiState>, key: Key) -> bool {
+        let mut handled = false;
+        runtime.update(|state, tx| {
+            handled = on_key(
+                state,
+                &KeyEvent {
+                    key,
+                    mods: rune::Mods::default(),
+                },
+                tx,
+            );
+        });
+        settle_frames(runtime, 2);
+        handled
+    }
+
+    #[test]
+    fn speaker_filter_hides_other_lines_and_keeps_overlaps() {
+        let mut runtime = scroll_fixture();
+        let total = runtime.state.projection.rows().len();
+        assert_eq!(runtime.state.shown.len(), total);
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let rows = runtime.state.projection.rows();
+        let expected: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match &row.speaker {
+                RowSpeaker::Single(speaker) => *speaker == 2,
+                RowSpeaker::Overlap(speakers) => speakers.contains(&2),
+                _ => false,
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(runtime.state.shown, expected);
+        assert!(expected.len() < total);
+        assert!(expected.iter().any(|&index| {
+            matches!(&rows[index].speaker, RowSpeaker::Overlap(speakers) if speakers.contains(&2))
+        }));
+        let hidden = rows
+            .iter()
+            .position(|row| row.speaker == RowSpeaker::Single(1))
+            .unwrap();
+        assert!(!runtime.state.shown.contains(&hidden));
+        assert!(
+            runtime
+                .state
+                .shown
+                .iter()
+                .all(|&index| rows[index].speaker != RowSpeaker::Unknown)
+        );
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.shown, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn arrow_keys_move_the_selection_only_through_shown_lines() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+        settle_frames(&mut runtime, 4);
+        let ids = shown_ids(&runtime);
+        assert!(ids.len() > 2);
+        assert!(
+            runtime
+                .state
+                .shown
+                .windows(2)
+                .any(|pair| pair[1] > pair[0] + 1)
+        );
+        runtime.update(|state, _| state.selected = None);
+        assert!(press(&mut runtime, Key::Down));
+        assert_eq!(runtime.state.selected, Some(ids[0]));
+        for expected in &ids[1..] {
+            assert!(press(&mut runtime, Key::Down));
+            assert_eq!(runtime.state.selected, Some(*expected));
+        }
+        assert!(press(&mut runtime, Key::Down));
+        assert_eq!(runtime.state.selected, Some(*ids.last().unwrap()));
+        assert!(press(&mut runtime, Key::Up));
+        assert_eq!(runtime.state.selected, Some(ids[ids.len() - 2]));
+        assert!(press(&mut runtime, Key::Text("j".to_owned())));
+        assert_eq!(runtime.state.selected, Some(*ids.last().unwrap()));
+        assert!(press(&mut runtime, Key::Text("k".to_owned())));
+        assert_eq!(runtime.state.selected, Some(ids[ids.len() - 2]));
+    }
+
+    #[test]
+    fn a_hidden_selection_moves_to_the_nearest_shown_line_before_it() {
+        let mut runtime = scroll_fixture();
+        let rows = runtime.state.projection.rows();
+        let hidden_index = rows
+            .iter()
+            .position(|row| row.speaker == RowSpeaker::Single(3))
+            .unwrap();
+        let hidden_id = rows[hidden_index].id;
+        let expected = rows[..hidden_index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, row)| match &row.speaker {
+                RowSpeaker::Single(speaker) => *speaker == 2,
+                RowSpeaker::Overlap(speakers) => speakers.contains(&2),
+                _ => false,
+            })
+            .map(|(index, _)| rows[index].id);
+        assert!(expected.is_some());
+        assert!(matches!(rows[0].speaker, RowSpeaker::Single(1)));
+        let first_hidden = rows[0].id;
+        runtime.update(|state, _| state.selected = Some(hidden_id));
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.selected, expected);
+
+        runtime.update(|state, _| {
+            state.clear_speaker_filter();
+            state.selected = Some(first_hidden);
+        });
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.selected, None);
+    }
+
+    #[test]
+    fn rows_rebuilt_by_new_turns_keep_the_filter() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let version_before = runtime.state.rows_version;
+        let last_end = runtime
+            .state
+            .projection
+            .rows()
+            .last()
+            .map(|row| row.span.end())
+            .unwrap();
+        let start = last_end.after(u64::from(RATE));
+        let end = start.after(u64::from(RATE));
+        let span = Span::new(start, end).unwrap();
+        let settled = WorkerEvent::TurnsSettled(umayado_ui_model::projection::SettledTurns {
+            turns: vec![umayado_core::speakers::Turn { span, speaker: 2 }],
+            watermark: end,
+        });
+        runtime.update(|state, _| state.dispatch(UiAction::WorkerEvent(settled)));
+        settle_frames(&mut runtime, 4);
+        assert!(!runtime.state.speaker_filter.is_all());
+        assert_ne!(runtime.state.rows_version, version_before);
+        let rows = runtime.state.projection.rows();
+        let expected: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match &row.speaker {
+                RowSpeaker::Single(speaker) => *speaker == 2,
+                RowSpeaker::Overlap(speakers) => speakers.contains(&2),
+                _ => false,
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(runtime.state.shown, expected);
+        assert!(!expected.is_empty());
+        assert!(expected.len() < rows.len());
+    }
+
+    #[test]
+    fn appended_rows_while_filtered_respect_the_filter() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let rows_before = runtime.state.projection.rows().len();
+        let shown_before = runtime.state.shown.clone();
+        bump_rows(&mut runtime, 3);
+        let rows = runtime.state.projection.rows();
+        assert_eq!(rows.len(), rows_before + 3);
+        assert_eq!(runtime.state.shown, shown_before);
+        assert!(
+            rows[rows_before..]
+                .iter()
+                .all(|row| !runtime.state.speaker_filter.admits(&row.speaker))
+        );
+        let total = rows.len();
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.shown, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_saved_txt_is_unchanged_by_the_filter() {
+        let mut runtime = scroll_fixture();
+        let before_txt = runtime.state.projection.render_final_txt();
+        assert!(before_txt.is_some());
+        let before_rows = runtime.state.projection.rows().to_vec();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        runtime.update(|state, _| state.toggle_speaker(3));
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.projection.render_final_txt(), before_txt);
+        assert_eq!(runtime.state.projection.rows(), before_rows.as_slice());
+    }
+
+    #[test]
+    fn speaker_filter_controls_appear_only_with_speakers() {
+        let runtime = scroll_fixture();
+        let has = |runtime: &rune::Runtime<UiState>, name: &str| {
+            runtime.tree.nodes.iter().any(|node| node.named(name))
+        };
+        for name in [
+            "filter-all",
+            "filter-speaker-1",
+            "filter-speaker-2",
+            "filter-speaker-3",
+        ] {
+            assert!(has(&runtime, name), "missing {name}");
+        }
+        assert!(!has(&runtime, "filter-speaker-4"));
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized);
+        let mut empty = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut empty, 4);
+        assert!(!has(&empty, "filter-all"));
     }
 
     #[test]
@@ -4780,22 +5146,23 @@ mod tests {
             provisional: false,
         }];
 
+        let shown = [0usize];
         let mut cache = HeightCache::default();
-        cache.prepare(&rows, ViewPreset::Taku, &small, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600);
         let small_height = cache.height(0);
         assert_eq!(cache.key.as_ref(), Some(&small.key));
-        cache.prepare(&rows, ViewPreset::Taku, &small, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600);
         assert_eq!(cache.height(0), small_height);
 
-        cache.prepare(&rows, ViewPreset::Taku, &large, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 600);
         assert_eq!(cache.key.as_ref(), Some(&large.key));
         let large_height = cache.height(0);
         assert!(large_height > small_height);
 
-        cache.prepare(&rows, ViewPreset::Taku, &large, 300);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 300);
         assert!(cache.height(0) > large_height);
 
-        cache.prepare(&rows, ViewPreset::Taidan, &talk, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taidan, &talk, 600);
         assert_eq!(cache.key.as_ref(), Some(&talk.key));
         assert!(cache.height(0) > small_height);
     }
