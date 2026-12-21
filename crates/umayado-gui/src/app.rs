@@ -1778,12 +1778,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         if has_primary || cancel_state {
             bar = bar.child(vertical_separator(&t));
         }
-        bar = bar.child(filter_trigger_el(
-            s,
-            &t,
-            resolved,
-            text_style(CONTROL_FONT),
-        ));
+        bar = bar.child(filter_trigger_el(s, &t, resolved, text_style(CONTROL_FONT)));
     }
 
     let settings_button = flat_button(
@@ -1834,7 +1829,8 @@ fn filter_trigger_el(
     font: TextStyle,
 ) -> El {
     let label = filter_label(s);
-    row().key("filter-trigger")
+    row()
+        .key("filter-trigger")
         .role("combobox")
         .label("話者で絞り込み")
         .a11y_value(label.clone())
@@ -1915,10 +1911,7 @@ fn filter_option_el(
         )
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(
-                    12.5,
-                    if checked { 600.0 } else { 400.0 },
-                ))
+                .font(TextStyle::new(12.5, if checked { 600.0 } else { 400.0 }))
                 .color(color(t.ink_primary))
                 .grow(1.0)
                 .min_w(0.0)
@@ -1956,8 +1949,8 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .on_press(|state: &mut UiState| state.clear_speaker_filter()),
         );
     for speaker in speakers {
-        let selected = !s.speaker_filter.is_all()
-            && s.speaker_filter.admits(&RowSpeaker::Single(speaker));
+        let selected =
+            !s.speaker_filter.is_all() && s.speaker_filter.admits(&RowSpeaker::Single(speaker));
         options = options.child(
             filter_option_el(
                 &format!("filter-option-speaker-{speaker}"),
@@ -2188,7 +2181,8 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
     let t = resolved.tokens;
     if s.shown.is_empty() && !s.speaker_filter.is_all() {
-        return el().key("list-pane")
+        return el()
+            .key("list-pane")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -4085,14 +4079,12 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.dismiss_filter_menu(tx);
             return true;
         }
-        let transcript_key = matches!(
-            &ev.key,
-            Key::Left | Key::Right | Key::Up | Key::Down
-        ) || matches!(
-            &ev.key,
-            Key::Text(label)
-                if matches!(label.as_str(), " " | "1" | "2" | "3" | "j" | "k" | "J" | "K")
-        );
+        let transcript_key = matches!(&ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
+            || matches!(
+                &ev.key,
+                Key::Text(label)
+                    if matches!(label.as_str(), " " | "1" | "2" | "3" | "j" | "k" | "J" | "K")
+            );
         if transcript_key {
             return true;
         }
@@ -4853,7 +4845,10 @@ mod tests {
 
         runtime.click("filter-trigger");
         settle_frames(&mut runtime, 4);
-        assert_eq!(element(&runtime, "filter-trigger").unwrap().expanded, Some(true));
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(true)
+        );
         let tree = runtime.accessibility_json();
         let list = a11y_find(&tree, "filter-list").expect("listbox");
         assert_eq!(list["role"], "list-box");
@@ -4871,9 +4866,15 @@ mod tests {
         settle_frames(&mut runtime, 4);
         runtime.click("filter-option-speaker-2");
         settle_frames(&mut runtime, 4);
-        assert!(element(&runtime, "filter-list").is_some(), "list closed after picking");
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "list closed after picking"
+        );
         assert_eq!(filter_label_text(&runtime), "話者1, 話者2");
-        assert_eq!(element(&runtime, "filter-trigger").unwrap().rect[2], FILTER_TRIGGER_WIDTH);
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().rect[2],
+            FILTER_TRIGGER_WIDTH
+        );
         let tree = runtime.accessibility_json();
         let trigger = a11y_find(&tree, "filter-trigger").unwrap();
         assert_eq!(trigger["name"], "話者で絞り込み");
@@ -4902,7 +4903,10 @@ mod tests {
         assert_eq!(filter_label_text(&runtime), "3人");
         runtime.click("filter-option-all");
         settle_frames(&mut runtime, 4);
-        assert!(element(&runtime, "filter-list").is_some(), "all closed the list");
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "all closed the list"
+        );
         assert_eq!(filter_label_text(&runtime), "全員");
         assert!(a11y_state(
             a11y_find(&runtime.accessibility_json(), "filter-option-all").unwrap(),
@@ -4921,7 +4925,10 @@ mod tests {
         assert_eq!(focused_key(&runtime).as_deref(), Some("filter-trigger"));
 
         runtime_press(&mut runtime, Key::Enter);
-        assert!(element(&runtime, "filter-list").is_some(), "Enter did not open");
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Enter did not open"
+        );
         assert_eq!(focused_key(&runtime).as_deref(), Some("filter-option-all"));
         runtime_press(&mut runtime, Key::Down);
         assert_eq!(
@@ -4929,7 +4936,10 @@ mod tests {
             Some("filter-option-speaker-1")
         );
         runtime_press(&mut runtime, Key::Text(" ".into()));
-        assert!(element(&runtime, "filter-list").is_some(), "Space closed the list");
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Space closed the list"
+        );
         assert_eq!(filter_label_text(&runtime), "話者1");
         runtime_press(&mut runtime, Key::Down);
         assert_eq!(
@@ -4938,7 +4948,10 @@ mod tests {
         );
         runtime_press(&mut runtime, Key::Enter);
         assert_eq!(filter_label_text(&runtime), "話者1, 話者2");
-        assert!(element(&runtime, "filter-list").is_some(), "Enter closed the list");
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Enter closed the list"
+        );
         runtime_press(&mut runtime, Key::Up);
         assert_eq!(
             focused_key(&runtime).as_deref(),
@@ -4946,17 +4959,32 @@ mod tests {
         );
 
         runtime_press(&mut runtime, Key::Escape);
-        assert!(element(&runtime, "filter-list").is_none(), "Escape did not close");
-        assert_eq!(element(&runtime, "filter-trigger").unwrap().expanded, Some(false));
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "Escape did not close"
+        );
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(false)
+        );
         assert_eq!(focused_key(&runtime).as_deref(), Some("filter-trigger"));
 
         runtime_press(&mut runtime, Key::Text(" ".into()));
-        assert!(element(&runtime, "filter-list").is_some(), "Space did not open");
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Space did not open"
+        );
         runtime.pointer_down(500.0, 400.0);
         runtime.pointer_up(500.0, 400.0);
         settle_frames(&mut runtime, 4);
-        assert!(element(&runtime, "filter-list").is_none(), "outside click did not close");
-        assert_eq!(element(&runtime, "filter-trigger").unwrap().expanded, Some(false));
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "outside click did not close"
+        );
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(false)
+        );
     }
 
     #[test]
@@ -5014,10 +5042,15 @@ mod tests {
         for index in 0..12u64 {
             let start = base + (index + 1) * 32_000;
             let span = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
-            facts.push(Fact::RegionHeard(umayado_ui_model::projection::HeardRegion {
-                span,
-                heard: umayado_core::speakers::Recognition::from(format!("追加の発話{}", index + 1)),
-            }));
+            facts.push(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from(format!(
+                        "追加の発話{}",
+                        index + 1
+                    )),
+                },
+            ));
             turns.push(umayado_core::speakers::Turn {
                 span,
                 speaker: u32::try_from(index).unwrap() + 4,
@@ -5051,7 +5084,11 @@ mod tests {
             .unwrap();
         let id = runtime.tree.nodes[index].id;
         let scroll = runtime.scroll.scrolls.get(&id).expect("filter scroll");
-        assert!(scroll.max > 0.0, "many speakers did not scroll: max={}", scroll.max);
+        assert!(
+            scroll.max > 0.0,
+            "many speakers did not scroll: max={}",
+            scroll.max
+        );
         runtime_press(&mut runtime, Key::End);
         assert!(
             focused_key(&runtime)
@@ -5108,7 +5145,10 @@ mod tests {
 
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         settle_frames(&mut runtime, 4);
-        assert!(matches!(runtime.state.session.state(), SessionState::Running(_)));
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
         assert!(
             !runtime.state.speaker_filter.is_all(),
             "resuming the same recording dropped the filter"
@@ -5165,8 +5205,7 @@ mod tests {
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_completed_fixture();
         state.reset_transcript(Mode::Diarized, None);
-        let mut empty =
-            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        let mut empty = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
         settle_frames(&mut empty, 4);
         assert!(element(&empty, "filter-trigger").is_none());
 
