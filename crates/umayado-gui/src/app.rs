@@ -940,7 +940,7 @@ impl UiState {
             self.dismiss_filter_menu(tx);
         } else if self.screen == ActiveScreen::Workspace && self.filter_control_visible() {
             self.filter_menu_open = true;
-            tx.focus("filter-option-all", true);
+            tx.focus("filter-option-all", tx.focus_visible());
         }
     }
 
@@ -952,7 +952,7 @@ impl UiState {
         let was_shown = self.filter_list_shown();
         self.filter_menu_open = false;
         if was_shown {
-            tx.focus("filter-trigger", true);
+            tx.focus("filter-trigger", tx.focus_visible());
         }
     }
 
@@ -1910,13 +1910,22 @@ fn filter_option_el(
     t: &SemanticTokens,
     resolved: &ResolvedTheme,
 ) -> El {
-    let base = t.bg_elevated;
-    let check = if checked { "✓" } else { " " };
-    let check_color = if checked {
-        t.accent_primary
+    let base = if checked {
+        t.accent_surface
     } else {
-        t.ink_muted
+        t.bg_elevated
     };
+    let hover = if checked {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_elevated, Interaction::Hover).fill
+    };
+    let press = if checked {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_elevated, Interaction::Active).fill
+    };
+    let check = if checked { "✓" } else { "" };
     let mut option = el()
         .key(key)
         .role("option")
@@ -1931,13 +1940,13 @@ fn filter_option_el(
         .gap(8.0)
         .items_center()
         .fill(color(base))
-        .hover_fill(color(resolved.flat(base, Interaction::Hover).fill))
-        .press_fill(color(resolved.flat(base, Interaction::Active).fill))
-        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
         .child(
             text(check)
                 .font(TextStyle::new(12.5, 600.0))
-                .color(color(check_color))
+                .color(color(t.ink_primary))
                 .w(14.0)
                 .a11y_hidden(),
         )
@@ -4720,6 +4729,39 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn option_has_check(runtime: &rune::Runtime<UiState>, key: &str) -> bool {
+        let elements = runtime.elements();
+        let Some(index) = elements
+            .iter()
+            .position(|element| element.key.as_deref() == Some(key) && !element.exiting)
+        else {
+            return false;
+        };
+        elements
+            .iter()
+            .any(|element| element.parent == Some(index) && element.text.as_deref() == Some("✓"))
+    }
+
+    fn option_ring_inside(runtime: &rune::Runtime<UiState>, key: &str) -> bool {
+        let elements = runtime.elements();
+        let Some(option) = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+        else {
+            return false;
+        };
+        let [x, y, w, h] = option.rect;
+        runtime.instances.iter().any(|instance| {
+            instance.fill == [0.0; 4]
+                && instance.border[3] > 0.0
+                && instance.params[0] > 0.0
+                && (instance.rect[0] - x).abs() < 0.75
+                && (instance.rect[1] - y).abs() < 0.75
+                && (instance.rect[2] - w).abs() < 0.75
+                && (instance.rect[3] - h).abs() < 0.75
+        })
+    }
+
     struct SilentHost;
 
     impl WorkerHost for SilentHost {
@@ -5113,6 +5155,162 @@ mod tests {
         runtime.click("filter-option-speaker-2");
         settle_frames(&mut runtime, 4);
         assert_eq!(filter_label_text(&runtime), "話者2");
+    }
+
+    #[test]
+    fn speaker_filter_focus_ring_follows_keyboard_not_pointer() {
+        let mut runtime = scroll_fixture();
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(option.focused);
+        assert!(!option.focus_visible, "mouse open showed a focus ring");
+        runtime.pointer_down(500.0, 400.0);
+        runtime.pointer_up(500.0, 400.0);
+        settle_frames(&mut runtime, 4);
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert!(trigger.focused);
+        assert!(!trigger.focus_visible, "mouse close showed a focus ring");
+
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(option.focused);
+        assert!(option.focus_visible, "keyboard open hid the focus ring");
+        runtime_press(&mut runtime, Key::Escape);
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert!(trigger.focused);
+        assert!(trigger.focus_visible, "keyboard close hid the focus ring");
+
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(
+            !option.focus_visible,
+            "pointer open kept keyboard focus visible"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_selected_option_uses_accent_fill_and_check_mark() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| {
+            state.toggle_speaker(1);
+            state.toggle_speaker(2);
+        });
+        settle_frames(&mut runtime, 4);
+        let resolved = runtime.state.settings.view.theme.resolve(true);
+        let t = resolved.tokens;
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let one = element(&runtime, "filter-option-speaker-1").unwrap();
+        let two = element(&runtime, "filter-option-speaker-2").unwrap();
+        let three = element(&runtime, "filter-option-speaker-3").unwrap();
+        let all = element(&runtime, "filter-option-all").unwrap();
+        assert_eq!(one.effective_fill, Some(color(t.accent_surface)));
+        assert_eq!(two.effective_fill, Some(color(t.accent_surface)));
+        assert_eq!(three.effective_fill, Some(color(t.bg_elevated)));
+        assert_eq!(all.effective_fill, Some(color(t.bg_elevated)));
+        assert!(!option_has_check(&runtime, "filter-option-all"));
+        assert!(option_has_check(&runtime, "filter-option-speaker-1"));
+        assert!(option_has_check(&runtime, "filter-option-speaker-2"));
+        assert!(!option_has_check(&runtime, "filter-option-speaker-3"));
+
+        let one_rect = one.rect;
+        runtime.pointer_move(
+            one_rect[0] + one_rect[2] * 0.5,
+            one_rect[1] + one_rect[3] * 0.5,
+        );
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            element(&runtime, "filter-option-speaker-1")
+                .unwrap()
+                .effective_fill,
+            Some(color(t.accent_surface)),
+            "selected hover changed its fill"
+        );
+        let three_rect = three.rect;
+        runtime.pointer_move(
+            three_rect[0] + three_rect[2] * 0.5,
+            three_rect[1] + three_rect[3] * 0.5,
+        );
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            element(&runtime, "filter-option-speaker-3")
+                .unwrap()
+                .effective_fill,
+            Some(color(resolved.flat(t.bg_elevated, Interaction::Hover).fill)),
+            "unselected hover did not use the flat hover fill"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_focus_ring_is_inside_every_focused_option() {
+        let mut runtime = scroll_fixture();
+        let mut last_end = runtime
+            .state
+            .projection
+            .rows()
+            .last()
+            .map(|row| row.span.end())
+            .unwrap();
+        let mut facts = Vec::new();
+        let mut turns = Vec::new();
+        for index in 0..10u64 {
+            let start = last_end.index() + (index + 1) * 32_000;
+            let span = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
+            facts.push(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from(format!(
+                        "追加の発話{}",
+                        index + 1
+                    )),
+                },
+            ));
+            turns.push(umayado_core::speakers::Turn {
+                span,
+                speaker: u32::try_from(index).unwrap() + 4,
+            });
+        }
+        last_end = turns.last().unwrap().span.end();
+        facts.push(Fact::TurnsSettled(
+            umayado_ui_model::projection::SettledTurns {
+                turns,
+                watermark: last_end,
+            },
+        ));
+        runtime.update(|state, _| {
+            state.projection.ingest(facts);
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        let focused = focused_key(&runtime).expect("focused option");
+        assert!(
+            option_ring_inside(&runtime, &focused),
+            "first option ring clipped"
+        );
+        runtime_press(&mut runtime, Key::Down);
+        let focused = focused_key(&runtime).expect("focused option");
+        assert!(
+            option_ring_inside(&runtime, &focused),
+            "middle option ring clipped"
+        );
+        runtime_press(&mut runtime, Key::End);
+        let focused = focused_key(&runtime).expect("focused option");
+        assert!(
+            option_ring_inside(&runtime, &focused),
+            "last option ring clipped"
+        );
     }
 
     #[test]
@@ -6242,6 +6440,7 @@ mod tests {
                 ("muted chrome", t.ink_secondary, t.bg_chrome),
                 ("muted elevated", t.ink_secondary, t.bg_elevated),
                 ("primary selected", t.ink_primary, t.accent_surface),
+                ("filter check", t.ink_primary, t.accent_surface),
                 ("pending on selected", t.ink_secondary, t.accent_surface),
                 ("radio dot", t.accent_primary, t.bg_base),
                 ("danger base", t.danger, t.bg_base),
