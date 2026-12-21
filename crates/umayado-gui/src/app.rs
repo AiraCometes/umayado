@@ -928,8 +928,13 @@ impl UiState {
         }
     }
 
-    pub(crate) fn toggle_filter_menu(&mut self) {
-        self.filter_menu_open = !self.filter_menu_open;
+    pub(crate) fn toggle_filter_menu(&mut self, tx: &mut Tx) {
+        if self.filter_menu_open {
+            self.dismiss_filter_menu(tx);
+        } else {
+            self.filter_menu_open = true;
+            tx.focus("filter-option-all", true);
+        }
     }
 
     pub(crate) fn set_filter_menu_open(&mut self, open: bool) {
@@ -1520,13 +1525,16 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         }
     }
     if s.screen == ActiveScreen::Workspace && s.filter_menu_open && filter_control_visible(s) {
-        root = root.child(filter_panel_el(s, &resolved));
+        root = root
+            .child(filter_scrim_el())
+            .child(filter_panel_el(s, &resolved));
     }
     if let ActiveScreen::Settings(section) = s.screen {
         root = root.child(settings_screen_el(s, &resolved, section));
     }
 
-    root.on_drop_files(|state: &mut UiState, files: &[PathBuf], _tx: &mut Tx| {
+    root.on_drop_files(|state: &mut UiState, files: &[PathBuf], tx: &mut Tx| {
+        state.dismiss_filter_menu(tx);
         state.dispatch(UiAction::DropFiles(files.to_vec()));
     })
     .on_drop_hover(|state: &mut UiState, over: bool, _tx: &mut Tx| {
@@ -1855,7 +1863,7 @@ fn filter_trigger_el(
         .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
         .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
         .focus_ring(2.0, 1.0, color(t.focus_ring))
-        .on_press(|state: &mut UiState| state.toggle_filter_menu())
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_filter_menu(tx))
         .child(
             text(label)
                 .key("filter-label")
@@ -1929,6 +1937,19 @@ fn filter_option_el(
     option
 }
 
+fn filter_scrim_el() -> El {
+    el().key("filter-scrim")
+        .role("none")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .anchored_backdrop("filter-trigger")
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_filter_menu(tx))
+        .on_secondary_press_local(|state: &mut UiState, _event, tx: &mut Tx| {
+            state.dismiss_filter_menu(tx);
+        })
+}
+
 fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let speakers = speakers_present(s.projection.rows());
@@ -1980,7 +2001,7 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .fill(color(t.bg_elevated))
         .border(1.0, color(t.border_strong))
         .focus_return("filter-trigger")
-        .modal_tx(true, |state: &mut UiState, tx: &mut Tx| {
+        .on_escape(|state: &mut UiState, tx: &mut Tx| {
             state.dismiss_filter_menu(tx);
         })
         .anchored_fit("filter-trigger", Side::Bottom, Align::Start, 8.0)
@@ -5135,6 +5156,55 @@ mod tests {
         settle_frames(&mut runtime, 4);
         assert_eq!(runtime.state.shown, vec![0]);
         assert!(element(&runtime, "filter-trigger").is_none());
+    }
+
+    #[test]
+    fn dropping_an_audio_file_while_the_list_is_open_takes_it_and_closes_the_list() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| state.toggle_speaker(2));
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+
+        runtime.drop_files(
+            vec![PathBuf::from("demo/別の録音.m4a")],
+            Some((500.0, 400.0)),
+        );
+        settle_frames(&mut runtime, 4);
+        assert!(
+            runtime
+                .state
+                .session
+                .input()
+                .is_some_and(|input| input.as_path().ends_with("別の録音.m4a")),
+            "drop was swallowed while the filter list was open"
+        );
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "filter survived choosing the dropped recording"
+        );
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "list stayed open after the drop"
+        );
+
+        let mut rejected = scroll_fixture();
+        rejected.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut rejected, 4);
+        runtime_press(&mut rejected, Key::Enter);
+        assert!(element(&rejected, "filter-list").is_some());
+        rejected.drop_files(
+            vec![PathBuf::from("one.wav"), PathBuf::from("two.wav")],
+            Some((500.0, 400.0)),
+        );
+        settle_frames(&mut rejected, 4);
+        assert_eq!(rejected.state.session.banner(), Some(Banner::ManyFiles));
+        assert!(
+            element(&rejected, "filter-list").is_none(),
+            "list stayed open after a rejected drop"
+        );
     }
 
     #[test]
