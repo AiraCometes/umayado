@@ -483,6 +483,44 @@ fn run_capture(
         settle(160);
         shot(handle, out_dir, name)?;
     }
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.clear_speaker_filter();
+        state.toggle_speaker(2);
+        state.set_filter_menu_open(true);
+    });
+    settle(180);
+    shot(handle, out_dir, "35-filter-dropdown-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(180);
+    shot(handle, out_dir, "36-filter-dropdown-dark-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(180);
+    shot(handle, out_dir, "37-filter-dropdown-light-640x700.png")?;
     Ok(())
 }
 

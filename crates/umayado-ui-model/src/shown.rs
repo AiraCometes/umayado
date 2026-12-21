@@ -25,6 +25,10 @@ impl SpeakerFilter {
         self.speakers.is_empty()
     }
 
+    pub fn selected(&self) -> impl Iterator<Item = usize> + '_ {
+        self.speakers.iter().copied()
+    }
+
     #[must_use]
     pub fn admits(&self, speaker: &RowSpeaker) -> bool {
         if self.is_all() {
@@ -125,6 +129,14 @@ mod tests {
         ] {
             assert!(filter.admits(&speaker));
         }
+
+        assert_eq!(filter.selected().collect::<Vec<_>>(), Vec::<usize>::new());
+
+        filter.toggle(2);
+        filter.toggle(1);
+        assert_eq!(filter.selected().collect::<Vec<_>>(), vec![1, 2]);
+        filter.clear();
+        assert_eq!(filter.selected().collect::<Vec<_>>(), Vec::<usize>::new());
 
         filter.toggle(1);
         assert!(!filter.is_all());
