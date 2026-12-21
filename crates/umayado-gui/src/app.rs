@@ -362,6 +362,7 @@ pub(crate) struct UiState {
     speaker_filter: SpeakerFilter,
     filter_menu_open: bool,
     shown: Vec<usize>,
+    speakers: Vec<usize>,
     replay_batch: ReplayBatch,
     eta: EtaEstimator,
     progress: ProgressSnapshot,
@@ -539,6 +540,7 @@ impl UiState {
             speaker_filter: SpeakerFilter::default(),
             filter_menu_open: false,
             shown: Vec::new(),
+            speakers: Vec::new(),
             replay_batch: ReplayBatch::default(),
             eta: EtaEstimator::new(),
             progress: ProgressSnapshot::default(),
@@ -894,6 +896,7 @@ impl UiState {
 
     fn refresh_shown(&mut self) {
         let rows = self.projection.rows();
+        let speakers = speakers_present(rows);
         let shown = shown_rows(rows, &self.speaker_filter);
         let next_selected = match self.selected {
             None => None,
@@ -909,6 +912,7 @@ impl UiState {
         };
         self.selected = next_selected;
         self.shown = shown;
+        self.speakers = speakers;
         if !self.filter_control_visible() {
             self.filter_menu_open = false;
         }
@@ -953,9 +957,7 @@ impl UiState {
     }
 
     fn filter_control_visible(&self) -> bool {
-        !self.shows_workbench()
-            && (!self.speaker_filter.is_all()
-                || !speakers_present(self.projection.rows()).is_empty())
+        !self.shows_workbench() && (!self.speaker_filter.is_all() || !self.speakers.is_empty())
     }
 
     fn filter_list_shown(&self) -> bool {
@@ -1964,7 +1966,7 @@ fn filter_scrim_el() -> El {
 
 fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let speakers = speakers_present(s.projection.rows());
+    let speakers = &s.speakers;
     let mut options = col()
         .key("filter-options")
         .w_full()
@@ -1986,7 +1988,7 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             )
             .on_press(|state: &mut UiState| state.clear_speaker_filter()),
         );
-    for speaker in speakers {
+    for &speaker in speakers {
         let selected =
             !s.speaker_filter.is_all() && s.speaker_filter.admits(&RowSpeaker::Single(speaker));
         options = options.child(
@@ -4589,6 +4591,31 @@ mod tests {
             .collect()
     }
 
+    fn drawn_rows(runtime: &rune::Runtime<UiState>) -> Vec<(String, f32, f32, rune::Color)> {
+        let mut rows: Vec<_> = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                !element.exiting
+                    && element.role == "listitem"
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-"))
+            })
+            .map(|element| {
+                (
+                    element.key.unwrap_or_default(),
+                    element.rect[1],
+                    element.rect[3],
+                    element.fill,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rows
+    }
+
     fn press(runtime: &mut rune::Runtime<UiState>, key: Key) -> bool {
         let mut handled = false;
         runtime.update(|state, tx| {
@@ -4854,6 +4881,99 @@ mod tests {
         runtime.update(|state, _| state.clear_speaker_filter());
         settle_frames(&mut runtime, 4);
         assert_eq!(runtime.state.shown, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_filtered_single_line_split_by_new_turns_updates_drawn_rows_and_selection() {
+        fn piece(start: u64, end: u64) -> Span {
+            Span::new(SamplePos::new(start), SamplePos::new(end)).unwrap()
+        }
+
+        let first = "最初の短い文。";
+        let second = "これは二つ目の長い文で、折り返しの行数が変わることを確かめるために十分な長さにしておきます。";
+        let heard = umayado_core::speakers::Recognition::from_pieces(
+            format!("{first}{second}"),
+            &[
+                (piece(0, 16_000), first.to_owned()),
+                (piece(16_000, 32_000), second.to_owned()),
+            ],
+        );
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized);
+        state.toggle_speaker(1);
+        state.projection.apply(Fact::RegionHeard(
+            umayado_ui_model::projection::HeardRegion {
+                span: piece(0, 32_000),
+                heard,
+            },
+        ));
+        state.projection.apply(Fact::TurnsSettled(
+            umayado_ui_model::projection::SettledTurns {
+                turns: vec![umayado_core::speakers::Turn {
+                    span: piece(0, 32_000),
+                    speaker: 0,
+                }],
+                watermark: SamplePos::new(32_000),
+            },
+        ));
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+        state.selected = Some(RowKey { region: 0, line: 0 });
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.shown.len(), 1);
+        assert_eq!(runtime.state.speakers, vec![1]);
+        let before = drawn_rows(&runtime);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0, "row-0-0");
+        let selected_fill = before[0].3;
+        let original_height = before[0].2;
+
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::WorkerEvent(WorkerEvent::TurnsSettled(
+                umayado_ui_model::projection::SettledTurns {
+                    turns: vec![
+                        umayado_core::speakers::Turn {
+                            span: piece(0, 32_000),
+                            speaker: 0,
+                        },
+                        umayado_core::speakers::Turn {
+                            span: piece(16_000, 32_000),
+                            speaker: 1,
+                        },
+                    ],
+                    watermark: SamplePos::new(32_000),
+                },
+            )));
+        });
+        settle_frames(&mut runtime, 20);
+        assert_eq!(runtime.state.shown.len(), 2);
+        assert_eq!(runtime.state.speakers, vec![1, 2]);
+        let after = drawn_rows(&runtime);
+        let keys: Vec<&str> = after.iter().map(|(key, _, _, _)| key.as_str()).collect();
+        assert_eq!(keys, vec!["row-0-0", "row-0-1"]);
+        assert!(after[0].1 < after[1].1, "drawn rows out of order");
+        assert!(
+            after[0].2 < original_height,
+            "first line did not shrink: {original_height} -> {}",
+            after[0].2
+        );
+        assert!(
+            after[1].2 > after[0].2,
+            "second line should wrap taller: {} vs {}",
+            after[1].2,
+            after[0].2
+        );
+        assert_eq!(
+            after[0].3, selected_fill,
+            "selection moved off the first drawn line"
+        );
+        assert_ne!(after[1].3, selected_fill, "second line drawn as selected");
+        assert_eq!(runtime.state.selected, Some(RowKey { region: 0, line: 0 }));
     }
 
     #[test]
