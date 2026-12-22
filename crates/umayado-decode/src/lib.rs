@@ -31,6 +31,8 @@ use crate::priming::{Edits, Priming, dops_pre_skip, mp4_edits, opus_pre_skip};
 use crate::resample::To16k;
 pub use crate::timeline::Damage;
 use crate::timeline::{Declared, Exactness, Origin, Step, Timeline, frames_to_ticks};
+#[cfg(windows)]
+use umayado_core::RATE;
 use umayado_core::SamplePos;
 #[cfg(windows)]
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -842,6 +844,216 @@ impl Drop for ComGuard {
     }
 }
 
+#[cfg(windows)]
+const OFFSET_READ_SECONDS: usize = 8;
+
+#[cfg(windows)]
+pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
+    if SymphoniaReader::open(path).is_err() {
+        return Ok(0);
+    }
+    let Ok(mut source) = AudioSource::open(path) else {
+        return Ok(0);
+    };
+    let limit = RATE as usize * OFFSET_READ_SECONDS;
+    let mut reference = Vec::new();
+    loop {
+        match source.read(&mut reference) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => return Ok(0),
+        }
+        if reference.len() >= limit {
+            break;
+        }
+    }
+    reference.truncate(limit);
+    if reference.len() < RATE as usize / 2 {
+        return Ok(0);
+    }
+    let Some(media) = media_clock_samples(path, limit) else {
+        return Ok(0);
+    };
+    Ok(correlate_offset(&reference, &media).unwrap_or(0))
+}
+
+#[cfg(not(windows))]
+pub fn playback_clock_offset(_path: &Path) -> Result<i64, DecodeError> {
+    Ok(0)
+}
+
+#[cfg(windows)]
+fn media_clock_samples(path: &Path, limit: usize) -> Option<Vec<f32>> {
+    let (reader, _timeline, _duration) = MediaFoundationReader::open(path).ok()?;
+    let Reader::MediaFoundation(mut reader) = reader else {
+        return None;
+    };
+    let rate = reader.rate.max(1);
+    let target = (limit as u64 * u64::from(rate) / u64::from(RATE)) as usize + rate as usize;
+    let mut native = Vec::new();
+    let mut frames = Vec::new();
+    let mut first_pts: Option<f64> = None;
+    let mut expected_next: Option<f64> = None;
+    while native.len() < target {
+        frames.clear();
+        match reader.next(&mut frames) {
+            Step::Audio {
+                pts,
+                rate: chunk_rate,
+                ..
+            } => {
+                if frames.is_empty() {
+                    continue;
+                }
+                let time = pts as f64 / 10_000_000.0;
+                let chunk_rate = chunk_rate.max(1);
+                if first_pts.is_none() {
+                    first_pts = Some(time);
+                } else if let Some(expected) = expected_next
+                    && (time - expected).abs() > 0.05
+                {
+                    return None;
+                }
+                expected_next = Some(time + frames.len() as f64 / f64::from(chunk_rate));
+                native.extend_from_slice(&frames);
+            }
+            Step::End | Step::Truncated | Step::Failed(_) => break,
+            Step::Resume { .. } => return None,
+            Step::Lost | Step::Skip => {}
+        }
+    }
+    if native.is_empty() {
+        return None;
+    }
+    let mut stage = To16k::new(rate).ok()?;
+    let mut resampled = Vec::new();
+    stage.push(&native, &mut resampled).ok()?;
+    stage.finish(&mut resampled).ok()?;
+    let first_pts = first_pts?;
+    let start = (first_pts * f64::from(RATE)).round();
+    if !start.is_finite() {
+        return None;
+    }
+    let start = start as i64;
+    let mut media = Vec::new();
+    if start > 0 {
+        let start = usize::try_from(start).ok()?;
+        if start > limit {
+            return None;
+        }
+        media.resize(start, 0.0);
+    } else if start < 0 {
+        let drop = usize::try_from(-start).ok()?;
+        if drop >= resampled.len() {
+            return None;
+        }
+        resampled.drain(..drop);
+    }
+    media.extend_from_slice(&resampled);
+    Some(media)
+}
+
+#[cfg(windows)]
+fn average_down(samples: &[f32], factor: usize) -> Vec<f32> {
+    samples
+        .chunks_exact(factor)
+        .map(|chunk| chunk.iter().sum::<f32>() / factor as f32)
+        .collect()
+}
+
+#[cfg(windows)]
+fn mean_square(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    sum / samples.len() as f64
+}
+
+#[cfg(windows)]
+fn normalized_correlation(reference: &[f32], media: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut er = 0.0f64;
+    let mut em = 0.0f64;
+    for (&a, &b) in reference.iter().zip(media) {
+        let a = f64::from(a);
+        let b = f64::from(b);
+        dot += a * b;
+        er += a * a;
+        em += b * b;
+    }
+    dot / (er * em).sqrt().max(1e-12)
+}
+
+#[cfg(windows)]
+fn correlate_offset(reference: &[f32], media: &[f32]) -> Option<i64> {
+    const FACTOR: usize = 4;
+    const MIN_CORRELATION: f64 = 0.5;
+    let rate4 = RATE as usize / FACTOR;
+    let max_lag = (rate4 / 4) as isize;
+    let window = rate4;
+    let reference4 = average_down(reference, FACTOR);
+    let media4 = average_down(media, FACTOR);
+    let coverage = reference4.len().min(media4.len());
+    if coverage < window + 2 * max_lag as usize {
+        return None;
+    }
+    let max_start = coverage - window - max_lag as usize;
+    let mut best_start = max_lag as usize;
+    let mut best_energy = 0.0f64;
+    let mut start = max_lag as usize;
+    while start <= max_start {
+        let energy = mean_square(&reference4[start..start + window]);
+        if energy > best_energy {
+            best_energy = energy;
+            best_start = start;
+        }
+        let step = (window / 2).max(1);
+        start += step;
+    }
+    if best_energy < 1e-8 {
+        return None;
+    }
+    let reference_window = &reference4[best_start..best_start + window];
+    let mut best = (0isize, -2.0f64);
+    for lag in -max_lag..=max_lag {
+        let base = best_start as isize - lag;
+        if base < 0 || base as usize + window > media4.len() {
+            continue;
+        }
+        let corr = normalized_correlation(
+            reference_window,
+            &media4[base as usize..base as usize + window],
+        );
+        if corr > best.1 {
+            best = (lag, corr);
+        }
+    }
+    if best.1 < MIN_CORRELATION {
+        return None;
+    }
+    let coarse = best.0 * FACTOR as isize;
+    let rstart = best_start * FACTOR;
+    let win = window * FACTOR;
+    if rstart + win > reference.len() {
+        return None;
+    }
+    let reference_window = &reference[rstart..rstart + win];
+    let mut refined = (coarse, -2.0f64);
+    for lag in coarse - FACTOR as isize..=coarse + FACTOR as isize {
+        let base = rstart as isize - lag;
+        if base < 0 || base as usize + win > media.len() {
+            continue;
+        }
+        let corr =
+            normalized_correlation(reference_window, &media[base as usize..base as usize + win]);
+        if corr > refined.1 {
+            refined = (lag, corr);
+        }
+    }
+    (refined.1 >= MIN_CORRELATION).then_some(refined.0 as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,6 +1106,89 @@ mod tests {
         assert_eq!(audio_frames(3, 2, Some(10_000_000), 44_100), None);
         assert_eq!(audio_frames(1, 1, None, 44_100), None);
         assert_eq!(audio_frames(1, 1, Some(0), 44_100), None);
+    }
+
+    #[cfg(windows)]
+    fn noise_samples(len: usize) -> Vec<f32> {
+        noise_samples_from(len, 0x1234_5678)
+    }
+
+    #[cfg(windows)]
+    fn noise_samples_from(len: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state as f32 / u32::MAX as f32 - 0.5) * 0.6
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn shifted_media(reference: &[f32], shift: i64) -> Vec<f32> {
+        let mut media = vec![0.0_f32; reference.len()];
+        if shift >= 0 {
+            let shift = shift as usize;
+            media[..reference.len() - shift].copy_from_slice(&reference[shift..]);
+        } else {
+            let shift = (-shift) as usize;
+            media[shift..].copy_from_slice(&reference[..reference.len() - shift]);
+        }
+        media
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_known_shift_comes_back_from_the_transcript_side() {
+        let reference = noise_samples(RATE as usize * 3);
+        for shift in [0_i64, 500, -700, 1_234] {
+            let media = shifted_media(&reference, shift);
+            assert_eq!(
+                correlate_offset(&reference, &media),
+                Some(shift),
+                "shift {shift}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silence_and_unrelated_sound_cannot_tell_the_offset() {
+        let silence = vec![0.0_f32; RATE as usize * 3];
+        assert_eq!(correlate_offset(&silence, &silence), None);
+        let reference = noise_samples(RATE as usize * 3);
+        let other = noise_samples_from(RATE as usize * 3, 0x8765_4321);
+        assert_eq!(correlate_offset(&reference, &other), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_whose_edit_list_skips_1024_samples_measures_that_shift() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("known_shift.m4a");
+        assert_eq!(playback_clock_offset(&path), Ok(-372));
+    }
+
+    #[test]
+    fn missing_and_unreadable_files_return_zero() {
+        let missing = std::env::temp_dir().join(format!(
+            "umayado-playback-offset-missing-{}.m4a",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(playback_clock_offset(&missing), Ok(0));
+        let path = std::env::temp_dir().join(format!(
+            "umayado-playback-offset-bad-{}.m4a",
+            std::process::id()
+        ));
+        let written = std::fs::write(&path, b"not audio");
+        assert!(written.is_ok());
+        assert_eq!(playback_clock_offset(&path), Ok(0));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
