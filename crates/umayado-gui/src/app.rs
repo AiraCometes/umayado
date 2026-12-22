@@ -3414,6 +3414,7 @@ fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) ->
             span,
             speaker: RowSpeaker::Single(speaker),
             text: body.to_owned(),
+            tokens: Vec::new(),
             provisional: false,
         };
         let look = RowLook::new(ctx.preset, above.as_ref(), &row.speaker);
@@ -7141,6 +7142,7 @@ mod tests {
             span,
             speaker: RowSpeaker::Single(1),
             text: "長い本文を何度か繰り返して折り返しの行数を作ります。".repeat(8),
+            tokens: Vec::new(),
             provisional: false,
         }];
 

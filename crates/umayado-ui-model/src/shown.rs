@@ -93,6 +93,7 @@ mod tests {
                 span: span(),
                 speaker,
                 text: String::new(),
+                tokens: Vec::new(),
                 provisional: false,
             })
             .collect()
