@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,9 @@ use umayado_ui_model::layout::{
     FontConfig, FontMetricsKey, LabelStyle, LayoutMetrics, RowLook, STRIP_HEIGHT_PX,
     TOOLBAR_HEIGHT_PX, ViewPreset,
 };
+use umayado_ui_model::listen::{
+    AudioCommand, ClockOffset, Intent, Lead, Listening, Observed, Transport, Unplayable,
+};
 use umayado_ui_model::projection::{
     DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
 };
@@ -33,6 +37,7 @@ use umayado_ui_model::theme::{
     Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
 
+use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
 use crate::demo_data;
 use crate::settings_file;
@@ -65,6 +70,8 @@ const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
 const FILTER_TRIGGER_WIDTH: f32 = 160.0;
 const FILTER_PANEL_WIDTH: f32 = 176.0;
 const FILTER_LIST_MAX_HEIGHT: f32 = 248.0;
+const PLAY_BUTTON_WIDTH: f32 = 84.0;
+const PLAYBACK_WAKE: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
@@ -393,6 +400,13 @@ pub(crate) struct UiState {
     failure_hidden: bool,
     transient_error: Option<String>,
     queued_actions: Arc<Mutex<Vec<UiAction>>>,
+    listening: Listening,
+    audio: Box<dyn AudioOut>,
+    fake_audio: Option<Rc<RefCell<FakeAudioState>>>,
+    listen_id: u64,
+    listen_path: Option<PathBuf>,
+    waker: Option<rune::Waker>,
+    file_dialog_open: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -406,6 +420,7 @@ pub(crate) struct Probe {
     pub(crate) selected: bool,
     pub(crate) inhibited: bool,
     pub(crate) idle: bool,
+    pub(crate) playing: bool,
 }
 
 pub(crate) fn env_models_folder() -> Option<PathBuf> {
@@ -571,6 +586,13 @@ impl UiState {
             failure_hidden: false,
             transient_error: None,
             queued_actions: Arc::new(Mutex::new(Vec::new())),
+            listening: Listening::new(Lead::MEASURED),
+            audio: Box::new(RuneAudio::new(None)),
+            fake_audio: None,
+            listen_id: 0,
+            listen_path: None,
+            waker: None,
+            file_dialog_open: false,
         };
         if prepare_demo {
             state.prepare_demo_inputs();
@@ -748,8 +770,112 @@ impl UiState {
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
         let typed = self.sync_output_name_from_edit();
         let changed = self.flush_replay_if_due(now);
+        let playback_changed = self.poll_playback();
         self.arm_replay_wake_at(tx, now);
-        typed || changed
+        if self.listening.is_playing() {
+            tx.wake_after(PLAYBACK_WAKE);
+        }
+        typed || changed || playback_changed
+    }
+
+    fn poll_playback(&mut self) -> bool {
+        let observing = matches!(
+            self.listening.transport(),
+            Transport::Playing { .. } | Transport::Paused { .. }
+        );
+        if !observing {
+            return false;
+        }
+        let before = std::mem::discriminant(self.listening.transport());
+        let mut changed = false;
+        if let Some(observed) = self.audio.state() {
+            let commands = self.listening.observe(observed);
+            if !commands.is_empty() {
+                self.run_audio_commands(commands);
+                changed = true;
+            }
+        }
+        if self.listening.is_playing() {
+            self.listening.sync(self.audio.clock());
+        }
+        changed || std::mem::discriminant(self.listening.transport()) != before
+    }
+
+    fn new_audio(&self, path: Option<PathBuf>) -> Box<dyn AudioOut> {
+        if let Some(shared) = &self.fake_audio {
+            return Box::new(FakeAudio::new(Rc::clone(shared), path));
+        }
+        Box::new(RuneAudio::new(path).with_waker(self.waker.clone()))
+    }
+
+    pub(crate) fn enable_fake_audio(&mut self) -> Rc<RefCell<FakeAudioState>> {
+        let shared = Rc::new(RefCell::new(FakeAudioState::default()));
+        self.fake_audio = Some(Rc::clone(&shared));
+        self.audio = self.new_audio(self.listen_path.clone());
+        shared
+    }
+
+    pub(crate) fn receive_offset(&mut self, listen_id: u64, offset: ClockOffset) {
+        if listen_id != self.listen_id {
+            return;
+        }
+        let commands = self.listening.observe(Observed::Offset(offset));
+        self.run_audio_commands(commands);
+    }
+
+    fn start_offset_probe(&self) {
+        let Some(path) = self.listen_path.clone() else {
+            return;
+        };
+        spawn_offset_probe(self.handle.clone(), self.listen_id, path);
+    }
+
+    fn run_audio_commands(&mut self, commands: Vec<AudioCommand>) {
+        for command in commands {
+            if matches!(command, AudioCommand::Open) {
+                self.start_offset_probe();
+            }
+            self.audio.run(&command);
+        }
+    }
+
+    fn request_playback(&mut self, intent: Intent) {
+        let clock = self.audio.clock();
+        let commands = self.listening.request(intent, clock);
+        self.run_audio_commands(commands);
+    }
+
+    fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
+        self.selected = Some(id);
+        self.request_playback(Intent::PlayFrom(start));
+    }
+
+    fn play_selected_row(&mut self) -> bool {
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let Some(row) = self.projection.rows().iter().find(|row| row.id == id) else {
+            return false;
+        };
+        let start = row.span.start();
+        self.request_playback(Intent::PlayFrom(start));
+        true
+    }
+
+    fn set_listening_path(&mut self, path: Option<PathBuf>) {
+        self.audio.run(&AudioCommand::Pause);
+        self.listening = Listening::new(Lead::MEASURED);
+        self.listen_id = self.listen_id.wrapping_add(1);
+        self.listen_path = path.clone();
+        self.audio = self.new_audio(path);
+    }
+
+    fn restart_listening(&mut self) {
+        let path = self
+            .session
+            .input()
+            .map(|input| input.as_path().to_path_buf());
+        self.set_listening_path(path);
     }
 
     fn arm_replay_wake(&self, tx: &mut Tx) {
@@ -882,6 +1008,7 @@ impl UiState {
     fn reset_transcript(&mut self, mode: Mode) {
         self.speaker_filter.clear();
         self.restart_transcript(mode);
+        self.restart_listening();
     }
 
     fn restart_transcript(&mut self, mode: Mode) {
@@ -1262,6 +1389,7 @@ impl UiState {
             selected: self.selected.is_some(),
             inhibited: self.sleep_guard.is_some(),
             idle: matches!(self.session.state(), SessionState::Idle),
+            playing: self.listening.is_playing(),
         }
     }
 
@@ -1466,8 +1594,31 @@ impl UiState {
         self.failure_hidden = false;
         self.transient_error = None;
         self.panel_input = None;
+        self.restart_listening();
         let _ = self.sync_setup_panel();
         self.refresh_resume_checkpoint();
+    }
+
+    pub(crate) fn capture_play_row(&mut self, shown_index: usize) {
+        let Some(&row_index) = self.shown.get(shown_index) else {
+            return;
+        };
+        let rows = self.projection.rows();
+        let Some(row) = rows.get(row_index) else {
+            return;
+        };
+        let (id, start) = (row.id, row.span.start());
+        self.play_from_row(id, start);
+    }
+
+    pub(crate) fn capture_toggle_playback(&mut self) {
+        self.request_playback(Intent::Toggle);
+    }
+
+    pub(crate) fn capture_set_unplayable(&mut self, unplayable: Unplayable) {
+        self.listening = Listening::new(Lead::MEASURED);
+        let commands = self.listening.observe(Observed::Unplayable(unplayable));
+        self.run_audio_commands(commands);
     }
 }
 
@@ -1552,6 +1703,10 @@ fn text_style((size, weight): (f32, f32)) -> TextStyle {
 
 pub(crate) fn poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
     s.poll(Instant::now(), tx)
+}
+
+pub(crate) fn setup(s: &mut UiState, waker: rune::Waker) {
+    s.waker = Some(waker);
 }
 
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
@@ -1675,7 +1830,7 @@ fn vertical_separator(t: &SemanticTokens) -> El {
         .a11y_hidden()
 }
 
-fn open_dialog(tx: &mut Tx) {
+fn open_dialog(state: &mut UiState, tx: &mut Tx) {
     let options = FileDialogOptions {
         title: "音声ファイルを開く".to_owned(),
         ..Default::default()
@@ -1686,16 +1841,17 @@ fn open_dialog(tx: &mut Tx) {
             "wav", "mp3", "m4a", "mp4", "flac", "ogg", "oga", "opus", "aac", "mkv", "webm",
         ],
     );
-    tx.open_file(
-        options,
-        |state: &mut UiState, result, _tx: &mut Tx| match result {
+    state.file_dialog_open = true;
+    tx.open_file(options, |state: &mut UiState, result, _tx: &mut Tx| {
+        state.file_dialog_open = false;
+        match result {
             Ok(Some(path)) => state.dispatch(UiAction::PickFile(path)),
             Ok(None) => {}
             Err(error) => {
                 state.transient_error = Some(format!("ファイル選択を開けませんでした: {error}"));
             }
-        },
-    );
+        }
+    });
 }
 
 fn clip_chars(value: &str, max: usize) -> String {
@@ -1822,7 +1978,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         resolved,
         text_style(MASTER_FONT),
     )
-    .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx));
+    .on_press(|state: &mut UiState, tx: &mut Tx| open_dialog(state, tx));
 
     let has_primary = primary.is_some();
     let mut bar = row()
@@ -1836,7 +1992,19 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
         .child(open_button)
         .child(vertical_separator(&t))
-        .children(primary);
+        .child(play_button_el(s, &t, resolved));
+    if let Some(reason) = playback_notice(s) {
+        bar = bar.child(
+            text(reason)
+                .key("playback-notice")
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.danger))
+                .max_w(380.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    bar = bar.children(primary);
 
     if cancel_state {
         let cancel = flat_button(
@@ -1884,6 +2052,49 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         )
         .children(job_model);
     bar.child(settings_button)
+}
+
+fn playback_notice(s: &UiState) -> Option<&'static str> {
+    match s.listening.transport() {
+        Transport::Unplayable(Unplayable::Missing) => Some("録音が見つかりません（移動か削除）"),
+        Transport::Unplayable(Unplayable::Format) => {
+            Some("この形式（Ogg/Opus）は再生できません。文字起こしはできます")
+        }
+        Transport::Unplayable(Unplayable::Failed(_)) => Some("録音を再生できませんでした"),
+        _ => None,
+    }
+}
+
+fn play_button_el(s: &UiState, t: &SemanticTokens, resolved: &ResolvedTheme) -> El {
+    let label = if s.listening.is_playing() {
+        "⏸ 音声を止める"
+    } else {
+        "▶ 再生"
+    };
+    let base = t.bg_chrome;
+    el().key("play-button")
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w(PLAY_BUTTON_WIDTH)
+        .px(10.0)
+        .py(6.0)
+        .radius(4.0)
+        .center()
+        .fill(color(base))
+        .hover_fill(color(resolved.flat(base, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(base, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .on_press(|state: &mut UiState, _tx: &mut Tx| {
+            state.request_playback(Intent::Toggle);
+        })
+        .child(
+            text(label.to_owned())
+                .key("play-button-label")
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_primary)),
+        )
 }
 
 fn help_look(resolved: &ResolvedTheme) -> HelpLook {
@@ -2584,7 +2795,10 @@ fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildC
         .pr(10.0)
         .pt(row_pad_top(look, metrics))
         .pb(metrics.row_padding_px as f32);
-    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved);
+    let (id, start) = (line.id, line.span.start());
+    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
     let number_style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
         .lh(metrics.line_height_px as f32)
         .mono();
@@ -2625,7 +2839,10 @@ fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBu
         .gap(STANDARD_GAP)
         .pt(row_pad_top(look, metrics))
         .pb(metrics.row_padding_px as f32);
-    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved);
+    let (id, start) = (line.id, line.span.start());
+    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
     styled
         .child(timestamp_cell(
             line.span.start(),
@@ -2676,7 +2893,10 @@ fn taidan_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuil
         .px(TAIDAN_PAD_X)
         .pt(row_pad_top(look, metrics))
         .pb(metrics.row_padding_px as f32);
-    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved);
+    let (id, start) = (line.id, line.span.start());
+    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
     styled.child(inner)
 }
 
@@ -3597,7 +3817,7 @@ fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                             resolved,
                             text_style(CONTROL_FONT),
                         )
-                        .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx)),
+                        .on_press(|state: &mut UiState, tx: &mut Tx| open_dialog(state, tx)),
                     ),
                 )
                 .child(
@@ -3634,7 +3854,7 @@ fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                             resolved,
                             text_style(CONTROL_FONT),
                         )
-                        .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx)),
+                        .on_press(|state: &mut UiState, tx: &mut Tx| open_dialog(state, tx)),
                     ),
                 );
         }
@@ -4283,7 +4503,10 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || matches!(
                 &ev.key,
                 Key::Text(label)
-                    if matches!(label.as_str(), " " | "1" | "2" | "3" | "j" | "k" | "J" | "K")
+                    if matches!(
+                        label.as_str(),
+                        " " | "1" | "2" | "3" | "j" | "k" | "J" | "K" | "p" | "P"
+                    )
             );
         if transcript_key {
             return true;
@@ -4305,7 +4528,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if ev.is_command('o') {
-        open_dialog(tx);
+        open_dialog(s, tx);
         return true;
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
@@ -4323,6 +4546,23 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => false,
         },
+        Key::Enter => {
+            if s.file_dialog_open
+                || tx.text_focused()
+                || tx.focused().is_some()
+                || tx.focused_path().is_some()
+            {
+                return false;
+            }
+            s.play_selected_row()
+        }
+        Key::Text(label) if label.eq_ignore_ascii_case("p") => {
+            if s.file_dialog_open || tx.text_focused() {
+                return false;
+            }
+            s.request_playback(Intent::Toggle);
+            true
+        }
         Key::Text(label) if label == "1" => {
             s.set_preset(ViewPreset::Taku);
             true
@@ -4377,6 +4617,8 @@ pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
 #[cfg(test)]
 mod tests {
     use umayado_core::Span;
+    use umayado_ui_model::listen::{PlayerTime, heard_pos, seek_time};
+    use umayado_ui_model::projection::HeardRegion;
     use umayado_ui_model::session::Banner;
     use umayado_ui_model::theme::{
         NON_TEXT_CONTRAST, TEXT_CONTRAST, ThemeMode, ThemeSelection, contrast_ratio,
@@ -7035,5 +7277,846 @@ mod tests {
             batch.delay_until_due(start + Duration::from_millis(50)),
             None
         );
+    }
+
+    fn playback_fixture() -> (rune::Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let fake = state.enable_fake_audio();
+        state.load_completed_fixture();
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        runtime.poll = Some(poll);
+        runtime.on_key = Some(on_key);
+        settle_frames(&mut runtime, 4);
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+        settle_frames(&mut runtime, 4);
+        (runtime, fake)
+    }
+
+    fn running_playback_fixture() -> (rune::Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
+        let (mut runtime, fake) = playback_fixture();
+        let (selection, _) = runtime.state.ready_selection().expect("demo models");
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::SelectModels(selection));
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let _ = session.handle(UiAction::Start);
+        runtime.state.session = session;
+        settle_frames(&mut runtime, 4);
+        (runtime, fake)
+    }
+
+    fn take_commands(fake: &Rc<RefCell<FakeAudioState>>) -> Vec<AudioCommand> {
+        std::mem::take(&mut fake.borrow_mut().commands)
+    }
+
+    fn visible_row(runtime: &rune::Runtime<UiState>, nth: usize) -> DisplayRow {
+        let mut rows: Vec<(String, f32)> = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                !element.exiting
+                    && element.role == "listitem"
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-"))
+            })
+            .filter_map(|element| {
+                let rect = element.rect;
+                let key = element.key?;
+                (rect[1] >= 74.0 && rect[1] + rect[3] <= 700.0).then_some((key, rect[1]))
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert!(
+            rows.len() > nth,
+            "not enough visible rows: {:?}",
+            rows.iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
+        let key = &rows[nth].0;
+        runtime
+            .state
+            .projection
+            .rows()
+            .iter()
+            .find(|row| row_widget_key(row.id) == *key)
+            .expect("visible row")
+            .clone()
+    }
+
+    fn click_row(runtime: &mut rune::Runtime<UiState>, row: &DisplayRow) {
+        let key = row_widget_key(row.id);
+        let rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key.as_str()) && !element.exiting)
+            .expect("row element")
+            .rect;
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        settle_frames(runtime, 4);
+    }
+
+    fn start_row_playback(
+        runtime: &mut rune::Runtime<UiState>,
+        fake: &Rc<RefCell<FakeAudioState>>,
+        nth: usize,
+    ) -> SamplePos {
+        let row = visible_row(runtime, nth);
+        take_commands(fake);
+        click_row(runtime, &row);
+        let commands = take_commands(fake);
+        assert!(commands.contains(&AudioCommand::Play));
+        row.span.start()
+    }
+
+    #[test]
+    fn clicking_a_row_selects_it_and_plays_from_its_start_with_the_lead() {
+        let (mut runtime, fake) = playback_fixture();
+        take_commands(&fake);
+        let row = visible_row(&runtime, 1);
+        click_row(&mut runtime, &row);
+        assert_eq!(runtime.state.selected, Some(row.id));
+        let commands = take_commands(&fake);
+        assert_eq!(commands.first(), Some(&AudioCommand::Open));
+        let seek_index = commands
+            .iter()
+            .position(|command| matches!(command, AudioCommand::Seek(_)))
+            .expect("seek");
+        let play_index = commands
+            .iter()
+            .position(|command| *command == AudioCommand::Play)
+            .expect("play");
+        assert!(seek_index < play_index);
+        assert_eq!(
+            commands[seek_index],
+            AudioCommand::Seek(seek_time(
+                row.span.start(),
+                Lead::MEASURED.from_stopped,
+                ClockOffset(0)
+            ))
+        );
+    }
+
+    #[test]
+    fn arrows_and_jk_move_selection_silently_and_enter_plays_the_selection() {
+        let (mut runtime, fake) = playback_fixture();
+        take_commands(&fake);
+        runtime_press(&mut runtime, Key::Down);
+        runtime_press(&mut runtime, Key::Down);
+        runtime_press(&mut runtime, Key::Text("j".into()));
+        runtime_press(&mut runtime, Key::Text("k".into()));
+        runtime_press(&mut runtime, Key::Up);
+        assert!(take_commands(&fake).is_empty());
+        let selected = runtime.state.selected.expect("selection");
+        let row = runtime
+            .state
+            .projection
+            .rows()
+            .iter()
+            .find(|row| row.id == selected)
+            .expect("selected row")
+            .clone();
+        runtime_press(&mut runtime, Key::Enter);
+        let commands = take_commands(&fake);
+        assert!(commands.contains(&AudioCommand::Play));
+        assert!(commands.iter().any(|command| {
+            *command
+                == AudioCommand::Seek(seek_time(
+                    row.span.start(),
+                    Lead::MEASURED.from_stopped,
+                    ClockOffset(0),
+                ))
+        }));
+    }
+
+    #[test]
+    fn enter_on_a_focused_button_or_speaker_list_does_not_play() {
+        let (mut runtime, fake) = playback_fixture();
+        runtime_press(&mut runtime, Key::Down);
+        take_commands(&fake);
+        runtime.update(|_, tx| tx.focus("settings-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.screen, ActiveScreen::Workspace);
+        assert!(take_commands(&fake).is_empty());
+
+        let (mut runtime, fake) = playback_fixture();
+        runtime_press(&mut runtime, Key::Down);
+        take_commands(&fake);
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+        runtime_press(&mut runtime, Key::Down);
+        runtime_press(&mut runtime, Key::Enter);
+        settle_frames(&mut runtime, 4);
+        assert_eq_filter_changed(&runtime);
+        assert!(take_commands(&fake).is_empty());
+    }
+
+    fn assert_eq_filter_changed(runtime: &rune::Runtime<UiState>) {
+        assert!(!runtime.state.speaker_filter.is_all());
+    }
+
+    #[test]
+    fn p_and_the_toolbar_button_play_and_pause() {
+        let (mut runtime, fake) = playback_fixture();
+        take_commands(&fake);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert!(runtime.state.listening.is_playing());
+        assert_eq!(
+            element(&runtime, "play-button").unwrap().label.as_deref(),
+            Some("⏸ 音声を止める")
+        );
+        let commands = take_commands(&fake);
+        assert_eq!(commands.first(), Some(&AudioCommand::Open));
+        assert!(commands.contains(&AudioCommand::Play));
+
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert!(!runtime.state.listening.is_playing());
+        assert_eq!(
+            element(&runtime, "play-button").unwrap().label.as_deref(),
+            Some("▶ 再生")
+        );
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
+
+        runtime.click("play-button");
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        let commands = take_commands(&fake);
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(commands[0], AudioCommand::Seek(_)));
+        assert_eq!(commands[1], AudioCommand::Play);
+
+        runtime.click("play-button");
+        settle_frames(&mut runtime, 4);
+        assert!(!runtime.state.listening.is_playing());
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
+    }
+
+    #[test]
+    fn space_pauses_the_transcription_not_the_playback() {
+        let (mut runtime, fake) = running_playback_fixture();
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        take_commands(&fake);
+        runtime_press(&mut runtime, Key::Text(" ".into()));
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Pausing(_)
+        ));
+        assert!(runtime.state.listening.is_playing());
+        assert!(take_commands(&fake).is_empty());
+    }
+
+    #[test]
+    fn p_in_a_text_field_settings_filter_list_or_dialog_does_not_touch_playback() {
+        let (mut runtime, fake) = playback_fixture();
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        take_commands(&fake);
+
+        runtime.click("settings-trigger");
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert!(take_commands(&fake).is_empty());
+        assert!(runtime.state.listening.is_playing());
+        runtime.update(|state, tx| state.leave_settings(tx));
+        settle_frames(&mut runtime, 4);
+
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "filter-list").is_some());
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert!(take_commands(&fake).is_empty());
+        assert!(runtime.state.listening.is_playing());
+        runtime_press(&mut runtime, Key::Escape);
+        settle_frames(&mut runtime, 4);
+
+        runtime.update(|state, _| state.file_dialog_open = true);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert!(take_commands(&fake).is_empty());
+        assert!(runtime.state.listening.is_playing());
+        runtime.update(|state, _| state.file_dialog_open = false);
+
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let fake = state.enable_fake_audio();
+        state.load_setup_ready_fixture();
+        state.request_playback(Intent::Toggle);
+        assert!(state.listening.is_playing());
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        runtime.poll = Some(poll);
+        runtime.on_key = Some(on_key);
+        settle_frames(&mut runtime, 4);
+        take_commands(&fake);
+        runtime.update(|_, tx| tx.focus("output-name-input", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert!(take_commands(&fake).is_empty());
+        assert!(runtime.state.listening.is_playing());
+        assert!(runtime.state.output_name_edit.text.contains('p'));
+    }
+
+    #[test]
+    fn pausing_and_resuming_after_the_lead_in_continues_from_the_stopped_position() {
+        let (mut runtime, fake) = playback_fixture();
+        let start = start_row_playback(&mut runtime, &fake, 0);
+        let seek = seek_time(start, Lead::MEASURED.from_stopped, ClockOffset(0));
+        let clock = PlayerTime(seek.0 + 1_500_000);
+        fake.borrow_mut().clock = clock;
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
+        let expected = heard_pos(clock, ClockOffset(0));
+        assert_eq!(
+            runtime.state.listening.transport(),
+            &Transport::Paused {
+                at: expected,
+                anchor: None,
+            }
+        );
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert_eq!(
+            take_commands(&fake),
+            vec![
+                AudioCommand::Seek(seek_time(expected, 0, ClockOffset(0))),
+                AudioCommand::Play,
+            ]
+        );
+    }
+
+    #[test]
+    fn pausing_in_the_lead_in_resumes_from_the_real_position_and_keeps_the_anchor() {
+        let (mut runtime, fake) = playback_fixture();
+        let start = start_row_playback(&mut runtime, &fake, 0);
+        let seek = seek_time(start, Lead::MEASURED.from_stopped, ClockOffset(0));
+        let clock = PlayerTime(seek.0 + 200_000);
+        fake.borrow_mut().clock = clock;
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
+        let expected = heard_pos(clock, ClockOffset(0));
+        assert!(expected < start);
+        assert_eq!(
+            runtime.state.listening.transport(),
+            &Transport::Paused {
+                at: expected,
+                anchor: Some(start),
+            }
+        );
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert_eq!(
+            take_commands(&fake),
+            vec![
+                AudioCommand::Seek(seek_time(expected, 0, ClockOffset(0))),
+                AudioCommand::Play,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_backward_seek_follows_the_clock_once_the_player_lands() {
+        let (mut runtime, fake) = playback_fixture();
+        let later = start_row_playback(&mut runtime, &fake, 2);
+        let first_seek = seek_time(later, Lead::MEASURED.from_stopped, ClockOffset(0));
+        let old_clock = PlayerTime(first_seek.0 + 3_000_000);
+        fake.borrow_mut().clock = old_clock;
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        let earlier = visible_row(&runtime, 0);
+        click_row(&mut runtime, &earlier);
+        let late = PlayerTime(old_clock.0 + 5_000_000);
+        fake.borrow_mut().clock = late;
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            runtime.state.listening.heard_at(late),
+            Some(heard_pos(late, ClockOffset(0)))
+        );
+    }
+
+    #[test]
+    fn pausing_right_after_choosing_a_row_uses_the_new_row_not_the_stale_clock() {
+        let (mut runtime, fake) = playback_fixture();
+        let first = start_row_playback(&mut runtime, &fake, 2);
+        let first_seek = seek_time(first, Lead::MEASURED.from_stopped, ClockOffset(0));
+        let old_clock = PlayerTime(first_seek.0 + 3_000_000);
+        fake.borrow_mut().clock = old_clock;
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        let earlier = visible_row(&runtime, 0);
+        let earlier_start = earlier.span.start();
+        take_commands(&fake);
+        click_row(&mut runtime, &earlier);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        let commands = take_commands(&fake);
+        assert!(commands.contains(&AudioCommand::Pause));
+        let expected = earlier_start.before(Lead::MEASURED.while_playing);
+        assert_eq!(
+            runtime.state.listening.transport(),
+            &Transport::Paused {
+                at: expected,
+                anchor: Some(earlier_start),
+            }
+        );
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert_eq!(
+            take_commands(&fake),
+            vec![
+                AudioCommand::Seek(seek_time(expected, 0, ClockOffset(0))),
+                AudioCommand::Play,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_row_while_opening_wins_and_a_pause_while_opening_stays_silent() {
+        let (mut runtime, fake) = playback_fixture();
+        fake.borrow_mut().auto_open = false;
+        take_commands(&fake);
+        let first = visible_row(&runtime, 0);
+        let second = visible_row(&runtime, 1);
+        let second_start = second.span.start();
+        runtime.pointer_move(500.0, 300.0);
+        let first_rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.key.as_deref() == Some(row_widget_key(first.id).as_str())
+                    && !element.exiting
+            })
+            .expect("first row")
+            .rect;
+        runtime.pointer_down(
+            first_rect[0] + first_rect[2] * 0.5,
+            first_rect[1] + first_rect[3] * 0.5,
+        );
+        runtime.pointer_up(
+            first_rect[0] + first_rect[2] * 0.5,
+            first_rect[1] + first_rect[3] * 0.5,
+        );
+        settle_frames(&mut runtime, 2);
+        let second_rect = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.key.as_deref() == Some(row_widget_key(second.id).as_str())
+                    && !element.exiting
+            })
+            .expect("second row")
+            .rect;
+        runtime.pointer_down(
+            second_rect[0] + second_rect[2] * 0.5,
+            second_rect[1] + second_rect[3] * 0.5,
+        );
+        runtime.pointer_up(
+            second_rect[0] + second_rect[2] * 0.5,
+            second_rect[1] + second_rect[3] * 0.5,
+        );
+        settle_frames(&mut runtime, 2);
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Open]);
+        fake.borrow_mut().state = Some(Observed::Opened);
+        settle_frames(&mut runtime, 4);
+        let commands = take_commands(&fake);
+        assert_eq!(
+            commands,
+            vec![
+                AudioCommand::Seek(seek_time(
+                    second_start,
+                    Lead::MEASURED.from_stopped,
+                    ClockOffset(0)
+                )),
+                AudioCommand::Play,
+            ]
+        );
+
+        let (mut runtime, fake) = playback_fixture();
+        fake.borrow_mut().auto_open = false;
+        take_commands(&fake);
+        let row = visible_row(&runtime, 0);
+        click_row(&mut runtime, &row);
+        take_commands(&fake);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
+        assert!(!runtime.state.listening.is_playing());
+        fake.borrow_mut().state = Some(Observed::Opened);
+        settle_frames(&mut runtime, 4);
+        assert!(take_commands(&fake).is_empty());
+        assert!(!runtime.state.listening.is_playing());
+    }
+
+    #[test]
+    fn after_the_end_a_row_plays_and_p_starts_from_the_beginning() {
+        let (mut runtime, fake) = playback_fixture();
+        let start = start_row_playback(&mut runtime, &fake, 0);
+        fake.borrow_mut().state = Some(Observed::Ended);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.listening.transport(), &Transport::Stopped);
+        assert!(!runtime.state.listening.is_playing());
+        take_commands(&fake);
+        let row = visible_row(&runtime, 0);
+        click_row(&mut runtime, &row);
+        let commands = take_commands(&fake);
+        assert!(commands.contains(&AudioCommand::Play));
+        assert!(commands.iter().any(|command| {
+            *command
+                == AudioCommand::Seek(seek_time(
+                    start,
+                    Lead::MEASURED.from_stopped,
+                    ClockOffset(0),
+                ))
+        }));
+        fake.borrow_mut().state = Some(Observed::Ended);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.listening.transport(), &Transport::Stopped);
+        take_commands(&fake);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        assert_eq!(
+            take_commands(&fake),
+            vec![
+                AudioCommand::Seek(seek_time(
+                    SamplePos::ZERO,
+                    Lead::MEASURED.from_stopped,
+                    ClockOffset(0)
+                )),
+                AudioCommand::Play,
+            ]
+        );
+    }
+
+    #[test]
+    fn changing_the_recording_stops_sound_and_ignores_late_offset_and_state() {
+        let (mut runtime, fake) = playback_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        start_row_playback(&mut runtime, &fake, 0);
+        let old_id = runtime.state.listen_id;
+        take_commands(&fake);
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
+            state.dispatch(UiAction::Start);
+        });
+        settle_frames(&mut runtime, 4);
+        let commands = take_commands(&fake);
+        assert!(commands.contains(&AudioCommand::Pause));
+        assert_ne!(runtime.state.listen_id, old_id);
+        assert_eq!(runtime.state.listening.transport(), &Transport::Closed);
+        assert!(!runtime.state.listening.is_playing());
+
+        runtime.update(|state, _| {
+            let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
+            state.projection.apply(Fact::RegionHeard(HeardRegion {
+                span,
+                heard: umayado_core::speakers::Recognition::from("新しい行".to_owned()),
+            }));
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.receive_offset(old_id, ClockOffset(5_000)));
+        fake.borrow_mut().state = Some(Observed::Unplayable(Unplayable::Failed(
+            "old recording".to_owned(),
+        )));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.listening.transport(), &Transport::Closed);
+        assert!(playback_notice(&runtime.state).is_none());
+        take_commands(&fake);
+        let row = visible_row(&runtime, 0);
+        click_row(&mut runtime, &row);
+        let commands = take_commands(&fake);
+        let expected = AudioCommand::Seek(seek_time(
+            SamplePos::new(16_000),
+            Lead::MEASURED.from_stopped,
+            ClockOffset(0),
+        ));
+        let with_old_offset = AudioCommand::Seek(seek_time(
+            SamplePos::new(16_000),
+            Lead::MEASURED.from_stopped,
+            ClockOffset(5_000),
+        ));
+        assert_ne!(expected, with_old_offset);
+        assert!(commands.contains(&expected));
+        assert!(!commands.contains(&with_old_offset));
+    }
+
+    #[test]
+    fn clearing_the_transcript_stops_sound_and_resets_playback() {
+        let (mut runtime, fake) = playback_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| pause_fixture_recording(state));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        let old_id = runtime.state.listen_id;
+        take_commands(&fake);
+        runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+        runtime.update(|state, _| state.dispatch(UiAction::JournalDiscarded(Ok(()))));
+        settle_frames(&mut runtime, 4);
+        let commands = take_commands(&fake);
+        assert!(commands.contains(&AudioCommand::Pause));
+        assert_ne!(runtime.state.listen_id, old_id);
+        assert_eq!(runtime.state.listening.transport(), &Transport::Closed);
+        assert!(!runtime.state.listening.is_playing());
+    }
+
+    #[test]
+    fn unplayable_recordings_show_a_japanese_reason_beside_the_button() {
+        let (mut runtime, fake) = playback_fixture();
+        fake.borrow_mut().precheck = true;
+        let missing = std::env::temp_dir().join(format!(
+            "umayado-playback-missing-{}.m4a",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        runtime.update(|state, _| state.set_listening_path(Some(missing.clone())));
+        settle_frames(&mut runtime, 4);
+        take_commands(&fake);
+        let row = visible_row(&runtime, 0);
+        click_row(&mut runtime, &row);
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Open]);
+        assert_eq!(
+            runtime.state.listening.transport(),
+            &Transport::Unplayable(Unplayable::Missing)
+        );
+        assert_eq!(
+            element(&runtime, "playback-notice")
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("録音が見つかりません（移動か削除）")
+        );
+        runtime.update(|state, _| {
+            state.transient_error = Some("消えるエラー".to_owned());
+            state.dispatch(UiAction::WorkerEvent(WorkerEvent::Ready));
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "playback-notice").is_some());
+
+        let created = std::fs::write(&missing, b"audio");
+        assert!(created.is_ok());
+        take_commands(&fake);
+        click_row(&mut runtime, &row);
+        let commands = take_commands(&fake);
+        assert_eq!(commands.first(), Some(&AudioCommand::Open));
+        assert!(commands.contains(&AudioCommand::Play));
+        assert!(element(&runtime, "playback-notice").is_none());
+        let _ = std::fs::remove_file(&missing);
+
+        let ogg = std::env::temp_dir().join(format!(
+            "umayado-playback-format-{}.OgG",
+            std::process::id()
+        ));
+        let written = std::fs::write(&ogg, b"ogg");
+        assert!(written.is_ok());
+        runtime.update(|state, _| state.set_listening_path(Some(ogg.clone())));
+        settle_frames(&mut runtime, 4);
+        take_commands(&fake);
+        let row = visible_row(&runtime, 0);
+        click_row(&mut runtime, &row);
+        assert_eq!(take_commands(&fake), vec![AudioCommand::Open]);
+        assert_eq!(
+            runtime.state.listening.transport(),
+            &Transport::Unplayable(Unplayable::Format)
+        );
+        assert_eq!(
+            element(&runtime, "playback-notice")
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("この形式（Ogg/Opus）は再生できません。文字起こしはできます")
+        );
+        let _ = std::fs::remove_file(&ogg);
+
+        let (mut runtime, fake) = playback_fixture();
+        start_row_playback(&mut runtime, &fake, 0);
+        fake.borrow_mut().state = Some(Observed::Unplayable(Unplayable::Failed("boom".to_owned())));
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.listening.transport(),
+            Transport::Unplayable(Unplayable::Failed(_))
+        ));
+        assert_eq!(
+            element(&runtime, "playback-notice")
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("録音を再生できませんでした")
+        );
+        assert!(!runtime.state.listening.is_playing());
+        take_commands(&fake);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        let row = visible_row(&runtime, 0);
+        click_row(&mut runtime, &row);
+        assert!(take_commands(&fake).is_empty());
+    }
+
+    #[test]
+    fn playing_asks_for_the_next_poll_and_idle_asks_for_none() {
+        let (mut runtime, fake) = playback_fixture();
+        settle_frames(&mut runtime, 4);
+        let idle = runtime.wake_deadline();
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        assert!(runtime.wake_deadline().is_some());
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        assert!(!runtime.state.listening.is_playing());
+        assert_eq!(runtime.wake_deadline(), idle);
+        let _ = take_commands(&fake);
+    }
+
+    #[test]
+    fn rows_shown_while_transcribing_play_and_the_filter_does_not_stop_playback() {
+        let (mut runtime, fake) = running_playback_fixture();
+        take_commands(&fake);
+        let row = visible_row(&runtime, 0);
+        click_row(&mut runtime, &row);
+        let commands = take_commands(&fake);
+        assert!(commands.contains(&AudioCommand::Play));
+        assert!(runtime.state.listening.is_playing());
+        let seek = seek_time(
+            row.span.start(),
+            Lead::MEASURED.from_stopped,
+            ClockOffset(0),
+        );
+        fake.borrow_mut().clock = PlayerTime(seek.0 + 60_000_000);
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        assert!(take_commands(&fake).is_empty());
+    }
+
+    #[test]
+    fn an_ogg_recording_can_still_be_transcribed() {
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, Box::new(SilentHost), None, false, None);
+        state.load_setup_fixture();
+        let (selection, _) = state.ready_selection().expect("demo models");
+        state.dispatch(UiAction::SelectModels(selection));
+        state.dispatch(UiAction::PickFile(PathBuf::from("demo/録音.OGG")));
+        state.dispatch(UiAction::Start);
+        assert!(matches!(state.session.state(), SessionState::Running(_)));
+    }
+
+    #[test]
+    fn playback_button_has_its_own_names_and_fits_at_640_while_transcribing() {
+        let (mut runtime, fake) = running_playback_fixture();
+        runtime.set_viewport((640.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let idle = element(&runtime, "play-button").expect("play button");
+        assert_eq!(idle.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(idle.label.as_deref(), Some("▶ 再生"));
+        let idle_label = element(&runtime, "play-button-label").expect("play label");
+        assert_eq!(idle_label.text.as_deref(), Some("▶ 再生"));
+        assert!(!idle_label.text_cut);
+
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+
+        let play = element(&runtime, "play-button").expect("play button");
+        let primary = element(&runtime, "primary-action").expect("primary action");
+        assert_eq!(play.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(play.label.as_deref(), Some("⏸ 音声を止める"));
+        assert_eq!(primary.label.as_deref(), Some("一時停止"));
+        assert_ne!(play.label, primary.label);
+        let label = element(&runtime, "play-button-label").expect("play label");
+        assert_eq!(label.text.as_deref(), Some("⏸ 音声を止める"));
+        assert!(!label.text_cut, "playback button label was cut off");
+        assert!(
+            label.rect[0] >= play.rect[0]
+                && label.rect[0] + label.rect[2] <= play.rect[0] + play.rect[2],
+            "playback label {:?} outside button {:?}",
+            label.rect,
+            play.rect
+        );
+
+        let keys = [
+            "open-button",
+            "play-button",
+            "primary-action",
+            "cancel-button",
+            "filter-trigger",
+            "job-model",
+            "settings-trigger",
+        ];
+        let mut rects: Vec<(&str, [f32; 4])> = keys
+            .iter()
+            .filter_map(|key| element(&runtime, key).map(|element| (*key, element.rect)))
+            .collect();
+        for (key, rect) in &rects {
+            assert!(
+                rect[0] >= 0.0 && rect[0] + rect[2] <= 640.0,
+                "{key} outside the window: {rect:?}"
+            );
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= TOOLBAR_HEIGHT_PX as f32,
+                "{key} outside the toolbar: {rect:?}"
+            );
+        }
+        rects.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        for pair in rects.windows(2) {
+            let (first_key, first) = pair[0];
+            let (second_key, second) = pair[1];
+            assert!(
+                first[0] + first[2] <= second[0] + 0.01,
+                "{first_key} overlaps {second_key}: {first:?} {second:?}"
+            );
+        }
+        for key in ["filter-label", "job-model"] {
+            let element = element(&runtime, key).expect(key);
+            assert!(!element.text_cut, "{key} was cut off");
+        }
+        let _ = take_commands(&fake);
+    }
+
+    #[test]
+    fn the_toolbar_keeps_its_layout_when_playback_toggles() {
+        let (mut runtime, _fake) = playback_fixture();
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        let keys = [
+            "open-button",
+            "play-button",
+            "filter-trigger",
+            "file-name",
+            "settings-trigger",
+        ];
+        let before: Vec<[f32; 4]> = keys
+            .iter()
+            .map(|key| element(&runtime, key).expect("toolbar element").rect)
+            .collect();
+        let play = element(&runtime, "play-button").expect("play button");
+        assert_eq!(play.rect[2], PLAY_BUTTON_WIDTH);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        let after: Vec<[f32; 4]> = keys
+            .iter()
+            .map(|key| element(&runtime, key).expect("toolbar element").rect)
+            .collect();
+        assert_eq!(before, after);
     }
 }

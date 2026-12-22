@@ -12,6 +12,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "2955c02222", features
 ] }
 umayado = { path = "../umayado" }
 umayado-core = { path = "../umayado-core" }
+umayado-decode = { path = "../umayado-decode" }
 umayado-models = { path = "../umayado-models" }
 umayado-ui-model = { path = "../umayado-ui-model" }
 
