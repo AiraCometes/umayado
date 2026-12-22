@@ -96,6 +96,7 @@ pub struct Listening {
     lead: Lead,
     deferred: Option<Deferred>,
     seeking: Option<SamplePos>,
+    furthest: PlayerTime,
 }
 
 impl Listening {
@@ -107,6 +108,27 @@ impl Listening {
             lead,
             deferred: None,
             seeking: None,
+            furthest: PlayerTime(0),
+        }
+    }
+
+    fn seek_to(&mut self, start: SamplePos) {
+        self.seeking = Some(start);
+        self.furthest = PlayerTime(0);
+    }
+
+    fn land(&mut self, clock: PlayerTime) -> SamplePos {
+        self.seeking = None;
+        self.furthest = self.furthest.max(clock);
+        heard_pos(self.furthest, self.offset)
+    }
+
+    fn set_offset(&mut self, offset: ClockOffset) {
+        let old = std::mem::replace(&mut self.offset, offset);
+        let moved = |at| heard_pos(seek_time(at, 0, old), offset);
+        self.seeking = self.seeking.map(moved);
+        if let Transport::Paused { at, .. } = &mut self.transport {
+            *at = moved(*at);
         }
     }
 
@@ -131,13 +153,10 @@ impl Listening {
         if let Some(deferred) = self.deferred {
             return deferred.start();
         }
-        if let Some(target) = self.seeking {
-            if clock.seeking {
-                return target;
-            }
-            self.seeking = None;
+        match self.seeking {
+            Some(target) if clock.seeking => target,
+            _ => self.land(clock.time),
         }
-        heard_pos(clock.time, self.offset)
     }
 
     fn position(&self, clock: PlayerTime) -> SamplePos {
@@ -147,15 +166,14 @@ impl Listening {
         if let Some(target) = self.seeking {
             return target;
         }
-        heard_pos(clock, self.offset)
+        heard_pos(clock.max(self.furthest), self.offset)
     }
 
     pub fn sync(&mut self, clock: PlayerClock) {
         if clock.seeking || self.deferred.is_some() {
             return;
         }
-        self.seeking = None;
-        let position = heard_pos(clock.time, self.offset);
+        let position = self.land(clock.time);
         if let Transport::Playing { anchor } = &mut self.transport
             && anchor.is_some_and(|anchor| position >= anchor)
         {
@@ -193,7 +211,7 @@ impl Listening {
                     anchor: Some(target),
                 };
                 self.deferred = None;
-                self.seeking = Some(start);
+                self.seek_to(start);
                 vec![
                     AudioCommand::Seek(seek_time(target, lead, self.offset)),
                     AudioCommand::Play,
@@ -216,8 +234,11 @@ impl Listening {
                     self.transport = Transport::Playing {
                         anchor: Some(target),
                     };
-                    self.seeking = Some(start);
-                    vec![AudioCommand::Seek(seek_time(target, lead, self.offset))]
+                    self.seek_to(start);
+                    vec![
+                        AudioCommand::Seek(seek_time(target, lead, self.offset)),
+                        AudioCommand::Play,
+                    ]
                 }
             }
             Transport::Unplayable(Unplayable::Format | Unplayable::Failed(_)) => Vec::new(),
@@ -239,7 +260,7 @@ impl Listening {
                 let lead = self.lead.from_stopped;
                 self.transport = Transport::Playing { anchor: None };
                 self.deferred = None;
-                self.seeking = Some(SamplePos::ZERO.before(lead));
+                self.seek_to(SamplePos::ZERO.before(lead));
                 vec![
                     AudioCommand::Seek(seek_time(SamplePos::ZERO, lead, self.offset)),
                     AudioCommand::Play,
@@ -248,7 +269,7 @@ impl Listening {
             Transport::Paused { at, anchor } => {
                 self.transport = Transport::Playing { anchor };
                 self.deferred = None;
-                self.seeking = Some(at);
+                self.seek_to(at);
                 vec![
                     AudioCommand::Seek(seek_time(at, 0, self.offset)),
                     AudioCommand::Play,
@@ -269,13 +290,13 @@ impl Listening {
     pub fn observe(&mut self, observed: Observed) -> Vec<AudioCommand> {
         if self.terminal() {
             if let Observed::Offset(offset) = observed {
-                self.offset = offset;
+                self.set_offset(offset);
             }
             return Vec::new();
         }
         match observed {
             Observed::Offset(offset) => {
-                self.offset = offset;
+                self.set_offset(offset);
                 Vec::new()
             }
             Observed::Unplayable(unplayable) => {
@@ -291,8 +312,7 @@ impl Listening {
                 if !matches!(self.transport, Transport::Playing { .. }) {
                     return Vec::new();
                 }
-                let start = deferred.start();
-                self.seeking = Some(start);
+                self.seek_to(deferred.start());
                 vec![
                     AudioCommand::Seek(seek_time(deferred.target, deferred.lead, self.offset)),
                     AudioCommand::Play,
@@ -469,7 +489,10 @@ mod tests {
         listening.sync(settled(old));
         assert_eq!(
             listening.request(Intent::PlayFrom(pos(50_000)), settled(old)),
-            vec![AudioCommand::Seek(seek_time(pos(50_000), 0, off(0)))]
+            vec![
+                AudioCommand::Seek(seek_time(pos(50_000), 0, off(0))),
+                AudioCommand::Play,
+            ]
         );
         assert_eq!(
             listening.request(Intent::Toggle, seeking(old)),
@@ -922,6 +945,61 @@ mod tests {
         let late = clock_at(161_600);
         listening.sync(settled(late));
         assert_eq!(listening.heard_at(late), Some(pos(161_600)));
+    }
+
+    #[test]
+    fn a_clock_that_falls_back_to_the_seek_target_does_not_rewind() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.request(Intent::PlayFrom(pos(160_000)), settled(PlayerTime(0)));
+        let _ = listening.observe(Observed::Opened);
+        listening.sync(settled(clock_at(480_000)));
+        let fallback = clock_at(160_000);
+        assert_eq!(listening.heard_at(fallback), Some(pos(480_000)));
+        let _ = listening.request(Intent::Toggle, settled(fallback));
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(480_000),
+                anchor: None,
+            }
+        );
+    }
+
+    #[test]
+    fn an_offset_that_arrives_while_paused_keeps_the_place_in_the_recording() {
+        for offset in [off(-848), off(756)] {
+            let mut listening = Listening::new(lead(0, 0));
+            let _ = listening.request(Intent::PlayFrom(pos(16_000)), settled(PlayerTime(0)));
+            let _ = listening.observe(Observed::Opened);
+            let stopped = clock_at(80_000);
+            listening.sync(settled(stopped));
+            let _ = listening.request(Intent::Toggle, settled(stopped));
+            let _ = listening.observe(Observed::Offset(offset));
+            assert_eq!(
+                listening.heard_at(PlayerTime(0)),
+                Some(heard_pos(stopped, offset))
+            );
+            assert_eq!(
+                listening.request(Intent::Toggle, settled(stopped)),
+                vec![AudioCommand::Seek(stopped), AudioCommand::Play]
+            );
+        }
+    }
+
+    #[test]
+    fn an_offset_that_arrives_during_a_seek_keeps_the_place_in_the_recording() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.request(Intent::PlayFrom(pos(16_000)), settled(PlayerTime(0)));
+        let sought = seek_of(&listening.observe(Observed::Opened)).unwrap();
+        let _ = listening.observe(Observed::Offset(off(-848)));
+        let _ = listening.request(Intent::Toggle, seeking(PlayerTime(0)));
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: heard_pos(sought, off(-848)),
+                anchor: Some(pos(16_000)),
+            }
+        );
     }
 
     #[test]
