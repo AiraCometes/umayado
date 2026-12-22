@@ -216,6 +216,7 @@ impl TranscriptProjection {
                             span: row.span,
                             speaker,
                             text: row.text.clone(),
+                            tokens: Vec::new(),
                         };
                         txt.push_str(&line.format_txt());
                     }

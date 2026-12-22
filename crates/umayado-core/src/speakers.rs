@@ -289,6 +289,7 @@ pub struct AttributedLine {
     pub span: Span,
     pub speaker: SpeakerLabel,
     pub text: String,
+    pub tokens: Vec<Token>,
 }
 
 impl AttributedLine {
@@ -368,10 +369,36 @@ impl Labels {
         }
         lines
             .into_iter()
-            .map(|(voice, span, part)| AttributedLine {
-                span,
-                speaker: self.name(&voice),
-                text: heard.text[part].trim().to_owned(),
+            .map(|(voice, span, part)| {
+                let start = part.start;
+                let end = part.end;
+                let raw = &heard.text[part];
+                let text = raw.trim().to_owned();
+                let lead = raw.len() - raw.trim_start().len();
+                let mut tokens = Vec::new();
+                let mut at = 0;
+                for token in heard
+                    .tokens()
+                    .iter()
+                    .filter(|token| token.text_end > start && token.text_end <= end)
+                {
+                    let text_end = (token.text_end - start)
+                        .saturating_sub(lead)
+                        .min(text.len());
+                    if text_end > at {
+                        tokens.push(Token {
+                            span: token.span,
+                            text_end,
+                        });
+                        at = text_end;
+                    }
+                }
+                AttributedLine {
+                    span,
+                    speaker: self.name(&voice),
+                    text,
+                    tokens,
+                }
             })
             .collect()
     }
