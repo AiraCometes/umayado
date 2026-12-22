@@ -903,6 +903,9 @@ impl UiState {
     }
 
     fn follow_heard(&mut self, tx: &mut Tx) {
+        if self.shown.is_empty() {
+            return;
+        }
         let Following::On { row, fresh } = &mut self.following else {
             return;
         };
@@ -1150,6 +1153,9 @@ impl UiState {
         self.selected = None;
         self.visible = 0..0;
         self.filter_menu_open = false;
+        if self.following.is_on() {
+            self.following.start();
+        }
         self.refresh_shown();
     }
 
@@ -2758,7 +2764,8 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
         .on_wheel(|state: &mut UiState, wheel, tx: &mut Tx| {
-            if wheel.dy != 0.0 {
+            // Rune turns a wheel with Shift sideways, which leaves this list in place.
+            if wheel.dy != 0.0 && (!wheel.mods.shift || wheel.mods.ctrl) {
                 state.following.stop();
             }
             tx.live_only();
@@ -4729,6 +4736,12 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &ev.key {
+        Key::PageUp | Key::PageDown | Key::Home | Key::End => {
+            if !tx.text_focused() {
+                s.following.stop();
+            }
+            false
+        }
         Key::Text(label) if label == " " => match s.session.state() {
             SessionState::Running(_) => {
                 s.dispatch(UiAction::Pause);
@@ -9505,6 +9518,89 @@ mod tests {
         let runs = body_runs(&mut runtime);
         assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
         assert_eq!(color_at(&runs, "row-1-0", 0), color(t.ink_muted));
+    }
+
+    #[test]
+    fn page_up_wins_over_a_row_change_in_the_same_frame() {
+        let (mut runtime, fake) = playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        let row25 = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, row25.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        let (before, _) = transcript_scroll(&runtime);
+
+        let next = row_in_region(&runtime, 26);
+        runtime.key(KeyEvent {
+            key: Key::PageUp,
+            mods: rune::Mods::default(),
+        });
+        set_fake_clock(&fake, next.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        let (after, _) = transcript_scroll(&runtime);
+        assert!(before - after > 200.0, "page lost: {before} -> {after}");
+    }
+
+    #[test]
+    fn a_rebuilt_list_does_not_pull_while_the_heard_row_is_hidden() {
+        thread_local! {
+            static REPLAYED: std::cell::Cell<Option<TranscriptProjection>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let (mut runtime, fake) = running_playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 30);
+        assert_eq!(runtime.state.heard, None);
+
+        let rows = runtime.state.projection.clone();
+        runtime.update(|state, _| state.restart_transcript(Mode::Diarized));
+        settle_frames(&mut runtime, 60);
+        assert!(
+            element(&runtime, "filter-empty").is_some(),
+            "list still shown"
+        );
+        assert!(
+            element(&runtime, "transcript").is_none(),
+            "list still mounted"
+        );
+        // Replayed rows arrive inside the poll, before the list is laid out again.
+        REPLAYED.set(Some(rows));
+        runtime.poll = Some(|state, clock, tx| {
+            let replayed = REPLAYED.take();
+            let changed = replayed.is_some();
+            if let Some(rows) = replayed {
+                state.projection = rows;
+                state.refresh_shown();
+                state.rows_version = state.rows_version.wrapping_add(1);
+            }
+            poll(state, clock, tx) || changed
+        });
+        settle_frames(&mut runtime, 30);
+        assert!(runtime.state.listening.is_playing());
+        assert_eq!(runtime.state.heard, None);
+
+        let (before, max_before) = transcript_scroll(&runtime);
+        runtime.update(|state, _| append_speaker_turns(state, &[2, 2, 2]));
+        settle_frames(&mut runtime, 30);
+        let (after, max_after) = transcript_scroll(&runtime);
+        assert!(max_after > max_before + 5.0, "no new rows shown");
+        assert!((after - before).abs() <= 1.0, "pulled: {before} -> {after}");
+    }
+
+    #[test]
+    fn a_sideways_wheel_turn_keeps_following() {
+        let (mut runtime, fake) = playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        let mut turn = rune::WheelEvent::new(0.0, 100.0)
+            .at(500.0, 400.0)
+            .notch(true);
+        turn.mods.shift = true;
+        runtime.wheel_event(turn);
+        settle_frames(&mut runtime, 30);
+        let far = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, far.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
     }
 
     #[test]
