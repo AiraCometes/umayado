@@ -319,7 +319,10 @@ impl Listening {
                 ]
             }
             Observed::Ended => {
-                if matches!(self.transport, Transport::Playing { .. }) {
+                if matches!(
+                    self.transport,
+                    Transport::Playing { .. } | Transport::Paused { .. }
+                ) {
                     self.transport = Transport::Stopped;
                     self.deferred = None;
                     self.seeking = None;
@@ -597,6 +600,25 @@ mod tests {
                 AudioCommand::Seek(seek_time(SamplePos::ZERO, 11_200, off(0))),
                 AudioCommand::Play,
             ]
+        );
+    }
+
+    #[test]
+    fn a_pause_pressed_as_the_recording_ends_stays_silent_and_then_restarts() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.request(Intent::PlayFrom(pos(16_000)), settled(PlayerTime(0)));
+        let _ = listening.observe(Observed::Opened);
+        let end = clock_at(80_000);
+        listening.sync(settled(end));
+        assert_eq!(
+            listening.request(Intent::Toggle, settled(end)),
+            vec![AudioCommand::Pause]
+        );
+        assert_eq!(listening.observe(Observed::Ended), Vec::new());
+        assert_eq!(listening.transport(), &Transport::Stopped);
+        assert_eq!(
+            listening.request(Intent::Toggle, settled(end)),
+            vec![AudioCommand::Seek(PlayerTime(0)), AudioCommand::Play]
         );
     }
 
