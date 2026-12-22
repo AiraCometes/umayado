@@ -438,6 +438,236 @@ fn run_capture(
     })?;
     settle(140);
     shot(handle, out_dir, "28-selected-row-taku-light-1000x700.png")?;
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        state.clear_speaker_filter();
+        state.toggle_speaker(2);
+    });
+    let filtered: [(ViewPreset, ThemeMode, &str); 6] = [
+        (
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            "29-filtered-taku-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            "30-filtered-taku-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Light,
+            "31-filtered-standard-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Dark,
+            "32-filtered-standard-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Light,
+            "33-filtered-taidan-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Dark,
+            "34-filtered-taidan-dark-1000x700.png",
+        ),
+    ];
+    for (preset, mode, name) in filtered {
+        update(handle, move |state| {
+            state.set_capture_view(preset, mode, PaletteId::Standard, FontConfig::default());
+        });
+        settle(160);
+        shot(handle, out_dir, name)?;
+    }
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_filter_menu_open(false);
+        state.clear_speaker_filter();
+        state.toggle_speaker(2);
+    });
+    update_tx(handle, |state, tx| state.toggle_filter_menu(tx));
+    settle(180);
+    shot(handle, out_dir, "35-filter-list-mouse-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(180);
+    shot(handle, out_dir, "36-filter-list-mouse-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_filter_menu_open(false);
+        state.clear_speaker_filter();
+        state.toggle_speaker(1);
+        state.toggle_speaker(2);
+    });
+    update_tx(handle, |state, tx| state.toggle_filter_menu(tx));
+    settle(180);
+    shot(handle, out_dir, "37-filter-list-multi-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(180);
+    shot(handle, out_dir, "38-filter-list-multi-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_filter_menu_open(false);
+        state.clear_speaker_filter();
+        state.toggle_speaker(1);
+        state.toggle_speaker(2);
+        state.toggle_speaker(3);
+    });
+    settle(180);
+    shot(handle, out_dir, "39-filter-closed-three-light-1000x700.png")?;
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_filter_menu_open(false);
+        state.add_speaker_turns_for_capture(&[4, 5, 6, 7]);
+        state.clear_speaker_filter();
+        state.toggle_speaker(1);
+        state.toggle_speaker(2);
+        state.toggle_speaker(4);
+        state.toggle_speaker(7);
+    });
+    settle(180);
+    handle.focus();
+    let _ = window.raise();
+    settle(300);
+    move_pointer(handle, window, (5.0, 5.0))?;
+    settle(120);
+    hover_key(handle, window, "filter-trigger")?;
+    settle(1600);
+    shot(handle, out_dir, "40-filter-help-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    handle.focus();
+    let _ = window.raise();
+    settle(200);
+    move_pointer(handle, window, (5.0, 5.0))?;
+    settle(120);
+    hover_key(handle, window, "filter-trigger")?;
+    settle(1600);
+    shot(handle, out_dir, "41-filter-help-dark-1000x700.png")?;
+
+    update_tx(handle, |state, tx| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_filter_menu_open(false);
+        state.clear_speaker_filter();
+        state.toggle_speaker(2);
+        tx.focus("filter-trigger", true);
+    });
+    settle(150);
+    update_tx(handle, |_, tx| {
+        tx.send_key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+    });
+    settle(180);
+    shot(
+        handle,
+        out_dir,
+        "42-filter-list-keyboard-first-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(180);
+    shot(
+        handle,
+        out_dir,
+        "43-filter-list-keyboard-first-dark-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    update_tx(handle, |_, tx| tx.focus("filter-option-speaker-2", true));
+    settle(180);
+    shot(
+        handle,
+        out_dir,
+        "44-filter-list-keyboard-middle-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(180);
+    shot(
+        handle,
+        out_dir,
+        "45-filter-list-keyboard-middle-dark-1000x700.png",
+    )?;
     Ok(())
 }
 
@@ -575,6 +805,41 @@ fn update_tx(handle: &AppHandle<UiState>, f: impl FnOnce(&mut UiState, &mut Tx) 
         f(state, tx);
         tx.instant();
     });
+}
+
+fn hover_key(handle: &AppHandle<UiState>, window: &WindowHandle, key: &str) -> Result<(), String> {
+    let (sender, receiver) = mpsc::channel();
+    let key = key.to_owned();
+    handle.update(move |_state, tx| {
+        tx.read_layout(key, move |_state: &mut UiState, rect, _tx| {
+            let _ = sender.send(rect);
+        });
+    });
+    let rect = receiver
+        .recv_timeout(Duration::from_secs(4))
+        .map_err(|error| format!("read hover target: {error}"))?
+        .ok_or_else(|| "hover target not found".to_owned())?;
+    let position = (
+        f64::from(rect[0] + rect[2] * 0.5),
+        f64::from(rect[1] + rect[3] * 0.5),
+    );
+    move_pointer(handle, window, position)
+}
+
+fn move_pointer(
+    handle: &AppHandle<UiState>,
+    window: &WindowHandle,
+    position: (f64, f64),
+) -> Result<(), String> {
+    let (sender, receiver) = mpsc::channel();
+    let window = window.clone();
+    handle.update(move |_state, _tx| {
+        let _ = sender.send(window.set_pointer_position(position));
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(4))
+        .map_err(|error| format!("move pointer: {error}"))?
+        .map_err(|error| format!("move pointer to hover target: {error}"))
 }
 
 fn load_fixture_top(handle: &AppHandle<UiState>) {

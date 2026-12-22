@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use rune::text::installed_families;
 use rune::{
-    Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, KeepAwakeGuard, Key,
-    KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, HasPopup, HelpLook,
+    KeepAwakeGuard, Key, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row, spacer,
+    text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -27,8 +28,9 @@ use umayado_ui_model::session::{
 use umayado_ui_model::settings::{
     InstalledModels, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
+use umayado_ui_model::shown::{SpeakerFilter, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
-    Interaction, PaletteId, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
+    Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
 
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
@@ -59,6 +61,10 @@ const MARKER_W: f32 = 34.0;
 
 const REPLAY_BATCH_LIMIT: usize = 128;
 const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
+
+const FILTER_TRIGGER_WIDTH: f32 = 160.0;
+const FILTER_PANEL_WIDTH: f32 = 176.0;
+const FILTER_LIST_MAX_HEIGHT: f32 = 248.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
@@ -135,6 +141,7 @@ impl HeightCache {
     fn prepare(
         &mut self,
         rows: &[DisplayRow],
+        shown: &[usize],
         preset: ViewPreset,
         metrics: &LayoutMetrics,
         body_width: u32,
@@ -145,13 +152,15 @@ impl HeightCache {
             self.body_width = body_width;
             self.slots.clear();
         }
-        if self.slots.len() > rows.len() {
-            self.slots.truncate(rows.len());
+        if self.slots.len() > shown.len() {
+            self.slots.truncate(shown.len());
         }
-        for (index, row) in rows.iter().enumerate() {
+        for (index, &row_index) in shown.iter().enumerate() {
+            let row = &rows[row_index];
             let above = index
                 .checked_sub(1)
-                .and_then(|previous| rows.get(previous))
+                .and_then(|previous| shown.get(previous))
+                .and_then(|&previous_index| rows.get(previous_index))
                 .map(|previous| &previous.speaker);
             let look = RowLook::new(preset, above, &row.speaker);
             let text_hash = fnv1a(row.text.as_bytes());
@@ -350,6 +359,10 @@ pub(crate) struct UiState {
     host: Box<dyn WorkerHost>,
     session: Session,
     projection: TranscriptProjection,
+    speaker_filter: SpeakerFilter,
+    filter_menu_open: bool,
+    shown: Vec<usize>,
+    speakers: Vec<usize>,
     replay_batch: ReplayBatch,
     eta: EtaEstimator,
     progress: ProgressSnapshot,
@@ -524,6 +537,10 @@ impl UiState {
             host,
             session: Session::new(),
             projection: TranscriptProjection::new(Mode::Diarized),
+            speaker_filter: SpeakerFilter::default(),
+            filter_menu_open: false,
+            shown: Vec::new(),
+            speakers: Vec::new(),
             replay_batch: ReplayBatch::default(),
             eta: EtaEstimator::new(),
             progress: ProgressSnapshot::default(),
@@ -777,6 +794,7 @@ impl UiState {
         }
         if !facts.is_empty() {
             self.projection.ingest(facts);
+            self.refresh_shown();
             if relayout {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
@@ -794,6 +812,7 @@ impl UiState {
         }
         if !facts.is_empty() {
             self.projection.ingest(facts);
+            self.refresh_shown();
             if relayout {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
@@ -830,11 +849,24 @@ impl UiState {
         {
             self.eta.on_paused(self.clock_ms());
         }
+        let resumes = matches!(&action, UiAction::Resume);
+        let was_active = self.session.state().active_job().is_some();
+        let was_idle = matches!(self.session.state(), SessionState::Idle);
         let (effects, selection_accepted) = self.session.handle_with_acceptance(action);
         let refresh_checkpoint = refresh_checkpoint_other || (is_selection && selection_accepted);
+        let spawns = effects
+            .iter()
+            .any(|effect| matches!(effect, SessionEffect::SpawnWorker(_)));
+        if spawns && !resumes {
+            self.speaker_filter.clear();
+        }
         self.apply_effects(effects);
-        if matches!(self.session.state(), SessionState::Idle) && !self.projection.rows().is_empty()
-        {
+        let state = self.session.state();
+        let discarded = (!was_idle && matches!(state, SessionState::Idle))
+            || (was_active
+                && matches!(state, SessionState::Failed { .. })
+                && state.resumable_job().is_none());
+        if selection_accepted || discarded {
             self.reset_transcript(Mode::Plain);
         }
         if selection_accepted {
@@ -847,12 +879,91 @@ impl UiState {
     }
 
     fn reset_transcript(&mut self, mode: Mode) {
+        self.speaker_filter.clear();
+        self.restart_transcript(mode);
+    }
+
+    fn restart_transcript(&mut self, mode: Mode) {
         self.projection = TranscriptProjection::new(mode);
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
+        self.filter_menu_open = false;
+        self.refresh_shown();
+    }
+
+    fn refresh_shown(&mut self) {
+        let rows = self.projection.rows();
+        let speakers = speakers_present(rows);
+        let shown = shown_rows(rows, &self.speaker_filter);
+        let next_selected = match self.selected {
+            None => None,
+            Some(selected) => match rows.iter().position(|row| row.id == selected) {
+                Some(index) if shown.contains(&index) => Some(selected),
+                Some(index) => shown
+                    .iter()
+                    .rev()
+                    .find(|&&shown_index| shown_index < index)
+                    .map(|&shown_index| rows[shown_index].id),
+                None => None,
+            },
+        };
+        self.selected = next_selected;
+        self.shown = shown;
+        self.speakers = speakers;
+        if !self.filter_control_visible() {
+            self.filter_menu_open = false;
+        }
+    }
+
+    fn filter_changed(&mut self) {
+        self.refresh_shown();
+        self.rows_version = self.rows_version.wrapping_add(1);
+    }
+
+    pub(crate) fn toggle_speaker(&mut self, speaker: usize) {
+        self.speaker_filter.toggle(speaker);
+        self.filter_changed();
+    }
+
+    pub(crate) fn clear_speaker_filter(&mut self) {
+        if !self.speaker_filter.is_all() {
+            self.speaker_filter.clear();
+            self.filter_changed();
+        }
+    }
+
+    pub(crate) fn toggle_filter_menu(&mut self, tx: &mut Tx) {
+        if self.filter_list_shown() {
+            self.dismiss_filter_menu(tx);
+        } else if self.screen == ActiveScreen::Workspace && self.filter_control_visible() {
+            self.filter_menu_open = true;
+            tx.focus("filter-option-all", tx.by_keys());
+        }
+    }
+
+    pub(crate) fn set_filter_menu_open(&mut self, open: bool) {
+        self.filter_menu_open = open;
+    }
+
+    fn dismiss_filter_menu(&mut self, tx: &mut Tx) {
+        let was_shown = self.filter_list_shown();
+        self.filter_menu_open = false;
+        if was_shown {
+            tx.focus("filter-trigger", tx.by_keys());
+        }
+    }
+
+    fn filter_control_visible(&self) -> bool {
+        !self.shows_workbench() && (!self.speaker_filter.is_all() || !self.speakers.is_empty())
+    }
+
+    fn filter_list_shown(&self) -> bool {
+        self.screen == ActiveScreen::Workspace
+            && self.filter_control_visible()
+            && self.filter_menu_open
     }
 
     fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
@@ -882,7 +993,7 @@ impl UiState {
                         ),
                         None => (Mode::Plain, PathBuf::new()),
                     };
-                    self.reset_transcript(mode);
+                    self.restart_transcript(mode);
                     let sink = self.action_sink();
                     self.host.spawn(job_id, output, sink);
                 }
@@ -1088,22 +1199,24 @@ impl UiState {
     }
 
     fn move_selection(&mut self, delta: i32, tx: &mut Tx) {
-        let rows = self.projection.rows();
-        if rows.is_empty() {
+        if self.shown.is_empty() {
             return;
         }
-        let last = rows.len().saturating_sub(1);
-        let next = match self
-            .selected
-            .and_then(|id| rows.iter().position(|row| row.id == id))
-        {
+        let rows = self.projection.rows();
+        let last = self.shown.len().saturating_sub(1);
+        let current = self.selected.and_then(|id| {
+            self.shown
+                .iter()
+                .position(|&row_index| rows.get(row_index).is_some_and(|row| row.id == id))
+        });
+        let next = match current {
             Some(index) => {
                 let moved = index as i64 + i64::from(delta);
                 usize::try_from(moved.clamp(0, last as i64)).unwrap_or(0)
             }
             None => self.visible.start.min(last),
         };
-        let id = rows[next].id;
+        let id = rows[self.shown[next]].id;
         self.selected = Some(id);
         tx.scroll_into_view(row_widget_key(id));
     }
@@ -1126,7 +1239,7 @@ impl UiState {
     }
 
     fn leave_settings(&mut self, _tx: &mut Tx) {
-        self.screen = ActiveScreen::Workspace;
+        self.set_screen(ActiveScreen::Workspace);
     }
 
     pub(crate) fn probe(&self) -> Probe {
@@ -1156,16 +1269,57 @@ impl UiState {
             theme: ThemeSelection { mode, palette },
             font,
         };
-        self.screen = ActiveScreen::Workspace;
+        self.set_screen(ActiveScreen::Workspace);
         self.drag_hover = false;
     }
 
     pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
+        if screen != ActiveScreen::Workspace {
+            self.filter_menu_open = false;
+        }
         self.screen = screen;
     }
 
     pub(crate) fn set_drag_hover(&mut self, hover: bool) {
         self.drag_hover = hover;
+    }
+
+    pub(crate) fn add_speaker_turns_for_capture(&mut self, speakers: &[usize]) {
+        let Some(base) = self.projection.rows().last().map(|row| row.span.end()) else {
+            return;
+        };
+        let mut facts = Vec::new();
+        let mut turns = Vec::new();
+        for (index, &speaker) in speakers.iter().enumerate() {
+            let start = base.index() + (index as u64 + 1) * 32_000;
+            let Some(span) = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000))
+            else {
+                continue;
+            };
+            let Ok(speaker) = u32::try_from(speaker) else {
+                continue;
+            };
+            facts.push(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from(format!(
+                        "追加の発話{}",
+                        index + 1
+                    )),
+                },
+            ));
+            turns.push(umayado_core::speakers::Turn { span, speaker });
+        }
+        let Some(last) = turns.last() else {
+            return;
+        };
+        let watermark = last.span.end();
+        facts.push(Fact::TurnsSettled(
+            umayado_ui_model::projection::SettledTurns { turns, watermark },
+        ));
+        self.projection.ingest(facts);
+        self.refresh_shown();
+        self.rows_version = self.rows_version.wrapping_add(1);
     }
 
     pub(crate) fn set_output_name_for_capture(&mut self, text: &str) {
@@ -1271,7 +1425,7 @@ impl UiState {
     pub(crate) fn load_models_settings_fixture(&mut self) {
         self.demo_models = false;
         self.rescan_models();
-        self.screen = ActiveScreen::Workspace;
+        self.set_screen(ActiveScreen::Workspace);
         self.drag_hover = false;
     }
 
@@ -1296,7 +1450,10 @@ impl UiState {
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
-        self.screen = ActiveScreen::Workspace;
+        self.filter_menu_open = false;
+        self.speaker_filter.clear();
+        self.refresh_shown();
+        self.set_screen(ActiveScreen::Workspace);
         self.drag_hover = false;
         self.failure_hidden = false;
         self.transient_error = None;
@@ -1392,12 +1549,14 @@ pub(crate) fn poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let system_dark = cx.system_dark();
     let resolved = s.settings.view.theme.resolve(system_dark);
+    cx.help_look(help_look(&resolved));
     let t = resolved.tokens;
     let metrics = LayoutMetrics::new(s.settings.view.preset, &s.settings.view.font);
     let window_size = cx.window_size();
     let body_width = body_width_px(s.settings.view.preset, &metrics, window_size.0);
     s.heights.borrow_mut().prepare(
         s.projection.rows(),
+        &s.shown,
         s.settings.view.preset,
         &metrics,
         body_width,
@@ -1422,11 +1581,17 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             );
         }
     }
+    if s.filter_list_shown() {
+        root = root
+            .child(filter_scrim_el())
+            .child(filter_panel_el(s, &resolved));
+    }
     if let ActiveScreen::Settings(section) = s.screen {
         root = root.child(settings_screen_el(s, &resolved, section));
     }
 
-    root.on_drop_files(|state: &mut UiState, files: &[PathBuf], _tx: &mut Tx| {
+    root.on_drop_files(|state: &mut UiState, files: &[PathBuf], tx: &mut Tx| {
+        state.dismiss_filter_menu(tx);
         state.dispatch(UiAction::DropFiles(files.to_vec()));
     })
     .on_drop_hover(|state: &mut UiState, over: bool, _tx: &mut Tx| {
@@ -1651,6 +1816,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     )
     .on_press(|_state: &mut UiState, tx: &mut Tx| open_dialog(tx));
 
+    let has_primary = primary.is_some();
     let mut bar = row()
         .key("toolbar")
         .w_full()
@@ -1678,6 +1844,13 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         bar = bar.child(cancel);
     }
 
+    if s.filter_control_visible() {
+        if has_primary || cancel_state {
+            bar = bar.child(vertical_separator(&t));
+        }
+        bar = bar.child(filter_trigger_el(s, &t, resolved, text_style(CONTROL_FONT)));
+    }
+
     let settings_button = flat_button(
         "settings-trigger",
         "詳細設定",
@@ -1688,7 +1861,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         text_style(CONTROL_FONT),
     )
     .on_press(|state: &mut UiState| {
-        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
 
     bar = bar
@@ -1703,6 +1876,247 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         )
         .children(job_model);
     bar.child(settings_button)
+}
+
+fn help_look(resolved: &ResolvedTheme) -> HelpLook {
+    let t = resolved.tokens;
+    HelpLook::system(matches!(resolved.polarity, Polarity::Dark))
+        .fill(color(t.bg_elevated))
+        .ink(color(t.ink_primary))
+        .ring(1.0, color(t.border_strong))
+        .radius(4.0)
+        .padding(7.0, 4.0)
+        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+        .max_width(None)
+}
+
+fn filter_label(s: &UiState) -> String {
+    let picked: Vec<usize> = s.speaker_filter.selected().collect();
+    match picked.as_slice() {
+        [] => "全員".to_owned(),
+        [speaker] => format!("話者{speaker}"),
+        [first, second] => format!("話者{first}, 話者{second}"),
+        [first, second, ..] => format!("話者{first}, 話者{second}, 他"),
+    }
+}
+
+fn filter_full_label(s: &UiState) -> String {
+    let picked: Vec<usize> = s.speaker_filter.selected().collect();
+    if picked.is_empty() {
+        return "全員".to_owned();
+    }
+    picked
+        .iter()
+        .map(|speaker| format!("話者{speaker}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn filter_trigger_el(
+    s: &UiState,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+    font: TextStyle,
+) -> El {
+    let label = filter_label(s);
+    let full_label = filter_full_label(s);
+    let mut trigger = row()
+        .key("filter-trigger")
+        .role("combobox")
+        .label("話者で絞り込み")
+        .a11y_value(full_label.clone())
+        .expanded(s.filter_list_shown())
+        .has_popup(HasPopup::Listbox)
+        .controls("filter-list")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w(FILTER_TRIGGER_WIDTH)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .radius(4.0)
+        .items_center()
+        .fill(color(t.bg_chrome))
+        .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .on_focus_change(|state: &mut UiState, focused, tx: &mut Tx| {
+            if !focused && state.filter_list_shown() && !tx.focus_within("filter-list") {
+                state.filter_menu_open = false;
+            }
+        })
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_filter_menu(tx));
+    if !s.speaker_filter.is_all() && !s.filter_list_shown() {
+        trigger = trigger.help(full_label).description("");
+    }
+    trigger
+        .child(
+            text(label)
+                .key("filter-label")
+                .font(font)
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(
+            text("▾")
+                .key("filter-marker")
+                .font(TextStyle::new(10.0, 500.0))
+                .color(color(t.ink_secondary))
+                .a11y_hidden(),
+        )
+}
+
+fn filter_option_el(
+    key: &str,
+    label: &str,
+    checked: bool,
+    autofocus: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = if checked {
+        t.accent_surface
+    } else {
+        t.bg_elevated
+    };
+    let hover = if checked {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_elevated, Interaction::Hover).fill
+    };
+    let press = if checked {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_elevated, Interaction::Active).fill
+    };
+    let check = if checked { "✓" } else { "" };
+    let mut option = el()
+        .key(key)
+        .role("option")
+        .label(label.to_owned())
+        .checked(checked)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(3.0)
+        .gap(8.0)
+        .items_center()
+        .fill(color(base))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(check)
+                .font(TextStyle::new(12.5, 600.0))
+                .color(color(t.ink_primary))
+                .w(14.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, if checked { 600.0 } else { 400.0 }))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        );
+    if autofocus {
+        option = option.autofocus();
+    }
+    option
+}
+
+fn filter_scrim_el() -> El {
+    el().key("filter-scrim")
+        .role("none")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .anchored_backdrop("filter-trigger")
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_filter_menu(tx))
+        .on_secondary_press_local(|state: &mut UiState, _event, tx: &mut Tx| {
+            state.dismiss_filter_menu(tx);
+        })
+}
+
+fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let speakers = &s.speakers;
+    let mut options = col()
+        .key("filter-options")
+        .w_full()
+        .max_h(FILTER_LIST_MAX_HEIGHT)
+        .min_h(0.0)
+        .shrink()
+        .gap(1.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            filter_option_el(
+                "filter-option-all",
+                "全員",
+                s.speaker_filter.is_all(),
+                true,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| state.clear_speaker_filter()),
+        );
+    for &speaker in speakers {
+        let selected =
+            !s.speaker_filter.is_all() && s.speaker_filter.admits(&RowSpeaker::Single(speaker));
+        options = options.child(
+            filter_option_el(
+                &format!("filter-option-speaker-{speaker}"),
+                &format!("話者{speaker}"),
+                selected,
+                false,
+                &t,
+                resolved,
+            )
+            .on_press(move |state: &mut UiState| state.toggle_speaker(speaker)),
+        );
+    }
+    col()
+        .key("filter-list")
+        .role("listbox")
+        .label("話者で絞り込み")
+        .multiselectable(true)
+        .focus_group()
+        .on_focus_within_change(|state: &mut UiState, within, _tx: &mut Tx| {
+            if !within && state.filter_list_shown() {
+                state.filter_menu_open = false;
+            }
+        })
+        .on_key(|state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+            if matches!(ev.key, Key::Tab)
+                && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
+            {
+                state.dismiss_filter_menu(tx);
+                return true;
+            }
+            false
+        })
+        .w(FILTER_PANEL_WIDTH)
+        .padding(4.0)
+        .radius(4.0)
+        .fill(color(t.bg_elevated))
+        .border(1.0, color(t.border_strong))
+        .focus_return("filter-trigger")
+        .on_escape(|state: &mut UiState, tx: &mut Tx| {
+            state.dismiss_filter_menu(tx);
+        })
+        .anchored_fit("filter-trigger", Side::Bottom, Align::Start, 8.0)
+        .anchored_round()
+        .child(options)
 }
 
 fn danger_strip_action(key: &str, label: &str, t: &SemanticTokens) -> El {
@@ -1771,8 +2185,12 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         return notice;
     }
     let t = resolved.tokens;
-    let rows = s.projection.rows().len();
-    let row_count = format!("{rows} 行");
+    let total = s.projection.rows().len();
+    let row_count = if s.speaker_filter.is_all() {
+        format!("{total} 行")
+    } else {
+        format!("{} / {total} 行", s.shown.len())
+    };
     let snapshot = &s.progress;
     let times = progress_times(snapshot);
     let eta = snapshot.eta_seconds.map(fmt_eta);
@@ -1890,6 +2308,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     }
     strip.child(
         text(row_count)
+            .key("row-count")
             .font(TextStyle::new(12.0, 500.0).mono())
             .color(color(t.ink_secondary)),
     )
@@ -1897,7 +2316,23 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
 fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
     let t = resolved.tokens;
-    let rows = s.projection.rows();
+    if s.shown.is_empty() && !s.speaker_filter.is_all() {
+        return el()
+            .key("list-pane")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(color(t.bg_base))
+            .child(
+                col().w_full().px(18.0).py(16.0).child(
+                    text("選んだ話者の行はまだありません")
+                        .key("filter-empty")
+                        .font(text_style(CONTROL_FONT))
+                        .color(color(t.ink_secondary))
+                        .wrap(),
+                ),
+            );
+    }
     let ctx = RowBuildCtx {
         preset: s.settings.view.preset,
         metrics: metrics.clone(),
@@ -1905,7 +2340,7 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         resolved: *resolved,
     };
     let ctx_for_rows = ctx.clone();
-    let count = rows.len();
+    let count = s.shown.len();
     let body_width = s.heights.borrow().body_width.max(80);
     let version = (metrics.key.clone(), body_width, s.rows_version, count);
     let estimated = s.heights.borrow().height(0).max(18.0);
@@ -1920,10 +2355,14 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
             count,
             estimated,
             |state: &UiState, index| {
-                state.projection.rows().get(index).map_or_else(
-                    || Cow::Borrowed("row-missing"),
-                    |row| Cow::Owned(row_widget_key(row.id)),
-                )
+                state
+                    .shown
+                    .get(index)
+                    .and_then(|&row_index| state.projection.rows().get(row_index))
+                    .map_or_else(
+                        || Cow::Borrowed("row-missing"),
+                        |row| Cow::Owned(row_widget_key(row.id)),
+                    )
             },
             move |state: &UiState, index| row_el(state, &ctx_for_rows, index),
         )
@@ -1952,12 +2391,16 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
 
 fn row_el(s: &UiState, ctx: &RowBuildCtx, index: usize) -> El {
     let rows = s.projection.rows();
-    let Some(row) = rows.get(index) else {
+    let Some(&row_index) = s.shown.get(index) else {
+        return el();
+    };
+    let Some(row) = rows.get(row_index) else {
         return el();
     };
     let above = index
         .checked_sub(1)
-        .and_then(|previous| rows.get(previous))
+        .and_then(|previous| s.shown.get(previous))
+        .and_then(|&previous_index| rows.get(previous_index))
         .map(|previous| &previous.speaker);
     let look = RowLook::new(ctx.preset, above, &row.speaker);
     let selected = s.selected == Some(row.id);
@@ -3001,7 +3444,7 @@ fn workbench_header_el(resolved: &ResolvedTheme) -> El {
         text_style(CONTROL_FONT),
     )
     .on_press(|state: &mut UiState| {
-        state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
     row()
         .key("workbench-header")
@@ -3414,7 +3857,7 @@ fn empty_models_el(s: &UiState, key_prefix: &str, resolved: &ResolvedTheme) -> E
                     text_style(CONTROL_FONT),
                 )
                 .on_press(|state: &mut UiState| {
-                    state.screen = ActiveScreen::Settings(SettingsSection::Models);
+                    state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
                 }),
             ),
         )
@@ -3730,7 +4173,7 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
                 resolved,
             )
             .on_press(|state: &mut UiState| {
-                state.screen = ActiveScreen::Settings(SettingsSection::Appearance);
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
             }),
         )
         .child(
@@ -3742,7 +4185,7 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
                 resolved,
             )
             .on_press(|state: &mut UiState| {
-                state.screen = ActiveScreen::Settings(SettingsSection::Models);
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
             }),
         )
 }
@@ -3767,6 +4210,22 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
 }
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.filter_list_shown() {
+        if matches!(ev.key, Key::Escape) {
+            s.dismiss_filter_menu(tx);
+            return true;
+        }
+        let transcript_key = matches!(&ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
+            || matches!(
+                &ev.key,
+                Key::Text(label)
+                    if matches!(label.as_str(), " " | "1" | "2" | "3" | "j" | "k" | "J" | "K")
+            );
+        if transcript_key {
+            return true;
+        }
+        return false;
+    }
     if matches!(ev.key, Key::Escape) {
         if let Some((notice, _)) = s.notice() {
             s.dismiss(notice);
@@ -3814,19 +4273,19 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Down => {
             s.move_selection(1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         Key::Up => {
             s.move_selection(-1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         Key::Text(label) if label.eq_ignore_ascii_case("j") => {
             s.move_selection(1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         Key::Text(label) if label.eq_ignore_ascii_case("k") => {
             s.move_selection(-1, tx);
-            !s.projection.rows().is_empty()
+            !s.shown.is_empty()
         }
         _ => false,
     }
@@ -4167,7 +4626,7 @@ mod tests {
     }
 
     fn open_settings(runtime: &mut rune::Runtime<UiState>, section: SettingsSection) {
-        runtime.update(|state, _| state.screen = ActiveScreen::Settings(section));
+        runtime.update(|state, _| state.set_screen(ActiveScreen::Settings(section)));
         settle_frames(runtime, 4);
         assert!(
             transcript_index(runtime).is_some(),
@@ -4198,12 +4657,17 @@ mod tests {
                 heard: Recognition::from(format!("追加の発話{}", index + 1)),
             }));
         }
+        state.refresh_shown();
         state.rows_version = state.rows_version.wrapping_add(1);
     }
 
     fn bump_rows(runtime: &mut rune::Runtime<UiState>, count: usize) {
         runtime.update(|state, _| append_fixture_rows(state, count));
         settle_frames(runtime, 4);
+    }
+
+    fn append_speaker_turns(state: &mut UiState, speakers: &[usize]) {
+        state.add_speaker_turns_for_capture(speakers);
     }
 
     fn scroll_fixture() -> rune::Runtime<UiState> {
@@ -4215,6 +4679,1538 @@ mod tests {
             rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
         settle_frames(&mut runtime, 4);
         runtime
+    }
+
+    fn shown_ids(runtime: &rune::Runtime<UiState>) -> Vec<RowKey> {
+        let rows = runtime.state.projection.rows();
+        runtime
+            .state
+            .shown
+            .iter()
+            .map(|&index| rows[index].id)
+            .collect()
+    }
+
+    fn drawn_rows(runtime: &rune::Runtime<UiState>) -> Vec<(String, f32, f32, rune::Color)> {
+        let mut rows: Vec<_> = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                !element.exiting
+                    && element.role == "listitem"
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-"))
+            })
+            .map(|element| {
+                (
+                    element.key.unwrap_or_default(),
+                    element.rect[1],
+                    element.rect[3],
+                    element.fill,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        rows
+    }
+
+    fn press(runtime: &mut rune::Runtime<UiState>, key: Key) -> bool {
+        let mut handled = false;
+        runtime.update(|state, tx| {
+            handled = on_key(
+                state,
+                &KeyEvent {
+                    key,
+                    mods: rune::Mods::default(),
+                },
+                tx,
+            );
+        });
+        settle_frames(runtime, 2);
+        handled
+    }
+
+    fn runtime_press(runtime: &mut rune::Runtime<UiState>, key: Key) {
+        runtime_press_mods(runtime, key, rune::Mods::default());
+    }
+
+    fn runtime_press_mods(runtime: &mut rune::Runtime<UiState>, key: Key, mods: rune::Mods) {
+        runtime.key(KeyEvent { key, mods });
+        settle_frames(runtime, 2);
+    }
+
+    fn running_dropdown_fixture() -> rune::Runtime<UiState> {
+        let mut runtime = scroll_fixture();
+        let (selection, _) = runtime.state.ready_selection().expect("demo models");
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::SelectModels(selection));
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let _ = session.handle(UiAction::Start);
+        runtime.state.session = session;
+        settle_frames(&mut runtime, 4);
+        runtime
+    }
+
+    fn open_filter_dropdown(runtime: &mut rune::Runtime<UiState>) {
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(runtime, 4);
+        runtime_press(runtime, Key::Enter);
+        assert!(element(runtime, "filter-list").is_some());
+        assert_eq!(focused_key(runtime).as_deref(), Some("filter-option-all"));
+    }
+
+    fn element(runtime: &rune::Runtime<UiState>, key: &str) -> Option<rune::ElementInfo> {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+    }
+
+    fn focused_key(runtime: &rune::Runtime<UiState>) -> Option<String> {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.focused)
+            .and_then(|element| element.key)
+    }
+
+    fn rest_on(runtime: &mut rune::Runtime<UiState>, key: &str) -> Option<(String, [f32; 4])> {
+        let rect = element(runtime, key)?.rect;
+        runtime.pointer_move(rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(runtime.help_delay + 0.1);
+        runtime
+            .help_tooltip()
+            .map(|(text, rect)| (text.to_owned(), rect))
+    }
+
+    fn a11y_find<'a>(
+        value: &'a rune::rune_json::Value,
+        key: &str,
+    ) -> Option<&'a rune::rune_json::Value> {
+        if value["key"] == key {
+            return Some(value);
+        }
+        value["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| a11y_find(child, key))
+    }
+
+    fn a11y_state(node: &rune::rune_json::Value, state: &str) -> bool {
+        node["states"]
+            .as_array()
+            .is_some_and(|states| states.iter().any(|value| value == state))
+    }
+
+    fn filter_label_text(runtime: &rune::Runtime<UiState>) -> String {
+        element(runtime, "filter-label")
+            .and_then(|element| element.text)
+            .unwrap_or_default()
+    }
+
+    fn option_has_check(runtime: &rune::Runtime<UiState>, key: &str) -> bool {
+        let elements = runtime.elements();
+        let Some(index) = elements
+            .iter()
+            .position(|element| element.key.as_deref() == Some(key) && !element.exiting)
+        else {
+            return false;
+        };
+        elements
+            .iter()
+            .any(|element| element.parent == Some(index) && element.text.as_deref() == Some("✓"))
+    }
+
+    fn option_ring_inside(runtime: &rune::Runtime<UiState>, key: &str) -> bool {
+        let elements = runtime.elements();
+        let Some(option) = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+        else {
+            return false;
+        };
+        let [x, y, w, h] = option.rect;
+        runtime.instances.iter().any(|instance| {
+            instance.fill == [0.0; 4]
+                && instance.border[3] > 0.0
+                && instance.params[0] > 0.0
+                && (instance.rect[0] - x).abs() < 0.75
+                && (instance.rect[1] - y).abs() < 0.75
+                && (instance.rect[2] - w).abs() < 0.75
+                && (instance.rect[3] - h).abs() < 0.75
+        })
+    }
+
+    struct SilentHost;
+
+    impl WorkerHost for SilentHost {
+        fn spawn(
+            &mut self,
+            _job_id: umayado_ui_model::session::JobId,
+            _output: PathBuf,
+            _actions: ActionSink,
+        ) {
+        }
+
+        fn send(&mut self, _command: umayado_ui_model::protocol::HostCommand) {}
+
+        fn force_kill(&mut self) {}
+
+        fn discard_journal(&mut self, _spec: JobSpec) {}
+    }
+
+    fn pause_fixture_recording(state: &mut UiState) {
+        let (selection, _) = state.ready_selection().expect("demo models");
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::SelectModels(selection));
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let _ = session.handle(UiAction::Start);
+        let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Paused));
+        let _ = session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: true,
+        });
+        assert!(matches!(session.state(), SessionState::Paused(_)));
+        state.session = session;
+    }
+
+    #[test]
+    fn speaker_filter_hides_other_lines_and_keeps_overlaps() {
+        let mut runtime = scroll_fixture();
+        let total = runtime.state.projection.rows().len();
+        assert_eq!(runtime.state.shown.len(), total);
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let rows = runtime.state.projection.rows();
+        let expected: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match &row.speaker {
+                RowSpeaker::Single(speaker) => *speaker == 2,
+                RowSpeaker::Overlap(speakers) => speakers.contains(&2),
+                _ => false,
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(runtime.state.shown, expected);
+        assert!(expected.len() < total);
+        assert!(expected.iter().any(|&index| {
+            matches!(&rows[index].speaker, RowSpeaker::Overlap(speakers) if speakers.contains(&2))
+        }));
+        let hidden = rows
+            .iter()
+            .position(|row| row.speaker == RowSpeaker::Single(1))
+            .unwrap();
+        assert!(!runtime.state.shown.contains(&hidden));
+        assert!(
+            runtime
+                .state
+                .shown
+                .iter()
+                .all(|&index| rows[index].speaker != RowSpeaker::Unknown)
+        );
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.shown, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn arrow_keys_move_the_selection_only_through_shown_lines() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+        settle_frames(&mut runtime, 4);
+        let ids = shown_ids(&runtime);
+        assert!(ids.len() > 2);
+        assert!(
+            runtime
+                .state
+                .shown
+                .windows(2)
+                .any(|pair| pair[1] > pair[0] + 1)
+        );
+        runtime.update(|state, _| state.selected = None);
+        assert!(press(&mut runtime, Key::Down));
+        assert_eq!(runtime.state.selected, Some(ids[0]));
+        for expected in &ids[1..] {
+            assert!(press(&mut runtime, Key::Down));
+            assert_eq!(runtime.state.selected, Some(*expected));
+        }
+        assert!(press(&mut runtime, Key::Down));
+        assert_eq!(runtime.state.selected, Some(*ids.last().unwrap()));
+        assert!(press(&mut runtime, Key::Up));
+        assert_eq!(runtime.state.selected, Some(ids[ids.len() - 2]));
+        assert!(press(&mut runtime, Key::Text("j".to_owned())));
+        assert_eq!(runtime.state.selected, Some(*ids.last().unwrap()));
+        assert!(press(&mut runtime, Key::Text("k".to_owned())));
+        assert_eq!(runtime.state.selected, Some(ids[ids.len() - 2]));
+    }
+
+    #[test]
+    fn a_hidden_selection_moves_to_the_nearest_shown_line_before_it() {
+        let mut runtime = scroll_fixture();
+        let rows = runtime.state.projection.rows();
+        let hidden_index = rows
+            .iter()
+            .position(|row| row.speaker == RowSpeaker::Single(3))
+            .unwrap();
+        let hidden_id = rows[hidden_index].id;
+        let expected = rows[..hidden_index]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, row)| match &row.speaker {
+                RowSpeaker::Single(speaker) => *speaker == 2,
+                RowSpeaker::Overlap(speakers) => speakers.contains(&2),
+                _ => false,
+            })
+            .map(|(index, _)| rows[index].id);
+        assert!(expected.is_some());
+        assert!(matches!(rows[0].speaker, RowSpeaker::Single(1)));
+        let first_hidden = rows[0].id;
+        runtime.update(|state, _| state.selected = Some(hidden_id));
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.selected, expected);
+
+        runtime.update(|state, _| {
+            state.clear_speaker_filter();
+            state.selected = Some(first_hidden);
+        });
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.selected, None);
+    }
+
+    #[test]
+    fn rows_rebuilt_by_new_turns_keep_the_filter() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let version_before = runtime.state.rows_version;
+        let last_end = runtime
+            .state
+            .projection
+            .rows()
+            .last()
+            .map(|row| row.span.end())
+            .unwrap();
+        let start = last_end.after(u64::from(RATE));
+        let end = start.after(u64::from(RATE));
+        let span = Span::new(start, end).unwrap();
+        let settled = WorkerEvent::TurnsSettled(umayado_ui_model::projection::SettledTurns {
+            turns: vec![umayado_core::speakers::Turn { span, speaker: 2 }],
+            watermark: end,
+        });
+        runtime.update(|state, _| state.dispatch(UiAction::WorkerEvent(settled)));
+        settle_frames(&mut runtime, 4);
+        assert!(!runtime.state.speaker_filter.is_all());
+        assert_ne!(runtime.state.rows_version, version_before);
+        let rows = runtime.state.projection.rows();
+        let expected: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match &row.speaker {
+                RowSpeaker::Single(speaker) => *speaker == 2,
+                RowSpeaker::Overlap(speakers) => speakers.contains(&2),
+                _ => false,
+            })
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(runtime.state.shown, expected);
+        assert!(!expected.is_empty());
+        assert!(expected.len() < rows.len());
+    }
+
+    #[test]
+    fn appended_rows_while_filtered_respect_the_filter() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let rows_before = runtime.state.projection.rows().len();
+        let shown_before = runtime.state.shown.clone();
+        bump_rows(&mut runtime, 3);
+        let rows = runtime.state.projection.rows();
+        assert_eq!(rows.len(), rows_before + 3);
+        assert_eq!(runtime.state.shown, shown_before);
+        assert!(
+            rows[rows_before..]
+                .iter()
+                .all(|row| !runtime.state.speaker_filter.admits(&row.speaker))
+        );
+        let total = rows.len();
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.shown, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_filtered_single_line_split_by_new_turns_updates_drawn_rows_and_selection() {
+        fn piece(start: u64, end: u64) -> Span {
+            Span::new(SamplePos::new(start), SamplePos::new(end)).unwrap()
+        }
+
+        let first = "最初の短い文。";
+        let second = "これは二つ目の長い文で、折り返しの行数が変わることを確かめるために十分な長さにしておきます。";
+        let heard = umayado_core::speakers::Recognition::from_pieces(
+            format!("{first}{second}"),
+            &[
+                (piece(0, 16_000), first.to_owned()),
+                (piece(16_000, 32_000), second.to_owned()),
+            ],
+        );
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized);
+        state.toggle_speaker(1);
+        state.projection.apply(Fact::RegionHeard(
+            umayado_ui_model::projection::HeardRegion {
+                span: piece(0, 32_000),
+                heard,
+            },
+        ));
+        state.projection.apply(Fact::TurnsSettled(
+            umayado_ui_model::projection::SettledTurns {
+                turns: vec![umayado_core::speakers::Turn {
+                    span: piece(0, 32_000),
+                    speaker: 0,
+                }],
+                watermark: SamplePos::new(32_000),
+            },
+        ));
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+        state.selected = Some(RowKey { region: 0, line: 0 });
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.shown.len(), 1);
+        assert_eq!(runtime.state.speakers, vec![1]);
+        let before = drawn_rows(&runtime);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0, "row-0-0");
+        let selected_fill = before[0].3;
+        let original_height = before[0].2;
+
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::WorkerEvent(WorkerEvent::TurnsSettled(
+                umayado_ui_model::projection::SettledTurns {
+                    turns: vec![
+                        umayado_core::speakers::Turn {
+                            span: piece(0, 32_000),
+                            speaker: 0,
+                        },
+                        umayado_core::speakers::Turn {
+                            span: piece(16_000, 32_000),
+                            speaker: 1,
+                        },
+                    ],
+                    watermark: SamplePos::new(32_000),
+                },
+            )));
+        });
+        settle_frames(&mut runtime, 20);
+        assert_eq!(runtime.state.shown.len(), 2);
+        assert_eq!(runtime.state.speakers, vec![1, 2]);
+        let after = drawn_rows(&runtime);
+        let keys: Vec<&str> = after.iter().map(|(key, _, _, _)| key.as_str()).collect();
+        assert_eq!(keys, vec!["row-0-0", "row-0-1"]);
+        assert!(after[0].1 < after[1].1, "drawn rows out of order");
+        assert!(
+            after[0].2 < original_height,
+            "first line did not shrink: {original_height} -> {}",
+            after[0].2
+        );
+        assert!(
+            after[1].2 > after[0].2,
+            "second line should wrap taller: {} vs {}",
+            after[1].2,
+            after[0].2
+        );
+        assert_eq!(
+            after[0].3, selected_fill,
+            "selection moved off the first drawn line"
+        );
+        assert_ne!(after[1].3, selected_fill, "second line drawn as selected");
+        assert_eq!(runtime.state.selected, Some(RowKey { region: 0, line: 0 }));
+    }
+
+    #[test]
+    fn the_saved_txt_is_unchanged_by_the_filter() {
+        let mut runtime = scroll_fixture();
+        let before_txt = runtime.state.projection.render_final_txt();
+        assert!(before_txt.is_some());
+        let before_rows = runtime.state.projection.rows().to_vec();
+        runtime.update(|state, _| state.toggle_speaker(2));
+        runtime.update(|state, _| state.toggle_speaker(3));
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.projection.render_final_txt(), before_txt);
+        assert_eq!(runtime.state.projection.rows(), before_rows.as_slice());
+    }
+
+    #[test]
+    fn speaker_filter_dropdown_toggles_speakers_and_stays_open() {
+        let mut runtime = scroll_fixture();
+        let trigger = runtime
+            .find_by_role("combobox", "話者で絞り込み")
+            .expect("filter trigger");
+        assert_eq!(trigger.expanded, Some(false));
+        assert_eq!(filter_label_text(&runtime), "全員");
+        assert_eq!(trigger.rect[2], FILTER_TRIGGER_WIDTH);
+
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(true)
+        );
+        let tree = runtime.accessibility_json();
+        let list = a11y_find(&tree, "filter-list").expect("listbox");
+        assert_eq!(list["role"], "list-box");
+        assert_eq!(list["name"], "話者で絞り込み");
+        assert!(a11y_state(
+            a11y_find(&tree, "filter-option-all").unwrap(),
+            "selected"
+        ));
+        assert!(!a11y_state(
+            a11y_find(&tree, "filter-option-speaker-1").unwrap(),
+            "selected"
+        ));
+
+        runtime.click("filter-option-speaker-1");
+        settle_frames(&mut runtime, 4);
+        runtime.click("filter-option-speaker-2");
+        settle_frames(&mut runtime, 4);
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "list closed after picking"
+        );
+        assert_eq!(filter_label_text(&runtime), "話者1, 話者2");
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().rect[2],
+            FILTER_TRIGGER_WIDTH
+        );
+        let tree = runtime.accessibility_json();
+        let trigger = a11y_find(&tree, "filter-trigger").unwrap();
+        assert_eq!(trigger["name"], "話者で絞り込み");
+        assert_eq!(trigger["value"], "話者1, 話者2");
+        assert!(a11y_state(trigger, "expanded"));
+        assert_eq!(trigger["hasPopup"], "listbox");
+        assert!(a11y_state(
+            a11y_find(&tree, "filter-option-speaker-1").unwrap(),
+            "selected"
+        ));
+        assert!(a11y_state(
+            a11y_find(&tree, "filter-option-speaker-2").unwrap(),
+            "selected"
+        ));
+        assert!(!a11y_state(
+            a11y_find(&tree, "filter-option-speaker-3").unwrap(),
+            "selected"
+        ));
+        assert!(!a11y_state(
+            a11y_find(&tree, "filter-option-all").unwrap(),
+            "selected"
+        ));
+
+        runtime.click("filter-option-speaker-3");
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者1, 話者2, 他");
+        runtime.click("filter-option-all");
+        settle_frames(&mut runtime, 4);
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "all closed the list"
+        );
+        assert_eq!(filter_label_text(&runtime), "全員");
+        assert!(a11y_state(
+            a11y_find(&runtime.accessibility_json(), "filter-option-all").unwrap(),
+            "selected"
+        ));
+        runtime.click("filter-option-speaker-2");
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者2");
+    }
+
+    #[test]
+    fn speaker_filter_focus_ring_follows_keyboard_not_pointer() {
+        let mut runtime = scroll_fixture();
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(option.focused);
+        assert!(!option.focus_visible, "mouse open showed a focus ring");
+        runtime.pointer_down(500.0, 400.0);
+        runtime.pointer_up(500.0, 400.0);
+        settle_frames(&mut runtime, 4);
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert!(trigger.focused);
+        assert!(!trigger.focus_visible, "mouse close showed a focus ring");
+        runtime_press(&mut runtime, Key::Enter);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(option.focused);
+        assert!(
+            option.focus_visible,
+            "Enter after a mouse close hid the focus ring"
+        );
+
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(option.focused);
+        assert!(option.focus_visible, "keyboard open hid the focus ring");
+        runtime_press(&mut runtime, Key::Escape);
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert!(trigger.focused);
+        assert!(trigger.focus_visible, "keyboard close hid the focus ring");
+
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(
+            !option.focus_visible,
+            "pointer open kept keyboard focus visible"
+        );
+
+        let mut runtime = scroll_fixture();
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Escape);
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert!(trigger.focused);
+        assert!(
+            trigger.focus_visible,
+            "Escape after a mouse open hid the focus ring"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_selected_option_uses_accent_fill_and_check_mark() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| {
+            state.toggle_speaker(1);
+            state.toggle_speaker(2);
+        });
+        settle_frames(&mut runtime, 4);
+        let resolved = runtime.state.settings.view.theme.resolve(true);
+        let t = resolved.tokens;
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let one = element(&runtime, "filter-option-speaker-1").unwrap();
+        let two = element(&runtime, "filter-option-speaker-2").unwrap();
+        let three = element(&runtime, "filter-option-speaker-3").unwrap();
+        let all = element(&runtime, "filter-option-all").unwrap();
+        assert_eq!(one.effective_fill, Some(color(t.accent_surface)));
+        assert_eq!(two.effective_fill, Some(color(t.accent_surface)));
+        assert_eq!(three.effective_fill, Some(color(t.bg_elevated)));
+        assert_eq!(all.effective_fill, Some(color(t.bg_elevated)));
+        assert!(!option_has_check(&runtime, "filter-option-all"));
+        assert!(option_has_check(&runtime, "filter-option-speaker-1"));
+        assert!(option_has_check(&runtime, "filter-option-speaker-2"));
+        assert!(!option_has_check(&runtime, "filter-option-speaker-3"));
+
+        let one_rect = one.rect;
+        runtime.pointer_move(
+            one_rect[0] + one_rect[2] * 0.5,
+            one_rect[1] + one_rect[3] * 0.5,
+        );
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            element(&runtime, "filter-option-speaker-1")
+                .unwrap()
+                .effective_fill,
+            Some(color(t.accent_surface)),
+            "selected hover changed its fill"
+        );
+        let three_rect = three.rect;
+        runtime.pointer_move(
+            three_rect[0] + three_rect[2] * 0.5,
+            three_rect[1] + three_rect[3] * 0.5,
+        );
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            element(&runtime, "filter-option-speaker-3")
+                .unwrap()
+                .effective_fill,
+            Some(color(resolved.flat(t.bg_elevated, Interaction::Hover).fill)),
+            "unselected hover did not use the flat hover fill"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_focus_ring_is_inside_every_focused_option() {
+        let mut runtime = scroll_fixture();
+        let mut last_end = runtime
+            .state
+            .projection
+            .rows()
+            .last()
+            .map(|row| row.span.end())
+            .unwrap();
+        let mut facts = Vec::new();
+        let mut turns = Vec::new();
+        for index in 0..10u64 {
+            let start = last_end.index() + (index + 1) * 32_000;
+            let span = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
+            facts.push(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from(format!(
+                        "追加の発話{}",
+                        index + 1
+                    )),
+                },
+            ));
+            turns.push(umayado_core::speakers::Turn {
+                span,
+                speaker: u32::try_from(index).unwrap() + 4,
+            });
+        }
+        last_end = turns.last().unwrap().span.end();
+        facts.push(Fact::TurnsSettled(
+            umayado_ui_model::projection::SettledTurns {
+                turns,
+                watermark: last_end,
+            },
+        ));
+        runtime.update(|state, _| {
+            state.projection.ingest(facts);
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        let focused = focused_key(&runtime).expect("focused option");
+        assert!(
+            option_ring_inside(&runtime, &focused),
+            "first option ring clipped"
+        );
+        runtime_press(&mut runtime, Key::Down);
+        let focused = focused_key(&runtime).expect("focused option");
+        assert!(
+            option_ring_inside(&runtime, &focused),
+            "middle option ring clipped"
+        );
+        runtime_press(&mut runtime, Key::End);
+        let focused = focused_key(&runtime).expect("focused option");
+        assert!(
+            option_ring_inside(&runtime, &focused),
+            "last option ring clipped"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_short_label_fits_two_digit_speakers_at_640_while_running() {
+        let mut runtime = running_dropdown_fixture();
+        runtime.update(|state, _| {
+            append_speaker_turns(state, &(4..=15).collect::<Vec<_>>());
+            state.toggle_speaker(10);
+            state.toggle_speaker(11);
+            state.toggle_speaker(12);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者10, 話者11, 他");
+        runtime.set_viewport((640.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert_eq!(trigger.rect[2], FILTER_TRIGGER_WIDTH);
+        assert!(trigger.rect[0] + trigger.rect[2] <= 640.0);
+        let label = element(&runtime, "filter-label").expect("label");
+        assert_eq!(label.text.as_deref(), Some("話者10, 話者11, 他"));
+        assert!(!label.text_cut, "two-digit speaker label was cut off");
+
+        runtime.update(|state, _| {
+            state.clear_speaker_filter();
+            state.toggle_speaker(1);
+            state.toggle_speaker(2);
+            state.toggle_speaker(10);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者1, 話者2, 他");
+        runtime.update(|state, _| {
+            state.clear_speaker_filter();
+            state.toggle_speaker(11);
+            state.toggle_speaker(10);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者10, 話者11");
+    }
+
+    #[test]
+    fn speaker_filter_help_lists_all_selected_speakers_and_hides_while_open() {
+        let mut runtime = scroll_fixture();
+        assert!(rest_on(&mut runtime, "filter-trigger").is_none());
+        assert!(element(&runtime, "filter-trigger").unwrap().help.is_none());
+
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().help.as_deref(),
+            Some("話者2")
+        );
+        let (text, _) = rest_on(&mut runtime, "filter-trigger").expect("one speaker tooltip");
+        assert_eq!(text, "話者2");
+
+        runtime.update(|state, _| {
+            state.toggle_speaker(1);
+            state.toggle_speaker(3);
+        });
+        settle_frames(&mut runtime, 4);
+        let (text, _) = rest_on(&mut runtime, "filter-trigger").expect("many speaker tooltip");
+        assert_eq!(text, "話者1, 話者2, 話者3");
+
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "filter-list").is_some());
+        assert!(element(&runtime, "filter-trigger").unwrap().help.is_none());
+        assert!(rest_on(&mut runtime, "filter-trigger").is_none());
+    }
+
+    #[test]
+    fn speaker_filter_help_wraps_many_speakers_inside_the_window() {
+        let mut runtime = running_dropdown_fixture();
+        runtime.update(|state, _| {
+            append_speaker_turns(state, &(4..=40).collect::<Vec<_>>());
+            for speaker in 1..=40 {
+                state.toggle_speaker(speaker);
+            }
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.set_viewport((640.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let (text, rect) = rest_on(&mut runtime, "filter-trigger").expect("tooltip");
+        assert!(text.starts_with("話者1, 話者2,"), "{text}");
+        assert!(text.ends_with("話者40"), "{text}");
+        assert!(rect[0] >= 0.0 && rect[1] >= 0.0, "{rect:?}");
+        assert!(rect[0] + rect[2] <= 640.0, "{rect:?}");
+        assert!(rect[1] + rect[3] <= 700.0, "{rect:?}");
+        assert!(rect[3] > 30.0, "many speakers did not wrap: {rect:?}");
+    }
+
+    #[test]
+    fn speaker_filter_a11y_value_is_the_full_list_without_a_duplicate_description() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|state, _| {
+            state.toggle_speaker(1);
+            state.toggle_speaker(2);
+            state.toggle_speaker(3);
+        });
+        settle_frames(&mut runtime, 4);
+        let tree = runtime.accessibility_json();
+        let trigger = a11y_find(&tree, "filter-trigger").expect("trigger");
+        assert_eq!(trigger["name"], "話者で絞り込み");
+        assert_eq!(trigger["value"], "話者1, 話者2, 話者3");
+        assert!(
+            trigger["description"]
+                .as_str()
+                .is_none_or(|description| description.is_empty()),
+            "{trigger:?}"
+        );
+
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        let tree = runtime.accessibility_json();
+        let trigger = a11y_find(&tree, "filter-trigger").expect("trigger");
+        assert_eq!(trigger["value"], "話者1, 話者2, 話者3");
+        assert!(
+            trigger["description"]
+                .as_str()
+                .is_none_or(|description| description.is_empty()),
+            "{trigger:?}"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_help_look_uses_the_app_theme_tokens() {
+        let mut runtime = scroll_fixture();
+        let theme = ThemeSelection {
+            mode: ThemeMode::Light,
+            palette: PaletteId::Standard,
+        };
+        runtime.update(|state, _| state.settings.view.theme = theme);
+        settle_frames(&mut runtime, 4);
+        let resolved = theme.resolve(true);
+        let t = resolved.tokens;
+        let look = runtime.core().help_look();
+        assert_eq!(look.fill, color(t.bg_elevated));
+        assert_eq!(look.ink, color(t.ink_primary));
+        assert_eq!(look.font, TextStyle::new(12.0, 500.0).lh(16.0));
+    }
+
+    #[test]
+    fn speaker_filter_dropdown_keyboard_dismissal_and_focus_return() {
+        let mut runtime = scroll_fixture();
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(focused_key(&runtime).as_deref(), Some("filter-trigger"));
+
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Enter did not open"
+        );
+        assert_eq!(focused_key(&runtime).as_deref(), Some("filter-option-all"));
+        runtime_press(&mut runtime, Key::Down);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("filter-option-speaker-1")
+        );
+        runtime_press(&mut runtime, Key::Text(" ".into()));
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Space closed the list"
+        );
+        assert_eq!(filter_label_text(&runtime), "話者1");
+        runtime_press(&mut runtime, Key::Down);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("filter-option-speaker-2")
+        );
+        runtime_press(&mut runtime, Key::Enter);
+        assert_eq!(filter_label_text(&runtime), "話者1, 話者2");
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Enter closed the list"
+        );
+        runtime_press(&mut runtime, Key::Up);
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("filter-option-speaker-1")
+        );
+
+        runtime_press(&mut runtime, Key::Escape);
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "Escape did not close"
+        );
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(false)
+        );
+        assert_eq!(focused_key(&runtime).as_deref(), Some("filter-trigger"));
+
+        runtime_press(&mut runtime, Key::Text(" ".into()));
+        assert!(
+            element(&runtime, "filter-list").is_some(),
+            "Space did not open"
+        );
+        runtime.pointer_down(500.0, 400.0);
+        runtime.pointer_up(500.0, 400.0);
+        settle_frames(&mut runtime, 4);
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "outside click did not close"
+        );
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn speaker_filter_tab_and_shift_tab_close_list_and_return_focus() {
+        for mods in [rune::Mods::default(), rune::Mods::SHIFT] {
+            let mut runtime = running_dropdown_fixture();
+            open_filter_dropdown(&mut runtime);
+            runtime_press_mods(&mut runtime, Key::Tab, mods);
+            assert!(
+                element(&runtime, "filter-list").is_none(),
+                "Tab ({mods:?}) left the filter list open"
+            );
+            assert_eq!(
+                focused_key(&runtime).as_deref(),
+                Some("filter-trigger"),
+                "Tab ({mods:?}) did not focus the filter control"
+            );
+        }
+    }
+
+    #[test]
+    fn speaker_filter_tab_three_times_and_space_keep_job_running() {
+        let mut runtime = running_dropdown_fixture();
+        open_filter_dropdown(&mut runtime);
+        for _ in 0..3 {
+            runtime_press(&mut runtime, Key::Tab);
+        }
+        runtime_press(&mut runtime, Key::Text(" ".into()));
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open after Tab x3 and Space"
+        );
+        assert!(
+            matches!(runtime.state.session.state(), SessionState::Running(_)),
+            "Tab x3 and Space stopped the running job"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_shift_tab_three_times_and_space_do_not_cancel_job() {
+        let mut runtime = running_dropdown_fixture();
+        open_filter_dropdown(&mut runtime);
+        for _ in 0..3 {
+            runtime_press_mods(&mut runtime, Key::Tab, rune::Mods::SHIFT);
+        }
+        runtime_press(&mut runtime, Key::Text(" ".into()));
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open after Shift+Tab x3 and Space"
+        );
+        assert!(
+            !matches!(
+                runtime.state.session.state(),
+                SessionState::Cancelling { .. } | SessionState::Idle
+            ),
+            "Shift+Tab x3 and Space cancelled the running job"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_closes_when_focus_leaves_the_list() {
+        let mut runtime = running_dropdown_fixture();
+        open_filter_dropdown(&mut runtime);
+        runtime.update(|_, tx| tx.focus("settings-trigger", true));
+        settle_frames(&mut runtime, 4);
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open with focus outside"
+        );
+        assert_eq!(focused_key(&runtime).as_deref(), Some("settings-trigger"));
+
+        let mut runtime = running_dropdown_fixture();
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.set_filter_menu_open(true));
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "filter-list").is_some());
+        assert_eq!(focused_key(&runtime).as_deref(), Some("filter-trigger"));
+        runtime.update(|_, tx| tx.focus("settings-trigger", true));
+        settle_frames(&mut runtime, 4);
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed open after its control lost focus"
+        );
+        assert_eq!(focused_key(&runtime).as_deref(), Some("settings-trigger"));
+    }
+
+    #[test]
+    fn speaker_filter_dropdown_blocks_transcript_shortcuts() {
+        let mut runtime = scroll_fixture();
+        let (selection, _) = runtime.state.ready_selection().expect("demo models");
+        let mut session = Session::new();
+        let _ = session.handle(UiAction::SelectModels(selection));
+        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let _ = session.handle(UiAction::Start);
+        runtime.state.session = session;
+        let ids = shown_ids(&runtime);
+        assert!(ids.len() >= 3);
+        runtime.update(|state, _| state.selected = Some(ids[0]));
+        settle_frames(&mut runtime, 4);
+        let preset = runtime.state.settings.view.preset;
+
+        assert!(press(&mut runtime, Key::Text("j".into())));
+        assert_eq!(runtime.state.selected, Some(ids[1]));
+        assert!(press(&mut runtime, Key::Text("k".into())));
+        assert_eq!(runtime.state.selected, Some(ids[0]));
+
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+
+        for key in [
+            Key::Text("j".into()),
+            Key::Text("k".into()),
+            Key::Up,
+            Key::Down,
+            Key::Text("1".into()),
+            Key::Text("2".into()),
+            Key::Text("3".into()),
+            Key::Text(" ".into()),
+        ] {
+            assert!(
+                press(&mut runtime, key.clone()),
+                "{key:?} was not consumed while the filter list was open"
+            );
+        }
+        assert!(
+            matches!(runtime.state.session.state(), SessionState::Running(_)),
+            "Space paused the transcript while the filter list was open"
+        );
+        assert_eq!(runtime.state.selected, Some(ids[0]));
+        assert_eq!(runtime.state.settings.view.preset, preset);
+        assert!(element(&runtime, "filter-list").is_some());
+
+        assert!(press(&mut runtime, Key::Escape));
+        assert!(element(&runtime, "filter-list").is_none());
+        assert_eq!(
+            element(&runtime, "filter-trigger").unwrap().expanded,
+            Some(false)
+        );
+        assert!(press(&mut runtime, Key::Text("j".into())));
+        assert_eq!(runtime.state.selected, Some(ids[1]));
+    }
+
+    #[test]
+    fn speaker_filter_dropdown_limits_height_and_scrolls_many_speakers() {
+        let mut runtime = scroll_fixture();
+        let last_end = runtime
+            .state
+            .projection
+            .rows()
+            .last()
+            .map(|row| row.span.end())
+            .unwrap();
+        let base = last_end.index();
+        let mut facts = Vec::new();
+        let mut turns = Vec::new();
+        for index in 0..12u64 {
+            let start = base + (index + 1) * 32_000;
+            let span = Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
+            facts.push(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from(format!(
+                        "追加の発話{}",
+                        index + 1
+                    )),
+                },
+            ));
+            turns.push(umayado_core::speakers::Turn {
+                span,
+                speaker: u32::try_from(index).unwrap() + 4,
+            });
+        }
+        let watermark = turns.last().unwrap().span.end();
+        facts.push(Fact::TurnsSettled(
+            umayado_ui_model::projection::SettledTurns { turns, watermark },
+        ));
+        runtime.update(|state, _| {
+            state.projection.ingest(facts);
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(speakers_present(runtime.state.projection.rows()).len() > 8);
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        let list = element(&runtime, "filter-list").expect("listbox");
+        assert!(
+            list.rect[3] <= FILTER_LIST_MAX_HEIGHT + 16.0,
+            "list height {} exceeds max",
+            list.rect[3]
+        );
+        let index = runtime
+            .tree
+            .nodes
+            .iter()
+            .position(|node| node.named("filter-options"))
+            .unwrap();
+        let id = runtime.tree.nodes[index].id;
+        let scroll = runtime.scroll.scrolls.get(&id).expect("filter scroll");
+        assert!(
+            scroll.max > 0.0,
+            "many speakers did not scroll: max={}",
+            scroll.max
+        );
+        runtime_press(&mut runtime, Key::End);
+        assert!(
+            focused_key(&runtime)
+                .as_deref()
+                .is_some_and(|key| key.starts_with("filter-option-speaker-"))
+        );
+    }
+
+    #[test]
+    fn choosing_another_recording_clears_the_speaker_filter() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者2");
+
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "filter survived choosing another recording"
+        );
+        assert!(element(&runtime, "filter-trigger").is_none());
+
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::Start);
+            let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
+            state.projection.apply(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from("未判定".to_owned()),
+                },
+            ));
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.shown, vec![0]);
+        assert!(element(&runtime, "filter-trigger").is_none());
+    }
+
+    #[test]
+    fn dropping_an_audio_file_while_the_list_is_open_takes_it_and_closes_the_list() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| state.toggle_speaker(2));
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+
+        runtime.drop_files(
+            vec![PathBuf::from("demo/別の録音.m4a")],
+            Some((500.0, 400.0)),
+        );
+        settle_frames(&mut runtime, 4);
+        assert!(
+            runtime
+                .state
+                .session
+                .input()
+                .is_some_and(|input| input.as_path().ends_with("別の録音.m4a")),
+            "drop was swallowed while the filter list was open"
+        );
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "filter survived choosing the dropped recording"
+        );
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "list stayed open after the drop"
+        );
+
+        let mut rejected = scroll_fixture();
+        rejected.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut rejected, 4);
+        runtime_press(&mut rejected, Key::Enter);
+        assert!(element(&rejected, "filter-list").is_some());
+        rejected.drop_files(
+            vec![PathBuf::from("one.wav"), PathBuf::from("two.wav")],
+            Some((500.0, 400.0)),
+        );
+        settle_frames(&mut rejected, 4);
+        assert_eq!(rejected.state.session.banner(), Some(Banner::ManyFiles));
+        assert!(
+            element(&rejected, "filter-list").is_none(),
+            "list stayed open after a rejected drop"
+        );
+    }
+
+    #[test]
+    fn resuming_the_same_recording_keeps_the_speaker_filter() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        settle_frames(&mut runtime, 4);
+        assert_eq!(filter_label_text(&runtime), "話者2");
+
+        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        assert!(
+            !runtime.state.speaker_filter.is_all(),
+            "resuming the same recording dropped the filter"
+        );
+        assert_eq!(filter_label_text(&runtime), "話者2");
+        assert!(element(&runtime, "filter-trigger").is_some());
+
+        runtime.update(|state, _| {
+            let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
+            state.projection.apply(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from("再開".to_owned()),
+                },
+            ));
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.shown.is_empty());
+    }
+
+    #[test]
+    fn discarding_the_transcript_clears_the_speaker_filter() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Discarding(_)
+        ));
+        runtime.update(|state, _| state.dispatch(UiAction::JournalDiscarded(Ok(()))));
+        settle_frames(&mut runtime, 4);
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "filter survived discarding the transcript"
+        );
+        assert!(runtime.state.projection.rows().is_empty());
+        assert!(element(&runtime, "filter-trigger").is_none());
+    }
+
+    #[test]
+    fn discarding_before_the_first_line_drops_the_filter_for_the_same_recording() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        assert!(runtime.state.projection.rows().is_empty());
+        assert!(!runtime.state.speaker_filter.is_all());
+
+        runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::WorkerExited {
+                code: Some(0),
+                journal_exists: true,
+            });
+        });
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Discarding(_)
+        ));
+        runtime.update(|state, _| state.dispatch(UiAction::JournalDiscarded(Ok(()))));
+        settle_frames(&mut runtime, 4);
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "filter survived discarding an empty resumed transcript"
+        );
+
+        runtime.update(|state, _| state.dispatch(UiAction::Start));
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "new run of the same recording kept the old filter"
+        );
+    }
+
+    #[test]
+    fn choosing_everyone_with_no_decided_speakers_closes_the_list_and_restores_shortcuts() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        runtime.update(|state, _| {
+            let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
+            state.projection.apply(Fact::RegionHeard(
+                umayado_ui_model::projection::HeardRegion {
+                    span,
+                    heard: umayado_core::speakers::Recognition::from("未判定".to_owned()),
+                },
+            ));
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.shown.is_empty());
+        assert!(!runtime.state.speaker_filter.is_all());
+
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+        runtime.click("filter-option-all");
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.speaker_filter.is_all());
+        assert!(
+            element(&runtime, "filter-trigger").is_none(),
+            "control stayed with no speakers and no filter"
+        );
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "list stayed on screen with no control"
+        );
+        assert_eq!(runtime.state.shown.len(), 1);
+        assert!(
+            press(&mut runtime, Key::Text("j".into())),
+            "j was not handled after the list vanished"
+        );
+        assert!(
+            runtime.state.selected.is_some(),
+            "j stayed dead after the list vanished"
+        );
+        assert!(press(&mut runtime, Key::Text("k".into())));
+        assert!(press(&mut runtime, Key::Text(" ".into())));
+        assert!(
+            matches!(runtime.state.session.state(), SessionState::Pausing(_)),
+            "Space stayed dead after the list vanished"
+        );
+    }
+
+    #[test]
+    fn worker_failure_without_a_journal_closes_the_list_and_returns_to_setup() {
+        let mut runtime = scroll_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        runtime.update(|state, _| {
+            pause_fixture_recording(state);
+            state.toggle_speaker(2);
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        settle_frames(&mut runtime, 4);
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        runtime.update(|_, tx| tx.focus("filter-trigger", true));
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(element(&runtime, "filter-list").is_some());
+
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::WorkerExited {
+                code: Some(1),
+                journal_exists: false,
+            });
+        });
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.shows_workbench());
+        assert!(element(&runtime, "workbench-screen").is_some());
+        assert!(element(&runtime, "filter-trigger").is_none());
+        assert!(
+            element(&runtime, "filter-list").is_none(),
+            "filter list stayed over the setup screen"
+        );
+        assert!(
+            runtime.state.speaker_filter.is_all(),
+            "abandoned transcript kept the filter"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_control_appears_with_speakers_or_a_filter() {
+        let runtime = scroll_fixture();
+        assert!(element(&runtime, "filter-trigger").is_some());
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized);
+        let mut empty = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut empty, 4);
+        assert!(element(&empty, "filter-trigger").is_none());
+
+        empty.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut empty, 4);
+        assert!(element(&empty, "filter-trigger").is_some());
+        assert_eq!(filter_label_text(&empty), "話者2");
+    }
+
+    #[test]
+    fn toolbar_shows_one_separator_without_primary_or_cancel() {
+        let runtime = scroll_fixture();
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Completed { .. }
+        ));
+        let separators = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                (element.rect[2] - 1.0).abs() < 0.05
+                    && (element.rect[3] - 18.0).abs() < 0.05
+                    && element.rect[1] < TOOLBAR_HEIGHT_PX as f32
+            })
+            .count();
+        assert_eq!(separators, 1, "expected one toolbar separator");
+    }
+
+    #[test]
+    fn filtered_transcript_strip_shows_shown_of_total_lines() {
+        let mut runtime = scroll_fixture();
+        let total = runtime.state.projection.rows().len();
+        let expected_all = format!("{total} 行");
+        assert_eq!(
+            element(&runtime, "row-count").unwrap().text.as_deref(),
+            Some(expected_all.as_str())
+        );
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        let shown = runtime.state.shown.len();
+        assert!(shown < total);
+        let expected_filtered = format!("{shown} / {total} 行");
+        assert_eq!(
+            element(&runtime, "row-count").unwrap().text.as_deref(),
+            Some(expected_filtered.as_str())
+        );
+    }
+
+    #[test]
+    fn filtered_empty_transcript_shows_one_plain_line() {
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized);
+        state.toggle_speaker(2);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.shown.is_empty());
+        assert_eq!(
+            element(&runtime, "filter-empty").unwrap().text.as_deref(),
+            Some("選んだ話者の行はまだありません")
+        );
+        assert!(element(&runtime, "filter-trigger").is_some());
+        runtime.update(|state, _| state.clear_speaker_filter());
+        settle_frames(&mut runtime, 4);
+        assert!(element(&runtime, "filter-empty").is_none());
     }
 
     #[test]
@@ -4686,6 +6682,7 @@ mod tests {
                 ("muted chrome", t.ink_secondary, t.bg_chrome),
                 ("muted elevated", t.ink_secondary, t.bg_elevated),
                 ("primary selected", t.ink_primary, t.accent_surface),
+                ("filter check", t.ink_primary, t.accent_surface),
                 ("pending on selected", t.ink_secondary, t.accent_surface),
                 ("radio dot", t.accent_primary, t.bg_base),
                 ("danger base", t.danger, t.bg_base),
@@ -4780,22 +6777,23 @@ mod tests {
             provisional: false,
         }];
 
+        let shown = [0usize];
         let mut cache = HeightCache::default();
-        cache.prepare(&rows, ViewPreset::Taku, &small, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600);
         let small_height = cache.height(0);
         assert_eq!(cache.key.as_ref(), Some(&small.key));
-        cache.prepare(&rows, ViewPreset::Taku, &small, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600);
         assert_eq!(cache.height(0), small_height);
 
-        cache.prepare(&rows, ViewPreset::Taku, &large, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 600);
         assert_eq!(cache.key.as_ref(), Some(&large.key));
         let large_height = cache.height(0);
         assert!(large_height > small_height);
 
-        cache.prepare(&rows, ViewPreset::Taku, &large, 300);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 300);
         assert!(cache.height(0) > large_height);
 
-        cache.prepare(&rows, ViewPreset::Taidan, &talk, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taidan, &talk, 600);
         assert_eq!(cache.key.as_ref(), Some(&talk.key));
         assert!(cache.height(0) > small_height);
     }
