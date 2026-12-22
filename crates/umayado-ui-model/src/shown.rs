@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use umayado_core::SamplePos;
+
 use crate::projection::{DisplayRow, RowSpeaker};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,6 +69,40 @@ pub fn shown_rows(rows: &[DisplayRow], filter: &SpeakerFilter) -> Vec<usize> {
         .filter(|(_, row)| filter.admits(&row.speaker))
         .map(|(index, _)| index)
         .collect()
+}
+
+/// The row being heard at `at`, as an index into `rows`. A containing row
+/// with the latest start wins; otherwise the row that ended last before `at`.
+#[must_use]
+pub fn heard_row(rows: &[DisplayRow], at: SamplePos) -> Option<usize> {
+    let mut containing: Option<usize> = None;
+    let mut ended: Option<usize> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let span = row.span;
+        if span.start() <= at && at < span.end() {
+            let better = containing.is_none_or(|best| {
+                let best = &rows[best];
+                span.start() > best.span.start()
+                    || (span.start() == best.span.start() && row.id < best.id)
+            });
+            if better {
+                containing = Some(index);
+            }
+        }
+        if span.end() <= at {
+            let better = ended.is_none_or(|best| {
+                let best = &rows[best];
+                span.end() > best.span.end()
+                    || (span.end() == best.span.end()
+                        && (span.start() > best.span.start()
+                            || (span.start() == best.span.start() && row.id < best.id)))
+            });
+            if better {
+                ended = Some(index);
+            }
+        }
+    }
+    containing.or(ended)
 }
 
 #[cfg(test)]
@@ -249,5 +285,107 @@ mod tests {
             expected.sort_unstable();
             prop_assert_eq!(speakers_present(&rows), expected);
         }
+
+        #[test]
+        fn heard_row_matches_a_plain_reference(
+            spans in proptest::collection::vec((0_u64..20, 0_u64..10), 0..12)
+                .prop_map(|spans| spans.into_iter().collect::<Vec<_>>())
+                .prop_shuffle(),
+            at in 0_u64..30,
+        ) {
+            let rows: Vec<DisplayRow> = spans
+                .into_iter()
+                .enumerate()
+                .map(|(index, (start, length))| DisplayRow {
+                    id: RowKey { region: index, line: 0 },
+                    ordinal_index: index,
+                    span: span_of(start, start + length),
+                    speaker: RowSpeaker::Plain,
+                    text: String::new(),
+                    tokens: Vec::new(),
+                    provisional: false,
+                })
+                .collect();
+            prop_assert_eq!(heard_row(&rows, SamplePos::new(at)), heard_row_reference(&rows, SamplePos::new(at)));
+        }
+    }
+
+    fn span_of(start: u64, end: u64) -> Span {
+        Span::new(SamplePos::new(start), SamplePos::new(end)).unwrap()
+    }
+
+    fn row_at(region: usize, line: usize, start: u64, end: u64) -> DisplayRow {
+        DisplayRow {
+            id: RowKey { region, line },
+            ordinal_index: region,
+            span: span_of(start, end),
+            speaker: RowSpeaker::Plain,
+            text: String::new(),
+            tokens: Vec::new(),
+            provisional: false,
+        }
+    }
+
+    fn heard_row_reference(rows: &[DisplayRow], at: SamplePos) -> Option<usize> {
+        let mut containing: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.span.start() <= at && at < row.span.end())
+            .map(|(index, _)| index)
+            .collect();
+        containing.sort_by(|&a, &b| {
+            let (a, b) = (&rows[a], &rows[b]);
+            b.span
+                .start()
+                .cmp(&a.span.start())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(&index) = containing.first() {
+            return Some(index);
+        }
+        let mut ended: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.span.end() <= at)
+            .map(|(index, _)| index)
+            .collect();
+        ended.sort_by(|&a, &b| {
+            let (a, b) = (&rows[a], &rows[b]);
+            b.span
+                .end()
+                .cmp(&a.span.end())
+                .then_with(|| b.span.start().cmp(&a.span.start()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        ended.first().copied()
+    }
+
+    #[test]
+    fn heard_row_prefers_the_latest_start_then_the_smaller_key() {
+        let rows = vec![
+            row_at(0, 0, 10, 30),
+            row_at(1, 0, 20, 40),
+            row_at(0, 1, 20, 25),
+            row_at(2, 0, 10, 30),
+        ];
+        assert_eq!(heard_row(&rows, SamplePos::new(0)), None);
+        assert_eq!(heard_row(&rows, SamplePos::new(10)), Some(0));
+        assert_eq!(heard_row(&rows, SamplePos::new(20)), Some(2));
+        assert_eq!(heard_row(&rows, SamplePos::new(26)), Some(1));
+        assert_eq!(heard_row(&rows, SamplePos::new(40)), Some(1));
+        assert_eq!(heard_row(&rows, SamplePos::new(41)), Some(1));
+    }
+
+    #[test]
+    fn heard_row_holds_the_last_ended_row_through_a_gap_and_at_an_end() {
+        let rows = vec![row_at(1, 0, 15, 30), row_at(0, 0, 10, 30)];
+        assert_eq!(heard_row(&rows, SamplePos::new(35)), Some(0));
+        assert_eq!(heard_row(&rows, SamplePos::new(30)), Some(0));
+        let same = vec![row_at(1, 0, 10, 30), row_at(0, 0, 10, 30)];
+        assert_eq!(heard_row(&same, SamplePos::new(30)), Some(1));
+        let rows = vec![row_at(2, 0, 50, 50), row_at(3, 0, 0, 100)];
+        assert_eq!(heard_row(&rows, SamplePos::new(50)), Some(1));
+        let empty_only = vec![row_at(0, 0, 50, 50)];
+        assert_eq!(heard_row(&empty_only, SamplePos::new(50)), Some(0));
     }
 }
