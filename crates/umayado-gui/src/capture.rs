@@ -229,6 +229,33 @@ fn run_capture(
     });
     settle(150);
     shot(handle, out_dir, "04c-streaming-taku-dark-640x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_play_row(0);
+    });
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "streaming playing at 640",
+        |probe| probe.running && probe.playing && probe.provisional >= 1,
+    )?;
+    settle(180);
+    shot(
+        handle,
+        out_dir,
+        "04d-streaming-playing-taku-light-640x700.png",
+    )?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(150);
+    shot(
+        handle,
+        out_dir,
+        "04e-streaming-playing-taku-dark-640x700.png",
+    )?;
+    update(handle, |state| state.capture_toggle_playback());
+    settle(120);
     resize(window, 1000.0, 700.0);
     update(handle, |state| {
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)

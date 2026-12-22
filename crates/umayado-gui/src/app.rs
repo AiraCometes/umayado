@@ -420,6 +420,7 @@ pub(crate) struct Probe {
     pub(crate) selected: bool,
     pub(crate) inhibited: bool,
     pub(crate) idle: bool,
+    pub(crate) playing: bool,
 }
 
 pub(crate) fn env_models_folder() -> Option<PathBuf> {
@@ -1388,6 +1389,7 @@ impl UiState {
             selected: self.selected.is_some(),
             inhibited: self.sleep_guard.is_some(),
             idle: matches!(self.session.state(), SessionState::Idle),
+            playing: self.listening.is_playing(),
         }
     }
 
@@ -2065,9 +2067,9 @@ fn playback_notice(s: &UiState) -> Option<&'static str> {
 
 fn play_button_el(s: &UiState, t: &SemanticTokens, resolved: &ResolvedTheme) -> El {
     let label = if s.listening.is_playing() {
-        "一時停止"
+        "⏸ 音声を止める"
     } else {
-        "再生"
+        "▶ 再生"
     };
     let base = t.bg_chrome;
     el().key("play-button")
@@ -2089,6 +2091,7 @@ fn play_button_el(s: &UiState, t: &SemanticTokens, resolved: &ResolvedTheme) -> 
         })
         .child(
             text(label.to_owned())
+                .key("play-button-label")
                 .font(text_style(CONTROL_FONT))
                 .color(color(t.ink_primary)),
         )
@@ -7470,7 +7473,7 @@ mod tests {
         assert!(runtime.state.listening.is_playing());
         assert_eq!(
             element(&runtime, "play-button").unwrap().label.as_deref(),
-            Some("一時停止")
+            Some("⏸ 音声を止める")
         );
         let commands = take_commands(&fake);
         assert_eq!(commands.first(), Some(&AudioCommand::Open));
@@ -7480,7 +7483,7 @@ mod tests {
         assert!(!runtime.state.listening.is_playing());
         assert_eq!(
             element(&runtime, "play-button").unwrap().label.as_deref(),
-            Some("再生")
+            Some("▶ 再生")
         );
         assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
 
@@ -8012,6 +8015,82 @@ mod tests {
         state.dispatch(UiAction::PickFile(PathBuf::from("demo/録音.OGG")));
         state.dispatch(UiAction::Start);
         assert!(matches!(state.session.state(), SessionState::Running(_)));
+    }
+
+    #[test]
+    fn playback_button_has_its_own_names_and_fits_at_640_while_transcribing() {
+        let (mut runtime, fake) = running_playback_fixture();
+        runtime.set_viewport((640.0, 700.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let idle = element(&runtime, "play-button").expect("play button");
+        assert_eq!(idle.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(idle.label.as_deref(), Some("▶ 再生"));
+        let idle_label = element(&runtime, "play-button-label").expect("play label");
+        assert_eq!(idle_label.text.as_deref(), Some("▶ 再生"));
+        assert!(!idle_label.text_cut);
+
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.state.listening.is_playing());
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+
+        let play = element(&runtime, "play-button").expect("play button");
+        let primary = element(&runtime, "primary-action").expect("primary action");
+        assert_eq!(play.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(play.label.as_deref(), Some("⏸ 音声を止める"));
+        assert_eq!(primary.label.as_deref(), Some("一時停止"));
+        assert_ne!(play.label, primary.label);
+        let label = element(&runtime, "play-button-label").expect("play label");
+        assert_eq!(label.text.as_deref(), Some("⏸ 音声を止める"));
+        assert!(!label.text_cut, "playback button label was cut off");
+        assert!(
+            label.rect[0] >= play.rect[0]
+                && label.rect[0] + label.rect[2] <= play.rect[0] + play.rect[2],
+            "playback label {:?} outside button {:?}",
+            label.rect,
+            play.rect
+        );
+
+        let keys = [
+            "open-button",
+            "play-button",
+            "primary-action",
+            "cancel-button",
+            "filter-trigger",
+            "job-model",
+            "settings-trigger",
+        ];
+        let mut rects: Vec<(&str, [f32; 4])> = keys
+            .iter()
+            .filter_map(|key| element(&runtime, key).map(|element| (*key, element.rect)))
+            .collect();
+        for (key, rect) in &rects {
+            assert!(
+                rect[0] >= 0.0 && rect[0] + rect[2] <= 640.0,
+                "{key} outside the window: {rect:?}"
+            );
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= TOOLBAR_HEIGHT_PX as f32,
+                "{key} outside the toolbar: {rect:?}"
+            );
+        }
+        rects.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        for pair in rects.windows(2) {
+            let (first_key, first) = pair[0];
+            let (second_key, second) = pair[1];
+            assert!(
+                first[0] + first[2] <= second[0] + 0.01,
+                "{first_key} overlaps {second_key}: {first:?} {second:?}"
+            );
+        }
+        for key in ["filter-label", "job-model"] {
+            let element = element(&runtime, key).expect(key);
+            assert!(!element.text_cut, "{key} was cut off");
+        }
+        let _ = take_commands(&fake);
     }
 
     #[test]
