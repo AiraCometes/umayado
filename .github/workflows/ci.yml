@@ -187,6 +187,14 @@ jobs:
       - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
         with:
           version: "2.5.1"
+      # Windows Server ships without the codecs that the clock offset tests read.
+      - name: Install Media Foundation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-WindowsFeature Server-Media-Foundation | Format-List Name, InstallState
+          Install-WindowsFeature Server-Media-Foundation | Format-List Success, RestartNeeded, ExitCode
+          if (-not (Get-WindowsFeature Server-Media-Foundation).Installed) { exit 1 }
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --lib
       - run: cargo test -p umayado --test managed_models
