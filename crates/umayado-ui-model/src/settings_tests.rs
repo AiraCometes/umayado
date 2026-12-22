@@ -44,6 +44,7 @@ fn settings() -> impl Strategy<Value = Settings> {
         proptest::sample::select(ViewPreset::ALL.to_vec()),
         proptest::sample::select([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].to_vec()),
         proptest::sample::select(PaletteId::ALL.to_vec()),
+        proptest::sample::select([JkDirection::JUpKDown, JkDirection::JDownKUp].to_vec()),
         proptest::option::of(clean_text()),
         any::<u16>(),
         any::<u16>(),
@@ -58,6 +59,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                 preset,
                 mode,
                 palette,
+                jk_direction,
                 family,
                 size,
                 line_height,
@@ -75,6 +77,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                         theme: ThemeSelection { mode, palette },
                         font: FontConfig::new(family, size, line_height),
                     },
+                    jk_direction,
                     models_folder,
                 }
             },
@@ -91,6 +94,7 @@ fn defaults_are_taku_system_standard_and_diarize_on() {
     assert_eq!(settings.view.preset, ViewPreset::Taku);
     assert_eq!(settings.view.theme.mode, ThemeMode::System);
     assert_eq!(settings.view.theme.palette, PaletteId::Standard);
+    assert_eq!(settings.jk_direction, JkDirection::JUpKDown);
     assert_eq!(settings.view.font.body_family(), None);
     assert_eq!(settings.view.font.size_px(), 15);
     assert_eq!(settings.view.font.line_height_percent(), 160);
@@ -140,6 +144,32 @@ fn every_option_word_reads_back_from_its_own_text() {
         );
         assert!(settings.encode().contains(&format!("palette={word}\n")));
     }
+    let directions = [
+        (JkDirection::JUpKDown, "j-up"),
+        (JkDirection::JDownKUp, "j-down"),
+    ];
+    for (direction, word) in directions {
+        let settings = Settings {
+            jk_direction: direction,
+            ..Settings::default()
+        };
+        assert_eq!(
+            Settings::decode(&format!("jk_direction={word}\n")).jk_direction,
+            direction
+        );
+        assert!(
+            settings
+                .encode()
+                .contains(&format!("jk_direction={word}\n"))
+        );
+    }
+}
+
+#[test]
+fn jk_direction_gives_the_step_for_j_and_defaults_to_j_up() {
+    assert_eq!(JkDirection::default(), JkDirection::JUpKDown);
+    assert_eq!(JkDirection::JUpKDown.j_step(), -1);
+    assert_eq!(JkDirection::JDownKUp.j_step(), 1);
 }
 
 #[test]
@@ -157,10 +187,18 @@ fn an_unknown_key_an_unknown_word_and_bad_values_give_defaults() {
     assert_eq!(decoded.view.font.line_height_percent(), 180);
 
     let bad = Settings::decode(
-        "preset=標準\nmode=bright\npalette=unknown\ndiarize=yes\n\
+        "preset=標準\nmode=bright\npalette=unknown\njk_direction=sideways\ndiarize=yes\n\
          font_size=11\nline_height=201\nasr=\nvad=\ndiarizer=\nfont_family=\n",
     );
     assert_eq!(bad, Settings::default());
+    assert_eq!(
+        Settings::decode("preset=taidan\n").jk_direction,
+        JkDirection::JUpKDown
+    );
+    assert_eq!(
+        Settings::decode("jk_direction=j-down\n").jk_direction,
+        JkDirection::JDownKUp
+    );
 
     for text in ["font_size=abc\n", "font_size=29\n", "font_size=0\n"] {
         assert_eq!(Settings::decode(text).view.font.size_px(), 15);
@@ -219,6 +257,7 @@ fn empty_values_are_not_written_and_read_as_missing() {
             diarizer: Some(String::new()),
         },
         view: ViewSettings::default(),
+        jk_direction: JkDirection::default(),
         models_folder: Some(String::new()),
     };
     let encoded = settings.encode();
@@ -283,6 +322,7 @@ fn values_with_a_line_break_are_not_written() {
             theme: ThemeSelection::default(),
             font: FontConfig::new(Some("Fam\nily".to_owned()), 18, 170),
         },
+        jk_direction: JkDirection::default(),
         models_folder: Some("folder\nbreak".to_owned()),
     };
     let encoded = settings.encode();
@@ -314,6 +354,7 @@ fn a_diarizer_survives_an_off_and_on_round_trip() {
     let settings = Settings {
         job: job.clone(),
         view: ViewSettings::default(),
+        jk_direction: JkDirection::default(),
         models_folder: None,
     };
     let encoded = settings.encode();

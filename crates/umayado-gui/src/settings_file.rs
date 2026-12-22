@@ -46,7 +46,7 @@ pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use umayado_ui_model::layout::{FontConfig, ViewPreset};
-    use umayado_ui_model::settings::{JobSettings, Settings, ViewSettings};
+    use umayado_ui_model::settings::{JkDirection, JobSettings, Settings, ViewSettings};
     use umayado_ui_model::theme::{PaletteId, ThemeMode, ThemeSelection};
 
     use super::*;
@@ -92,6 +92,7 @@ mod tests {
                 },
                 font: FontConfig::new(Some("Yu Mincho".to_owned()), 19, 180),
             },
+            jk_direction: JkDirection::default(),
             models_folder: Some("D:\\models".to_owned()),
         }
     }

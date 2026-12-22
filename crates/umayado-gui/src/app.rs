@@ -26,7 +26,7 @@ use umayado_ui_model::session::{
     Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
 };
 use umayado_ui_model::settings::{
-    InstalledModels, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
+    InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
 use umayado_ui_model::shown::{SpeakerFilter, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
@@ -69,6 +69,7 @@ const FILTER_LIST_MAX_HEIGHT: f32 = 248.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Appearance,
+    Controls,
     Models,
 }
 
@@ -1144,6 +1145,13 @@ impl UiState {
 
     fn set_palette(&mut self, palette: PaletteId) {
         self.change_view(|view| view.theme.palette = palette);
+    }
+
+    fn set_jk_direction(&mut self, direction: JkDirection) {
+        if self.settings.jk_direction != direction {
+            self.settings.jk_direction = direction;
+            self.persist_settings();
+        }
     }
 
     fn choose_model(&mut self, slot: Slot, id: &str) {
@@ -3091,6 +3099,49 @@ fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         )
 }
 
+fn controls_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let options = [
+        (JkDirection::JUpKDown, "j で上、k で下", "jk-up-down"),
+        (JkDirection::JDownKUp, "j で下、k で上", "jk-down-up"),
+    ]
+    .into_iter()
+    .map(|(direction, label, key)| {
+        segmented_option(
+            key,
+            label,
+            s.settings.jk_direction == direction,
+            &t,
+            resolved,
+        )
+        .on_press(move |state: &mut UiState| state.set_jk_direction(direction))
+    })
+    .collect();
+    let control = segmented_group("jk-direction-group", 264.0, options, &t);
+    col()
+        .key("controls-settings")
+        .w_full()
+        .padding(28.0)
+        .child(
+            col()
+                .key("controls-heading")
+                .w_full()
+                .gap(4.0)
+                .pb(14.0)
+                .child(
+                    text("操作")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text("キーボードで行を移動する向きを選びます。")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary)),
+                ),
+        )
+        .child(settings_row("j / k キー", "jk-row", control, &t))
+}
+
 fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
     let t = resolved.tokens;
     let ctx = RowBuildCtx {
@@ -4178,6 +4229,18 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
         )
         .child(
             nav_option(
+                "settings-nav-controls",
+                "操作",
+                section == SettingsSection::Controls,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Controls));
+            }),
+        )
+        .child(
+            nav_option(
                 "settings-nav-models",
                 "モデル管理",
                 section == SettingsSection::Models,
@@ -4194,6 +4257,7 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
     let t = resolved.tokens;
     let content = match section {
         SettingsSection::Appearance => appearance_settings_el(s, resolved),
+        SettingsSection::Controls => controls_settings_el(s, resolved),
         SettingsSection::Models => models_settings_el(s, resolved),
     };
     col()
@@ -4280,11 +4344,11 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             !s.shown.is_empty()
         }
         Key::Text(label) if label.eq_ignore_ascii_case("j") => {
-            s.move_selection(1, tx);
+            s.move_selection(s.settings.jk_direction.j_step(), tx);
             !s.shown.is_empty()
         }
         Key::Text(label) if label.eq_ignore_ascii_case("k") => {
-            s.move_selection(-1, tx);
+            s.move_selection(-s.settings.jk_direction.j_step(), tx);
             !s.shown.is_empty()
         }
         _ => false,
@@ -4944,9 +5008,70 @@ mod tests {
         assert!(press(&mut runtime, Key::Up));
         assert_eq!(runtime.state.selected, Some(ids[ids.len() - 2]));
         assert!(press(&mut runtime, Key::Text("j".to_owned())));
-        assert_eq!(runtime.state.selected, Some(*ids.last().unwrap()));
+        assert_eq!(runtime.state.selected, Some(ids[ids.len() - 3]));
         assert!(press(&mut runtime, Key::Text("k".to_owned())));
         assert_eq!(runtime.state.selected, Some(ids[ids.len() - 2]));
+    }
+
+    #[test]
+    fn settings_jk_direction_applies_at_once_and_is_saved() {
+        let dir =
+            std::env::temp_dir().join(format!("umayado-gui-jk-direction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.txt");
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(
+            handle,
+            host_for(true),
+            None,
+            false,
+            Some(settings_path.clone()),
+        );
+        state.load_completed_fixture();
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        settle_frames(&mut runtime, 4);
+        let ids = shown_ids(&runtime);
+        runtime.update(|state, _| state.selected = Some(ids[1]));
+        settle_frames(&mut runtime, 4);
+        assert!(press(&mut runtime, Key::Text("j".into())));
+        assert_eq!(runtime.state.selected, Some(ids[0]));
+        assert!(press(&mut runtime, Key::Text("k".into())));
+        assert_eq!(runtime.state.selected, Some(ids[1]));
+
+        open_settings(&mut runtime, SettingsSection::Controls);
+        assert!(element(&runtime, "controls-settings").is_some());
+        assert_eq!(
+            element(&runtime, "jk-up-down").unwrap().label.as_deref(),
+            Some("j で上、k で下")
+        );
+        assert_eq!(
+            element(&runtime, "jk-down-up").unwrap().label.as_deref(),
+            Some("j で下、k で上")
+        );
+        runtime.click("jk-down-up");
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.settings.jk_direction, JkDirection::JDownKUp);
+        let saved = settings_file::load(&settings_path).unwrap();
+        assert_eq!(saved.jk_direction, JkDirection::JDownKUp);
+        assert!(saved.encode().contains("jk_direction=j-down\n"));
+        close_settings(&mut runtime);
+        assert!(press(&mut runtime, Key::Text("j".into())));
+        assert_eq!(runtime.state.selected, Some(ids[2]));
+        assert!(press(&mut runtime, Key::Text("k".into())));
+        assert_eq!(runtime.state.selected, Some(ids[1]));
+
+        let restarted = UiState::new(
+            rune::App::new(rune::AppSpec::without_init("test", (1000.0, 700.0), view)).handle(),
+            host_for(true),
+            None,
+            false,
+            Some(settings_path.clone()),
+        );
+        assert_eq!(restarted.settings.jk_direction, JkDirection::JDownKUp);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5725,9 +5850,9 @@ mod tests {
         settle_frames(&mut runtime, 4);
         let preset = runtime.state.settings.view.preset;
 
-        assert!(press(&mut runtime, Key::Text("j".into())));
-        assert_eq!(runtime.state.selected, Some(ids[1]));
         assert!(press(&mut runtime, Key::Text("k".into())));
+        assert_eq!(runtime.state.selected, Some(ids[1]));
+        assert!(press(&mut runtime, Key::Text("j".into())));
         assert_eq!(runtime.state.selected, Some(ids[0]));
 
         runtime.update(|_, tx| tx.focus("filter-trigger", true));
@@ -5764,7 +5889,7 @@ mod tests {
             element(&runtime, "filter-trigger").unwrap().expanded,
             Some(false)
         );
-        assert!(press(&mut runtime, Key::Text("j".into())));
+        assert!(press(&mut runtime, Key::Text("k".into())));
         assert_eq!(runtime.state.selected, Some(ids[1]));
     }
 

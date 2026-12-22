@@ -429,9 +429,9 @@ fn run_capture(
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
     });
     settle(200);
-    let handled = press_j(handle)?;
+    let handled = press_k(handle)?;
     if !handled {
-        return Err("keyboard J was not handled".to_owned());
+        return Err("keyboard K was not handled".to_owned());
     }
     wait_for(handle, Duration::from_secs(3), "selected row", |probe| {
         probe.selected
@@ -668,6 +668,18 @@ fn run_capture(
         out_dir,
         "45-filter-list-keyboard-middle-dark-1000x700.png",
     )?;
+
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Controls));
+    });
+    settle(190);
+    shot(handle, out_dir, "46-settings-controls-light-1000x700.png")?;
     Ok(())
 }
 
@@ -777,11 +789,11 @@ fn read_scroll(handle: &AppHandle<UiState>) -> Result<(f32, f32), String> {
     value.ok_or_else(|| "transcript scroll viewport not found".to_owned())
 }
 
-fn press_j(handle: &AppHandle<UiState>) -> Result<bool, String> {
+fn press_k(handle: &AppHandle<UiState>) -> Result<bool, String> {
     let (sender, receiver) = mpsc::channel();
     handle.update(move |state, tx| {
         let event = KeyEvent {
-            key: Key::Text("j".to_owned()),
+            key: Key::Text("k".to_owned()),
             mods: Mods::default(),
         };
         let handled = crate::app::on_key(state, &event, tx);

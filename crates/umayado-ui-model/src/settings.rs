@@ -1,10 +1,28 @@
 use crate::layout::{FontConfig, ViewPreset};
 use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JkDirection {
+    #[default]
+    JUpKDown,
+    JDownKUp,
+}
+
+impl JkDirection {
+    #[must_use]
+    pub const fn j_step(self) -> i32 {
+        match self {
+            Self::JUpKDown => -1,
+            Self::JDownKUp => 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub job: JobSettings,
     pub view: ViewSettings,
+    pub jk_direction: JkDirection,
     pub models_folder: Option<String>,
 }
 
@@ -142,6 +160,7 @@ impl Settings {
         }
         push_line(&mut out, "preset", preset_word(self.view.preset));
         push_line(&mut out, "mode", mode_word(self.view.theme.mode));
+        push_line(&mut out, "jk_direction", jk_word(self.jk_direction));
         push_line(&mut out, "palette", palette_word(self.view.theme.palette));
         if let Some(family) = self.view.font.body_family() {
             push_line(&mut out, "font_family", family);
@@ -178,6 +197,7 @@ impl Settings {
                 "diarizer" => settings.job.diarizer = parse_value(value),
                 "preset" => settings.view.preset = parse_preset(value),
                 "mode" => settings.view.theme.mode = parse_mode(value),
+                "jk_direction" => settings.jk_direction = parse_jk(value),
                 "palette" => settings.view.theme.palette = parse_palette(value),
                 "font_family" => family = parse_value(value),
                 "font_size" => size = parse_size(value).unwrap_or(defaults.size_px()),
@@ -241,6 +261,20 @@ fn parse_mode(word: &str) -> ThemeMode {
         "light" => ThemeMode::Light,
         "dark" => ThemeMode::Dark,
         _ => ThemeMode::System,
+    }
+}
+
+fn jk_word(direction: JkDirection) -> &'static str {
+    match direction {
+        JkDirection::JUpKDown => "j-up",
+        JkDirection::JDownKUp => "j-down",
+    }
+}
+
+fn parse_jk(word: &str) -> JkDirection {
+    match word {
+        "j-down" => JkDirection::JDownKUp,
+        _ => JkDirection::JUpKDown,
     }
 }
 
