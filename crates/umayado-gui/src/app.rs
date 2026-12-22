@@ -1997,7 +1997,7 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .key("playback-notice")
                 .font(text_style(CONTROL_FONT))
                 .color(color(t.danger))
-                .max_w(280.0)
+                .max_w(380.0)
                 .min_w(0.0)
                 .truncate(),
         );
