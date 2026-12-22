@@ -869,7 +869,7 @@ impl Drop for ComGuard {
 const OFFSET_READ_SAMPLES: usize = 26_400;
 
 #[cfg(windows)]
-const OFFSET_SEEK_SAMPLES: [usize; 3] = [78_400, 12_800, 41_600];
+const OFFSET_SEEK_SAMPLES: [usize; 6] = [78_400, 12_800, 41_600, 320_000, 960_000, 2_880_000];
 
 #[cfg(windows)]
 pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
@@ -879,26 +879,19 @@ pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
     let Ok(mut source) = AudioSource::open(path) else {
         return Ok(0);
     };
-    let limit = OFFSET_SEEK_SAMPLES[0] + OFFSET_READ_SAMPLES;
     let mut reference = Vec::new();
-    loop {
-        match source.read(&mut reference) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(_) => return Ok(0),
-        }
-        if reference.len() >= limit {
-            break;
-        }
-    }
-    reference.truncate(limit);
+    let mut ended = false;
     for &at_samples in &OFFSET_SEEK_SAMPLES {
-        let Some(reference_after) = reference.get(at_samples..) else {
+        let end = at_samples + OFFSET_READ_SAMPLES;
+        while !ended && reference.len() < end {
+            match source.read(&mut reference) {
+                Ok(more) => ended = !more,
+                Err(_) => return Ok(0),
+            }
+        }
+        let Some(reference_after) = reference.get(at_samples..end) else {
             continue;
         };
-        if reference_after.len() < OFFSET_READ_SAMPLES {
-            continue;
-        }
         let at_sec = at_samples as f64 / f64::from(RATE);
         let Some(media) = media_after_seek(path, at_sec) else {
             continue;
@@ -1221,6 +1214,16 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("known_shift.m4a");
+        assert_eq!(playback_clock_offset(&path), Ok(-372));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_recording_that_starts_in_silence_is_measured_where_the_sound_begins() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("silent_start.m4a");
         assert_eq!(playback_clock_offset(&path), Ok(-372));
     }
 
