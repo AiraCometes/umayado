@@ -1014,6 +1014,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(crate::test_config())]
+
         #[test]
         fn after_a_seek_the_position_waits_for_the_landing_and_then_follows_the_clock(
             lead in lead_strategy(),
