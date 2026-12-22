@@ -1503,6 +1503,7 @@ dependencies = [
  "rune",
  "umayado",
  "umayado-core",
+ "umayado-decode",
  "umayado-models",
  "umayado-ui-model",
 ]

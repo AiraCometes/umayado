@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod bridge;
 mod capture;
 mod demo_data;
@@ -52,6 +53,7 @@ fn main() {
         "umayado"
     };
     let spec = AppSpec {
+        setup: Some(app::setup),
         poll: Some(app::poll),
         on_key: Some(app::on_key),
         ..AppSpec::without_init(title, (1000.0, 700.0), app::view)
