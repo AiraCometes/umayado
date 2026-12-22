@@ -10,7 +10,7 @@ use rune::text::installed_families;
 use rune::{
     Align, AppHandle, Color, ColorSpan, Cursor, Cx, El, Family, FileDialogOptions, HasPopup,
     HelpLook, KeepAwakeGuard, Key, KeyEvent, ScrollPos, ScrollSource, ScrollSpec, Side, TextEdit,
-    TextStyle, Tx, WheelForward, col, el, row, spacer, text, text_input,
+    TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -2772,8 +2772,6 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
             if wheel.dy != 0.0 && !sideways {
                 state.following.stop();
             }
-            // Keep this handler on the gesture so a notch that continues it still ends following.
-            tx.forward_wheel_with("transcript", WheelForward::new().keep_handler(true));
             tx.live_only();
             false
         })
@@ -5133,11 +5131,20 @@ mod tests {
             .position(|node| node.named("transcript"))
     }
 
-    fn transcript_scroll(runtime: &rune::Runtime<UiState>) -> (f64, f64) {
-        let index = transcript_index(runtime).unwrap();
+    fn named_scroll(runtime: &rune::Runtime<UiState>, name: &str) -> (f64, f64) {
+        let index = runtime
+            .tree
+            .nodes
+            .iter()
+            .position(|node| node.named(name))
+            .unwrap();
         let id = runtime.tree.nodes[index].id;
         let scroll = runtime.scroll.scrolls.get(&id).unwrap();
         (scroll.offset, scroll.max)
+    }
+
+    fn transcript_scroll(runtime: &rune::Runtime<UiState>) -> (f64, f64) {
+        named_scroll(runtime, "transcript")
     }
 
     fn settle_frames(runtime: &mut rune::Runtime<UiState>, count: usize) {
@@ -9610,33 +9617,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wheel_notch_in_the_frame_playback_starts_still_scrolls_and_ends_following() {
-        let (mut runtime, _fake) = playback_fixture();
-        let row3 = row_in_region(&runtime, 3);
-        runtime.update(|state, _| state.selected = Some(row3.id));
-        settle_frames(&mut runtime, 4);
-        let notch = |dy| rune::WheelEvent::new(0.0, dy).at(500.0, 400.0).notch(true);
-        let (start, _) = transcript_scroll(&runtime);
-        runtime.wheel_event(notch(-100.0));
-        runtime.frame(1.0 / 60.0);
-        let (after_first, _) = transcript_scroll(&runtime);
-        assert!(after_first > start + 0.5, "first notch did not move");
-        runtime.key(KeyEvent {
-            key: Key::Enter,
-            mods: rune::Mods::default(),
-        });
-        runtime.wheel_event(notch(-100.0));
-        settle_frames(&mut runtime, 120);
-        assert!(runtime.state.listening.is_playing());
-        let (after_second, _) = transcript_scroll(&runtime);
-        assert!(
-            after_second > after_first + 20.0,
-            "second notch lost: {after_first:.2} -> {after_second:.2}"
-        );
-        assert_eq!(runtime.state.following, Following::Off);
-    }
-
-    #[test]
     fn a_diagonal_shift_wheel_turn_scrolls_and_ends_following() {
         let (mut runtime, fake) = playback_fixture();
         click_row_in_region(&mut runtime, &fake, 0);
@@ -9658,6 +9638,86 @@ mod tests {
         let (after, _) = transcript_scroll(&runtime);
         assert!(before - after > 50.0, "notch lost: {before} -> {after}");
         assert_eq!(runtime.state.following, Following::Off);
+    }
+
+    #[test]
+    fn a_second_wheel_notch_over_the_toolbar_within_100_ms_does_not_move_the_list() {
+        let notch = |dy| rune::WheelEvent::new(0.0, dy).at(500.0, 400.0).notch(true);
+        let (mut single, _) = playback_fixture();
+        single.wheel_event(notch(-100.0));
+        settle_frames(&mut single, 60);
+        let (one_notch, _) = transcript_scroll(&single);
+        assert!(one_notch > 50.0, "first notch did not move: {one_notch}");
+
+        let (mut runtime, _) = playback_fixture();
+        let toolbar = element(&runtime, "toolbar").expect("toolbar").rect;
+        let x = toolbar[0] + toolbar[2] * 0.5;
+        let y = toolbar[1] + toolbar[3] * 0.5;
+        runtime.wheel_event(notch(-100.0));
+        runtime.frame(1.0 / 60.0);
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 60.0);
+        runtime.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(x, y).notch(true));
+        settle_frames(&mut runtime, 60);
+        let (after, _) = transcript_scroll(&runtime);
+        assert!(
+            (after - one_notch).abs() <= 2.0,
+            "second notch over the toolbar moved the list: one={one_notch:.2} after={after:.2}"
+        );
+    }
+
+    #[test]
+    fn a_second_wheel_notch_over_the_speaker_list_within_100_ms_scrolls_the_list() {
+        let add_speakers = |runtime: &mut rune::Runtime<UiState>| {
+            runtime.update(|state, _| {
+                append_speaker_turns(state, &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+            });
+            settle_frames(runtime, 4);
+            assert!(speakers_present(runtime.state.projection.rows()).len() > 8);
+        };
+        let notch = |dy| rune::WheelEvent::new(0.0, dy).at(500.0, 400.0).notch(true);
+        let (mut single, _) = playback_fixture();
+        add_speakers(&mut single);
+        single.wheel_event(notch(-100.0));
+        settle_frames(&mut single, 60);
+        let (one_notch, _) = transcript_scroll(&single);
+        assert!(one_notch > 50.0, "first notch did not move: {one_notch}");
+
+        let (mut runtime, _) = playback_fixture();
+        add_speakers(&mut runtime);
+        runtime.wheel_event(notch(-100.0));
+        runtime.frame(1.0 / 60.0);
+        let trigger = element(&runtime, "filter-trigger")
+            .expect("filter trigger")
+            .rect;
+        let tx = trigger[0] + trigger[2] * 0.5;
+        let ty = trigger[1] + trigger[3] * 0.5;
+        runtime.pointer_move(tx, ty);
+        runtime.pointer_down(tx, ty);
+        runtime.pointer_up(tx, ty);
+        runtime.frame(1.0 / 60.0);
+        runtime.frame(1.0 / 60.0);
+        let list = element(&runtime, "filter-list").expect("filter list").rect;
+        let x = list[0] + list[2] * 0.5;
+        let y = list[1] + list[3] * 0.5;
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 60.0);
+        runtime.wheel_event(rune::WheelEvent::new(0.0, -100.0).at(x, y).notch(true));
+        settle_frames(&mut runtime, 60);
+        let (filter_offset, filter_max) = named_scroll(&runtime, "filter-options");
+        assert!(
+            filter_max > 0.0,
+            "speaker list cannot scroll: max={filter_max}"
+        );
+        assert!(
+            filter_offset > 50.0,
+            "second notch over the speaker list did not scroll it: offset={filter_offset:.2}"
+        );
+        let (after, _) = transcript_scroll(&runtime);
+        assert!(
+            (after - one_notch).abs() <= 2.0,
+            "second notch over the speaker list moved the transcript: one={one_notch:.2} after={after:.2}"
+        );
     }
 
     #[test]
