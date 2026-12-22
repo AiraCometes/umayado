@@ -623,6 +623,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_before_the_next_poll_uses_the_clock_of_a_landed_seek() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.request(Intent::PlayFrom(pos(16_000)), settled(PlayerTime(0)));
+        let _ = listening.observe(Observed::Opened);
+        let _ = listening.request(Intent::Toggle, settled(clock_at(20_000)));
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(20_000),
+                anchor: None,
+            }
+        );
+    }
+
+    #[test]
     fn a_round_trip_lands_on_the_target() {
         for offset in [off(-1_000), off(0), off(737)] {
             for target in [0, 1, 100, 16_000, 1_000_000] {
