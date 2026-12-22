@@ -10,7 +10,7 @@ use rune::text::installed_families;
 use rune::{
     Align, AppHandle, Color, ColorSpan, Cursor, Cx, El, Family, FileDialogOptions, HasPopup,
     HelpLook, KeepAwakeGuard, Key, KeyEvent, ScrollPos, ScrollSource, ScrollSpec, Side, TextEdit,
-    TextStyle, Tx, col, el, row, spacer, text, text_input,
+    TextStyle, Tx, WheelForward, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -2768,6 +2768,8 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
             if wheel.dy != 0.0 && (!wheel.mods.shift || wheel.mods.ctrl) {
                 state.following.stop();
             }
+            // Keep this handler on the gesture so a notch that continues it still ends following.
+            tx.forward_wheel_with("transcript", WheelForward::new().keep_handler(true));
             tx.live_only();
             false
         })
@@ -9601,6 +9603,33 @@ mod tests {
         move_clock(&mut runtime, &fake, far.span.start().after(1_000));
         settle_frames(&mut runtime, 90);
         assert_centered(&runtime, far.id);
+    }
+
+    #[test]
+    fn a_wheel_notch_in_the_frame_playback_starts_still_scrolls_and_ends_following() {
+        let (mut runtime, _fake) = playback_fixture();
+        let row3 = row_in_region(&runtime, 3);
+        runtime.update(|state, _| state.selected = Some(row3.id));
+        settle_frames(&mut runtime, 4);
+        let notch = |dy| rune::WheelEvent::new(0.0, dy).at(500.0, 400.0).notch(true);
+        let (start, _) = transcript_scroll(&runtime);
+        runtime.wheel_event(notch(-100.0));
+        runtime.frame(1.0 / 60.0);
+        let (after_first, _) = transcript_scroll(&runtime);
+        assert!(after_first > start + 0.5, "first notch did not move");
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.wheel_event(notch(-100.0));
+        settle_frames(&mut runtime, 120);
+        assert!(runtime.state.listening.is_playing());
+        let (after_second, _) = transcript_scroll(&runtime);
+        assert!(
+            after_second > after_first + 20.0,
+            "second notch lost: {after_first:.2} -> {after_second:.2}"
+        );
+        assert_eq!(runtime.state.following, Following::Off);
     }
 
     #[test]
