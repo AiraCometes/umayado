@@ -1019,6 +1019,8 @@ fn normalized_correlation(reference: &[f32], media: &[f32]) -> f64 {
 fn correlate_offset(reference: &[f32], media: &[f32]) -> Option<i64> {
     const FACTOR: usize = 4;
     const MIN_CORRELATION: f64 = 0.5;
+    const PEAK_HALF_WIDTH: usize = 8;
+    const RIVAL_RATIO: f64 = 0.95;
     let rate4 = RATE as usize / FACTOR;
     let max_lag = (rate4 / 4) as isize;
     let window = rate4;
@@ -1046,6 +1048,7 @@ fn correlate_offset(reference: &[f32], media: &[f32]) -> Option<i64> {
     }
     let reference_window = &reference4[best_start..best_start + window];
     let mut best = (0isize, -2.0f64);
+    let mut scores = Vec::new();
     for lag in -max_lag..=max_lag {
         let base = best_start as isize - lag;
         if base < 0 || base as usize + window > media4.len() {
@@ -1055,11 +1058,18 @@ fn correlate_offset(reference: &[f32], media: &[f32]) -> Option<i64> {
             reference_window,
             &media4[base as usize..base as usize + window],
         );
+        scores.push((lag, corr));
         if corr > best.1 {
             best = (lag, corr);
         }
     }
     if best.1 < MIN_CORRELATION {
+        return None;
+    }
+    let rivalled = scores
+        .iter()
+        .any(|&(lag, corr)| lag.abs_diff(best.0) > PEAK_HALF_WIDTH && corr >= best.1 * RIVAL_RATIO);
+    if rivalled {
         return None;
     }
     let coarse = best.0 * FACTOR as isize;
@@ -1191,6 +1201,17 @@ mod tests {
         let reference = noise_samples(RATE as usize * 3);
         let other = noise_samples_from(RATE as usize * 3, 0x8765_4321);
         assert_eq!(correlate_offset(&reference, &other), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_steady_or_repeating_sound_cannot_tell_the_offset() {
+        let steady = vec![0.3_f32; RATE as usize * 3];
+        assert_eq!(correlate_offset(&steady, &steady), None);
+        let tone: Vec<f32> = (0..RATE as usize * 3)
+            .map(|index| (index as f32 * std::f32::consts::TAU * 100.0 / RATE as f32).sin() * 0.3)
+            .collect();
+        assert_eq!(correlate_offset(&tone, &tone), None);
     }
 
     #[cfg(windows)]
