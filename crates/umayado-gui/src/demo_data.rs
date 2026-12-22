@@ -319,10 +319,34 @@ pub(crate) fn live_total(script: &[ScriptRegion]) -> SamplePos {
 
 pub(crate) fn heard_region(index: usize, script: &[ScriptRegion]) -> HeardRegion {
     let region = &script[index];
+    let heard = if index == 3 {
+        timed_words(region)
+    } else {
+        Recognition::from(region.text.to_owned())
+    };
     HeardRegion {
         span: region.span,
-        heard: Recognition::from(region.text.to_owned()),
+        heard,
     }
+}
+
+fn timed_words(region: &ScriptRegion) -> Recognition {
+    const WORDS: [&str; 4] = ["わざと", "じゃ", "ない", "です。"];
+    let total = region.text.len() as u64;
+    let samples = region.span.samples();
+    let start = region.span.start().index();
+    let mut byte = 0_u64;
+    let pieces = WORDS
+        .iter()
+        .map(|word| {
+            let from = start + samples * byte / total;
+            byte += word.len() as u64;
+            let to = start + samples * byte / total;
+            let span = Span::new(SamplePos::new(from), SamplePos::new(to)).unwrap_or(region.span);
+            (span, (*word).to_owned())
+        })
+        .collect::<Vec<_>>();
+    Recognition::from_pieces(region.text.to_owned(), &pieces)
 }
 
 pub(crate) fn region_turns(index: usize, script: &[ScriptRegion]) -> Vec<Turn> {

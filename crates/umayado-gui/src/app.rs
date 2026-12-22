@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use rune::text::installed_families;
 use rune::{
-    Align, AppHandle, Color, Cursor, Cx, El, Family, FileDialogOptions, HasPopup, HelpLook,
-    KeepAwakeGuard, Key, KeyEvent, ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row, spacer,
-    text, text_input,
+    Align, AppHandle, Color, ColorSpan, Cursor, Cx, El, Family, FileDialogOptions, HasPopup,
+    HelpLook, KeepAwakeGuard, Key, KeyEvent, ScrollPos, ScrollSource, ScrollSpec, Side, TextEdit,
+    TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -20,7 +20,8 @@ use umayado_ui_model::layout::{
     TOOLBAR_HEIGHT_PX, ViewPreset,
 };
 use umayado_ui_model::listen::{
-    AudioCommand, ClockOffset, Intent, Lead, Listening, Observed, Transport, Unplayable,
+    AudioCommand, ClockOffset, Intent, Lead, Listening, Observed, PlayerTime, Transport,
+    Unplayable, seek_time,
 };
 use umayado_ui_model::projection::{
     DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
@@ -32,7 +33,7 @@ use umayado_ui_model::session::{
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
-use umayado_ui_model::shown::{SpeakerFilter, shown_rows, speakers_present};
+use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
     Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
@@ -278,12 +279,39 @@ fn color(rgb: Rgb) -> Color {
     Color::srgb_u8(rgb.r, rgb.g, rgb.b)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Heard {
+    row: RowKey,
+    said: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Following {
+    #[default]
+    Off,
+    On {
+        row: Option<RowKey>,
+    },
+}
+
+impl Following {
+    fn start(&mut self) {
+        *self = Self::On { row: None };
+    }
+
+    fn stop(&mut self) {
+        *self = Self::Off;
+    }
+}
+
 #[derive(Clone)]
 struct RowBuildCtx {
     preset: ViewPreset,
     metrics: LayoutMetrics,
     font: FontConfig,
     resolved: ResolvedTheme,
+    playing: bool,
+    heard: Option<Heard>,
 }
 
 #[derive(Default)]
@@ -407,6 +435,8 @@ pub(crate) struct UiState {
     listen_path: Option<PathBuf>,
     waker: Option<rune::Waker>,
     file_dialog_open: bool,
+    heard: Option<Heard>,
+    following: Following,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -593,6 +623,8 @@ impl UiState {
             listen_path: None,
             waker: None,
             file_dialog_open: false,
+            heard: None,
+            following: Following::Off,
         };
         if prepare_demo {
             state.prepare_demo_inputs();
@@ -771,6 +803,7 @@ impl UiState {
         let typed = self.sync_output_name_from_edit();
         let changed = self.flush_replay_if_due(now);
         let playback_changed = self.poll_playback();
+        self.follow_heard(tx);
         self.arm_replay_wake_at(tx, now);
         if self.listening.is_playing() {
             tx.wake_after(PLAYBACK_WAKE);
@@ -784,7 +817,9 @@ impl UiState {
             Transport::Playing { .. } | Transport::Paused { .. }
         );
         if !observing {
-            return false;
+            let changed = self.heard.take().is_some();
+            self.following.stop();
+            return changed;
         }
         let before = std::mem::discriminant(self.listening.transport());
         let mut changed = false;
@@ -795,10 +830,56 @@ impl UiState {
                 changed = true;
             }
         }
+        let clock = self.audio.clock();
         if self.listening.is_playing() {
-            self.listening.sync(self.audio.clock());
+            self.listening.sync(clock);
+        }
+        let next = if self.listening.is_playing() {
+            self.heard_now(clock.time)
+        } else {
+            None
+        };
+        if self.heard != next {
+            self.heard = next;
+            changed = true;
+        }
+        if !self.listening.is_playing() {
+            self.following.stop();
         }
         changed || std::mem::discriminant(self.listening.transport()) != before
+    }
+
+    fn heard_now(&self, clock: PlayerTime) -> Option<Heard> {
+        let at = self.listening.heard_at(clock)?;
+        let rows = self.projection.rows();
+        let index = heard_row(rows, at)?;
+        if self.shown.binary_search(&index).is_err() {
+            return None;
+        }
+        let row = &rows[index];
+        Some(Heard {
+            row: row.id,
+            said: row.said_until(at),
+        })
+    }
+
+    fn follow_heard(&mut self, tx: &mut Tx) {
+        if !self.listening.is_playing() {
+            self.following.stop();
+            return;
+        }
+        let Following::On { row } = &mut self.following else {
+            return;
+        };
+        let Some(heard) = self.heard else {
+            *row = None;
+            return;
+        };
+        if *row != Some(heard.row) {
+            *row = Some(heard.row);
+            tx.release_stick_bottom("transcript");
+            tx.scroll_center_unless_visible_in("transcript", row_widget_key(heard.row));
+        }
     }
 
     fn new_audio(&self, path: Option<PathBuf>) -> Box<dyn AudioOut> {
@@ -843,6 +924,11 @@ impl UiState {
         let clock = self.audio.clock();
         let commands = self.listening.request(intent, clock);
         self.run_audio_commands(commands);
+        if self.listening.is_playing() {
+            self.following.start();
+        } else {
+            self.following.stop();
+        }
     }
 
     fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
@@ -868,6 +954,8 @@ impl UiState {
         self.listen_id = self.listen_id.wrapping_add(1);
         self.listen_path = path.clone();
         self.audio = self.new_audio(path);
+        self.heard = None;
+        self.following.stop();
     }
 
     fn restart_listening(&mut self) {
@@ -1337,6 +1425,7 @@ impl UiState {
         if self.shown.is_empty() {
             return;
         }
+        self.following.stop();
         let rows = self.projection.rows();
         let last = self.shown.len().saturating_sub(1);
         let current = self.selected.and_then(|id| {
@@ -1613,6 +1702,31 @@ impl UiState {
 
     pub(crate) fn capture_toggle_playback(&mut self) {
         self.request_playback(Intent::Toggle);
+    }
+
+    pub(crate) fn capture_seek_row(&mut self, shown_index: usize) {
+        let Some(&row_index) = self.shown.get(shown_index) else {
+            return;
+        };
+        let Some(row) = self.projection.rows().get(row_index) else {
+            return;
+        };
+        let at = row.span.start().after(row.span.samples() * 3 / 5);
+        if let Some(fake) = &self.fake_audio {
+            let mut state = fake.borrow_mut();
+            state.clock = seek_time(at, 0, ClockOffset(0));
+            state.seeking = false;
+        }
+    }
+
+    pub(crate) fn capture_select_row(&mut self, shown_index: usize) {
+        let Some(&row_index) = self.shown.get(shown_index) else {
+            return;
+        };
+        let Some(row) = self.projection.rows().get(row_index) else {
+            return;
+        };
+        self.selected = Some(row.id);
     }
 
     pub(crate) fn capture_set_unplayable(&mut self, unplayable: Unplayable) {
@@ -2557,6 +2671,8 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         metrics: metrics.clone(),
         font: s.settings.view.font.clone(),
         resolved: *resolved,
+        playing: s.listening.is_playing(),
+        heard: s.heard,
     };
     let ctx_for_rows = ctx.clone();
     let count = s.shown.len();
@@ -2598,6 +2714,11 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
+        .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, _tx: &mut Tx| {
+            if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
+                state.following.stop();
+            }
+        })
         .child(list);
 
     el().key("list-pane")
@@ -2736,17 +2857,36 @@ fn speaker_cell(
 fn body_cell(row: &DisplayRow, ctx: &RowBuildCtx, max_width: Option<f32>) -> El {
     let t = ctx.resolved.tokens;
     let style = body_text_style(&ctx.metrics, &ctx.font);
-    let ink = if row.provisional {
+    let mut spans = Vec::new();
+    let ink = if ctx.playing {
+        match ctx.heard.filter(|heard| heard.row == row.id) {
+            Some(heard) => {
+                let mut said = heard.said.min(row.text.len());
+                while !row.text.is_char_boundary(said) {
+                    said -= 1;
+                }
+                if said > 0 {
+                    spans.push(ColorSpan::new(0, said as u32, color(t.ink_primary)));
+                }
+                t.ink_secondary
+            }
+            None => t.ink_muted,
+        }
+    } else if row.provisional {
         t.ink_secondary
     } else {
         t.ink_primary
     };
     let mut cell = text(row.text.as_str())
+        .key("row-body")
         .font(style)
         .color(color(ink))
         .wrap()
         .grow(1.0)
         .min_w(0.0);
+    if !spans.is_empty() {
+        cell = cell.color_spans_shared(Rc::from(spans));
+    }
     if let Some(max) = max_width {
         cell = cell.max_w(max);
     }
@@ -3369,6 +3509,8 @@ fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) ->
         metrics: metrics.clone(),
         font: s.settings.view.font.clone(),
         resolved: *resolved,
+        playing: false,
+        heard: None,
     };
     let specs = [
         (
@@ -4617,6 +4759,8 @@ pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use umayado_core::Span;
     use umayado_ui_model::listen::{PlayerTime, heard_pos, seek_time};
     use umayado_ui_model::projection::HeardRegion;
@@ -7377,6 +7521,184 @@ mod tests {
         row.span.start()
     }
 
+    fn row_in_region(runtime: &rune::Runtime<UiState>, region: usize) -> DisplayRow {
+        runtime
+            .state
+            .projection
+            .rows()
+            .iter()
+            .find(|row| row.id.region == region)
+            .cloned()
+            .unwrap_or_else(|| panic!("no row for region {region}"))
+    }
+
+    fn click_element(runtime: &mut rune::Runtime<UiState>, key: &str) {
+        let rect = element(runtime, key)
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect;
+        let x = rect[0] + rect[2] * 0.5;
+        let y = rect[1] + rect[3] * 0.5;
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        settle_frames(runtime, 4);
+    }
+
+    fn click_row_in_region(
+        runtime: &mut rune::Runtime<UiState>,
+        fake: &Rc<RefCell<FakeAudioState>>,
+        region: usize,
+    ) -> DisplayRow {
+        let row = row_in_region(runtime, region);
+        take_commands(fake);
+        click_row(runtime, &row);
+        let commands = take_commands(fake);
+        assert!(
+            commands.contains(&AudioCommand::Play),
+            "no Play for {region}"
+        );
+        row
+    }
+
+    fn move_clock(
+        runtime: &mut rune::Runtime<UiState>,
+        fake: &Rc<RefCell<FakeAudioState>>,
+        at: SamplePos,
+    ) {
+        let clock = seek_time(at, 0, ClockOffset(0));
+        {
+            let mut state = fake.borrow_mut();
+            state.clock = clock;
+            state.seeking = false;
+        }
+        settle_frames(runtime, 30);
+    }
+
+    fn theme_tokens(runtime: &rune::Runtime<UiState>) -> SemanticTokens {
+        runtime.state.settings.view.theme.resolve(true).tokens
+    }
+
+    fn body_runs(
+        runtime: &mut rune::Runtime<UiState>,
+    ) -> BTreeMap<String, Vec<(Range<usize>, rune::Color, rune::TextStyle)>> {
+        let frame = runtime.frame_snapshot(0.0);
+        let elements = runtime.elements();
+        let mut rows: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        for command in frame.snapshot.commands {
+            let rune::PaintCommand::Text(run) = command else {
+                continue;
+            };
+            let Some(index) = run.element_index else {
+                continue;
+            };
+            let Some(body) = elements.get(index) else {
+                continue;
+            };
+            if body.exiting || body.key.as_deref() != Some("row-body") {
+                continue;
+            }
+            let mut element = body;
+            loop {
+                if let Some(key) = &element.key
+                    && key.starts_with("row-")
+                    && key != "row-body"
+                {
+                    rows.entry(key.clone()).or_default().push((
+                        run.bytes.clone(),
+                        run.color,
+                        run.style,
+                    ));
+                    break;
+                }
+                let Some(parent) = element.parent else {
+                    break;
+                };
+                element = &elements[parent];
+            }
+        }
+        rows
+    }
+
+    fn color_at(
+        runs: &BTreeMap<String, Vec<(Range<usize>, rune::Color, rune::TextStyle)>>,
+        row: &str,
+        byte: usize,
+    ) -> rune::Color {
+        runs.get(row)
+            .and_then(|row_runs| {
+                row_runs
+                    .iter()
+                    .find(|(bytes, _, _)| bytes.contains(&byte))
+                    .map(|(_, color, _)| *color)
+            })
+            .unwrap_or_else(|| panic!("no body color for {row} at byte {byte}"))
+    }
+
+    fn single_style(
+        runs: &BTreeMap<String, Vec<(Range<usize>, rune::Color, rune::TextStyle)>>,
+        row: &str,
+    ) -> rune::TextStyle {
+        let row_runs = runs
+            .get(row)
+            .unwrap_or_else(|| panic!("no body runs for {row}"));
+        assert!(!row_runs.is_empty(), "no body runs for {row}");
+        let style = row_runs[0].2;
+        for (_, _, other) in row_runs {
+            assert_eq!(*other, style, "style changed inside {row}");
+        }
+        style
+    }
+
+    fn assert_centered(runtime: &rune::Runtime<UiState>, id: RowKey) {
+        let key = row_widget_key(id);
+        let scroller = element(runtime, "transcript")
+            .unwrap_or_else(|| panic!("no transcript scroller"))
+            .rect;
+        let row = element(runtime, &key)
+            .unwrap_or_else(|| panic!("row {key} is not mounted"))
+            .rect;
+        let row_center = row[1] + row[3] * 0.5;
+        let view_center = scroller[1] + scroller[3] * 0.5;
+        let (offset, max) = transcript_scroll(runtime);
+        assert!(
+            (row_center - view_center).abs() <= 2.0,
+            "{key} not centered: row={row:?} scroller={scroller:?} offset={offset:.2} max={max:.2}"
+        );
+    }
+
+    fn bottom_visible_row(runtime: &rune::Runtime<UiState>) -> DisplayRow {
+        let mut keys: Vec<(String, f32)> = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                !element.exiting
+                    && element.role == "listitem"
+                    && element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("row-"))
+            })
+            .filter_map(|element| {
+                let rect = element.rect;
+                let key = element.key?;
+                (rect[1] >= 74.0 && rect[1] + rect[3] <= 700.0).then_some((key, rect[1]))
+            })
+            .collect();
+        keys.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let key = keys
+            .last()
+            .map(|(key, _)| key.clone())
+            .expect("visible row");
+        runtime
+            .state
+            .projection
+            .rows()
+            .iter()
+            .find(|row| row_widget_key(row.id) == key)
+            .expect("visible row")
+            .clone()
+    }
+
     #[test]
     fn clicking_a_row_selects_it_and_plays_from_its_start_with_the_lead() {
         let (mut runtime, fake) = playback_fixture();
@@ -8120,5 +8442,658 @@ mod tests {
             .map(|key| element(&runtime, key).expect("toolbar element").rect)
             .collect();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn while_playing_the_heard_row_splits_at_said_and_other_rows_are_muted() {
+        use umayado_core::speakers::Recognition;
+
+        let (mut runtime, fake) = playback_fixture();
+        let row = click_row_in_region(&mut runtime, &fake, 3);
+        let t = theme_tokens(&runtime);
+        let at = row.span.start().after(row.span.samples() * 3 / 5);
+        move_clock(&mut runtime, &fake, at);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-3-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-3-0", 20), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-3-0", 21), color(t.ink_secondary));
+        assert_eq!(color_at(&runs, "row-3-0", 29), color(t.ink_secondary));
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_muted));
+        assert_eq!(color_at(&runs, "row-1-0", 0), color(t.ink_muted));
+
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let fake = state.enable_fake_audio();
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized);
+        let span = Span::new(SamplePos::ZERO, SamplePos::new(48_000)).unwrap();
+        let heard = Recognition::from_pieces(
+            "わざとじゃないです。".to_owned(),
+            &[
+                (
+                    Span::new(SamplePos::new(0), SamplePos::new(14_400)).unwrap(),
+                    "わざと".to_owned(),
+                ),
+                (
+                    Span::new(SamplePos::new(14_400), SamplePos::new(24_000)).unwrap(),
+                    "じゃ".to_owned(),
+                ),
+                (
+                    Span::new(SamplePos::new(24_000), SamplePos::new(33_600)).unwrap(),
+                    "ない".to_owned(),
+                ),
+                (
+                    Span::new(SamplePos::new(33_600), SamplePos::new(48_000)).unwrap(),
+                    "です。".to_owned(),
+                ),
+            ],
+        );
+        state
+            .projection
+            .apply(Fact::RegionHeard(HeardRegion { span, heard }));
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        runtime.poll = Some(poll);
+        runtime.on_key = Some(on_key);
+        settle_frames(&mut runtime, 4);
+        let pending = row_in_region(&runtime, 0);
+        assert!(pending.provisional);
+        click_row(&mut runtime, &pending);
+        let _ = take_commands(&fake);
+        move_clock(&mut runtime, &fake, SamplePos::new(28_800));
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-0-0", 20), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-0-0", 21), color(t.ink_secondary));
+        assert_eq!(color_at(&runs, "row-0-0", 29), color(t.ink_secondary));
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_secondary));
+        assert_eq!(color_at(&runs, "row-0-0", 29), color(t.ink_secondary));
+    }
+
+    #[test]
+    fn highlighting_changes_only_colors_not_layout() {
+        let (mut runtime, fake) = playback_fixture();
+        let row = click_row_in_region(&mut runtime, &fake, 3);
+        let t = theme_tokens(&runtime);
+        move_clock(
+            &mut runtime,
+            &fake,
+            row.span.start().after(row.span.samples() / 5),
+        );
+        let before_runs = body_runs(&mut runtime);
+        let before_style = single_style(&before_runs, "row-3-0");
+        let before_rows = drawn_rows(&runtime);
+        assert_eq!(color_at(&before_runs, "row-3-0", 0), color(t.ink_primary));
+        assert_eq!(
+            color_at(&before_runs, "row-3-0", 15),
+            color(t.ink_secondary)
+        );
+
+        move_clock(
+            &mut runtime,
+            &fake,
+            row.span.start().after(row.span.samples() * 4 / 5),
+        );
+        let after_runs = body_runs(&mut runtime);
+        let after_style = single_style(&after_runs, "row-3-0");
+        let after_rows = drawn_rows(&runtime);
+        assert_eq!(before_style, after_style);
+        assert_eq!(before_rows, after_rows);
+        assert_eq!(color_at(&after_runs, "row-3-0", 15), color(t.ink_primary));
+    }
+
+    #[test]
+    fn paused_stopped_and_unplayable_rows_return_to_normal_colors() {
+        let (mut runtime, fake) = playback_fixture();
+        let row = click_row_in_region(&mut runtime, &fake, 3);
+        let t = theme_tokens(&runtime);
+        move_clock(
+            &mut runtime,
+            &fake,
+            row.span.start().after(row.span.samples() * 3 / 5),
+        );
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-3-0", 21), color(t.ink_secondary));
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_muted));
+
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-3-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-3-0", 21), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
+
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 30);
+        fake.borrow_mut().state = Some(Observed::Ended);
+        settle_frames(&mut runtime, 30);
+        assert_eq!(runtime.state.listening.transport(), &Transport::Stopped);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-3-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
+
+        click_row_in_region(&mut runtime, &fake, 3);
+        fake.borrow_mut().state = Some(Observed::Unplayable(Unplayable::Failed("boom".to_owned())));
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-3-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
+    }
+
+    #[test]
+    fn selection_keeps_its_background_while_playback_moves_the_heard_row() {
+        let (mut runtime, fake) = playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        runtime.pointer_move(5.0, 5.0);
+        runtime_press(&mut runtime, Key::Down);
+        settle_frames(&mut runtime, 30);
+        let selected = runtime.state.selected.expect("selected row");
+        let selected_key = row_widget_key(selected);
+        let t = theme_tokens(&runtime);
+        assert_eq!(
+            element(&runtime, &selected_key)
+                .expect("selected row")
+                .effective_fill,
+            Some(color(t.accent_surface))
+        );
+        assert_eq!(
+            element(&runtime, "row-0-0")
+                .expect("heard row")
+                .effective_fill,
+            Some(color(t.bg_base))
+        );
+
+        let row2 = row_in_region(&runtime, 2);
+        move_clock(&mut runtime, &fake, row2.span.start().after(1_000));
+        assert_eq!(runtime.state.selected, Some(selected));
+        assert_eq!(
+            element(&runtime, &selected_key)
+                .expect("selected row")
+                .effective_fill,
+            Some(color(t.accent_surface))
+        );
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, &selected_key, 0), color(t.ink_muted));
+        assert_eq!(color_at(&runs, "row-2-0", 0), color(t.ink_primary));
+    }
+
+    #[test]
+    fn filtering_out_the_heard_row_mutes_everything_and_following_returns_when_visible() {
+        let (mut runtime, fake) = running_playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        let first = row_in_region(&runtime, 0);
+        move_clock(&mut runtime, &fake, first.span.start().after(1_000));
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 30);
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        for (row, row_runs) in &runs {
+            for (bytes, ink, _) in row_runs {
+                assert_eq!(*ink, color(t.ink_muted), "{row} {bytes:?} is lit");
+            }
+        }
+        let (offset_before, _) = transcript_scroll(&runtime);
+        let hidden = row_in_region(&runtime, 5);
+        assert!(matches!(hidden.speaker, RowSpeaker::Single(1)));
+        move_clock(&mut runtime, &fake, hidden.span.start().after(1_000));
+        settle_frames(&mut runtime, 30);
+        let (offset_hidden, _) = transcript_scroll(&runtime);
+        assert!((offset_hidden - offset_before).abs() <= 2.0);
+        let runs = body_runs(&mut runtime);
+        for (_, row_runs) in &runs {
+            for (_, ink, _) in row_runs {
+                assert_eq!(*ink, color(t.ink_muted));
+            }
+        }
+
+        let visible = row_in_region(&runtime, 34);
+        assert!(matches!(visible.speaker, RowSpeaker::Single(2)));
+        move_clock(&mut runtime, &fake, visible.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        let (offset_visible, _) = transcript_scroll(&runtime);
+        assert!(offset_visible > offset_hidden + 10.0);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(
+            color_at(&runs, &row_widget_key(visible.id), 0),
+            color(t.ink_primary)
+        );
+    }
+
+    #[test]
+    fn pressing_a_row_during_the_lead_in_keeps_that_row_heard() {
+        let (mut runtime, fake) = playback_fixture();
+        let row2 = click_row_in_region(&mut runtime, &fake, 2);
+        move_clock(&mut runtime, &fake, row2.span.start().after(1_000));
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-2-0", 0), color(t.ink_primary));
+        let row3 = row_in_region(&runtime, 3);
+        click_row(&mut runtime, &row3);
+        let _ = take_commands(&fake);
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-3-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-3-0", 15), color(t.ink_secondary));
+        for (bytes, ink, _) in &runs["row-2-0"] {
+            assert_eq!(*ink, color(t.ink_muted), "row2 {bytes:?} still lit");
+        }
+    }
+
+    #[test]
+    fn row_press_and_p_start_following_and_visible_rows_do_not_scroll() {
+        let (mut runtime, fake) = playback_fixture();
+        let row3 = click_row_in_region(&mut runtime, &fake, 3);
+        let (offset_start, _) = transcript_scroll(&runtime);
+        move_clock(
+            &mut runtime,
+            &fake,
+            row3.span.start().after(row3.span.samples() / 2),
+        );
+        settle_frames(&mut runtime, 30);
+        let (offset_same, _) = transcript_scroll(&runtime);
+        assert!((offset_same - offset_start).abs() <= 1.0);
+        let row4 = row_in_region(&runtime, 4);
+        move_clock(&mut runtime, &fake, row4.span.start().after(1_000));
+        settle_frames(&mut runtime, 30);
+        let (offset_visible, _) = transcript_scroll(&runtime);
+        assert!((offset_visible - offset_start).abs() <= 1.0);
+        let far = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, far.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        let (offset_far, _) = transcript_scroll(&runtime);
+        assert!(offset_far > offset_start + 10.0);
+        assert_centered(&runtime, far.id);
+
+        let (mut runtime, fake) = playback_fixture();
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 4);
+        let far = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, far.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
+    }
+
+    #[test]
+    fn button_enter_and_resume_start_following() {
+        let (mut runtime, fake) = playback_fixture();
+        click_element(&mut runtime, "play-button");
+        let far = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, far.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
+
+        click_element(&mut runtime, "play-button");
+        settle_frames(&mut runtime, 30);
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+        settle_frames(&mut runtime, 4);
+        click_element(&mut runtime, "play-button");
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
+
+        let (mut runtime, _fake) = playback_fixture();
+        let far = row_in_region(&runtime, 25);
+        runtime.update(|state, _| state.selected = Some(far.id));
+        runtime_press(&mut runtime, Key::Enter);
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
+    }
+
+    #[test]
+    fn a_tall_heard_row_scrolls_once_without_repeating() {
+        use umayado_core::speakers::Recognition;
+
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let fake = state.enable_fake_audio();
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Plain);
+        let text = "画面より高い行を作るために同じ文章を何度も繰り返します。".repeat(90);
+        let half = text
+            .char_indices()
+            .nth(text.chars().count() / 2)
+            .map_or(text.len(), |(index, _)| index);
+        let span = Span::new(SamplePos::ZERO, SamplePos::new(32_000)).unwrap();
+        let heard = Recognition::from_pieces(
+            text.clone(),
+            &[
+                (
+                    Span::new(SamplePos::new(0), SamplePos::new(16_000)).unwrap(),
+                    text[..half].to_owned(),
+                ),
+                (
+                    Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap(),
+                    text[half..].to_owned(),
+                ),
+            ],
+        );
+        state
+            .projection
+            .apply(Fact::RegionHeard(HeardRegion { span, heard }));
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        runtime.poll = Some(poll);
+        runtime.on_key = Some(on_key);
+        settle_frames(&mut runtime, 4);
+        let row = row_in_region(&runtime, 0);
+        assert!(
+            element(&runtime, &row_widget_key(row.id))
+                .expect("tall row")
+                .rect[3]
+                > 650.0,
+            "row was not taller than the viewport"
+        );
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 90);
+        let (offset_after_center, _) = transcript_scroll(&runtime);
+        assert!(offset_after_center > 0.0);
+        move_clock(&mut runtime, &fake, SamplePos::new(20_000));
+        settle_frames(&mut runtime, 60);
+        let (offset_later, _) = transcript_scroll(&runtime);
+        assert!((offset_later - offset_after_center).abs() <= 1.0);
+        let runs = body_runs(&mut runtime);
+        let t = theme_tokens(&runtime);
+        let row_runs = runs
+            .get(&row_widget_key(row.id))
+            .expect("tall row was not drawn");
+        assert!(!row_runs.is_empty());
+        for (_, ink, _) in row_runs {
+            assert_eq!(*ink, color(t.ink_primary));
+        }
+    }
+
+    #[test]
+    fn hand_scroll_stops_following_but_programmatic_resize_and_new_rows_do_not() {
+        let (mut runtime, fake) = playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        let row25 = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, row25.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, row25.id);
+
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+        settle_frames(&mut runtime, 4);
+        let row26 = row_in_region(&runtime, 26);
+        move_clock(&mut runtime, &fake, row26.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, row26.id);
+
+        bump_rows(&mut runtime, 40);
+        let row40 = row_in_region(&runtime, 40);
+        move_clock(&mut runtime, &fake, row40.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, row40.id);
+
+        runtime.set_viewport((1000.0, 800.0), 1.0);
+        settle_frames(&mut runtime, 4);
+        let row55 = row_in_region(&runtime, 55);
+        move_clock(&mut runtime, &fake, row55.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, row55.id);
+
+        let (before_wheel, _) = transcript_scroll(&runtime);
+        runtime.wheel(500.0, 400.0, 0.05);
+        settle_frames(&mut runtime, 20);
+        let (after_wheel, _) = transcript_scroll(&runtime);
+        assert!((after_wheel - before_wheel).abs() > 0.01);
+        let row56 = row_in_region(&runtime, 56);
+        move_clock(&mut runtime, &fake, row56.span.start().after(1_000));
+        settle_frames(&mut runtime, 60);
+        let (after_advance, _) = transcript_scroll(&runtime);
+        assert!((after_advance - after_wheel).abs() <= 2.0);
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(
+            color_at(&runs, &row_widget_key(row56.id), 0),
+            color(t.ink_primary)
+        );
+
+        runtime.update(|state, _| state.selected = Some(row25.id));
+        runtime_press(&mut runtime, Key::Enter);
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, row25.id);
+    }
+
+    #[test]
+    fn momentum_scroll_stops_following() {
+        let (mut runtime, fake) = playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        let row25 = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, row25.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, row25.id);
+        let (before_fling, _) = transcript_scroll(&runtime);
+        runtime.update(|_, tx| tx.fling("transcript", [0.0, -900.0]));
+        settle_frames(&mut runtime, 240);
+        let (after_fling, _) = transcript_scroll(&runtime);
+        assert!((after_fling - before_fling).abs() > 0.01);
+        let row26 = row_in_region(&runtime, 26);
+        move_clock(&mut runtime, &fake, row26.span.start().after(1_000));
+        settle_frames(&mut runtime, 60);
+        let (after_advance, _) = transcript_scroll(&runtime);
+        assert!((after_advance - after_fling).abs() <= 2.0);
+    }
+
+    #[test]
+    fn selection_keys_stop_following_and_enter_follows_again() {
+        let (mut runtime, fake) = playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        let row3 = row_in_region(&runtime, 3);
+        move_clock(&mut runtime, &fake, row3.span.start().after(1_000));
+        settle_frames(&mut runtime, 30);
+        let (offset_before, _) = transcript_scroll(&runtime);
+        runtime_press(&mut runtime, Key::Down);
+        settle_frames(&mut runtime, 30);
+        let (offset_selected, _) = transcript_scroll(&runtime);
+        assert!((offset_selected - offset_before).abs() <= 2.0);
+        let row4 = row_in_region(&runtime, 4);
+        move_clock(&mut runtime, &fake, row4.span.start().after(1_000));
+        settle_frames(&mut runtime, 30);
+        let (offset_later, _) = transcript_scroll(&runtime);
+        assert!((offset_later - offset_selected).abs() <= 2.0);
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-4-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-3-0", 0), color(t.ink_muted));
+
+        runtime_press(&mut runtime, Key::Enter);
+        settle_frames(&mut runtime, 30);
+        let far = row_in_region(&runtime, 20);
+        move_clock(&mut runtime, &fake, far.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
+
+        runtime_press(&mut runtime, Key::Text("j".into()));
+        settle_frames(&mut runtime, 30);
+        let (offset_after_j, _) = transcript_scroll(&runtime);
+        let row25 = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, row25.span.start().after(1_000));
+        settle_frames(&mut runtime, 60);
+        let (after_j, _) = transcript_scroll(&runtime);
+        assert!((after_j - offset_after_j).abs() <= 2.0);
+    }
+
+    #[test]
+    fn new_rows_do_not_pull_while_following_but_stick_to_bottom_when_not() {
+        let (mut runtime, fake) = running_playback_fixture();
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        let bottom = bottom_visible_row(&runtime);
+        click_row(&mut runtime, &bottom);
+        let _ = take_commands(&fake);
+        settle_frames(&mut runtime, 30);
+        let (offset_before, max_before) = transcript_scroll(&runtime);
+        bump_rows(&mut runtime, 3);
+        settle_frames(&mut runtime, 30);
+        let (offset_after, max_after) = transcript_scroll(&runtime);
+        assert!(max_after > max_before + 5.0);
+        assert!((offset_after - offset_before).abs() <= 1.0);
+
+        runtime_press(&mut runtime, Key::Up);
+        settle_frames(&mut runtime, 30);
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        let (tail, tail_max) = transcript_scroll(&runtime);
+        bump_rows(&mut runtime, 2);
+        settle_frames(&mut runtime, 30);
+        let (follow, follow_max) = transcript_scroll(&runtime);
+        assert!(follow_max > tail_max);
+        assert!((follow - follow_max).abs() <= 1.0);
+        assert!((tail - tail_max).abs() <= 1.0);
+    }
+
+    #[test]
+    fn a_pending_row_split_moves_the_highlight_to_the_right_new_row() {
+        use umayado_core::speakers::{Recognition, Turn};
+
+        let first = "最初の短い文。";
+        let second = "これは二つ目の長い文で、折り返しの行数が変わることを確かめるために十分な長さにしておきます。";
+        let heard = Recognition::from_pieces(
+            format!("{first}{second}"),
+            &[
+                (
+                    Span::new(SamplePos::new(0), SamplePos::new(16_000)).unwrap(),
+                    first.to_owned(),
+                ),
+                (
+                    Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap(),
+                    second.to_owned(),
+                ),
+            ],
+        );
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let fake = state.enable_fake_audio();
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Diarized);
+        let span = Span::new(SamplePos::ZERO, SamplePos::new(32_000)).unwrap();
+        state
+            .projection
+            .apply(Fact::RegionHeard(HeardRegion { span, heard }));
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        runtime.poll = Some(poll);
+        runtime.on_key = Some(on_key);
+        settle_frames(&mut runtime, 4);
+        let pending = row_in_region(&runtime, 0);
+        click_row(&mut runtime, &pending);
+        let _ = take_commands(&fake);
+        move_clock(&mut runtime, &fake, SamplePos::new(20_000));
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
+
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::WorkerEvent(WorkerEvent::TurnsSettled(
+                umayado_ui_model::projection::SettledTurns {
+                    turns: vec![
+                        Turn {
+                            span: Span::new(SamplePos::new(0), SamplePos::new(16_000)).unwrap(),
+                            speaker: 0,
+                        },
+                        Turn {
+                            span: Span::new(SamplePos::new(16_000), SamplePos::new(32_000))
+                                .unwrap(),
+                            speaker: 1,
+                        },
+                    ],
+                    watermark: SamplePos::new(32_000),
+                },
+            )));
+        });
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        for (bytes, ink, _) in &runs["row-0-0"] {
+            assert_eq!(*ink, color(t.ink_muted), "row-0-0 {bytes:?} still lit");
+        }
+        assert_eq!(color_at(&runs, "row-0-1", 0), color(t.ink_primary));
+    }
+
+    #[test]
+    fn a_late_clock_offset_moves_the_highlight() {
+        let (mut runtime, fake) = playback_fixture();
+        let row0 = click_row_in_region(&mut runtime, &fake, 0);
+        move_clock(&mut runtime, &fake, row0.span.start().after(1_000));
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
+        let row2 = row_in_region(&runtime, 2);
+        let offset = i64::try_from(row2.span.start().since(row0.span.start())).unwrap();
+        let id = runtime.state.listen_id;
+        runtime.update(|state, _| state.receive_offset(id, ClockOffset(offset)));
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-2-0", 0), color(t.ink_primary));
+        for (bytes, ink, _) in &runs["row-0-0"] {
+            assert_eq!(*ink, color(t.ink_muted), "row-0-0 {bytes:?} still lit");
+        }
+    }
+
+    #[test]
+    fn changing_the_recording_clears_highlight_and_following() {
+        let (mut runtime, fake) = playback_fixture();
+        runtime.state.host = Box::new(SilentHost);
+        let row = click_row_in_region(&mut runtime, &fake, 3);
+        move_clock(
+            &mut runtime,
+            &fake,
+            row.span.start().after(row.span.samples() * 3 / 5),
+        );
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-3-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-3-0", 21), color(t.ink_secondary));
+        take_commands(&fake);
+        runtime.update(|state, _| {
+            state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
+            state.dispatch(UiAction::Start);
+        });
+        settle_frames(&mut runtime, 4);
+        runtime.update(|state, _| {
+            let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
+            state.projection.apply(Fact::RegionHeard(HeardRegion {
+                span,
+                heard: umayado_core::speakers::Recognition::from("新しい行".to_owned()),
+            }));
+            state.projection.apply(Fact::Finished);
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_primary));
+        assert_eq!(runtime.state.heard, None);
+        assert_eq!(runtime.state.following, Following::Off);
+        let commands = take_commands(&fake);
+        assert!(commands.contains(&AudioCommand::Pause));
+    }
+
+    #[test]
+    fn idle_after_playing_requests_no_wake() {
+        let (mut runtime, fake) = playback_fixture();
+        settle_frames(&mut runtime, 4);
+        let idle = runtime.wake_deadline();
+        assert_eq!(idle, None);
+        click_row_in_region(&mut runtime, &fake, 0);
+        settle_frames(&mut runtime, 4);
+        assert!(runtime.wake_deadline().is_some());
+        fake.borrow_mut().state = Some(Observed::Ended);
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.listening.transport(), &Transport::Stopped);
+        assert_eq!(runtime.wake_deadline(), idle);
     }
 }
