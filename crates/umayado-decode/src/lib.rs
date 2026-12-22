@@ -873,11 +873,17 @@ const OFFSET_SEEK_SAMPLES: [usize; 6] = [78_400, 12_800, 41_600, 320_000, 960_00
 
 #[cfg(windows)]
 pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
+    Ok(measured_offset(path).unwrap_or(0))
+}
+
+/// `None` when no place in the recording can tell the offset.
+#[cfg(windows)]
+fn measured_offset(path: &Path) -> Option<i64> {
     if SymphoniaReader::open(path).is_err() {
-        return Ok(0);
+        return None;
     }
     let Ok(mut source) = AudioSource::open(path) else {
-        return Ok(0);
+        return None;
     };
     let mut reference = Vec::new();
     let mut ended = false;
@@ -886,7 +892,7 @@ pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
         while !ended && reference.len() < end {
             match source.read(&mut reference) {
                 Ok(more) => ended = !more,
-                Err(_) => return Ok(0),
+                Err(_) => return None,
             }
         }
         let Some(reference_after) = reference.get(at_samples..end) else {
@@ -897,10 +903,10 @@ pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
             continue;
         };
         if let Some(offset) = correlate_offset(reference_after, &media) {
-            return Ok(offset);
+            return Some(offset);
         }
     }
-    Ok(0)
+    None
 }
 
 #[cfg(not(windows))]
@@ -1210,50 +1216,23 @@ mod tests {
         assert_eq!(correlate_offset(&tone, &tone), None);
     }
 
-    /// What each step of the measurement saw, for a machine that disagrees.
+    /// The shift a file with 1024 priming samples has on this Windows.
+    ///
+    /// Windows 11 build 26300 counts the priming as the first 23 ms of the
+    /// recording. Windows Server 2025 puts it before zero, so the packet
+    /// after it starts at zero as well, and the two clocks agree.
     #[cfg(all(windows, not(miri)))]
-    fn offset_report(path: &Path) -> String {
-        let packets = |at_sec: Option<f64>| {
-            let (reader, ..) = MediaFoundationReader::open(path)?;
-            let Reader::MediaFoundation(mut reader) = reader else {
-                return Err(Failure::NoAudioTrack);
-            };
-            if let Some(at_sec) = at_sec {
-                reader.seek(at_sec)?;
-            }
-            let mut frames = Vec::new();
-            let steps: Vec<_> = (0..4)
-                .map(|_| {
-                    frames.clear();
-                    (reader.next(&mut frames), frames.len())
-                })
-                .collect();
-            Ok(steps)
+    fn priming_shift(path: &Path) -> Option<i64> {
+        let (Reader::MediaFoundation(mut reader), ..) = MediaFoundationReader::open(path).ok()?
+        else {
+            return None;
         };
-        let mut reference = Vec::new();
-        let read = AudioSource::open(path).and_then(|mut source| {
-            while source.read(&mut reference)? {}
-            Ok(())
-        });
-        let mut report = format!(
-            "transcript side: {read:?}, {} samples\nfrom the start: {:?}\n",
-            reference.len(),
-            packets(None)
-        );
-        for at in OFFSET_SEEK_SAMPLES {
-            let Some(after) = reference.get(at..at + OFFSET_READ_SAMPLES) else {
-                continue;
-            };
-            let at_sec = at as f64 / f64::from(RATE);
-            let media = media_after_seek(path, at_sec);
-            report += &format!(
-                "after a seek to {at}: {:?}, {:?} samples, offset {:?}\n",
-                packets(Some(at_sec)),
-                media.as_ref().map(Vec::len),
-                media.and_then(|media| correlate_offset(after, &media))
-            );
+        reader.next(&mut Vec::new());
+        match reader.next(&mut Vec::new()) {
+            Step::Audio { pts: 0, .. } => Some(0),
+            Step::Audio { .. } => Some(-372),
+            _ => None,
         }
-        report
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -1263,12 +1242,9 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("known_shift.m4a");
-        assert_eq!(
-            playback_clock_offset(&path),
-            Ok(-372),
-            "{}",
-            offset_report(&path)
-        );
+        let shift = priming_shift(&path);
+        assert!(shift.is_some());
+        assert_eq!(measured_offset(&path), shift);
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -1278,12 +1254,9 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("silent_start.m4a");
-        assert_eq!(
-            playback_clock_offset(&path),
-            Ok(-372),
-            "{}",
-            offset_report(&path)
-        );
+        let shift = priming_shift(&path);
+        assert!(shift.is_some());
+        assert_eq!(measured_offset(&path), shift);
     }
 
     #[cfg(not(miri))]
