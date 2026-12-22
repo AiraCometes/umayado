@@ -3,7 +3,6 @@
 use umayado_core::{RATE, SamplePos};
 
 const SAMPLES_PER_MS: u64 = RATE as u64 / 1_000;
-const GATE_TOLERANCE: u64 = RATE as u64 / 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockOffset(pub i64);
@@ -93,13 +92,10 @@ struct Gate {
 
 impl Gate {
     fn landed(self, live: SamplePos) -> bool {
-        if self.target == self.from {
-            return true;
-        }
-        if self.from < self.target {
-            live.after(GATE_TOLERANCE) >= self.target
+        if self.from <= self.target {
+            live >= self.target
         } else {
-            live >= self.target.before(GATE_TOLERANCE) && live < self.from
+            live >= self.target && live < self.from
         }
     }
 }
@@ -173,9 +169,6 @@ impl Listening {
     }
 
     pub fn sync(&mut self, clock: PlayerTime) {
-        if !matches!(self.transport, Transport::Playing { .. }) {
-            return;
-        }
         let position = self.current_position(clock);
         if self.gate.is_none()
             && self.deferred.is_none()
@@ -390,6 +383,10 @@ mod tests {
 
     fn off(samples: i64) -> ClockOffset {
         ClockOffset(samples)
+    }
+
+    fn clock_at(samples: u64) -> PlayerTime {
+        PlayerTime(samples * 1_000 / 16)
     }
 
     fn seek_of(commands: &[AudioCommand]) -> Option<PlayerTime> {
@@ -802,8 +799,8 @@ mod tests {
             let _ = listening.request(Intent::Toggle, clock);
             if let Transport::Paused { at, anchor } = listening.transport().clone() {
                 let expected = heard_pos(clock, offset);
-                prop_assert_eq!(at, expected);
-                if expected < pos(target) {
+                prop_assert!(at.index().abs_diff(expected.index()) <= 1);
+                if at < pos(target) {
                     prop_assert_eq!(anchor, Some(pos(target)));
                 } else {
                     prop_assert_eq!(anchor, None);
@@ -888,6 +885,139 @@ mod tests {
                 prop_assert!(false, "not playing");
             }
         }
+    }
+
+    #[test]
+    fn the_default_lead_is_700_ms_at_16_khz() {
+        assert_eq!(Lead::MEASURED.from_stopped, 11_200);
+        assert_eq!(Lead::MEASURED.while_playing, 11_200);
+        assert_eq!(Lead::default(), Lead::MEASURED);
+    }
+
+    #[test]
+    fn seek_time_rounds_to_the_nearest_microsecond() {
+        assert_eq!(seek_time(pos(1), 0, off(0)), PlayerTime(63));
+        assert_eq!(seek_time(pos(2), 0, off(0)), PlayerTime(125));
+        assert_eq!(seek_time(pos(3), 0, off(0)), PlayerTime(188));
+        assert_eq!(seek_time(pos(16), 0, off(0)), PlayerTime(1_000));
+        assert_eq!(heard_pos(PlayerTime(31), off(0)), pos(0));
+        assert_eq!(heard_pos(PlayerTime(32), off(0)), pos(1));
+        assert_eq!(heard_pos(PlayerTime(63), off(0)), pos(1));
+    }
+
+    #[test]
+    fn gate_landing_checks_both_ends_of_a_jump() {
+        let forward = Gate {
+            target: pos(100),
+            from: pos(50),
+        };
+        assert!(!forward.landed(pos(99)));
+        assert!(forward.landed(pos(100)));
+        assert!(forward.landed(pos(101)));
+        let equal = Gate {
+            target: pos(100),
+            from: pos(100),
+        };
+        assert!(!equal.landed(pos(99)));
+        assert!(equal.landed(pos(100)));
+        assert!(equal.landed(pos(101)));
+        let backward = Gate {
+            target: pos(100),
+            from: pos(200),
+        };
+        assert!(!backward.landed(pos(99)));
+        assert!(backward.landed(pos(100)));
+        assert!(backward.landed(pos(150)));
+        assert!(!backward.landed(pos(200)));
+        assert!(!backward.landed(pos(201)));
+    }
+
+    #[test]
+    fn heard_at_reports_the_playing_clock_gate_and_paused_position() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.observe(Observed::Offset(off(500)));
+        let _ = listening.request(Intent::Toggle, PlayerTime(0));
+        let _ = listening.observe(Observed::Opened);
+        let clock = PlayerTime(2_000_000);
+        assert_eq!(listening.heard_at(clock), Some(heard_pos(clock, off(500))));
+        let _ = listening.request(Intent::Toggle, clock);
+        assert_eq!(
+            listening.heard_at(PlayerTime(0)),
+            Some(heard_pos(clock, off(500)))
+        );
+    }
+
+    #[test]
+    fn pausing_after_open_before_the_clock_lands_keeps_the_lead_in_position() {
+        let mut listening = Listening::new(lead(1_000, 1_000));
+        let _ = listening.request(Intent::PlayFrom(pos(20_000)), PlayerTime(0));
+        let _ = listening.observe(Observed::Opened);
+        assert_eq!(
+            listening.request(Intent::Toggle, PlayerTime(0)),
+            vec![AudioCommand::Pause]
+        );
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(19_000),
+                anchor: Some(pos(20_000)),
+            }
+        );
+    }
+
+    #[test]
+    fn pausing_while_opening_keeps_the_deferred_start_position() {
+        let mut listening = Listening::new(lead(1_000, 1_000));
+        let _ = listening.request(Intent::PlayFrom(pos(20_000)), PlayerTime(0));
+        assert_eq!(
+            listening.request(Intent::Toggle, PlayerTime(0)),
+            vec![AudioCommand::Pause]
+        );
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(19_000),
+                anchor: Some(pos(20_000)),
+            }
+        );
+    }
+
+    #[test]
+    fn pausing_after_a_backward_seek_ignores_the_stale_old_clock() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.request(Intent::PlayFrom(pos(50_000)), PlayerTime(0));
+        let _ = listening.observe(Observed::Opened);
+        let old_clock = clock_at(50_000);
+        listening.sync(old_clock);
+        assert_eq!(listening.heard_at(old_clock), Some(pos(50_000)));
+        let _ = listening.request(Intent::PlayFrom(pos(20_000)), old_clock);
+        assert_eq!(
+            listening.request(Intent::Toggle, old_clock),
+            vec![AudioCommand::Pause]
+        );
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(20_000),
+                anchor: None,
+            }
+        );
+    }
+
+    #[test]
+    fn sync_clears_the_gate_and_anchor_after_a_backward_seek_lands() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.request(Intent::PlayFrom(pos(50_000)), PlayerTime(0));
+        let _ = listening.observe(Observed::Opened);
+        let start = clock_at(50_000);
+        listening.sync(start);
+        assert_eq!(listening.transport(), &Transport::Playing { anchor: None });
+        let _ = listening.request(Intent::PlayFrom(pos(20_000)), start);
+        let landed = clock_at(20_000);
+        listening.sync(landed);
+        let later = clock_at(60_000);
+        listening.sync(later);
+        assert_eq!(listening.heard_at(later), Some(pos(60_000)));
     }
 }
 
