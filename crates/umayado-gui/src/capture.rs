@@ -610,7 +610,12 @@ fn run_capture(
         tx.focus("filter-trigger", true);
     });
     settle(150);
-    update_tx(handle, |state, tx| state.toggle_filter_menu(tx));
+    update_tx(handle, |_, tx| {
+        tx.send_key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+    });
     settle(180);
     shot(
         handle,

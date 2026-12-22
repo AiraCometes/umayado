@@ -5253,6 +5253,13 @@ mod tests {
         let trigger = element(&runtime, "filter-trigger").expect("trigger");
         assert!(trigger.focused);
         assert!(!trigger.focus_visible, "mouse close showed a focus ring");
+        runtime_press(&mut runtime, Key::Enter);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(option.focused);
+        assert!(
+            option.focus_visible,
+            "Enter after a mouse close hid the focus ring"
+        );
 
         let mut runtime = scroll_fixture();
         runtime.update(|_, tx| tx.focus("filter-trigger", true));
@@ -5286,13 +5293,6 @@ mod tests {
         assert!(
             trigger.focus_visible,
             "Escape after a mouse open hid the focus ring"
-        );
-        runtime_press(&mut runtime, Key::Enter);
-        let option = element(&runtime, "filter-option-all").expect("first option");
-        assert!(option.focused);
-        assert!(
-            option.focus_visible,
-            "Enter after a mouse close hid the focus ring"
         );
     }
 
