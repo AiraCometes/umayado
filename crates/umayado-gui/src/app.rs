@@ -830,7 +830,7 @@ impl UiState {
         );
         if !observing {
             let changed = self.heard.take().is_some();
-            self.end_following(tx, true);
+            self.end_following(tx);
             return changed;
         }
         let before = std::mem::discriminant(self.listening.transport());
@@ -856,19 +856,17 @@ impl UiState {
             changed = true;
         }
         if !self.listening.is_playing() {
-            self.end_following(tx, true);
+            self.end_following(tx);
         }
         changed || std::mem::discriminant(self.listening.transport()) != before
     }
 
-    fn end_following(&mut self, tx: &mut Tx, stop_scroll: bool) {
+    fn end_following(&mut self, tx: &mut Tx) {
         if !self.following.is_on() {
             return;
         }
         self.following.stop();
-        if stop_scroll {
-            tx.stop_scroll("transcript");
-        }
+        tx.stop_scroll("transcript");
         if self.scroll_at_end {
             tx.scroll_to_bottom_instant("transcript");
         }
@@ -889,33 +887,18 @@ impl UiState {
     }
 
     fn follow_heard(&mut self, tx: &mut Tx) {
-        if !self.listening.is_playing() {
-            self.end_following(tx, true);
-            return;
-        }
         let Following::On { row, fresh } = &mut self.following else {
             return;
         };
-        let fresh = std::mem::replace(fresh, false);
-        if fresh {
-            tx.stop_scroll("transcript");
-        }
-        let Some(heard) = self.heard else {
-            if row.is_some() {
-                if !fresh {
-                    tx.stop_scroll("transcript");
-                }
-                *row = None;
-            }
+        let heard = self.heard.map(|heard| heard.row);
+        if !std::mem::take(fresh) && *row == heard {
             return;
-        };
-        if *row != Some(heard.row) {
-            if !fresh {
-                tx.stop_scroll("transcript");
-            }
-            *row = Some(heard.row);
+        }
+        *row = heard;
+        tx.stop_scroll("transcript");
+        if let Some(heard) = heard {
             tx.release_stick_bottom("transcript");
-            tx.scroll_center_unless_visible_in("transcript", row_widget_key(heard.row));
+            tx.scroll_center_unless_visible_in("transcript", row_widget_key(heard));
         }
     }
 
@@ -1462,7 +1445,7 @@ impl UiState {
         if self.shown.is_empty() {
             return;
         }
-        self.end_following(tx, true);
+        self.following.stop();
         let rows = self.projection.rows();
         let last = self.shown.len().saturating_sub(1);
         let current = self.selected.and_then(|id| {
@@ -2754,7 +2737,7 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, tx: &mut Tx| {
             state.scroll_at_end = pos.offset[1] >= pos.max[1] - 0.5;
             if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
-                state.end_following(tx, false);
+                state.following.stop();
             }
             tx.live_only();
         })
@@ -9348,6 +9331,61 @@ mod tests {
         move_clock(&mut runtime, &fake, far.span.start().after(1_000));
         settle_frames(&mut runtime, 90);
         assert_centered(&runtime, far.id);
+    }
+
+    fn following_at_the_end() -> rune::Runtime<UiState> {
+        let (mut runtime, fake) = running_playback_fixture();
+        let near = row_in_region(&runtime, 3);
+        click_row(&mut runtime, &near);
+        let last = runtime
+            .state
+            .projection
+            .rows()
+            .iter()
+            .max_by_key(|row| row.span.start())
+            .cloned()
+            .expect("last row");
+        move_clock(&mut runtime, &fake, last.span.start().after(1_000));
+        settle_frames(&mut runtime, 120);
+        let (offset, max) = transcript_scroll(&runtime);
+        assert!((offset - max).abs() <= 0.5, "not at the end");
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        runtime
+    }
+
+    #[test]
+    fn a_wheel_notch_up_from_the_end_moves_the_list_while_following() {
+        let mut runtime = following_at_the_end();
+        let (before, _) = transcript_scroll(&runtime);
+        let notch = |lines| {
+            rune::WheelEvent::new(0.0, lines)
+                .at(500.0, 400.0)
+                .notch(true)
+        };
+        runtime.wheel_event(notch(100.0));
+        for _ in 0..240 {
+            runtime.frame(1.0 / 240.0);
+        }
+        let (after, _) = transcript_scroll(&runtime);
+        assert!(before - after > 50.0, "notch lost: {before} -> {after}");
+
+        runtime.wheel_event(notch(-300.0));
+        settle_frames(&mut runtime, 60);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+    }
+
+    #[test]
+    fn an_arrow_at_the_end_brings_a_far_selection_into_view_while_following() {
+        let mut runtime = following_at_the_end();
+        runtime_press(&mut runtime, Key::Down);
+        settle_frames(&mut runtime, 120);
+        let selected = runtime.state.selected.expect("selected row");
+        assert_eq!(selected.region, 4);
+        let row = element(&runtime, &row_widget_key(selected))
+            .expect("selected row mounted")
+            .rect;
+        let list = element(&runtime, "transcript").expect("transcript").rect;
+        assert!(row[1] >= list[1] - 1.0 && row[1] + row[3] <= list[1] + list[3] + 1.0);
     }
 
     #[test]
