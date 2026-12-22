@@ -7521,6 +7521,8 @@ mod tests {
         row.span.start()
     }
 
+    type BodyRuns = BTreeMap<String, Vec<(Range<usize>, rune::Color, rune::TextStyle)>>;
+
     fn row_in_region(runtime: &rune::Runtime<UiState>, region: usize) -> DisplayRow {
         runtime
             .state
@@ -7529,13 +7531,11 @@ mod tests {
             .iter()
             .find(|row| row.id.region == region)
             .cloned()
-            .unwrap_or_else(|| panic!("no row for region {region}"))
+            .expect("row for region")
     }
 
     fn click_element(runtime: &mut rune::Runtime<UiState>, key: &str) {
-        let rect = element(runtime, key)
-            .unwrap_or_else(|| panic!("missing element {key}"))
-            .rect;
+        let rect = element(runtime, key).expect("element").rect;
         let x = rect[0] + rect[2] * 0.5;
         let y = rect[1] + rect[3] * 0.5;
         runtime.pointer_move(x, y);
@@ -7578,12 +7578,10 @@ mod tests {
         runtime.state.settings.view.theme.resolve(true).tokens
     }
 
-    fn body_runs(
-        runtime: &mut rune::Runtime<UiState>,
-    ) -> BTreeMap<String, Vec<(Range<usize>, rune::Color, rune::TextStyle)>> {
+    fn body_runs(runtime: &mut rune::Runtime<UiState>) -> BodyRuns {
         let frame = runtime.frame_snapshot(0.0);
         let elements = runtime.elements();
-        let mut rows: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        let mut rows: BodyRuns = BTreeMap::new();
         for command in frame.snapshot.commands {
             let rune::PaintCommand::Text(run) = command else {
                 continue;
@@ -7619,11 +7617,7 @@ mod tests {
         rows
     }
 
-    fn color_at(
-        runs: &BTreeMap<String, Vec<(Range<usize>, rune::Color, rune::TextStyle)>>,
-        row: &str,
-        byte: usize,
-    ) -> rune::Color {
+    fn color_at(runs: &BodyRuns, row: &str, byte: usize) -> rune::Color {
         runs.get(row)
             .and_then(|row_runs| {
                 row_runs
@@ -7631,16 +7625,11 @@ mod tests {
                     .find(|(bytes, _, _)| bytes.contains(&byte))
                     .map(|(_, color, _)| *color)
             })
-            .unwrap_or_else(|| panic!("no body color for {row} at byte {byte}"))
+            .expect("body color")
     }
 
-    fn single_style(
-        runs: &BTreeMap<String, Vec<(Range<usize>, rune::Color, rune::TextStyle)>>,
-        row: &str,
-    ) -> rune::TextStyle {
-        let row_runs = runs
-            .get(row)
-            .unwrap_or_else(|| panic!("no body runs for {row}"));
+    fn single_style(runs: &BodyRuns, row: &str) -> rune::TextStyle {
+        let row_runs = runs.get(row).expect("body runs");
         assert!(!row_runs.is_empty(), "no body runs for {row}");
         let style = row_runs[0].2;
         for (_, _, other) in row_runs {
@@ -7652,11 +7641,9 @@ mod tests {
     fn assert_centered(runtime: &rune::Runtime<UiState>, id: RowKey) {
         let key = row_widget_key(id);
         let scroller = element(runtime, "transcript")
-            .unwrap_or_else(|| panic!("no transcript scroller"))
+            .expect("transcript scroller")
             .rect;
-        let row = element(runtime, &key)
-            .unwrap_or_else(|| panic!("row {key} is not mounted"))
-            .rect;
+        let row = element(runtime, &key).expect("row mounted").rect;
         let row_center = row[1] + row[3] * 0.5;
         let view_center = scroller[1] + scroller[3] * 0.5;
         let (offset, max) = transcript_scroll(runtime);
@@ -8647,7 +8634,7 @@ mod tests {
         let (offset_hidden, _) = transcript_scroll(&runtime);
         assert!((offset_hidden - offset_before).abs() <= 2.0);
         let runs = body_runs(&mut runtime);
-        for (_, row_runs) in &runs {
+        for row_runs in runs.values() {
             for (_, ink, _) in row_runs {
                 assert_eq!(*ink, color(t.ink_muted));
             }
@@ -8856,6 +8843,11 @@ mod tests {
             color_at(&runs, &row_widget_key(row56.id), 0),
             color(t.ink_primary)
         );
+        let row70 = row_in_region(&runtime, 70);
+        move_clock(&mut runtime, &fake, row70.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        let (after_far, _) = transcript_scroll(&runtime);
+        assert!((after_far - after_wheel).abs() <= 2.0);
 
         runtime.update(|state, _| state.selected = Some(row25.id));
         runtime_press(&mut runtime, Key::Enter);
@@ -8872,13 +8864,13 @@ mod tests {
         settle_frames(&mut runtime, 90);
         assert_centered(&runtime, row25.id);
         let (before_fling, _) = transcript_scroll(&runtime);
-        runtime.update(|_, tx| tx.fling("transcript", [0.0, -900.0]));
+        runtime.update(|_, tx| tx.fling("transcript", [0.0, 900.0]));
         settle_frames(&mut runtime, 240);
         let (after_fling, _) = transcript_scroll(&runtime);
         assert!((after_fling - before_fling).abs() > 0.01);
-        let row26 = row_in_region(&runtime, 26);
-        move_clock(&mut runtime, &fake, row26.span.start().after(1_000));
-        settle_frames(&mut runtime, 60);
+        let row35 = row_in_region(&runtime, 35);
+        move_clock(&mut runtime, &fake, row35.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
         let (after_advance, _) = transcript_scroll(&runtime);
         assert!((after_advance - after_fling).abs() <= 2.0);
     }
