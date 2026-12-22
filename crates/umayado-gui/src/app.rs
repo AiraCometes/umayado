@@ -940,7 +940,7 @@ impl UiState {
             self.dismiss_filter_menu(tx);
         } else if self.screen == ActiveScreen::Workspace && self.filter_control_visible() {
             self.filter_menu_open = true;
-            tx.focus("filter-option-all", tx.focus_visible());
+            tx.focus("filter-option-all", tx.by_keys());
         }
     }
 
@@ -952,7 +952,7 @@ impl UiState {
         let was_shown = self.filter_list_shown();
         self.filter_menu_open = false;
         if was_shown {
-            tx.focus("filter-trigger", tx.focus_visible());
+            tx.focus("filter-trigger", tx.by_keys());
         }
     }
 
@@ -5275,6 +5275,24 @@ mod tests {
         assert!(
             !option.focus_visible,
             "pointer open kept keyboard focus visible"
+        );
+
+        let mut runtime = scroll_fixture();
+        runtime.click("filter-trigger");
+        settle_frames(&mut runtime, 4);
+        runtime_press(&mut runtime, Key::Escape);
+        let trigger = element(&runtime, "filter-trigger").expect("trigger");
+        assert!(trigger.focused);
+        assert!(
+            trigger.focus_visible,
+            "Escape after a mouse open hid the focus ring"
+        );
+        runtime_press(&mut runtime, Key::Enter);
+        let option = element(&runtime, "filter-option-all").expect("first option");
+        assert!(option.focused);
+        assert!(
+            option.focus_visible,
+            "Enter after a mouse close hid the focus ring"
         );
     }
 
