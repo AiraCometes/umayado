@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rune::{AppHandle, Player, PlayerState, Waker};
-use umayado_ui_model::listen::{AudioCommand, ClockOffset, Observed, PlayerTime, Unplayable};
+use umayado_ui_model::listen::{
+    AudioCommand, ClockOffset, Observed, PlayerClock, PlayerTime, Unplayable,
+};
 
 use crate::app::UiState;
 
 pub(crate) trait AudioOut {
-    fn clock(&self) -> PlayerTime;
+    fn clock(&self) -> PlayerClock;
     fn state(&self) -> Option<Observed>;
     fn run(&mut self, command: &AudioCommand);
 }
@@ -61,10 +63,16 @@ fn player_time(seconds: f64) -> PlayerTime {
 }
 
 impl AudioOut for RuneAudio {
-    fn clock(&self) -> PlayerTime {
+    fn clock(&self) -> PlayerClock {
         self.player
             .as_ref()
-            .map_or(PlayerTime(0), |player| player_time(player.time()))
+            .map_or(PlayerClock::default(), |player| {
+                let seeking = player.is_seeking();
+                PlayerClock {
+                    time: player_time(player.time()),
+                    seeking,
+                }
+            })
     }
 
     fn state(&self) -> Option<Observed> {
@@ -121,6 +129,7 @@ impl AudioOut for RuneAudio {
 
 pub(crate) struct FakeAudioState {
     pub(crate) clock: PlayerTime,
+    pub(crate) seeking: bool,
     pub(crate) state: Option<Observed>,
     pub(crate) commands: Vec<AudioCommand>,
     pub(crate) auto_open: bool,
@@ -134,6 +143,7 @@ impl Default for FakeAudioState {
     fn default() -> Self {
         Self {
             clock: PlayerTime(0),
+            seeking: false,
             state: None,
             commands: Vec::new(),
             auto_open: true,
@@ -157,8 +167,12 @@ impl FakeAudio {
 }
 
 impl AudioOut for FakeAudio {
-    fn clock(&self) -> PlayerTime {
-        self.shared.borrow().clock
+    fn clock(&self) -> PlayerClock {
+        let state = self.shared.borrow();
+        PlayerClock {
+            time: state.clock,
+            seeking: state.seeking,
+        }
     }
 
     fn state(&self) -> Option<Observed> {
@@ -172,6 +186,7 @@ impl AudioOut for FakeAudio {
             AudioCommand::Open => {
                 state.opened = false;
                 state.playing = false;
+                state.seeking = false;
                 state.state = None;
                 let blocked = if state.precheck {
                     state.path.as_deref().and_then(unplayable_before_open)
@@ -187,7 +202,9 @@ impl AudioOut for FakeAudio {
                     }
                 }
             }
-            AudioCommand::Seek(_) => {}
+            AudioCommand::Seek(_) => {
+                state.seeking = true;
+            }
             AudioCommand::Play => {
                 state.playing = true;
                 state.state = None;

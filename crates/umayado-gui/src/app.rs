@@ -7573,6 +7573,7 @@ mod tests {
         let seek = seek_time(start, Lead::MEASURED.from_stopped, ClockOffset(0));
         let clock = PlayerTime(seek.0 + 1_500_000);
         fake.borrow_mut().clock = clock;
+        fake.borrow_mut().seeking = false;
         settle_frames(&mut runtime, 4);
         runtime_press(&mut runtime, Key::Text("p".into()));
         assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
@@ -7601,6 +7602,7 @@ mod tests {
         let seek = seek_time(start, Lead::MEASURED.from_stopped, ClockOffset(0));
         let clock = PlayerTime(seek.0 + 200_000);
         fake.borrow_mut().clock = clock;
+        fake.borrow_mut().seeking = false;
         settle_frames(&mut runtime, 4);
         runtime_press(&mut runtime, Key::Text("p".into()));
         assert_eq!(take_commands(&fake), vec![AudioCommand::Pause]);
@@ -7624,12 +7626,34 @@ mod tests {
     }
 
     #[test]
+    fn a_backward_seek_follows_the_clock_once_the_player_lands() {
+        let (mut runtime, fake) = playback_fixture();
+        let later = start_row_playback(&mut runtime, &fake, 2);
+        let first_seek = seek_time(later, Lead::MEASURED.from_stopped, ClockOffset(0));
+        let old_clock = PlayerTime(first_seek.0 + 3_000_000);
+        fake.borrow_mut().clock = old_clock;
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        let earlier = visible_row(&runtime, 0);
+        click_row(&mut runtime, &earlier);
+        let late = PlayerTime(old_clock.0 + 5_000_000);
+        fake.borrow_mut().clock = late;
+        fake.borrow_mut().seeking = false;
+        settle_frames(&mut runtime, 4);
+        assert_eq!(
+            runtime.state.listening.heard_at(late),
+            Some(heard_pos(late, ClockOffset(0)))
+        );
+    }
+
+    #[test]
     fn pausing_right_after_choosing_a_row_uses_the_new_row_not_the_stale_clock() {
         let (mut runtime, fake) = playback_fixture();
         let first = start_row_playback(&mut runtime, &fake, 2);
         let first_seek = seek_time(first, Lead::MEASURED.from_stopped, ClockOffset(0));
         let old_clock = PlayerTime(first_seek.0 + 3_000_000);
         fake.borrow_mut().clock = old_clock;
+        fake.borrow_mut().seeking = false;
         settle_frames(&mut runtime, 4);
         let earlier = visible_row(&runtime, 0);
         let earlier_start = earlier.span.start();
@@ -7968,6 +7992,7 @@ mod tests {
             ClockOffset(0),
         );
         fake.borrow_mut().clock = PlayerTime(seek.0 + 60_000_000);
+        fake.borrow_mut().seeking = false;
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.listening.is_playing());
         runtime.update(|state, _| state.toggle_speaker(2));
