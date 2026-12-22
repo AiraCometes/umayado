@@ -291,16 +291,24 @@ enum Following {
     Off,
     On {
         row: Option<RowKey>,
+        fresh: bool,
     },
 }
 
 impl Following {
     fn start(&mut self) {
-        *self = Self::On { row: None };
+        *self = Self::On {
+            row: None,
+            fresh: true,
+        };
     }
 
     fn stop(&mut self) {
         *self = Self::Off;
+    }
+
+    fn is_on(self) -> bool {
+        matches!(self, Self::On { .. })
     }
 }
 
@@ -437,6 +445,8 @@ pub(crate) struct UiState {
     file_dialog_open: bool,
     heard: Option<Heard>,
     following: Following,
+    pressed: Option<RowKey>,
+    scroll_at_end: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -625,6 +635,8 @@ impl UiState {
             file_dialog_open: false,
             heard: None,
             following: Following::Off,
+            pressed: None,
+            scroll_at_end: false,
         };
         if prepare_demo {
             state.prepare_demo_inputs();
@@ -802,7 +814,7 @@ impl UiState {
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
         let typed = self.sync_output_name_from_edit();
         let changed = self.flush_replay_if_due(now);
-        let playback_changed = self.poll_playback();
+        let playback_changed = self.poll_playback(tx);
         self.follow_heard(tx);
         self.arm_replay_wake_at(tx, now);
         if self.listening.is_playing() {
@@ -811,14 +823,14 @@ impl UiState {
         typed || changed || playback_changed
     }
 
-    fn poll_playback(&mut self) -> bool {
+    fn poll_playback(&mut self, tx: &mut Tx) -> bool {
         let observing = matches!(
             self.listening.transport(),
             Transport::Playing { .. } | Transport::Paused { .. }
         );
         if !observing {
             let changed = self.heard.take().is_some();
-            self.following.stop();
+            self.end_following(tx, true);
             return changed;
         }
         let before = std::mem::discriminant(self.listening.transport());
@@ -844,15 +856,28 @@ impl UiState {
             changed = true;
         }
         if !self.listening.is_playing() {
-            self.following.stop();
+            self.end_following(tx, true);
         }
         changed || std::mem::discriminant(self.listening.transport()) != before
+    }
+
+    fn end_following(&mut self, tx: &mut Tx, stop_scroll: bool) {
+        if !self.following.is_on() {
+            return;
+        }
+        self.following.stop();
+        if stop_scroll {
+            tx.stop_scroll("transcript");
+        }
+        if self.scroll_at_end {
+            tx.scroll_to_bottom_instant("transcript");
+        }
     }
 
     fn heard_now(&self, clock: PlayerTime) -> Option<Heard> {
         let at = self.listening.heard_at(clock)?;
         let rows = self.projection.rows();
-        let index = heard_row(rows, at)?;
+        let index = heard_row(rows, at, self.pressed)?;
         if self.shown.binary_search(&index).is_err() {
             return None;
         }
@@ -865,17 +890,29 @@ impl UiState {
 
     fn follow_heard(&mut self, tx: &mut Tx) {
         if !self.listening.is_playing() {
-            self.following.stop();
+            self.end_following(tx, true);
             return;
         }
-        let Following::On { row } = &mut self.following else {
+        let Following::On { row, fresh } = &mut self.following else {
             return;
         };
+        let fresh = std::mem::replace(fresh, false);
+        if fresh {
+            tx.stop_scroll("transcript");
+        }
         let Some(heard) = self.heard else {
-            *row = None;
+            if row.is_some() {
+                if !fresh {
+                    tx.stop_scroll("transcript");
+                }
+                *row = None;
+            }
             return;
         };
         if *row != Some(heard.row) {
+            if !fresh {
+                tx.stop_scroll("transcript");
+            }
             *row = Some(heard.row);
             tx.release_stick_bottom("transcript");
             tx.scroll_center_unless_visible_in("transcript", row_widget_key(heard.row));
@@ -926,13 +963,12 @@ impl UiState {
         self.run_audio_commands(commands);
         if self.listening.is_playing() {
             self.following.start();
-        } else {
-            self.following.stop();
         }
     }
 
     fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
         self.selected = Some(id);
+        self.pressed = Some(id);
         self.request_playback(Intent::PlayFrom(start));
     }
 
@@ -944,6 +980,7 @@ impl UiState {
             return false;
         };
         let start = row.span.start();
+        self.pressed = Some(id);
         self.request_playback(Intent::PlayFrom(start));
         true
     }
@@ -955,7 +992,7 @@ impl UiState {
         self.listen_path = path.clone();
         self.audio = self.new_audio(path);
         self.heard = None;
-        self.following.stop();
+        self.pressed = None;
     }
 
     fn restart_listening(&mut self) {
@@ -1425,7 +1462,7 @@ impl UiState {
         if self.shown.is_empty() {
             return;
         }
-        self.following.stop();
+        self.end_following(tx, true);
         let rows = self.projection.rows();
         let last = self.shown.len().saturating_sub(1);
         let current = self.selected.and_then(|id| {
@@ -2714,10 +2751,12 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
-        .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, _tx: &mut Tx| {
+        .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, tx: &mut Tx| {
+            state.scroll_at_end = pos.offset[1] >= pos.max[1] - 0.5;
             if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
-                state.following.stop();
+                state.end_following(tx, false);
             }
+            tx.live_only();
         })
         .child(list);
 
@@ -7560,17 +7599,19 @@ mod tests {
         row
     }
 
+    fn set_fake_clock(fake: &Rc<RefCell<FakeAudioState>>, at: SamplePos) {
+        let clock = seek_time(at, 0, ClockOffset(0));
+        let mut state = fake.borrow_mut();
+        state.clock = clock;
+        state.seeking = false;
+    }
+
     fn move_clock(
         runtime: &mut rune::Runtime<UiState>,
         fake: &Rc<RefCell<FakeAudioState>>,
         at: SamplePos,
     ) {
-        let clock = seek_time(at, 0, ClockOffset(0));
-        {
-            let mut state = fake.borrow_mut();
-            state.clock = clock;
-            state.seeking = false;
-        }
+        set_fake_clock(fake, at);
         settle_frames(runtime, 30);
     }
 
@@ -8933,6 +8974,11 @@ mod tests {
 
         runtime_press(&mut runtime, Key::Up);
         settle_frames(&mut runtime, 30);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(false));
+        let (offset_stopped, _) = transcript_scroll(&runtime);
+        assert!((offset_stopped - offset_after).abs() <= 1.0);
+
+        let (mut runtime, _fake) = running_playback_fixture();
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
         settle_frames(&mut runtime, 4);
         assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
@@ -9072,6 +9118,236 @@ mod tests {
         assert_eq!(runtime.state.following, Following::Off);
         let commands = take_commands(&fake);
         assert!(commands.contains(&AudioCommand::Pause));
+    }
+
+    fn same_start_fixture() -> (rune::Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
+        use umayado_core::speakers::Recognition;
+
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+        let handle = rune::App::new(spec).handle();
+        let mut state = UiState::new(handle, host_for(true), None, false, None);
+        let fake = state.enable_fake_audio();
+        state.load_completed_fixture();
+        state.reset_transcript(Mode::Plain);
+        for (start, end, text) in [(32_000, 64_000, "A"), (32_000, 48_000, "B")] {
+            let span = Span::new(SamplePos::new(start), SamplePos::new(end)).unwrap();
+            state.projection.apply(Fact::RegionHeard(HeardRegion {
+                span,
+                heard: Recognition::from(text.to_owned()),
+            }));
+        }
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        runtime.poll = Some(poll);
+        runtime.on_key = Some(on_key);
+        settle_frames(&mut runtime, 4);
+        (runtime, fake)
+    }
+
+    #[test]
+    fn pressed_row_wins_a_start_tie_for_click_and_enter() {
+        let (mut runtime, fake) = same_start_fixture();
+        let t = theme_tokens(&runtime);
+        click_row_in_region(&mut runtime, &fake, 1);
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-1-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_muted));
+        assert_eq!(runtime.state.selected, Some(RowKey { region: 1, line: 0 }));
+
+        let (mut runtime, _fake) = same_start_fixture();
+        runtime_press(&mut runtime, Key::Down);
+        runtime_press(&mut runtime, Key::Down);
+        assert_eq!(runtime.state.selected, Some(RowKey { region: 1, line: 0 }));
+        runtime_press(&mut runtime, Key::Enter);
+        settle_frames(&mut runtime, 30);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, "row-1-0", 0), color(t.ink_primary));
+        assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_muted));
+    }
+
+    #[test]
+    fn hiding_the_followed_row_stops_the_following_glide() {
+        let (mut runtime, fake) = playback_fixture();
+        runtime.set_viewport((1000.0, 400.0), 1.0);
+        runtime.update(|state, _| state.toggle_speaker(2));
+        settle_frames(&mut runtime, 4);
+        click_row_in_region(&mut runtime, &fake, 1);
+        let visible = row_in_region(&runtime, 25);
+        assert!(matches!(visible.speaker, RowSpeaker::Single(2)));
+        let (_, max) = transcript_scroll(&runtime);
+        assert!(max > 100.0, "filtered list must overflow: max={max}");
+        set_fake_clock(&fake, visible.span.start().after(1_000));
+        settle_frames(&mut runtime, 2);
+        let (offset_mid, _) = transcript_scroll(&runtime);
+        assert!(offset_mid > 0.0, "following glide did not start");
+
+        let hidden = row_in_region(&runtime, 26);
+        assert!(matches!(hidden.speaker, RowSpeaker::Single(1)));
+        set_fake_clock(&fake, hidden.span.start().after(1_000));
+        settle_frames(&mut runtime, 2);
+        let (offset_gone, _) = transcript_scroll(&runtime);
+        settle_frames(&mut runtime, 30);
+        let t = theme_tokens(&runtime);
+        let runs = body_runs(&mut runtime);
+        for row_runs in runs.values() {
+            for (_, ink, _) in row_runs {
+                assert_eq!(*ink, color(t.ink_muted));
+            }
+        }
+        settle_frames(&mut runtime, 60);
+        let (offset_later, _) = transcript_scroll(&runtime);
+        assert!(
+            (offset_later - offset_gone).abs() <= 2.0,
+            "glide kept going after the row went away: {offset_gone:.2} -> {offset_later:.2}"
+        );
+    }
+
+    #[test]
+    fn starting_playback_during_momentum_ends_the_coast_and_keeps_following() {
+        let (mut runtime, fake) = playback_fixture();
+        let row3 = row_in_region(&runtime, 3);
+        runtime.update(|state, _| state.selected = Some(row3.id));
+        let (before_fling, _) = transcript_scroll(&runtime);
+        runtime.fling(500.0, 400.0, -1_500.0);
+        settle_frames(&mut runtime, 1);
+        let (coasting, _) = transcript_scroll(&runtime);
+        assert!(coasting > before_fling + 0.5, "fling did not coast");
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(runtime.state.listening.is_playing());
+        settle_frames(&mut runtime, 2);
+        let (stopped, _) = transcript_scroll(&runtime);
+        settle_frames(&mut runtime, 30);
+        let (later, _) = transcript_scroll(&runtime);
+        assert!(
+            (later - stopped).abs() <= 2.0,
+            "coast kept going after playback started: {stopped:.2} -> {later:.2}"
+        );
+        let far = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, far.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
+    }
+
+    #[test]
+    fn pausing_following_at_the_bottom_resticks_for_new_rows() {
+        let (mut runtime, fake) = running_playback_fixture();
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        let bottom = bottom_visible_row(&runtime);
+        click_row(&mut runtime, &bottom);
+        let _ = take_commands(&fake);
+        settle_frames(&mut runtime, 30);
+        runtime_press(&mut runtime, Key::Text("p".into()));
+        settle_frames(&mut runtime, 30);
+        assert!(!runtime.state.listening.is_playing());
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        let (_, max_before) = transcript_scroll(&runtime);
+        bump_rows(&mut runtime, 3);
+        settle_frames(&mut runtime, 30);
+        let (offset, max_after) = transcript_scroll(&runtime);
+        assert!(max_after > max_before + 5.0);
+        assert!(
+            (offset - max_after).abs() <= 1.0,
+            "new rows did not stay in view after pausing: {offset:.2}/{max_after:.2}"
+        );
+    }
+
+    #[test]
+    fn hand_scrolling_does_not_rebuild_the_view() {
+        let mut runtime = scroll_fixture();
+        settle_frames(&mut runtime, 4);
+        let (offset_before, _) = transcript_scroll(&runtime);
+        let before = runtime.frame_damage().commit;
+        runtime.wheel(500.0, 400.0, 0.25);
+        settle_frames(&mut runtime, 4);
+        let (offset_after, max_after) = transcript_scroll(&runtime);
+        assert!(
+            (offset_after - offset_before).abs() > 0.05,
+            "wheel did not move: {offset_before:.2} -> {offset_after:.2} max={max_after:.2}"
+        );
+        let damage = runtime.frame_damage();
+        assert_eq!(
+            damage.commit, before,
+            "scrolling rebuilt the view: {:?}",
+            damage.rebuilt
+        );
+    }
+
+    #[test]
+    fn following_ending_at_the_bottom_with_arrows_or_end_resticks() {
+        let (mut runtime, fake) = running_playback_fixture();
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+        settle_frames(&mut runtime, 4);
+        let bottom = bottom_visible_row(&runtime);
+        click_row(&mut runtime, &bottom);
+        let _ = take_commands(&fake);
+        settle_frames(&mut runtime, 30);
+        runtime_press(&mut runtime, Key::Up);
+        settle_frames(&mut runtime, 30);
+        assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+        let (_, max_before) = transcript_scroll(&runtime);
+        bump_rows(&mut runtime, 2);
+        settle_frames(&mut runtime, 30);
+        let (offset, max_after) = transcript_scroll(&runtime);
+        assert!(max_after > max_before + 5.0);
+        assert!((offset - max_after).abs() <= 1.0);
+
+        for observed in [
+            Observed::Ended,
+            Observed::Unplayable(Unplayable::Failed("boom".to_owned())),
+        ] {
+            let (mut runtime, fake) = running_playback_fixture();
+            runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+            settle_frames(&mut runtime, 4);
+            let bottom = bottom_visible_row(&runtime);
+            click_row(&mut runtime, &bottom);
+            let _ = take_commands(&fake);
+            settle_frames(&mut runtime, 30);
+            fake.borrow_mut().state = Some(observed);
+            settle_frames(&mut runtime, 30);
+            assert!(!runtime.state.listening.is_playing());
+            assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+            let (_, max_before) = transcript_scroll(&runtime);
+            bump_rows(&mut runtime, 2);
+            settle_frames(&mut runtime, 30);
+            let (offset, max_after) = transcript_scroll(&runtime);
+            assert!(max_after > max_before + 5.0);
+            assert!((offset - max_after).abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn starting_playback_during_wheel_ease_ends_it_and_keeps_following() {
+        let (mut runtime, fake) = playback_fixture();
+        let row3 = row_in_region(&runtime, 3);
+        runtime.update(|state, _| state.selected = Some(row3.id));
+        let (before_wheel, _) = transcript_scroll(&runtime);
+        runtime.wheel_event(
+            rune::WheelEvent::new(0.0, -100.0)
+                .at(500.0, 400.0)
+                .notch(true),
+        );
+        settle_frames(&mut runtime, 1);
+        let (easing, _) = transcript_scroll(&runtime);
+        assert!(easing > before_wheel + 0.5, "wheel did not ease");
+        runtime_press(&mut runtime, Key::Enter);
+        assert!(runtime.state.listening.is_playing());
+        settle_frames(&mut runtime, 2);
+        let (stopped, _) = transcript_scroll(&runtime);
+        settle_frames(&mut runtime, 30);
+        let (later, _) = transcript_scroll(&runtime);
+        assert!(
+            (later - stopped).abs() <= 2.0,
+            "wheel ease kept going after playback started: {stopped:.2} -> {later:.2}"
+        );
+        let far = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, far.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, far.id);
     }
 
     #[test]
