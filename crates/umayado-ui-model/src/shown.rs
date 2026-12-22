@@ -383,6 +383,8 @@ mod tests {
         assert_eq!(heard_row(&rows, SamplePos::new(30)), Some(0));
         let same = vec![row_at(1, 0, 10, 30), row_at(0, 0, 10, 30)];
         assert_eq!(heard_row(&same, SamplePos::new(30)), Some(1));
+        let reversed = vec![row_at(0, 0, 10, 30), row_at(1, 0, 10, 30)];
+        assert_eq!(heard_row(&reversed, SamplePos::new(30)), Some(0));
         let rows = vec![row_at(2, 0, 50, 50), row_at(3, 0, 0, 100)];
         assert_eq!(heard_row(&rows, SamplePos::new(50)), Some(1));
         let empty_only = vec![row_at(0, 0, 50, 50)];

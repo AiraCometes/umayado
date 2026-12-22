@@ -377,12 +377,10 @@ impl Labels {
                 let lead = raw.len() - raw.trim_start().len();
                 let mut tokens = Vec::new();
                 let mut at = 0;
-                for token in heard
-                    .tokens()
-                    .iter()
-                    .filter(|token| token.text_end > start && token.text_end <= end)
-                {
-                    let text_end = (token.text_end - start)
+                for token in heard.tokens().iter().filter(|token| token.text_end <= end) {
+                    let text_end = token
+                        .text_end
+                        .saturating_sub(start)
                         .saturating_sub(lead)
                         .min(text.len());
                     if text_end > at {

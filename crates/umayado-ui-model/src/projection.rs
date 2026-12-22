@@ -110,8 +110,13 @@ impl DisplayRow {
                 reached = reached.max(token.text_end.min(self.text.len()));
             }
         }
-        while !self.text.is_char_boundary(reached) {
-            reached -= 1;
+        if !self.text.is_char_boundary(reached) {
+            loop {
+                reached = reached.saturating_sub(1);
+                if self.text.is_char_boundary(reached) {
+                    break;
+                }
+            }
         }
         reached
     }
@@ -423,6 +428,38 @@ mod tests {
                     text_end: 10,
                 },
             ]
+        );
+        assert_rising_tokens(row);
+    }
+
+    #[test]
+    fn pending_rows_do_not_duplicate_tokens_clamped_at_the_trimmed_end() {
+        let mut live = TranscriptProjection::new(Mode::Diarized);
+        live.apply(Fact::RegionHeard(HeardRegion {
+            span: span(0, 100),
+            heard: Recognition::new(
+                " はい ".to_owned(),
+                vec![
+                    Token {
+                        span: span(0, 1),
+                        text_end: 7,
+                    },
+                    Token {
+                        span: span(1, 2),
+                        text_end: 8,
+                    },
+                ],
+            )
+            .unwrap(),
+        }));
+        let row = &live.rows()[0];
+        assert_eq!(row.text, "はい");
+        assert_eq!(
+            row.tokens,
+            [Token {
+                span: span(0, 1),
+                text_end: 6,
+            }]
         );
         assert_rising_tokens(row);
     }

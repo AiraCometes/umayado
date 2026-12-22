@@ -95,6 +95,33 @@ fn a_line_keeps_when_it_was_said_and_who_said_it() {
 }
 
 #[test]
+fn tokens_ending_in_trimmed_blanks_do_not_duplicate() {
+    let heard = Recognition::new(
+        " はい ".to_owned(),
+        vec![
+            Token {
+                span: span(0, 1),
+                text_end: 7,
+            },
+            Token {
+                span: span(1, 2),
+                text_end: 8,
+            },
+        ],
+    )
+    .unwrap();
+    let lines = Labels::new(&[]).attribute(span(0, 10), &heard);
+    assert_eq!(
+        lines[0].tokens,
+        [Token {
+            span: span(0, 1),
+            text_end: 6,
+        }]
+    );
+    assert_eq!(lines[0].text, "はい");
+}
+
+#[test]
 fn a_pause_inside_a_sentence_does_not_split_it() {
     let turns = [turn(0, 900, 0), turn(1_100, 2_000, 0)];
     let heard = heard(&[(0, 1_000, "よ"), (1_000, 2_000, "ろしく")]);
