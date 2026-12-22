@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rune::text::installed_families;
 use rune::{AppHandle, FramePixels, Key, KeyEvent, Mods, Tx, WindowHandle};
 use umayado_ui_model::layout::{FontConfig, ViewPreset};
+use umayado_ui_model::listen::Unplayable;
 use umayado_ui_model::session::UiAction;
 use umayado_ui_model::theme::{PaletteId, ThemeMode};
 
@@ -59,6 +60,7 @@ fn run_capture(
 
     resize(window, 1000.0, 700.0);
     update(handle, |state| {
+        state.enable_fake_audio();
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
     });
     settle(170);
@@ -213,6 +215,30 @@ fn run_capture(
         |probe| probe.running && probe.provisional >= 1,
     )?;
     shot(handle, out_dir, "04-streaming-taku-light-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "streaming at 640",
+        |probe| probe.running && probe.provisional >= 1,
+    )?;
+    shot(handle, out_dir, "04b-streaming-taku-light-640x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(150);
+    shot(handle, out_dir, "04c-streaming-taku-dark-640x700.png")?;
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "streaming back at 1000",
+        |probe| probe.running && probe.provisional >= 1,
+    )?;
 
     check_scroll_behavior(handle, gate)?;
 
@@ -668,6 +694,52 @@ fn run_capture(
         out_dir,
         "45-filter-list-keyboard-middle-dark-1000x700.png",
     )?;
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_play_row(1);
+    });
+    settle(200);
+    shot(handle, out_dir, "47-playing-taku-light-1000x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot(handle, out_dir, "48-playing-taku-dark-1000x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_toggle_playback();
+    });
+    settle(180);
+    shot(handle, out_dir, "49-paused-taku-light-1000x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot(handle, out_dir, "50-paused-taku-dark-1000x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_unplayable(Unplayable::Format);
+    });
+    settle(180);
+    shot(handle, out_dir, "51-unplayable-ogg-light-1000x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot(handle, out_dir, "52-unplayable-ogg-dark-1000x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_unplayable(Unplayable::Missing);
+    });
+    settle(180);
+    shot(handle, out_dir, "53-unplayable-missing-light-1000x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot(handle, out_dir, "54-unplayable-missing-dark-1000x700.png")?;
 
     update(handle, |state| {
         state.set_capture_view(
