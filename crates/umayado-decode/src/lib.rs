@@ -1210,6 +1210,52 @@ mod tests {
         assert_eq!(correlate_offset(&tone, &tone), None);
     }
 
+    /// What each step of the measurement saw, for a machine that disagrees.
+    #[cfg(all(windows, not(miri)))]
+    fn offset_report(path: &Path) -> String {
+        let packets = |at_sec: Option<f64>| {
+            let (reader, ..) = MediaFoundationReader::open(path)?;
+            let Reader::MediaFoundation(mut reader) = reader else {
+                return Err(Failure::NoAudioTrack);
+            };
+            if let Some(at_sec) = at_sec {
+                reader.seek(at_sec)?;
+            }
+            let mut frames = Vec::new();
+            let steps: Vec<_> = (0..4)
+                .map(|_| {
+                    frames.clear();
+                    (reader.next(&mut frames), frames.len())
+                })
+                .collect();
+            Ok(steps)
+        };
+        let mut reference = Vec::new();
+        let read = AudioSource::open(path).and_then(|mut source| {
+            while source.read(&mut reference)? {}
+            Ok(())
+        });
+        let mut report = format!(
+            "transcript side: {read:?}, {} samples\nfrom the start: {:?}\n",
+            reference.len(),
+            packets(None)
+        );
+        for at in OFFSET_SEEK_SAMPLES {
+            let Some(after) = reference.get(at..at + OFFSET_READ_SAMPLES) else {
+                continue;
+            };
+            let at_sec = at as f64 / f64::from(RATE);
+            let media = media_after_seek(path, at_sec);
+            report += &format!(
+                "after a seek to {at}: {:?}, {:?} samples, offset {:?}\n",
+                packets(Some(at_sec)),
+                media.as_ref().map(Vec::len),
+                media.and_then(|media| correlate_offset(after, &media))
+            );
+        }
+        report
+    }
+
     #[cfg(all(windows, not(miri)))]
     #[test]
     fn a_file_whose_edit_list_skips_1024_samples_measures_that_shift() {
@@ -1217,7 +1263,12 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("known_shift.m4a");
-        assert_eq!(playback_clock_offset(&path), Ok(-372));
+        assert_eq!(
+            playback_clock_offset(&path),
+            Ok(-372),
+            "{}",
+            offset_report(&path)
+        );
     }
 
     #[cfg(all(windows, not(miri)))]
@@ -1227,7 +1278,12 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("silent_start.m4a");
-        assert_eq!(playback_clock_offset(&path), Ok(-372));
+        assert_eq!(
+            playback_clock_offset(&path),
+            Ok(-372),
+            "{}",
+            offset_report(&path)
+        );
     }
 
     #[cfg(not(miri))]
