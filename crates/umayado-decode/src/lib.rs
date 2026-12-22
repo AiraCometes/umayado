@@ -1174,6 +1174,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[cfg_attr(miri, ignore = "a correlation per lag is too slow under Miri")]
     fn a_known_shift_comes_back_from_the_transcript_side() {
         let reference = noise_samples(RATE as usize * 3);
         for shift in [0_i64, 500, -700, 1_234] {
@@ -1188,6 +1189,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[cfg_attr(miri, ignore = "a correlation per lag is too slow under Miri")]
     fn silence_and_unrelated_sound_cannot_tell_the_offset() {
         let silence = vec![0.0_f32; RATE as usize * 3];
         assert_eq!(correlate_offset(&silence, &silence), None);
@@ -1198,6 +1200,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[cfg_attr(miri, ignore = "a correlation per lag is too slow under Miri")]
     fn a_steady_or_repeating_sound_cannot_tell_the_offset() {
         let steady = vec![0.3_f32; RATE as usize * 3];
         assert_eq!(correlate_offset(&steady, &steady), None);
@@ -1207,7 +1210,7 @@ mod tests {
         assert_eq!(correlate_offset(&tone, &tone), None);
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(miri)))]
     #[test]
     fn a_file_whose_edit_list_skips_1024_samples_measures_that_shift() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1217,7 +1220,7 @@ mod tests {
         assert_eq!(playback_clock_offset(&path), Ok(-372));
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, not(miri)))]
     #[test]
     fn a_recording_that_starts_in_silence_is_measured_where_the_sound_begins() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1227,6 +1230,7 @@ mod tests {
         assert_eq!(playback_clock_offset(&path), Ok(-372));
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn missing_and_unreadable_files_return_zero() {
         let missing = std::env::temp_dir().join(format!(
