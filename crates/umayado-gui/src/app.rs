@@ -2764,8 +2764,13 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
         .on_wheel(|state: &mut UiState, wheel, tx: &mut Tx| {
-            // Rune turns a wheel with Shift sideways, which leaves this list in place.
-            if wheel.dy != 0.0 && (!wheel.mods.shift || wheel.mods.ctrl) {
+            // Mirrors Rune's shift_scroll_delta: Shift turns a wheel sideways only when it has
+            // no horizontal part, and that leaves this list in place.
+            let sideways = wheel.mods.shift
+                && !wheel.mods.ctrl
+                && wheel.dx == 0.0
+                && (cfg!(not(target_os = "macos")) || !wheel.precise);
+            if wheel.dy != 0.0 && !sideways {
                 state.following.stop();
             }
             // Keep this handler on the gesture so a notch that continues it still ends following.
@@ -9629,6 +9634,30 @@ mod tests {
             after_second > after_first + 20.0,
             "second notch lost: {after_first:.2} -> {after_second:.2}"
         );
+        assert_eq!(runtime.state.following, Following::Off);
+    }
+
+    #[test]
+    fn a_diagonal_shift_wheel_turn_scrolls_and_ends_following() {
+        let (mut runtime, fake) = playback_fixture();
+        click_row_in_region(&mut runtime, &fake, 0);
+        let row25 = row_in_region(&runtime, 25);
+        move_clock(&mut runtime, &fake, row25.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert_centered(&runtime, row25.id);
+        let (before, _) = transcript_scroll(&runtime);
+
+        let mut turn = rune::WheelEvent::new(1.0, 100.0)
+            .at(500.0, 400.0)
+            .notch(true);
+        turn.mods.shift = true;
+        runtime.wheel_event(turn);
+        let next = row_in_region(&runtime, 26);
+        set_fake_clock(&fake, next.span.start().after(1_000));
+        settle_frames(&mut runtime, 90);
+        assert!(runtime.state.listening.is_playing());
+        let (after, _) = transcript_scroll(&runtime);
+        assert!(before - after > 50.0, "notch lost: {before} -> {after}");
         assert_eq!(runtime.state.following, Following::Off);
     }
 
