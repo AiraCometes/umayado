@@ -660,6 +660,27 @@ impl MediaFoundationReader {
         Ok((Reader::MediaFoundation(reader), timeline, duration))
     }
 
+    fn seek(&mut self, seconds: f64) -> Result<(), Failure> {
+        use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+        use windows::Win32::System::Variant::VT_I8;
+        let ticks = seconds.max(0.0) * 10_000_000.0;
+        let units = if ticks.is_finite() { ticks as i64 } else { 0 };
+        let mut value = PROPVARIANT::default();
+        // SAFETY: `value` is a live PROPVARIANT whose VT_I8 payload is set
+        // before the call and cleared on drop.
+        unsafe {
+            let inner = &mut *value.Anonymous.Anonymous;
+            inner.vt = VT_I8;
+            inner.Anonymous.hVal = units;
+            let format = windows::core::GUID::default();
+            self.reader
+                .SetCurrentPosition(&format, &value)
+                .map_err(mf)?;
+        }
+        self.ended = false;
+        Ok(())
+    }
+
     fn next(&mut self, frames: &mut Vec<f32>) -> Step {
         if self.ended {
             return Step::End;
@@ -845,7 +866,10 @@ impl Drop for ComGuard {
 }
 
 #[cfg(windows)]
-const OFFSET_READ_SECONDS: usize = 8;
+const OFFSET_READ_SAMPLES: usize = 26_400;
+
+#[cfg(windows)]
+const OFFSET_SEEK_SAMPLES: [usize; 3] = [78_400, 12_800, 41_600];
 
 #[cfg(windows)]
 pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
@@ -855,7 +879,7 @@ pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
     let Ok(mut source) = AudioSource::open(path) else {
         return Ok(0);
     };
-    let limit = RATE as usize * OFFSET_READ_SECONDS;
+    let limit = OFFSET_SEEK_SAMPLES[0] + OFFSET_READ_SAMPLES;
     let mut reference = Vec::new();
     loop {
         match source.read(&mut reference) {
@@ -868,13 +892,22 @@ pub fn playback_clock_offset(path: &Path) -> Result<i64, DecodeError> {
         }
     }
     reference.truncate(limit);
-    if reference.len() < RATE as usize / 2 {
-        return Ok(0);
+    for &at_samples in &OFFSET_SEEK_SAMPLES {
+        let Some(reference_after) = reference.get(at_samples..) else {
+            continue;
+        };
+        if reference_after.len() < OFFSET_READ_SAMPLES {
+            continue;
+        }
+        let at_sec = at_samples as f64 / f64::from(RATE);
+        let Some(media) = media_after_seek(path, at_sec) else {
+            continue;
+        };
+        if let Some(offset) = correlate_offset(reference_after, &media) {
+            return Ok(offset);
+        }
     }
-    let Some(media) = media_clock_samples(path, limit) else {
-        return Ok(0);
-    };
-    Ok(correlate_offset(&reference, &media).unwrap_or(0))
+    Ok(0)
 }
 
 #[cfg(not(windows))]
@@ -883,18 +916,18 @@ pub fn playback_clock_offset(_path: &Path) -> Result<i64, DecodeError> {
 }
 
 #[cfg(windows)]
-fn media_clock_samples(path: &Path, limit: usize) -> Option<Vec<f32>> {
+fn media_after_seek(path: &Path, at_sec: f64) -> Option<Vec<f32>> {
     let (reader, _timeline, _duration) = MediaFoundationReader::open(path).ok()?;
     let Reader::MediaFoundation(mut reader) = reader else {
         return None;
     };
     let rate = reader.rate.max(1);
-    let target = (limit as u64 * u64::from(rate) / u64::from(RATE)) as usize + rate as usize;
+    reader.seek(at_sec).ok()?;
+    let target_sec = at_sec + OFFSET_READ_SAMPLES as f64 / f64::from(RATE) + 0.1;
     let mut native = Vec::new();
     let mut frames = Vec::new();
-    let mut first_pts: Option<f64> = None;
-    let mut expected_next: Option<f64> = None;
-    while native.len() < target {
+    let mut cursor = at_sec;
+    while cursor < target_sec {
         frames.clear();
         match reader.next(&mut frames) {
             Step::Audio {
@@ -905,17 +938,35 @@ fn media_clock_samples(path: &Path, limit: usize) -> Option<Vec<f32>> {
                 if frames.is_empty() {
                     continue;
                 }
-                let time = pts as f64 / 10_000_000.0;
                 let chunk_rate = chunk_rate.max(1);
-                if first_pts.is_none() {
-                    first_pts = Some(time);
-                } else if let Some(expected) = expected_next
-                    && (time - expected).abs() > 0.05
-                {
+                let pts_sec = pts as f64 / 10_000_000.0;
+                let frames_len = frames.len();
+                let chunk_sec = frames_len as f64 / f64::from(chunk_rate);
+                if pts_sec + chunk_sec <= at_sec {
+                    continue;
+                }
+                if (pts_sec - cursor).abs() > 0.5 {
                     return None;
                 }
-                expected_next = Some(time + frames.len() as f64 / f64::from(chunk_rate));
-                native.extend_from_slice(&frames);
+                if pts_sec > cursor {
+                    let gap = ((pts_sec - cursor) * f64::from(chunk_rate))
+                        .round()
+                        .max(0.0) as usize;
+                    native.resize(native.len() + gap, 0.0);
+                    cursor = pts_sec;
+                }
+                let skip = if pts_sec < cursor {
+                    ((cursor - pts_sec) * f64::from(chunk_rate))
+                        .round()
+                        .max(0.0) as usize
+                } else {
+                    0
+                };
+                if skip >= frames_len {
+                    continue;
+                }
+                native.extend_from_slice(&frames[skip..]);
+                cursor = cursor.max(pts_sec) + (frames_len - skip) as f64 / f64::from(chunk_rate);
             }
             Step::End | Step::Truncated | Step::Failed(_) => break,
             Step::Resume { .. } => return None,
@@ -929,28 +980,7 @@ fn media_clock_samples(path: &Path, limit: usize) -> Option<Vec<f32>> {
     let mut resampled = Vec::new();
     stage.push(&native, &mut resampled).ok()?;
     stage.finish(&mut resampled).ok()?;
-    let first_pts = first_pts?;
-    let start = (first_pts * f64::from(RATE)).round();
-    if !start.is_finite() {
-        return None;
-    }
-    let start = start as i64;
-    let mut media = Vec::new();
-    if start > 0 {
-        let start = usize::try_from(start).ok()?;
-        if start > limit {
-            return None;
-        }
-        media.resize(start, 0.0);
-    } else if start < 0 {
-        let drop = usize::try_from(-start).ok()?;
-        if drop >= resampled.len() {
-            return None;
-        }
-        resampled.drain(..drop);
-    }
-    media.extend_from_slice(&resampled);
-    Some(media)
+    Some(resampled)
 }
 
 #[cfg(windows)]
