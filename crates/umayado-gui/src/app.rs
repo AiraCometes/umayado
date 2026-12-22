@@ -903,9 +903,6 @@ impl UiState {
     }
 
     fn follow_heard(&mut self, tx: &mut Tx) {
-        if self.shown.is_empty() {
-            return;
-        }
         let Following::On { row, fresh } = &mut self.following else {
             return;
         };
@@ -1153,9 +1150,6 @@ impl UiState {
         self.selected = None;
         self.visible = 0..0;
         self.filter_menu_open = false;
-        if self.following.is_on() {
-            self.following.start();
-        }
         self.refresh_shown();
     }
 
@@ -2755,6 +2749,11 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         .on_visible_rows(|state: &mut UiState, range: Range<usize>| {
             state.visible = range;
             false
+        })
+        .on_mount(|state: &mut UiState, tx: &mut Tx| {
+            if state.following.is_on() {
+                tx.release_stick_bottom("transcript");
+            }
         });
 
     let scroller = col()
