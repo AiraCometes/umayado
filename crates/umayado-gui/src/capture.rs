@@ -807,7 +807,7 @@ fn run_capture(
         });
         settle(160);
         update(handle, |state| state.capture_play_row(3));
-        settle(220);
+        wait_until_playing_heard(handle)?;
         update(handle, |state| state.capture_seek_row(3));
         settle(220);
         shot(handle, out_dir, name)?;
@@ -824,7 +824,7 @@ fn run_capture(
     });
     settle(150);
     update(handle, |state| state.capture_play_row(3));
-    settle(220);
+    wait_until_playing_heard(handle)?;
     update(handle, |state| {
         state.capture_seek_row(3);
         state.capture_select_row(1);
@@ -848,7 +848,7 @@ fn run_capture(
     });
     settle(150);
     update(handle, |state| state.capture_play_row(3));
-    settle(220);
+    wait_until_playing_heard(handle)?;
     update(handle, |state| state.capture_seek_row(3));
     settle(220);
     shot(
@@ -1043,6 +1043,16 @@ fn move_pointer(
         .recv_timeout(Duration::from_secs(4))
         .map_err(|error| format!("move pointer: {error}"))?
         .map_err(|error| format!("move pointer to hover target: {error}"))
+}
+
+fn wait_until_playing_heard(handle: &AppHandle<UiState>) -> Result<(), String> {
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "playing row heard",
+        |probe| probe.playing && probe.heard_said.is_some(),
+    )?;
+    Ok(())
 }
 
 fn load_fixture_top(handle: &AppHandle<UiState>) {

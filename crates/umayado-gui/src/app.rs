@@ -460,6 +460,7 @@ pub(crate) struct Probe {
     pub(crate) inhibited: bool,
     pub(crate) idle: bool,
     pub(crate) playing: bool,
+    pub(crate) heard_said: Option<usize>,
 }
 
 pub(crate) fn env_models_folder() -> Option<PathBuf> {
@@ -1522,6 +1523,7 @@ impl UiState {
             inhibited: self.sleep_guard.is_some(),
             idle: matches!(self.session.state(), SessionState::Idle),
             playing: self.listening.is_playing(),
+            heard_said: self.heard.map(|heard| heard.said),
         }
     }
 
