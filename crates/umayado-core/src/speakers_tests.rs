@@ -70,14 +70,55 @@ fn a_line_keeps_when_it_was_said_and_who_said_it() {
                 span: span(100, 900),
                 speaker: SpeakerLabel::Single(1),
                 text: "はい。ええ。".to_owned(),
+                tokens: vec![
+                    Token {
+                        span: span(100, 500),
+                        text_end: 9,
+                    },
+                    Token {
+                        span: span(600, 900),
+                        text_end: 18,
+                    },
+                ],
             },
             AttributedLine {
                 span: span(1_200, 2_900),
                 speaker: SpeakerLabel::Single(2),
                 text: "次".to_owned(),
+                tokens: vec![Token {
+                    span: span(1_200, 2_900),
+                    text_end: 3,
+                }],
             },
         ]
     );
+}
+
+#[test]
+fn tokens_ending_in_trimmed_blanks_do_not_duplicate() {
+    let heard = Recognition::new(
+        " はい ".to_owned(),
+        vec![
+            Token {
+                span: span(0, 1),
+                text_end: 7,
+            },
+            Token {
+                span: span(1, 2),
+                text_end: 8,
+            },
+        ],
+    )
+    .unwrap();
+    let lines = Labels::new(&[]).attribute(span(0, 10), &heard);
+    assert_eq!(
+        lines[0].tokens,
+        [Token {
+            span: span(0, 1),
+            text_end: 6,
+        }]
+    );
+    assert_eq!(lines[0].text, "はい");
 }
 
 #[test]
@@ -329,6 +370,52 @@ fn regions() -> impl Strategy<Value = Vec<(Span, Recognition)>> {
     })
 }
 
+fn attribute_reference(
+    turns: &[Turn],
+    region: Span,
+    heard: &Recognition,
+) -> Vec<(Span, Vec<Token>, String)> {
+    if heard.is_blank() {
+        return Vec::new();
+    }
+    let mut lines: Vec<(Voice, Span, Range<usize>)> = Vec::new();
+    for (part, said) in heard.sentences(region) {
+        let voice = voice(said, turns);
+        match lines.last_mut() {
+            Some((Voice::One(last), span, line)) if voice == Voice::One(*last) => {
+                *span = span.hull(said);
+                line.end = part.end;
+            }
+            _ => lines.push((voice, said, part)),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|(_, span, part)| {
+            let raw = &heard.text()[part.clone()];
+            let text = raw.trim().to_owned();
+            let lead = raw.len() - raw.trim_start().len();
+            let mut tokens = Vec::new();
+            let mut at = 0;
+            for token in heard.tokens() {
+                if token.text_end > part.start && token.text_end <= part.end {
+                    let text_end = (token.text_end - part.start)
+                        .saturating_sub(lead)
+                        .min(text.len());
+                    if text_end > at {
+                        tokens.push(Token {
+                            span: token.span,
+                            text_end,
+                        });
+                        at = text_end;
+                    }
+                }
+            }
+            (span, tokens, text)
+        })
+        .collect()
+}
+
 fn transcript(turns: &[Turn], regions: &[(Span, Recognition)]) -> Vec<String> {
     let mut labels = Labels::new(turns);
     regions
@@ -380,6 +467,32 @@ proptest! {
             })
             .collect();
         prop_assert_eq!(transcript(&turns, &regions), transcript(&renumbered, &regions));
+    }
+
+    #[test]
+    fn attributed_lines_keep_tokens_on_the_trimmed_text(
+        turns in turns(),
+        regions in regions(),
+    ) {
+        let labels = Labels::new(&turns);
+        let mut labels = labels.clone();
+        for (region, heard) in &regions {
+            let lines = labels.attribute(*region, heard);
+            let expected = attribute_reference(&labels.turns, *region, heard);
+            prop_assert_eq!(lines.len(), expected.len());
+            for (line, (span, tokens, text)) in lines.iter().zip(expected) {
+                prop_assert_eq!(line.span, span);
+                prop_assert_eq!(&line.text, &text);
+                prop_assert_eq!(&line.tokens, &tokens);
+                let mut at = 0;
+                for token in &line.tokens {
+                    prop_assert!(token.text_end > at);
+                    prop_assert!(token.text_end <= line.text.len());
+                    prop_assert!(line.text.is_char_boundary(token.text_end));
+                    at = token.text_end;
+                }
+            }
+        }
     }
 
     #[test]

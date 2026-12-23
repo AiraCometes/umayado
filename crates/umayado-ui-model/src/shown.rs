@@ -2,7 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use crate::projection::{DisplayRow, RowSpeaker};
+use umayado_core::{RATE, SamplePos};
+
+use crate::projection::{DisplayRow, RowKey, RowSpeaker};
+
+/// How long an ended row stays lit, in samples.
+const HEARD_HOLD: u64 = 3 * RATE as u64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpeakerFilter {
@@ -69,6 +74,54 @@ pub fn shown_rows(rows: &[DisplayRow], filter: &SpeakerFilter) -> Vec<usize> {
         .collect()
 }
 
+/// The row being heard at `at`, as an index into `rows`. A containing row
+/// with the latest start wins; otherwise the row that ended last before `at`
+/// stays lit for less than 3 seconds of recording time after it ends, then
+/// none. A pressed row wins a tie on the start time and stays lit at its start
+/// even when its span is empty.
+#[must_use]
+pub fn heard_row(rows: &[DisplayRow], at: SamplePos, pressed: Option<RowKey>) -> Option<usize> {
+    let mut containing: Option<usize> = None;
+    let mut ended: Option<usize> = None;
+    for (index, row) in rows.iter().enumerate() {
+        let span = row.span;
+        let contains = (span.start() <= at && at < span.end())
+            || (pressed == Some(row.id) && at == span.start());
+        if contains {
+            let better = containing.is_none_or(|best| {
+                let best = &rows[best];
+                let row_pressed = pressed == Some(row.id);
+                let best_pressed = pressed == Some(best.id);
+                span.start() > best.span.start()
+                    || (span.start() == best.span.start()
+                        && (row_pressed && !best_pressed
+                            || (row_pressed == best_pressed && row.id.cmp(&best.id).is_lt())))
+            });
+            if better {
+                containing = Some(index);
+            }
+        }
+        if span.end() <= at {
+            let better = ended.is_none_or(|best| {
+                let best = &rows[best];
+                let row_pressed = pressed == Some(row.id);
+                let best_pressed = pressed == Some(best.id);
+                span.end() > best.span.end()
+                    || (span.end() == best.span.end()
+                        && (span.start() > best.span.start()
+                            || (span.start() == best.span.start()
+                                && (row_pressed && !best_pressed
+                                    || (row_pressed == best_pressed
+                                        && row.id.cmp(&best.id).is_lt())))))
+            });
+            if better {
+                ended = Some(index);
+            }
+        }
+    }
+    containing.or(ended.filter(|&index| at.since(rows[index].span.end()) < HEARD_HOLD))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +146,7 @@ mod tests {
                 span: span(),
                 speaker,
                 text: String::new(),
+                tokens: Vec::new(),
                 provisional: false,
             })
             .collect()
@@ -248,5 +302,185 @@ mod tests {
             expected.sort_unstable();
             prop_assert_eq!(speakers_present(&rows), expected);
         }
+
+        #[test]
+        fn heard_row_matches_a_plain_reference(
+            spans in proptest::collection::vec((0_u64..60_000, 0_u64..30_000), 0..12)
+                .prop_map(|spans| spans.into_iter().collect::<Vec<_>>())
+                .prop_shuffle(),
+            pressed in proptest::option::of((0_usize..12, 0_usize..2)),
+            arbitrary_at in 0_u64..160_000,
+            anchored in proptest::option::of((any::<prop::sample::Index>(), 0_u64..96_000)),
+        ) {
+            let rows: Vec<DisplayRow> = spans
+                .into_iter()
+                .enumerate()
+                .map(|(index, (start, length))| DisplayRow {
+                    id: RowKey { region: index, line: 0 },
+                    ordinal_index: index,
+                    span: span_of(start, start + length),
+                    speaker: RowSpeaker::Plain,
+                    text: String::new(),
+                    tokens: Vec::new(),
+                    provisional: false,
+                })
+                .collect();
+            let at = match anchored {
+                Some((index, delta)) if !rows.is_empty() => {
+                    let row = &rows[index.index(rows.len())];
+                    row.span.end().after(delta)
+                }
+                _ => SamplePos::new(arbitrary_at),
+            };
+            let pressed = pressed.map(|(region, line)| RowKey { region, line });
+            prop_assert_eq!(
+                heard_row(&rows, at, pressed),
+                heard_row_reference(&rows, at, pressed)
+            );
+        }
+    }
+
+    fn span_of(start: u64, end: u64) -> Span {
+        Span::new(SamplePos::new(start), SamplePos::new(end)).unwrap()
+    }
+
+    fn row_at(region: usize, line: usize, start: u64, end: u64) -> DisplayRow {
+        DisplayRow {
+            id: RowKey { region, line },
+            ordinal_index: region,
+            span: span_of(start, end),
+            speaker: RowSpeaker::Plain,
+            text: String::new(),
+            tokens: Vec::new(),
+            provisional: false,
+        }
+    }
+
+    fn heard_row_reference(
+        rows: &[DisplayRow],
+        at: SamplePos,
+        pressed: Option<RowKey>,
+    ) -> Option<usize> {
+        let mut containing: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                (row.span.start() <= at && at < row.span.end())
+                    || (Some(row.id) == pressed && at == row.span.start())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        containing.sort_by(|&a, &b| {
+            let (a, b) = (&rows[a], &rows[b]);
+            b.span
+                .start()
+                .cmp(&a.span.start())
+                .then_with(|| (Some(a.id) != pressed).cmp(&(Some(b.id) != pressed)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(&index) = containing.first() {
+            return Some(index);
+        }
+        let hold = 3 * u64::from(RATE);
+        let mut ended: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.span.end() <= at && at.since(row.span.end()) < hold)
+            .map(|(index, _)| index)
+            .collect();
+        ended.sort_by(|&a, &b| {
+            let (a, b) = (&rows[a], &rows[b]);
+            b.span
+                .end()
+                .cmp(&a.span.end())
+                .then_with(|| b.span.start().cmp(&a.span.start()))
+                .then_with(|| (Some(a.id) != pressed).cmp(&(Some(b.id) != pressed)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        ended.first().copied()
+    }
+
+    #[test]
+    fn heard_row_prefers_the_latest_start_then_the_smaller_key() {
+        let rows = vec![
+            row_at(0, 0, 10, 30),
+            row_at(1, 0, 20, 40),
+            row_at(0, 1, 20, 25),
+            row_at(2, 0, 10, 30),
+        ];
+        assert_eq!(heard_row(&rows, SamplePos::new(0), None), None);
+        assert_eq!(heard_row(&rows, SamplePos::new(10), None), Some(0));
+        assert_eq!(heard_row(&rows, SamplePos::new(20), None), Some(2));
+        assert_eq!(heard_row(&rows, SamplePos::new(26), None), Some(1));
+        assert_eq!(heard_row(&rows, SamplePos::new(40), None), Some(1));
+        assert_eq!(heard_row(&rows, SamplePos::new(41), None), Some(1));
+    }
+
+    #[test]
+    fn heard_row_holds_the_last_ended_row_through_a_gap_and_at_an_end() {
+        let rows = vec![row_at(1, 0, 15, 30), row_at(0, 0, 10, 30)];
+        assert_eq!(heard_row(&rows, SamplePos::new(35), None), Some(0));
+        assert_eq!(heard_row(&rows, SamplePos::new(30), None), Some(0));
+        let same = vec![row_at(1, 0, 10, 30), row_at(0, 0, 10, 30)];
+        assert_eq!(heard_row(&same, SamplePos::new(30), None), Some(1));
+        let reversed = vec![row_at(0, 0, 10, 30), row_at(1, 0, 10, 30)];
+        assert_eq!(heard_row(&reversed, SamplePos::new(30), None), Some(0));
+        assert_eq!(
+            heard_row(
+                &reversed,
+                SamplePos::new(30),
+                Some(RowKey { region: 1, line: 0 })
+            ),
+            Some(1)
+        );
+        let rows = vec![row_at(2, 0, 50, 50), row_at(3, 0, 0, 100)];
+        assert_eq!(heard_row(&rows, SamplePos::new(50), None), Some(1));
+        let empty_only = vec![row_at(0, 0, 50, 50)];
+        assert_eq!(heard_row(&empty_only, SamplePos::new(50), None), Some(0));
+    }
+
+    #[test]
+    fn heard_row_releases_an_ended_row_at_three_seconds() {
+        let hold = 3 * u64::from(RATE);
+        let rows = vec![row_at(0, 0, 10_000, 20_000), row_at(1, 0, 100_000, 120_000)];
+        assert_eq!(
+            heard_row(&rows, SamplePos::new(20_000 + hold - 1), None),
+            Some(0)
+        );
+        assert_eq!(heard_row(&rows, SamplePos::new(20_000 + hold), None), None);
+        let long = vec![row_at(0, 0, 0, 100_000)];
+        assert_eq!(heard_row(&long, SamplePos::new(90_000), None), Some(0));
+    }
+
+    #[test]
+    fn pressed_row_wins_a_start_tie_and_a_later_start_still_wins() {
+        let rows = vec![
+            row_at(0, 0, 32_000, 64_000),
+            row_at(1, 0, 32_000, 48_000),
+            row_at(2, 0, 33_000, 40_000),
+        ];
+        let pressed = Some(RowKey { region: 1, line: 0 });
+        assert_eq!(heard_row(&rows, SamplePos::new(32_000), pressed), Some(1));
+        assert_eq!(heard_row(&rows, SamplePos::new(32_000), None), Some(0));
+        assert_eq!(heard_row(&rows, SamplePos::new(35_000), pressed), Some(2));
+        assert_eq!(heard_row(&rows, SamplePos::new(40_000), pressed), Some(1));
+        assert_eq!(heard_row(&rows, SamplePos::new(50_000), pressed), Some(0));
+        assert_eq!(
+            heard_row(
+                &rows,
+                SamplePos::new(32_000),
+                Some(RowKey { region: 9, line: 0 })
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn pressed_row_is_lit_at_its_start_even_with_an_empty_span() {
+        let rows = vec![row_at(0, 0, 32_000, 64_000), row_at(1, 0, 32_000, 32_000)];
+        let pressed = Some(RowKey { region: 1, line: 0 });
+        assert_eq!(heard_row(&rows, SamplePos::new(32_000), pressed), Some(1));
+        assert_eq!(heard_row(&rows, SamplePos::new(32_001), pressed), Some(0));
+        assert_eq!(heard_row(&rows, SamplePos::new(32_000), None), Some(0));
     }
 }

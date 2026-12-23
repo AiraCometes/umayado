@@ -1,7 +1,7 @@
 use std::fmt;
 
 use umayado_core::speakers::{
-    AttributedLine, Labels, Recognition, SpeakerLabel, Turn, single_line,
+    AttributedLine, Labels, Recognition, SpeakerLabel, Token, Turn, single_line,
 };
 use umayado_core::{SamplePos, Span};
 
@@ -92,7 +92,34 @@ pub struct DisplayRow {
     pub speaker: RowSpeaker,
     /// One line, as the transcript file holds it.
     pub text: String,
+    pub tokens: Vec<Token>,
     pub provisional: bool,
+}
+
+impl DisplayRow {
+    /// How many bytes of `text` have been reached at `at`. A token counts from
+    /// the moment it starts; without tokens the whole text counts.
+    #[must_use]
+    pub fn said_until(&self, at: SamplePos) -> usize {
+        if self.tokens.is_empty() {
+            return self.text.len();
+        }
+        let mut reached = 0;
+        for token in &self.tokens {
+            if token.span.start() <= at {
+                reached = reached.max(token.text_end.min(self.text.len()));
+            }
+        }
+        if !self.text.is_char_boundary(reached) {
+            loop {
+                reached = reached.saturating_sub(1);
+                if self.text.is_char_boundary(reached) {
+                    break;
+                }
+            }
+        }
+        reached
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,6 +243,7 @@ impl TranscriptProjection {
                             span: row.span,
                             speaker,
                             text: row.text.clone(),
+                            tokens: row.tokens.clone(),
                         };
                         txt.push_str(&line.format_txt());
                     }
@@ -262,6 +290,7 @@ impl TranscriptProjection {
                 span: said.span,
                 speaker: said.speaker.into(),
                 text: single_line(&said.text),
+                tokens: said.tokens,
                 provisional: false,
             });
         }
@@ -272,11 +301,26 @@ impl TranscriptProjection {
         if heard.is_blank() {
             return;
         }
-        let text = single_line(heard.text());
-        let text = if speaker == RowSpeaker::Pending {
-            text.trim().to_owned()
+        let raw = heard.text();
+        let text = single_line(raw);
+        let (text, tokens) = if speaker == RowSpeaker::Pending {
+            let lead = raw.len() - raw.trim_start().len();
+            let text = text.trim().to_owned();
+            let mut shifted = Vec::new();
+            let mut at = 0;
+            for token in heard.tokens() {
+                let text_end = token.text_end.saturating_sub(lead).min(text.len());
+                if text_end > at {
+                    shifted.push(Token {
+                        span: token.span,
+                        text_end,
+                    });
+                    at = text_end;
+                }
+            }
+            (text, shifted)
         } else {
-            text
+            (text, heard.tokens().to_vec())
         };
         self.rows.push(DisplayRow {
             id: RowKey { region, line: 0 },
@@ -285,6 +329,7 @@ impl TranscriptProjection {
             provisional: speaker == RowSpeaker::Pending,
             speaker,
             text,
+            tokens,
         });
     }
 }
@@ -340,6 +385,117 @@ mod tests {
             span: span(start, end),
             heard: Recognition::from(text.to_owned()),
         })
+    }
+
+    fn assert_rising_tokens(row: &DisplayRow) {
+        let mut at = 0;
+        for token in &row.tokens {
+            assert!(token.text_end > at, "tokens did not rise");
+            assert!(token.text_end <= row.text.len(), "token past text");
+            assert!(
+                row.text.is_char_boundary(token.text_end),
+                "token not on a char boundary"
+            );
+            at = token.text_end;
+        }
+    }
+
+    #[test]
+    fn pending_rows_trim_tokens_with_their_leading_blanks() {
+        let mut live = TranscriptProjection::new(Mode::Diarized);
+        live.apply(Fact::RegionHeard(HeardRegion {
+            span: span(0, 100),
+            heard: Recognition::from_pieces(
+                " \r\nはい 次 ".to_owned(),
+                &[
+                    (span(0, 10), "はい".to_owned()),
+                    (span(10, 20), "次".to_owned()),
+                ],
+            ),
+        }));
+        let row = &live.rows()[0];
+        assert!(row.provisional);
+        assert_eq!(row.text, "はい 次");
+        assert_eq!(
+            row.tokens,
+            [
+                Token {
+                    span: span(0, 10),
+                    text_end: 6,
+                },
+                Token {
+                    span: span(10, 20),
+                    text_end: 10,
+                },
+            ]
+        );
+        assert_rising_tokens(row);
+    }
+
+    #[test]
+    fn pending_rows_do_not_duplicate_tokens_clamped_at_the_trimmed_end() {
+        let mut live = TranscriptProjection::new(Mode::Diarized);
+        live.apply(Fact::RegionHeard(HeardRegion {
+            span: span(0, 100),
+            heard: Recognition::new(
+                " はい ".to_owned(),
+                vec![
+                    Token {
+                        span: span(0, 1),
+                        text_end: 7,
+                    },
+                    Token {
+                        span: span(1, 2),
+                        text_end: 8,
+                    },
+                ],
+            )
+            .unwrap(),
+        }));
+        let row = &live.rows()[0];
+        assert_eq!(row.text, "はい");
+        assert_eq!(
+            row.tokens,
+            [Token {
+                span: span(0, 1),
+                text_end: 6,
+            }]
+        );
+        assert_rising_tokens(row);
+    }
+
+    #[test]
+    fn said_until_uses_token_starts_and_stays_on_char_boundaries() {
+        let mut row = DisplayRow {
+            id: RowKey { region: 0, line: 0 },
+            ordinal_index: 0,
+            span: span(0, 100),
+            speaker: RowSpeaker::Plain,
+            text: "あい".to_owned(),
+            tokens: vec![
+                Token {
+                    span: span(100, 200),
+                    text_end: 6,
+                },
+                Token {
+                    span: span(50, 150),
+                    text_end: 3,
+                },
+            ],
+            provisional: false,
+        };
+        assert_eq!(row.said_until(SamplePos::new(0)), 0);
+        assert_eq!(row.said_until(SamplePos::new(50)), 3);
+        assert_eq!(row.said_until(SamplePos::new(99)), 3);
+        assert_eq!(row.said_until(SamplePos::new(100)), 6);
+        assert_eq!(row.said_until(SamplePos::new(1_000)), 6);
+        row.tokens = vec![Token {
+            span: span(0, 1),
+            text_end: 2,
+        }];
+        assert_eq!(row.said_until(SamplePos::new(1)), 0);
+        row.tokens.clear();
+        assert_eq!(row.said_until(SamplePos::new(0)), 6);
     }
 
     fn settled(turns: &[(u64, u64, u32)], watermark: u64) -> Fact {
@@ -601,9 +757,153 @@ mod tests {
                         !live.is_finished() && end > live.diar_watermark()
                     );
                     prop_assert_eq!(row.provisional, row.speaker == RowSpeaker::Pending);
+                    let mut at = 0;
+                    for token in &row.tokens {
+                        prop_assert!(token.text_end > at);
+                        prop_assert!(token.text_end <= row.text.len());
+                        prop_assert!(row.text.is_char_boundary(token.text_end));
+                        at = token.text_end;
+                    }
                 }
                 prop_assert!(live.rows().is_sorted_by(|a, b| a.id < b.id));
             }
+        }
+    }
+
+    fn token_case() -> impl Strategy<Value = (HeardRegion, bool)> {
+        let piece = proptest::sample::select(vec![
+            "はい", "。", "え？", "次！", "」", " a", "\n", "\r\n", "　", "あ",
+        ]);
+        (
+            1_u64..30,
+            proptest::collection::vec((0_u64..10, piece), 0..6),
+            any::<bool>(),
+        )
+            .prop_map(|(gap, parts, timed)| {
+                let mut at = gap;
+                let start = at;
+                let mut pieces = Vec::new();
+                for (length, piece) in parts {
+                    pieces.push((span(at, at + length), piece.to_owned()));
+                    at += length;
+                }
+                let text: String = pieces.iter().map(|(_, piece)| piece.as_str()).collect();
+                let heard = if timed {
+                    Recognition::from_pieces(text, &pieces)
+                } else {
+                    Recognition::from(text)
+                };
+                (
+                    HeardRegion {
+                        span: span(start, at + 1),
+                        heard,
+                    },
+                    timed,
+                )
+            })
+    }
+
+    fn expected_trimmed_tokens(tokens: &[Token], lead: usize, len: usize) -> Vec<Token> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for token in tokens {
+            let text_end = token.text_end.saturating_sub(lead).min(len);
+            if text_end > at {
+                out.push(Token {
+                    span: token.span,
+                    text_end,
+                });
+                at = text_end;
+            }
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(crate::test_config())]
+
+        #[test]
+        fn projection_tokens_stay_on_the_trimmed_text((region, timed) in token_case()) {
+            let raw = region.heard.text();
+            let single = single_line(raw);
+            let lead = single.len() - single.trim_start().len();
+            let trimmed = single.trim().to_owned();
+            let expected = if timed {
+                expected_trimmed_tokens(region.heard.tokens(), lead, trimmed.len())
+            } else {
+                Vec::new()
+            };
+
+            let mut pending = TranscriptProjection::new(Mode::Diarized);
+            pending.apply(Fact::RegionHeard(region.clone()));
+            if let Some(row) = pending.rows().first() {
+                prop_assert_eq!(&row.text, &trimmed);
+                prop_assert_eq!(&row.tokens, &expected);
+                assert_rising_tokens(row);
+            }
+
+            let mut settled = TranscriptProjection::new(Mode::Diarized);
+            settled.apply(Fact::RegionHeard(region.clone()));
+            settled.apply(Fact::Finished);
+            for row in settled.rows() {
+                assert_rising_tokens(row);
+                if settled.rows().len() == 1 {
+                    prop_assert_eq!(&row.text, &trimmed);
+                    prop_assert_eq!(&row.tokens, &expected);
+                }
+            }
+
+            let mut plain = TranscriptProjection::new(Mode::Plain);
+            plain.apply(Fact::RegionHeard(region.clone()));
+            let expected_plain = if timed {
+                region.heard.tokens().to_vec()
+            } else {
+                Vec::new()
+            };
+            for row in plain.rows() {
+                assert_rising_tokens(row);
+                prop_assert_eq!(&row.text, &single);
+                prop_assert_eq!(&row.tokens, &expected_plain);
+            }
+        }
+
+        #[test]
+        fn said_until_is_monotone_and_lands_on_a_char_boundary(
+            chars in proptest::collection::vec(
+                proptest::sample::select(vec!["あ", "い", "漢", "a", " ", "\n"]),
+                0..10,
+            ),
+            tokens in proptest::collection::vec((0_u64..120, 0_u64..20, 0_usize..25), 0..6),
+            at_a in 0_u64..120,
+            at_b in 0_u64..120,
+        ) {
+            let text: String = chars.concat();
+            let row = DisplayRow {
+                id: RowKey { region: 0, line: 0 },
+                ordinal_index: 0,
+                span: span(0, 120),
+                speaker: RowSpeaker::Plain,
+                text: text.clone(),
+                tokens: tokens
+                    .into_iter()
+                    .map(|(start, length, text_end)| Token {
+                        span: span(start, start + length),
+                        text_end,
+                    })
+                    .collect(),
+                provisional: false,
+            };
+            let low = at_a.min(at_b);
+            let high = at_a.max(at_b);
+            let earlier = row.said_until(SamplePos::new(low));
+            let later = row.said_until(SamplePos::new(high));
+            prop_assert!(earlier <= later);
+            prop_assert!(later <= text.len());
+            prop_assert!(text.is_char_boundary(earlier));
+            prop_assert!(text.is_char_boundary(later));
+            let mut untimed = row.clone();
+            untimed.tokens.clear();
+            prop_assert_eq!(untimed.said_until(SamplePos::new(low)), text.len());
         }
     }
 }

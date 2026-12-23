@@ -768,6 +768,98 @@ fn run_capture(
     settle(170);
     shot(handle, out_dir, "54-unplayable-missing-dark-1000x700.png")?;
 
+    let half_said: [(ViewPreset, ThemeMode, &str); 6] = [
+        (
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            "55-playing-half-said-taku-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taku,
+            ThemeMode::Dark,
+            "56-playing-half-said-taku-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Light,
+            "57-playing-half-said-standard-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Standard,
+            ThemeMode::Dark,
+            "58-playing-half-said-standard-dark-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Light,
+            "59-playing-half-said-taidan-light-1000x700.png",
+        ),
+        (
+            ViewPreset::Taidan,
+            ThemeMode::Dark,
+            "60-playing-half-said-taidan-dark-1000x700.png",
+        ),
+    ];
+    for (preset, mode, name) in half_said {
+        load_fixture_top(handle);
+        update(handle, move |state| {
+            state.set_capture_view(preset, mode, PaletteId::Standard, FontConfig::default());
+        });
+        settle(160);
+        update(handle, |state| state.capture_play_row(3));
+        wait_until_playing_heard(handle)?;
+        update(handle, |state| state.capture_seek_row(3));
+        settle(220);
+        shot(handle, out_dir, name)?;
+    }
+
+    load_fixture_top(handle);
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(150);
+    update(handle, |state| state.capture_play_row(3));
+    wait_until_playing_heard(handle)?;
+    update(handle, |state| {
+        state.capture_seek_row(3);
+        state.capture_select_row(1);
+    });
+    settle(220);
+    shot(
+        handle,
+        out_dir,
+        "61-playing-half-said-selected-other-light-1000x700.png",
+    )?;
+
+    resize(window, 640.0, 700.0);
+    load_fixture_top(handle);
+    update(handle, |state| {
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    settle(150);
+    update(handle, |state| state.capture_play_row(3));
+    wait_until_playing_heard(handle)?;
+    update(handle, |state| state.capture_seek_row(3));
+    settle(220);
+    shot(
+        handle,
+        out_dir,
+        "62-playing-half-said-taku-light-640x700.png",
+    )?;
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| state.capture_toggle_playback());
+    settle(120);
+
     update(handle, |state| {
         state.set_capture_view(
             ViewPreset::Taku,
@@ -951,6 +1043,16 @@ fn move_pointer(
         .recv_timeout(Duration::from_secs(4))
         .map_err(|error| format!("move pointer: {error}"))?
         .map_err(|error| format!("move pointer to hover target: {error}"))
+}
+
+fn wait_until_playing_heard(handle: &AppHandle<UiState>) -> Result<(), String> {
+    wait_for(
+        handle,
+        Duration::from_secs(5),
+        "playing row heard",
+        |probe| probe.playing && probe.heard_said.is_some(),
+    )?;
+    Ok(())
 }
 
 fn load_fixture_top(handle: &AppHandle<UiState>) {
