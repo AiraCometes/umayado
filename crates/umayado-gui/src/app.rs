@@ -7520,6 +7520,31 @@ mod tests {
         (runtime, fake)
     }
 
+    fn long_gap_fixture() -> (rune::Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
+        use umayado_core::speakers::Recognition;
+
+        let (mut runtime, fake) = playback_fixture();
+        runtime.update(|state, _| {
+            state.reset_transcript(Mode::Plain);
+            let mut facts = Vec::new();
+            for index in 0..40usize {
+                let start = index as u64 * 96_000;
+                let span =
+                    Span::new(SamplePos::new(start), SamplePos::new(start + 16_000)).unwrap();
+                facts.push(Fact::RegionHeard(HeardRegion {
+                    span,
+                    heard: Recognition::from(format!("発話{index}")),
+                }));
+            }
+            facts.push(Fact::Finished);
+            state.projection.ingest(facts);
+            state.refresh_shown();
+            state.rows_version = state.rows_version.wrapping_add(1);
+        });
+        settle_frames(&mut runtime, 4);
+        (runtime, fake)
+    }
+
     fn running_playback_fixture() -> (rune::Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
         let (mut runtime, fake) = playback_fixture();
         let (selection, _) = runtime.state.ready_selection().expect("demo models");
@@ -8583,6 +8608,115 @@ mod tests {
         let runs = body_runs(&mut runtime);
         assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_secondary));
         assert_eq!(color_at(&runs, "row-0-0", 29), color(t.ink_secondary));
+    }
+
+    #[test]
+    fn a_long_silence_puts_out_the_light_until_the_next_row_speaks() {
+        let (mut runtime, fake) = long_gap_fixture();
+        let list = element(&runtime, "transcript").expect("transcript").rect;
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 200.0));
+        settle_frames(&mut runtime, 4);
+        let list_bottom = list[1] + list[3];
+        let mut visible: Vec<(String, f32, f32)> =
+            runtime
+                .elements()
+                .into_iter()
+                .filter(|element| {
+                    !element.exiting
+                        && element.role == "listitem"
+                        && element
+                            .key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("row-"))
+                })
+                .filter_map(|element| {
+                    let rect = element.rect;
+                    (rect[1] >= list[1] - 0.5 && rect[1] + rect[3] <= list_bottom + 0.5)
+                        .then_some((element.key?, rect[1], rect[3]))
+                })
+                .collect();
+        visible.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let played_key = visible.last().expect("visible row").0.clone();
+        let played = runtime
+            .state
+            .projection
+            .rows()
+            .iter()
+            .find(|row| row_widget_key(row.id) == played_key)
+            .cloned()
+            .expect("played row");
+        let next = runtime
+            .state
+            .projection
+            .rows()
+            .iter()
+            .find(|row| row.id.region == played.id.region + 1)
+            .cloned()
+            .expect("next row");
+        let next_key = row_widget_key(next.id);
+        let played_rect = element(&runtime, &played_key).expect("played element").rect;
+        let (offset, _) = transcript_scroll(&runtime);
+        let target = offset + f64::from(played_rect[1] + played_rect[3] - list_bottom);
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", target as f32));
+        settle_frames(&mut runtime, 4);
+        let next_offscreen =
+            element(&runtime, &next_key).is_none_or(|element| element.rect[1] >= list_bottom - 0.5);
+        assert!(
+            next_offscreen,
+            "next row already visible: {:?}",
+            element(&runtime, &next_key).map(|element| element.rect)
+        );
+
+        take_commands(&fake);
+        click_row(&mut runtime, &played);
+        assert!(take_commands(&fake).contains(&AudioCommand::Play));
+        let (offset_clicked, _) = transcript_scroll(&runtime);
+        assert!(
+            (offset_clicked - target).abs() <= 1.0,
+            "clicking the row scrolled it: {target:.2} -> {offset_clicked:.2}"
+        );
+        let t = theme_tokens(&runtime);
+        let hold = 3 * u64::from(RATE);
+        move_clock(&mut runtime, &fake, played.span.end().after(hold - 100));
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, &played_key, 0), color(t.ink_primary));
+        for (key, row_runs) in &runs {
+            if key == &played_key {
+                continue;
+            }
+            for (bytes, ink, _) in row_runs {
+                assert_eq!(*ink, color(t.ink_muted), "{key} {bytes:?} is lit");
+            }
+        }
+        let (offset_lit, _) = transcript_scroll(&runtime);
+        assert!(runtime.state.following.is_on());
+
+        move_clock(&mut runtime, &fake, played.span.end().after(hold + 100));
+        let runs = body_runs(&mut runtime);
+        assert!(!runs.is_empty(), "no rows drawn");
+        for (key, row_runs) in &runs {
+            for (bytes, ink, _) in row_runs {
+                assert_eq!(*ink, color(t.ink_muted), "{key} {bytes:?} is lit");
+            }
+        }
+        let (offset_gone, _) = transcript_scroll(&runtime);
+        assert!(
+            (offset_gone - offset_lit).abs() <= 1.0,
+            "the list moved when the light went out: {offset_lit:.2} -> {offset_gone:.2}"
+        );
+        assert!(runtime.state.following.is_on());
+
+        set_fake_clock(&fake, next.span.start().after(1_000));
+        settle_frames(&mut runtime, 120);
+        let runs = body_runs(&mut runtime);
+        assert_eq!(color_at(&runs, &next_key, 0), color(t.ink_primary));
+        let (offset_next, _) = transcript_scroll(&runtime);
+        assert!(
+            offset_next > offset_gone + 10.0,
+            "the list did not follow the next row: {offset_gone:.2} -> {offset_next:.2}"
+        );
+        assert_centered(&runtime, next.id);
+        assert!(runtime.state.following.is_on());
     }
 
     #[test]

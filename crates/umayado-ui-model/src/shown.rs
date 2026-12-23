@@ -2,9 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use umayado_core::SamplePos;
+use umayado_core::{RATE, SamplePos};
 
 use crate::projection::{DisplayRow, RowKey, RowSpeaker};
+
+/// How long an ended row stays lit, in samples.
+const HEARD_HOLD: u64 = 3 * RATE as u64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpeakerFilter {
@@ -72,9 +75,10 @@ pub fn shown_rows(rows: &[DisplayRow], filter: &SpeakerFilter) -> Vec<usize> {
 }
 
 /// The row being heard at `at`, as an index into `rows`. A containing row
-/// with the latest start wins; otherwise the row that ended last before `at`.
-/// A pressed row wins a tie on the start time and stays lit at its start even
-/// when its span is empty.
+/// with the latest start wins; otherwise the row that ended last before `at`
+/// stays lit for less than 3 seconds of recording time after it ends, then
+/// none. A pressed row wins a tie on the start time and stays lit at its start
+/// even when its span is empty.
 #[must_use]
 pub fn heard_row(rows: &[DisplayRow], at: SamplePos, pressed: Option<RowKey>) -> Option<usize> {
     let mut containing: Option<usize> = None;
@@ -115,7 +119,7 @@ pub fn heard_row(rows: &[DisplayRow], at: SamplePos, pressed: Option<RowKey>) ->
             }
         }
     }
-    containing.or(ended)
+    containing.or(ended.filter(|&index| at.since(rows[index].span.end()) < HEARD_HOLD))
 }
 
 #[cfg(test)]
@@ -301,11 +305,12 @@ mod tests {
 
         #[test]
         fn heard_row_matches_a_plain_reference(
-            spans in proptest::collection::vec((0_u64..20, 0_u64..10), 0..12)
+            spans in proptest::collection::vec((0_u64..60_000, 0_u64..30_000), 0..12)
                 .prop_map(|spans| spans.into_iter().collect::<Vec<_>>())
                 .prop_shuffle(),
             pressed in proptest::option::of((0_usize..12, 0_usize..2)),
-            at in 0_u64..30,
+            arbitrary_at in 0_u64..160_000,
+            anchored in proptest::option::of((any::<prop::sample::Index>(), 0_u64..96_000)),
         ) {
             let rows: Vec<DisplayRow> = spans
                 .into_iter()
@@ -320,10 +325,17 @@ mod tests {
                     provisional: false,
                 })
                 .collect();
+            let at = match anchored {
+                Some((index, delta)) if !rows.is_empty() => {
+                    let row = &rows[index.index(rows.len())];
+                    row.span.end().after(delta)
+                }
+                _ => SamplePos::new(arbitrary_at),
+            };
             let pressed = pressed.map(|(region, line)| RowKey { region, line });
             prop_assert_eq!(
-                heard_row(&rows, SamplePos::new(at), pressed),
-                heard_row_reference(&rows, SamplePos::new(at), pressed)
+                heard_row(&rows, at, pressed),
+                heard_row_reference(&rows, at, pressed)
             );
         }
     }
@@ -369,10 +381,11 @@ mod tests {
         if let Some(&index) = containing.first() {
             return Some(index);
         }
+        let hold = 3 * u64::from(RATE);
         let mut ended: Vec<usize> = rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.span.end() <= at)
+            .filter(|(_, row)| row.span.end() <= at && at.since(row.span.end()) < hold)
             .map(|(index, _)| index)
             .collect();
         ended.sort_by(|&a, &b| {
@@ -424,6 +437,19 @@ mod tests {
         assert_eq!(heard_row(&rows, SamplePos::new(50), None), Some(1));
         let empty_only = vec![row_at(0, 0, 50, 50)];
         assert_eq!(heard_row(&empty_only, SamplePos::new(50), None), Some(0));
+    }
+
+    #[test]
+    fn heard_row_releases_an_ended_row_at_three_seconds() {
+        let hold = 3 * u64::from(RATE);
+        let rows = vec![row_at(0, 0, 10_000, 20_000), row_at(1, 0, 100_000, 120_000)];
+        assert_eq!(
+            heard_row(&rows, SamplePos::new(20_000 + hold - 1), None),
+            Some(0)
+        );
+        assert_eq!(heard_row(&rows, SamplePos::new(20_000 + hold), None), None);
+        let long = vec![row_at(0, 0, 0, 100_000)];
+        assert_eq!(heard_row(&long, SamplePos::new(90_000), None), Some(0));
     }
 
     #[test]
