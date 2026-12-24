@@ -1342,10 +1342,15 @@ pub(crate) fn read_recognition_file(path: &Path) -> Result<Recognised, ReadError
             ));
         }
         match decode_frame_body(kind, body) {
-            Ok(Frame::Record(record)) => facts.push(Fact::RegionHeard(HeardRegion {
-                span: record.boundary.span,
-                heard: record.heard,
-            })),
+            Ok(Frame::Record(record)) => {
+                if kind == Kind::Timed {
+                    saw_turns = true;
+                }
+                facts.push(Fact::RegionHeard(HeardRegion {
+                    span: record.boundary.span,
+                    heard: record.heard,
+                }));
+            }
             Ok(Frame::Turns(batch)) => {
                 saw_turns = true;
                 facts.push(Fact::TurnsSettled(SettledTurns {

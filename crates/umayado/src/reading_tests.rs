@@ -431,6 +431,51 @@ fn a_paused_speaker_journal_never_settles_what_the_live_run_left_pending() {
     }
 }
 
+#[test]
+fn a_paused_speaker_journal_with_timed_regions_stays_pending_without_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recognition.rsm");
+    let mut journal = Journal::open(path.clone(), speaker_key()).unwrap();
+    let live = Live::new(Mode::Diarized);
+    let diarizer = FixedTurns {
+        turns: Vec::new(),
+        settled: Some(SamplePos::ZERO),
+        earliest: None,
+    };
+    {
+        let mut target = ResumeSpeakers::with_observer(
+            &mut journal,
+            diarizer,
+            |region: &Region<'_>| {
+                Ok(Recognition::from_pieces(
+                    "前".to_owned(),
+                    &[(region.span, "前".to_owned())],
+                ))
+            },
+            Some(&live),
+            None,
+        );
+        target.pushed(&[0.0; 100]).unwrap();
+        target
+            .region(region(0, 0, 10, 50, 100, &SPEECH).unwrap())
+            .unwrap();
+        target.finish().unwrap();
+    }
+    drop(journal);
+
+    let live_rows = live.projection.borrow().rows().to_vec();
+    assert_eq!(live_rows.len(), 1);
+    assert!(live_rows[0].provisional);
+    let read = read_recognition(&path).unwrap();
+    assert_eq!(read.mode, Mode::Diarized);
+    assert_eq!(read.ending, None);
+    let mut rebuilt = TranscriptProjection::new(read.mode);
+    rebuilt.ingest(read.facts.iter().cloned());
+    assert_eq!(rebuilt.rows().len(), 1);
+    assert!(rebuilt.rows()[0].provisional);
+    assert_eq!(rebuilt.rows()[0].speaker, RowSpeaker::Pending);
+}
+
 fn frame_offsets(path: &Path, key: Key) -> Result<Vec<usize>, String> {
     let mut journal =
         Journal::open(path.to_path_buf(), key).map_err(|error| format!("{error:?}"))?;
