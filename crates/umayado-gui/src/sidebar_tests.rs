@@ -79,6 +79,16 @@ fn runtime_press(runtime: &mut Runtime<UiState>, key: Key, mods: Mods) {
     settle(runtime, 3);
 }
 
+fn press_command(runtime: &mut Runtime<UiState>, letter: char) {
+    runtime.key(command_event(letter));
+    settle(runtime, 3);
+}
+
+fn press_control_tab(runtime: &mut Runtime<UiState>, shift: bool) {
+    runtime.key(control_tab_event(shift));
+    settle(runtime, 3);
+}
+
 fn close_open(runtime: &mut Runtime<UiState>) {
     runtime.update(|state, _| state.capture_close_open());
     settle(runtime, 4);
@@ -160,9 +170,9 @@ fn control_tab_walks_the_shown_order_and_wraps() {
         .next_record(Some(&first))
         .cloned()
         .expect("next record");
-    runtime_press(&mut runtime, Key::Tab, Mods::CTRL);
+    press_control_tab(&mut runtime, false);
     assert_eq!(runtime.state.open_record.as_ref(), Some(&expected));
-    runtime_press(&mut runtime, Key::Tab, Mods::CTRL | Mods::SHIFT);
+    press_control_tab(&mut runtime, true);
     assert_eq!(runtime.state.open_record.as_ref(), Some(&first));
 }
 
@@ -170,7 +180,7 @@ fn control_tab_walks_the_shown_order_and_wraps() {
 fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it() {
     let mut runtime = records_state();
     let opened = runtime.state.open_record.clone().expect("open record");
-    runtime_press(&mut runtime, Key::Text("n".into()), Mods::CTRL);
+    press_command(&mut runtime, 'n');
     assert!(runtime.state.setup_open);
     assert!(element(&runtime, "sidebar").is_none());
     assert!(element(&runtime, "workbench-screen").is_some());
@@ -230,7 +240,7 @@ fn new_recording_is_refused_while_a_job_runs() {
         state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
     });
     settle(&mut runtime, 4);
-    runtime_press(&mut runtime, Key::Text("n".into()), Mods::CTRL);
+    press_command(&mut runtime, 'n');
     assert!(!runtime.state.setup_open);
     assert!(matches!(
         runtime.state.session.state(),
@@ -268,7 +278,7 @@ fn fold_hides_the_list_keeps_a_button_in_the_header_and_sizes_by_window() {
     runtime.set_viewport((1000.0, 700.0), 1.0);
     settle(&mut runtime, 4);
 
-    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    press_command(&mut runtime, 'b');
     assert!(runtime.state.folded);
     assert!(element(&runtime, "sidebar").is_none());
     let fold = element(&runtime, "fold-sidebar").expect("fold button in header");
@@ -631,11 +641,11 @@ fn ctrl_o_does_not_open_the_file_dialog_over_settings() {
         state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
     settle(&mut runtime, 4);
-    runtime_press(&mut runtime, Key::Command('o'), Mods::CTRL);
+    press_command(&mut runtime, 'o');
     assert!(!runtime.state.file_dialog_open);
     runtime.update(|state, _| state.set_screen(ActiveScreen::Workspace));
     settle(&mut runtime, 4);
-    runtime_press(&mut runtime, Key::Command('o'), Mods::CTRL);
+    press_command(&mut runtime, 'o');
     assert!(
         runtime.state.file_dialog_open,
         "Ctrl+O opens the dialog on the workspace"
@@ -904,12 +914,12 @@ fn fold_keeps_the_width_from_before_and_saves_width_and_fold_in_the_settings_fil
     let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
     drag_grip(&mut runtime, start, (start.0 + 52.0, start.1));
     assert_eq!(sidebar_width(&runtime), 340.0);
-    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    press_command(&mut runtime, 'b');
     assert!(runtime.state.folded);
     let saved = settings_file::load(&settings_path).expect("saved settings");
     assert_eq!(saved.sidebar.width, Some(340));
     assert!(saved.sidebar.folded);
-    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    press_command(&mut runtime, 'b');
     assert!(!runtime.state.folded);
     assert_eq!(sidebar_width(&runtime), 340.0);
 
@@ -938,7 +948,7 @@ fn commit_search(runtime: &mut Runtime<UiState>, text: &str) {
 }
 
 fn focus_search(runtime: &mut Runtime<UiState>) {
-    runtime_press(runtime, Key::Text("k".into()), Mods::CTRL);
+    press_command(runtime, 'k');
     settle(runtime, 4);
 }
 
@@ -970,6 +980,55 @@ fn ctrl_k_unfolds_focuses_search_and_typing_narrows_the_list() {
     assert_eq!(runtime.state.search_edit.text, "対談f");
     assert!(element(&runtime, "record-filter-menu").is_none());
     assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+}
+
+#[test]
+fn ctrl_k_selects_existing_search_text_and_shortcuts_work_while_search_has_focus() {
+    let mut runtime = records_state();
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "対談");
+    focus_search(&mut runtime);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    assert_eq!(runtime.state.search_edit.selected(), "対談");
+    commit_search(&mut runtime, "読書会");
+    assert_eq!(runtime.state.search_edit.text, "読書会");
+
+    press_command(&mut runtime, 'b');
+    assert!(runtime.state.folded);
+    assert!(!runtime.state.search_focused);
+    press_command(&mut runtime, 'b');
+    assert!(!runtime.state.folded);
+    assert_ne!(focused_key(&runtime).as_deref(), Some("search-input"));
+    assert!(
+        focused_key(&runtime)
+            .as_deref()
+            .is_some_and(|key| key.starts_with("record-")),
+        "unfolding did not focus a row: {:?}",
+        focused_key(&runtime)
+    );
+
+    let first = runtime.state.open_record.clone().expect("open record");
+    let expected = runtime
+        .state
+        .shelf_view_cached()
+        .next_record(Some(&first))
+        .cloned()
+        .expect("next record");
+    focus_search(&mut runtime);
+    press_control_tab(&mut runtime, false);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&expected));
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+
+    press_command(&mut runtime, 'o');
+    assert!(runtime.state.file_dialog_open);
+
+    let mut setup = records_state();
+    focus_search(&mut setup);
+    commit_search(&mut setup, "対談");
+    press_command(&mut setup, 'n');
+    assert!(setup.state.setup_open);
+    assert!(!setup.state.search_focused);
+    assert!(element(&setup, "workbench-screen").is_some());
 }
 
 #[test]

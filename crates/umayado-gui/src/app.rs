@@ -547,6 +547,7 @@ pub(crate) struct UiState {
     pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
     pending_focus: Option<String>,
+    pending_focus_delay: u8,
     list_focus_active: bool,
     shelf_now_override: Option<LocalTime>,
     presence: RecordingPresence,
@@ -794,6 +795,7 @@ impl UiState {
             pending_scroll: None,
             pending_scroll_delay: 0,
             pending_focus: None,
+            pending_focus_delay: 0,
             list_focus_active: false,
             shelf_now_override: None,
             presence,
@@ -1210,6 +1212,8 @@ impl UiState {
 
     pub(crate) fn focus_search(&mut self, tx: &mut Tx) {
         self.record_filter_menu_open = false;
+        self.search_edit
+            .set_selection(0, self.search_edit.text.len());
         if self.folded {
             self.set_folded(false);
             self.save_sidebar_settings();
@@ -1217,6 +1221,7 @@ impl UiState {
         } else {
             tx.focus("search-input", true);
         }
+        tx.instant();
     }
 
     fn leave_search_field(&mut self, tx: &mut Tx) {
@@ -1292,10 +1297,33 @@ impl UiState {
         self.search_focused = focused;
     }
 
-    pub(crate) fn toggle_fold(&mut self) {
+    pub(crate) fn toggle_fold(&mut self, tx: &mut Tx) {
         let folded = !self.folded;
+        if folded && self.search_focused {
+            self.search_focused = false;
+            tx.blur();
+        }
         self.set_folded(folded);
         self.save_sidebar_settings();
+        if !folded {
+            let target = {
+                let view = self.shelf_view_cached();
+                self.open_record
+                    .clone()
+                    .filter(|id| view.shown.contains(id))
+                    .or_else(|| self.focus_record.clone().filter(|id| view.shown.contains(id)))
+                    .or_else(|| view.shown.first().cloned())
+            };
+            if let Some(id) = target {
+                self.focus_record = Some(id.clone());
+                self.list_focus_active = true;
+                let key = sidebar::record_widget_key(&id);
+                self.pending_focus = Some(key.clone());
+                self.pending_focus_delay = 2;
+                tx.scroll_into_view(key);
+                tx.instant();
+            }
+        }
     }
 
     pub(crate) fn open_step(&mut self, delta: i32) {
@@ -1312,10 +1340,14 @@ impl UiState {
         }
     }
 
-    pub(crate) fn new_recording(&mut self) {
+    pub(crate) fn new_recording(&mut self, tx: &mut Tx) {
         if self.session.is_busy() {
             self.open_busy = true;
             return;
+        }
+        if self.search_focused {
+            self.search_focused = false;
+            tx.blur();
         }
         let previous = self.open_record.clone();
         if let Some(id) = previous.clone() {
@@ -1532,8 +1564,12 @@ impl UiState {
                 }
             }
         }
-        if let Some(key) = self.pending_focus.take() {
-            tx.focus(key, true);
+        if self.pending_focus.is_some() {
+            if self.pending_focus_delay > 0 {
+                self.pending_focus_delay -= 1;
+            } else if let Some(key) = self.pending_focus.take() {
+                tx.focus(key, true);
+            }
         }
         let flow_now = self.flow_time(now);
         self.flow.advance(flow_now, tx);
@@ -6140,7 +6176,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("k")) {
+    if ev.is_command('k') {
         s.focus_search(tx);
         return true;
     }
@@ -6148,12 +6184,12 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_step(if ev.mods.shift { -1 } else { 1 });
         return true;
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("b")) {
-        s.toggle_fold();
+    if ev.is_command('b') {
+        s.toggle_fold(tx);
         return true;
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("n")) {
-        s.new_recording();
+    if ev.is_command('n') {
+        s.new_recording(tx);
         return true;
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
@@ -6231,6 +6267,27 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => false,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn command_event(letter: char) -> KeyEvent {
+    let mods = rune::Mods::CMD | rune::Mods::CTRL;
+    KeyEvent {
+        key: Key::Command(letter.to_ascii_lowercase()),
+        mods,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn control_tab_event(shift: bool) -> KeyEvent {
+    let mods = rune::Mods::CMD
+        | rune::Mods::CTRL
+        | if shift {
+            rune::Mods::SHIFT
+        } else {
+            rune::Mods::NONE
+        };
+    KeyEvent { key: Key::Tab, mods }
 }
 
 fn worker_program() -> PathBuf {

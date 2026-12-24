@@ -165,7 +165,7 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let busy = s.session.is_busy();
     let fold = icon_button("fold-sidebar", "一覧をたたむ", fold_icon(&t), &t)
-        .on_press(|state: &mut UiState| state.toggle_fold());
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx));
     let search_box = row()
         .key("search-box")
         .grow(1.0)
@@ -211,6 +211,7 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .on_edit(|state: &mut UiState| &mut state.search_edit)
             .on_input_change(|state: &mut UiState, tx: &mut Tx| state.search_changed(tx))
             .on_input_key(|state: &mut UiState, ev, tx| state.search_input_key(ev, tx))
+            .select_all_on_focus(true)
             .on_focus_change(|state: &mut UiState, focused, _tx| {
                 state.search_focus_changed(focused);
             }),
@@ -263,7 +264,9 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .press_fill(Color::TRANSPARENT)
             .opacity(0.45);
     } else {
-        new_button = new_button.on_press(|state: &mut UiState| state.new_recording());
+        new_button = new_button.on_press(|state: &mut UiState, tx: &mut Tx| {
+            state.new_recording(tx);
+        });
     }
     row()
         .key("sidebar-top")
@@ -1556,7 +1559,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     if s.folded {
         bar = bar.child(
             icon_button("fold-sidebar", "一覧を出す", fold_icon(&t), &t)
-                .on_press(|state: &mut UiState| state.toggle_fold()),
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx)),
         );
     }
     let open_id = s.open_record.clone();
