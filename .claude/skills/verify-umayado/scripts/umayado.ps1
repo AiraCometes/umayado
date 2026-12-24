@@ -404,8 +404,8 @@ switch ($Command) {
             if ($named.ContainsKey($keyText)) { $vk = $named[$keyText] }
             elseif ($keyText -match '^[a-z0-9]$') { $vk = [int][char]$keyText.ToUpperInvariant() }
             else { Stop-Verify "unknown key $Text" }
-            $guiThread = [uint32]0
-            [void][Verify.Win32]::GetWindowThreadProcessId($h, [ref]$guiThread)
+            $targetPid = [uint32]0
+            $guiThread = [Verify.Win32]::GetWindowThreadProcessId($h, [ref]$targetPid)
             $me = [Verify.Win32]::GetCurrentThreadId()
             if (-not [Verify.Win32]::AttachThreadInput($me, $guiThread, $true)) {
                 Stop-Verify "could not attach to the app's input queue for $Text; this script never uses global input"
