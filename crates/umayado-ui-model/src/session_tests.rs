@@ -3,6 +3,8 @@ use umayado_core::SamplePos;
 
 use super::*;
 use crate::protocol::ModelChoice;
+use crate::record::{LabelId, RecordStatus};
+use crate::settings::RunModels;
 
 fn path(name: &str) -> JobPath {
     JobPath::from(name.to_owned())
@@ -33,6 +35,77 @@ const SUMMARY: Summary = Summary {
 
 fn drop_files(names: &[&str]) -> UiAction {
     UiAction::DropFiles(names.iter().map(PathBuf::from).collect())
+}
+
+fn start() -> UiAction {
+    UiAction::Start(JournalPlace::BesideOutput)
+}
+
+fn kept_spec() -> JobSpec {
+    JobSpec {
+        input: path("会議.wav"),
+        output: path("会議.txt"),
+        models: models(),
+        journal: JournalPlace::Kept(path("records/meeting/recognition.rsm")),
+    }
+}
+
+fn saved_record(status: RecordStatus) -> Record {
+    let mut record = Record::new(
+        "保存.wav",
+        "保存.txt",
+        models(),
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(1),
+        0,
+    );
+    record.status = status;
+    record
+}
+
+fn saved_journal() -> JobPath {
+    path("records/saved/recognition.rsm")
+}
+
+fn saved_spec() -> JobSpec {
+    JobSpec {
+        input: path("保存.wav"),
+        output: path("保存.txt"),
+        models: models(),
+        journal: JournalPlace::Kept(saved_journal()),
+    }
+}
+
+fn open_saved(status: RecordStatus) -> UiAction {
+    UiAction::OpenRecord {
+        record: Box::new(saved_record(status)),
+        journal: saved_journal(),
+    }
+}
+
+fn saved_interrupted() -> RecordStatus {
+    RecordStatus::Interrupted {
+        reached: SamplePos::new(32_000),
+        settled: SamplePos::new(16_000),
+    }
+}
+
+fn saved_failed() -> RecordStatus {
+    RecordStatus::Failed {
+        reason: "理由".to_owned(),
+    }
+}
+
+fn saved_done() -> RecordStatus {
+    RecordStatus::Done {
+        lines: SUMMARY.lines,
+        length: SUMMARY.length,
+        skipped: SUMMARY.skipped,
+    }
 }
 
 fn exited(code: i32) -> UiAction {
@@ -70,7 +143,7 @@ fn running() -> Session {
     after([
         drop_files(&["会議.wav"]),
         UiAction::SelectModels(models()),
-        UiAction::Start,
+        start(),
     ])
 }
 
@@ -91,7 +164,7 @@ const MAY_SLEEP: SessionEffect = SessionEffect::SetSleepInhibit(false);
 fn starting_spawns_a_worker_and_hands_it_the_job() {
     let mut session = after([drop_files(&["会議.wav"]), UiAction::SelectModels(models())]);
     assert_eq!(
-        session.handle(UiAction::Start),
+        session.handle(start()),
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(1)),
@@ -102,21 +175,39 @@ fn starting_spawns_a_worker_and_hands_it_the_job() {
     assert_eq!(stage(&session), Some(Stage::LoadingModels));
     session.handle(says(WorkerEvent::Ready));
     assert_eq!(stage(&session), Some(Stage::Transcribing));
-    assert_eq!(session.handle(UiAction::Start), []);
+    assert_eq!(session.handle(start()), []);
 }
 
 #[test]
 fn starting_without_a_recording_or_models_says_which_is_missing() {
     let mut session = Session::new();
-    assert_eq!(session.handle(UiAction::Start), []);
+    assert_eq!(session.handle(start()), []);
     assert_eq!(session.banner(), Some(Banner::NoInput));
     session.handle(UiAction::PickFile("会議.wav".into()));
     assert_eq!(session.banner(), None);
-    assert_eq!(session.handle(UiAction::Start), []);
+    assert_eq!(session.handle(start()), []);
     assert_eq!(session.banner(), Some(Banner::NoModels));
     session.handle(UiAction::SelectModels(models()));
     assert_eq!(session.banner(), None);
     assert_eq!(session.state(), &SessionState::Idle);
+}
+
+#[test]
+fn starting_uses_the_journal_place_it_is_given() {
+    let mut session = after([drop_files(&["会議.wav"]), UiAction::SelectModels(models())]);
+    let place = JournalPlace::Kept(path("records/meeting/recognition.rsm"));
+    assert_eq!(
+        session.handle(UiAction::Start(place)),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(1)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(kept_spec()))),
+        ]
+    );
+    assert_eq!(
+        session.state().active_job().map(|job| &job.spec),
+        Some(&kept_spec())
+    );
 }
 
 #[test]
@@ -324,7 +415,7 @@ fn setting_the_output_changes_where_the_job_writes() {
     let mut expected = spec();
     expected.output = path("メモ.txt");
     assert_eq!(
-        session.handle(UiAction::Start),
+        session.handle(start()),
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(1)),
@@ -493,7 +584,7 @@ fn a_crash_before_the_journal_cannot_be_resumed() {
     });
     assert_eq!(session.state().resumable_job(), None);
     assert_eq!(session.handle(UiAction::Resume), []);
-    assert_eq!(session.handle(UiAction::Start).len(), 3);
+    assert_eq!(session.handle(start()).len(), 3);
 }
 
 #[test]
@@ -696,7 +787,7 @@ fn discarding_refuses_files_and_ignores_job_controls_until_done() {
     session.handle(exited(0));
     session.handle(UiAction::Cancel);
     assert_eq!(session.state(), &SessionState::Discarding(spec()));
-    assert_eq!(session.handle(UiAction::Start), []);
+    assert_eq!(session.handle(start()), []);
     assert_eq!(session.handle(UiAction::Resume), []);
     assert_eq!(session.handle(UiAction::Pause), []);
     assert_eq!(session.handle(UiAction::Cancel), []);
@@ -732,13 +823,194 @@ fn a_failed_discard_can_be_set_up_again_and_says_the_reason() {
     );
     assert_eq!(session.handle(UiAction::Resume), []);
     assert_eq!(
-        session.handle(UiAction::Start),
+        session.handle(start()),
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(2)),
             SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
         ]
     );
+}
+
+#[test]
+fn opening_a_saved_record_restores_its_state_without_a_worker() {
+    for (status, expected) in [
+        (saved_interrupted(), SessionState::Paused(saved_spec())),
+        (
+            saved_failed(),
+            SessionState::Failed {
+                spec: saved_spec(),
+                failure: Failure::Refused("理由".to_owned()),
+                resumable: true,
+            },
+        ),
+        (
+            saved_done(),
+            SessionState::Completed {
+                spec: saved_spec(),
+                summary: SUMMARY,
+            },
+        ),
+    ] {
+        let mut session = Session::new();
+        let action = open_saved(status);
+        let (effects, accepted) = session.handle_with_acceptance(action);
+        assert_eq!(effects, []);
+        assert!(accepted);
+        assert_eq!(session.state(), &expected);
+        assert_eq!(session.input(), Some(&path("保存.wav")));
+        assert_eq!(session.output(), Some(&path("保存.txt")));
+        assert_eq!(session.models(), Some(&models()));
+    }
+}
+
+#[test]
+fn an_opened_paused_record_resumes_with_its_own_journal() {
+    let mut session = Session::new();
+    assert_eq!(session.handle(open_saved(saved_interrupted())), []);
+    assert_eq!(session.state(), &SessionState::Paused(saved_spec()));
+    assert_eq!(session.state().resumable_job(), Some(&saved_spec()));
+    assert_eq!(
+        session.handle(UiAction::Resume),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(1)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
+        ]
+    );
+}
+
+#[test]
+fn an_opened_failed_record_opens_the_setup_with_its_chosen_job() {
+    let mut session = Session::new();
+    assert_eq!(session.handle(open_saved(saved_failed())), []);
+    assert_eq!(
+        session.state(),
+        &SessionState::Failed {
+            spec: saved_spec(),
+            failure: Failure::Refused("理由".to_owned()),
+            resumable: true,
+        }
+    );
+    assert_eq!(session.setup_input(), Some(&path("保存.wav")));
+    assert_eq!(session.setup_output(), Some(&path("保存.txt")));
+    assert_eq!(session.handle(UiAction::Resume), []);
+    let mut expected = saved_spec();
+    expected.journal = JournalPlace::BesideOutput;
+    assert_eq!(
+        session.handle(start()),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(1)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(expected))),
+        ]
+    );
+}
+
+#[test]
+fn opening_a_saved_record_is_refused_while_a_job_is_active_or_discarding() {
+    let mut discarding = running();
+    discarding.handle(says(WorkerEvent::Paused));
+    discarding.handle(exited(0));
+    discarding.handle(UiAction::Cancel);
+    assert_eq!(discarding.state(), &SessionState::Discarding(spec()));
+    for mut session in active().into_iter().chain(std::iter::once(discarding)) {
+        let before = session.clone();
+        assert_eq!(session.handle(open_saved(saved_done())), []);
+        assert_eq!(session.banner(), Some(Banner::OpenBusy));
+        session.handle(UiAction::DismissBanner);
+        assert_eq!(session, before);
+    }
+    assert_ne!(Banner::OpenBusy.japanese(), Banner::Busy.japanese());
+    assert!(Banner::OpenBusy.japanese().contains("一時停止"));
+    assert!(Banner::Busy.japanese().contains("ファイル"));
+}
+
+#[test]
+fn the_open_busy_banner_clears_when_the_worker_exits_or_the_discard_ends() {
+    for mut session in active() {
+        session.handle(open_saved(saved_done()));
+        assert_eq!(session.banner(), Some(Banner::OpenBusy));
+        session.handle(exited(0));
+        assert_eq!(session.banner(), None);
+    }
+    let mut discarding = running();
+    discarding.handle(says(WorkerEvent::Paused));
+    discarding.handle(exited(0));
+    discarding.handle(UiAction::Cancel);
+    discarding.handle(open_saved(saved_done()));
+    assert_eq!(discarding.banner(), Some(Banner::OpenBusy));
+    discarding.handle(UiAction::JournalDiscarded(Ok(())));
+    assert_eq!(discarding.banner(), None);
+}
+
+#[test]
+fn closing_the_open_job_returns_idle_without_touching_its_journal() {
+    for status in [saved_interrupted(), saved_failed(), saved_done()] {
+        let mut session = Session::new();
+        session.handle(open_saved(status));
+        assert_eq!(session.handle(UiAction::Close), []);
+        assert_eq!(session.state(), &SessionState::Idle);
+        assert_eq!(session.input(), None);
+        assert_eq!(session.output(), None);
+        assert_eq!(session.setup_input(), None);
+    }
+    for mut session in active() {
+        let before = session.clone();
+        assert_eq!(session.handle(UiAction::Close), []);
+        assert_eq!(session, before);
+    }
+    let mut discarding = running();
+    discarding.handle(says(WorkerEvent::Paused));
+    discarding.handle(exited(0));
+    discarding.handle(UiAction::Cancel);
+    let before = discarding.clone();
+    assert_eq!(discarding.handle(UiAction::Close), []);
+    assert_eq!(discarding, before);
+    let mut idle = after([drop_files(&["会議.wav"])]);
+    let before = idle.clone();
+    assert_eq!(idle.handle(UiAction::Close), []);
+    assert_eq!(idle, before);
+}
+
+#[test]
+fn opening_another_saved_record_replaces_an_open_one_without_discard() {
+    let mut session = Session::new();
+    session.handle(open_saved(saved_interrupted()));
+    assert_eq!(session.handle(open_saved(saved_done())), []);
+    assert_eq!(
+        session.state(),
+        &SessionState::Completed {
+            spec: saved_spec(),
+            summary: SUMMARY,
+        }
+    );
+}
+
+#[test]
+fn only_cancel_discards_a_journal_from_an_open_saved_record() {
+    let mut session = Session::new();
+    session.handle(open_saved(saved_interrupted()));
+    for action in [
+        UiAction::Close,
+        open_saved(saved_done()),
+        UiAction::PickFile("次.wav".into()),
+        UiAction::DismissBanner,
+    ] {
+        let mut copy = session.clone();
+        assert!(
+            !copy
+                .handle(action)
+                .iter()
+                .any(|effect| matches!(effect, SessionEffect::DiscardJournal(_)))
+        );
+    }
+    let mut cancelled = session.clone();
+    assert_eq!(
+        cancelled.handle(UiAction::Cancel),
+        [SessionEffect::DiscardJournal(saved_spec())]
+    );
+    assert_eq!(cancelled.state(), &SessionState::Discarding(saved_spec()));
 }
 
 #[test]
@@ -927,7 +1199,14 @@ fn action() -> impl Strategy<Value = UiAction> {
         Just(UiAction::SetOutput("別名.txt".into())),
         Just(UiAction::SetOutput(PathBuf::new())),
         Just(UiAction::SelectModels(models())),
-        Just(UiAction::Start),
+        Just(start()),
+        Just(UiAction::Start(JournalPlace::Kept(path(
+            "records/job/recognition.rsm",
+        )))),
+        Just(open_saved(saved_interrupted())),
+        Just(open_saved(saved_failed())),
+        Just(open_saved(saved_done())),
+        Just(UiAction::Close),
         Just(UiAction::Pause),
         Just(UiAction::Resume),
         Just(UiAction::Cancel),
@@ -961,9 +1240,15 @@ proptest! {
             drop_files(&["会議.wav"]),
             UiAction::SelectModels(models()),
         ]);
-        let (mut alive, mut awake) = (false, false);
+        let (mut alive, mut awake, mut cancel_seen) = (false, false, false);
         for action in actions {
-            if matches!(action, UiAction::WorkerExited { .. }) {
+            if matches!(
+                &action,
+                UiAction::Cancel | UiAction::WorkerEvent(WorkerEvent::Cancelled)
+            ) {
+                cancel_seen = true;
+            }
+            if matches!(&action, UiAction::WorkerExited { .. }) {
                 alive = false;
             }
             for effect in session.handle(action) {
@@ -976,6 +1261,7 @@ proptest! {
                         prop_assert!(alive, "nobody to tell");
                     }
                     SessionEffect::DiscardJournal(_) => {
+                        prop_assert!(cancel_seen, "a journal was discarded without a cancel");
                         prop_assert!(!alive, "nobody to discard for");
                     }
                     SessionEffect::SetSleepInhibit(inhibit) => {
