@@ -105,6 +105,7 @@ impl fmt::Display for LabelId {
 pub enum LabelError {
     EmptyName,
     DuplicateName,
+    SameLabel,
     UnknownLabel,
     LastLabel,
     OutOfRange,
@@ -118,6 +119,7 @@ impl LabelError {
         match self {
             Self::EmptyName => "ラベル名を入力してください。",
             Self::DuplicateName => "同じ名前のラベルがあります。",
+            Self::SameLabel => "引き継ぎ先に同じラベルは選べません。",
             Self::UnknownLabel => "ラベルが見つかりません。",
             Self::LastLabel => "最後のラベルは削除できません。",
             Self::OutOfRange => "ラベルの位置が正しくありません。",
@@ -144,6 +146,7 @@ pub struct Label {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Labels {
     entries: Vec<Label>,
+    next_id: u64,
 }
 
 impl Default for Labels {
@@ -163,11 +166,42 @@ impl Default for Labels {
                     name: "仕上げ済み".to_owned(),
                 },
             ],
+            next_id: 4,
         }
     }
 }
 
 impl Labels {
+    #[must_use]
+    pub fn rebuilt(ids: impl IntoIterator<Item = LabelId>) -> Self {
+        let mut all: BTreeSet<u64> = ids.into_iter().map(LabelId::value).collect();
+        all.extend([1, 2, 3]);
+        let entries: Vec<Label> = all
+            .into_iter()
+            .map(|id| {
+                let name = match id {
+                    1 => "未着手".to_owned(),
+                    2 => "修正中".to_owned(),
+                    3 => "仕上げ済み".to_owned(),
+                    _ => format!("ラベル {id}"),
+                };
+                Label {
+                    id: LabelId::new(id),
+                    name,
+                }
+            })
+            .collect();
+        let max_id = entries
+            .iter()
+            .map(|label| label.id.value())
+            .max()
+            .unwrap_or(0);
+        Self {
+            entries,
+            next_id: max_id.saturating_add(1),
+        }
+    }
+
     #[must_use]
     pub fn entries(&self) -> &[Label] {
         &self.entries
@@ -232,15 +266,17 @@ impl Labels {
 
     pub fn add(&mut self, name: &str) -> Result<LabelId, LabelError> {
         let name = self.checked_name(name, None)?;
-        let next = self
+        let max_id = self
             .entries
             .iter()
             .map(|label| label.id.value())
             .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(LabelError::TooMany)?;
-        let id = LabelId::new(next);
+            .unwrap_or(0);
+        if self.next_id <= max_id {
+            return Err(LabelError::TooMany);
+        }
+        let id = LabelId::new(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
         self.entries.push(Label { id, name });
         Ok(id)
     }
@@ -269,15 +305,21 @@ impl Labels {
         Ok(())
     }
 
-    pub fn remove(&mut self, id: &LabelId) -> Result<LabelId, LabelError> {
-        if self.entries.len() == 1 {
-            return Err(LabelError::LastLabel);
-        }
+    pub fn remove(&mut self, id: &LabelId, to: &LabelId) -> Result<(), LabelError> {
         let Some(index) = self.entries.iter().position(|label| label.id == *id) else {
             return Err(LabelError::UnknownLabel);
         };
+        if self.entries.len() == 1 {
+            return Err(LabelError::LastLabel);
+        }
+        if *id == *to {
+            return Err(LabelError::SameLabel);
+        }
+        if !self.contains(to) {
+            return Err(LabelError::UnknownLabel);
+        }
         self.entries.remove(index);
-        Ok(self.entries[0].id)
+        Ok(())
     }
 
     #[must_use]
@@ -285,6 +327,7 @@ impl Labels {
         let mut body = String::new();
         push_line(&mut body, "version", "1");
         push_line(&mut body, "count", &self.entries.len().to_string());
+        push_line(&mut body, "next_id", &self.next_id.to_string());
         for (index, label) in self.entries.iter().enumerate() {
             push_line(
                 &mut body,
@@ -312,6 +355,8 @@ impl Labels {
         if count == 0 {
             return Err(LabelError::Damaged);
         }
+        let next_id = parse_u64(take(&mut fields, "next_id").map_err(|_| LabelError::Damaged)?)
+            .ok_or(LabelError::Damaged)?;
         let mut entries: Vec<Label> = Vec::new();
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -331,13 +376,24 @@ impl Labels {
             }
             entries.push(Label { id, name });
         }
-        Ok(Self { entries })
+        let max_id = entries
+            .iter()
+            .map(|label| label.id.value())
+            .max()
+            .unwrap_or(0);
+        if next_id <= max_id && !(max_id == u64::MAX && next_id == u64::MAX) {
+            return Err(LabelError::Damaged);
+        }
+        Ok(Self { entries, next_id })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordStatus {
-    Interrupted,
+    Interrupted {
+        reached: SamplePos,
+        settled: SamplePos,
+    },
     Failed {
         reason: String,
     },
@@ -388,7 +444,10 @@ impl Record {
             label,
             archived: false,
             last_viewed_row: None,
-            status: RecordStatus::Interrupted,
+            status: RecordStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
         }
     }
 
@@ -431,7 +490,19 @@ impl Record {
         push_line(&mut body, "last_row.region", &region);
         push_line(&mut body, "last_row.line", &line);
         match &self.status {
-            RecordStatus::Interrupted => push_line(&mut body, "status", "interrupted"),
+            RecordStatus::Interrupted { reached, settled } => {
+                push_line(&mut body, "status", "interrupted");
+                push_line(
+                    &mut body,
+                    "interrupted.reached",
+                    &reached.index().to_string(),
+                );
+                push_line(
+                    &mut body,
+                    "interrupted.settled",
+                    &settled.index().to_string(),
+                );
+            }
             RecordStatus::Failed { reason } => {
                 push_line(&mut body, "status", "failed");
                 push_line(&mut body, "failed.reason", &escape(reason));
@@ -518,7 +589,10 @@ impl Record {
             None
         };
         let status = match take(&mut fields, "status")? {
-            "interrupted" => RecordStatus::Interrupted,
+            "interrupted" => RecordStatus::Interrupted {
+                reached: SamplePos::new(take_number(&mut fields, "interrupted.reached")?),
+                settled: SamplePos::new(take_number(&mut fields, "interrupted.settled")?),
+            },
             "failed" => RecordStatus::Failed {
                 reason: take_string(&mut fields, "failed.reason")?,
             },

@@ -97,6 +97,37 @@ fn raw_record(library: &Library, id: &RecordId) -> Record {
     Record::decode(&text).expect("raw record decodes")
 }
 
+fn temp_files(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return found;
+    };
+    for entry in entries {
+        let entry = entry.expect("folder entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".tmp") {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+fn damaged_label_files(root: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(root)
+        .expect("read data root")
+        .map(|entry| entry.expect("data root entry"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("labels.damaged-")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
 fn wait_for_path(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
@@ -331,12 +362,14 @@ fn labels_are_loaded_and_changed_atomically() {
     let mut record = sample_record("labelled", added);
     record.name = "labelled".to_owned();
     let id = library.create(record).expect("create");
-    let after_remove = library.remove_label(&added).expect("remove");
+    let after_remove = library
+        .remove_label(&added, &LabelId::new(1))
+        .expect("remove");
     assert!(!after_remove.contains(&added));
     assert_eq!(after_remove.entries()[0].id, LabelId::new(1));
     assert_eq!(library.load(&id).expect("load").label, LabelId::new(1));
     assert!(matches!(
-        library.remove_label(&added),
+        library.remove_label(&added, &LabelId::new(1)),
         Err(LibraryError::Labels(LabelError::UnknownLabel))
     ));
 }
@@ -350,20 +383,57 @@ fn removing_the_second_label_moves_its_records_to_the_first() {
     let second = library
         .create(sample_record("two", LabelId::new(3)))
         .expect("create");
-    let labels = library.remove_label(&LabelId::new(2)).expect("remove");
+    let labels = library
+        .remove_label(&LabelId::new(2), &LabelId::new(1))
+        .expect("remove");
     assert_eq!(labels.first().id, LabelId::new(1));
     assert_eq!(library.load(&first).expect("load").label, LabelId::new(1));
     assert_eq!(library.load(&second).expect("load").label, LabelId::new(3));
 }
 
 #[test]
+fn removing_a_label_uses_the_chosen_takeover_and_validates_first() {
+    let (_temp, library) = open_temp();
+    let moving = library
+        .create(sample_record("moving", LabelId::new(2)))
+        .expect("create moving");
+    let other = library
+        .create(sample_record("other", LabelId::new(3)))
+        .expect("create other");
+    let labels_before = library.labels().expect("labels before");
+    let raw_before = raw_record(&library, &moving);
+
+    assert!(matches!(
+        library.remove_label(&LabelId::new(2), &LabelId::new(2)),
+        Err(LibraryError::Labels(LabelError::SameLabel))
+    ));
+    assert!(matches!(
+        library.remove_label(&LabelId::new(2), &LabelId::new(99)),
+        Err(LibraryError::Labels(LabelError::UnknownLabel))
+    ));
+    assert_eq!(raw_record(&library, &moving), raw_before);
+    assert_eq!(library.labels().expect("labels unchanged"), labels_before);
+
+    let labels = library
+        .remove_label(&LabelId::new(2), &LabelId::new(3))
+        .expect("remove to chosen");
+    assert!(!labels.contains(&LabelId::new(2)));
+    assert_eq!(raw_record(&library, &moving).label, LabelId::new(3));
+    assert_eq!(raw_record(&library, &other).label, LabelId::new(3));
+}
+
+#[test]
 fn removing_the_last_label_is_refused_and_changes_nothing() {
     let (_temp, library) = open_temp();
-    library.remove_label(&LabelId::new(2)).expect("remove 2");
-    library.remove_label(&LabelId::new(3)).expect("remove 3");
+    library
+        .remove_label(&LabelId::new(2), &LabelId::new(1))
+        .expect("remove 2");
+    library
+        .remove_label(&LabelId::new(3), &LabelId::new(1))
+        .expect("remove 3");
     assert_eq!(library.labels().expect("labels").len(), 1);
     assert!(matches!(
-        library.remove_label(&LabelId::new(1)),
+        library.remove_label(&LabelId::new(1), &LabelId::new(1)),
         Err(LibraryError::Labels(LabelError::LastLabel))
     ));
     assert_eq!(library.labels().expect("labels").len(), 1);
@@ -400,7 +470,7 @@ fn label_removal_recovers_from_every_interrupted_record_move() {
         );
 
         let labels = library
-            .remove_label(&LabelId::new(2))
+            .remove_label(&LabelId::new(2), &LabelId::new(1))
             .expect("finish removal");
         assert!(!labels.contains(&LabelId::new(2)));
         for id in moving.iter().chain(std::iter::once(&kept)) {
@@ -412,6 +482,261 @@ fn label_removal_recovers_from_every_interrupted_record_move() {
         }
         assert_eq!(raw_record(&library, &kept).label, LabelId::new(3));
     }
+}
+
+#[test]
+fn label_removal_finishes_with_another_takeover_after_interruption() {
+    let (_temp, library) = open_temp();
+    let moving: Vec<RecordId> = (0..3)
+        .map(|index| {
+            library
+                .create(sample_record(&format!("moving-{index}"), LabelId::new(2)))
+                .expect("create")
+        })
+        .collect();
+    let kept = library
+        .create(sample_record("kept", LabelId::new(3)))
+        .expect("create kept");
+    for id in moving.iter().take(2) {
+        library
+            .update(id, |record| record.label = LabelId::new(1))
+            .expect("simulate step");
+    }
+
+    let labels = library
+        .remove_label(&LabelId::new(2), &LabelId::new(3))
+        .expect("finish with another takeover");
+    assert!(!labels.contains(&LabelId::new(2)));
+    for id in moving.iter().take(2) {
+        assert_eq!(raw_record(&library, id).label, LabelId::new(1));
+    }
+    assert_eq!(raw_record(&library, &moving[2]).label, LabelId::new(3));
+    assert_eq!(raw_record(&library, &kept).label, LabelId::new(3));
+    for id in moving.iter().chain(std::iter::once(&kept)) {
+        let record = library.load(id).expect("load");
+        assert!(labels.contains(&record.label), "record lost its label");
+    }
+}
+
+#[test]
+fn label_ids_are_not_reused_after_removal_and_reopen() {
+    let (temp, library) = open_temp();
+    let (added, _) = library.add_label("一時").expect("add");
+    assert_eq!(added, LabelId::new(4));
+    library
+        .remove_label(&added, &LabelId::new(1))
+        .expect("remove added");
+    let (next, _) = library.add_label("次").expect("add next");
+    assert_eq!(next, LabelId::new(5));
+    library
+        .remove_label(&next, &LabelId::new(1))
+        .expect("remove next");
+    drop(library);
+
+    let reopened = Library::open(&temp.path().join("data")).expect("reopen");
+    let (after_reopen, _) = reopened.add_label("再").expect("add after reopen");
+    assert_eq!(after_reopen, LabelId::new(6));
+}
+
+#[test]
+fn damaged_labels_are_kept_and_rebuilt_from_readable_records() {
+    let (_temp, library) = open_temp();
+    let two = library
+        .create(sample_record("two", LabelId::new(2)))
+        .expect("create two");
+    let four = library
+        .create(sample_record("four", LabelId::new(4)))
+        .expect("create four");
+    let seven = library
+        .create(sample_record("seven", LabelId::new(7)))
+        .expect("create seven");
+    let bad_id = RecordId::parse("ffffffffffffffffffffffffffffffff").expect("id");
+    let bad_dir = library.root().join("records").join(bad_id.as_str());
+    fs::create_dir_all(&bad_dir).expect("bad dir");
+    fs::write(bad_dir.join("record"), b"not a record").expect("bad record");
+    let damaged = b"labels damaged \xff".to_vec();
+    let labels_path = library.root().join("labels");
+    fs::write(&labels_path, &damaged).expect("damage labels");
+
+    let listing = library.list().expect("list does not hide records");
+    assert!(listing.labels_rebuilt);
+    let names: Vec<(u64, &str)> = listing
+        .labels
+        .entries()
+        .iter()
+        .map(|label| (label.id.value(), label.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (1, "未着手"),
+            (2, "修正中"),
+            (3, "仕上げ済み"),
+            (4, "ラベル 4"),
+            (7, "ラベル 7"),
+        ]
+    );
+    assert_eq!(listing.records.len(), 3);
+    assert!(
+        listing
+            .unreadable
+            .iter()
+            .any(|item| item.folder == bad_id.as_str())
+    );
+    for (id, expected) in [(&two, 2), (&four, 4), (&seven, 7)] {
+        let item = listing
+            .records
+            .iter()
+            .find(|item| item.id == *id)
+            .expect("record listed");
+        assert_eq!(item.record.label, LabelId::new(expected));
+    }
+    let kept = damaged_label_files(library.root());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).expect("kept damaged"), damaged);
+    assert_eq!(library.labels().expect("labels now valid"), listing.labels);
+
+    assert_eq!(
+        library.load(&four).expect("load after rebuild").label,
+        LabelId::new(4)
+    );
+    let updated = library
+        .update(&two, |record| record.name = "updated".to_owned())
+        .expect("update after rebuild");
+    assert_eq!(updated.name, "updated");
+    assert_eq!(updated.label, LabelId::new(2));
+    let moved = library
+        .move_label(&LabelId::new(7), 0)
+        .expect("move after rebuild");
+    assert_eq!(moved.entries()[0].id, LabelId::new(7));
+    let renamed = library
+        .rename_label(&LabelId::new(4), "四")
+        .expect("rename after rebuild");
+    assert_eq!(renamed.name_of(&LabelId::new(4)), "四");
+    let (added, labels) = library.add_label("追加").expect("add after rebuild");
+    assert_eq!(added, LabelId::new(8));
+    assert_eq!(labels.name_of(&added), "追加");
+    let labels = library
+        .remove_label(&added, &LabelId::new(1))
+        .expect("remove after rebuild");
+    assert!(!labels.contains(&added));
+
+    let second = b"second damage".to_vec();
+    fs::write(&labels_path, &second).expect("damage labels again");
+    let second_listing = library.list().expect("list after second damage");
+    assert!(second_listing.labels_rebuilt);
+    let kept = damaged_label_files(library.root());
+    assert_eq!(kept.len(), 2);
+    let kept_bytes: Vec<Vec<u8>> = kept
+        .iter()
+        .map(|path| fs::read(path).expect("kept damaged labels"))
+        .collect();
+    assert!(kept_bytes.contains(&damaged));
+    assert!(kept_bytes.contains(&second));
+    let ids: Vec<u64> = second_listing
+        .labels
+        .entries()
+        .iter()
+        .map(|label| label.id.value())
+        .collect();
+    assert_eq!(ids, [1, 2, 3, 4, 7]);
+}
+
+#[test]
+fn each_entry_point_recovers_damaged_labels() {
+    for entry in ["list", "load", "update", "labels", "rename"] {
+        let (_temp, library) = open_temp();
+        let id = library
+            .create(sample_record("entry", LabelId::new(2)))
+            .expect("create");
+        let labels_path = library.root().join("labels");
+        fs::write(&labels_path, b"damaged labels").expect("damage labels");
+        match entry {
+            "list" => {
+                let listing = library.list().expect("list recovers");
+                assert!(listing.labels_rebuilt);
+                assert_eq!(listing.records[0].record.label, LabelId::new(2));
+            }
+            "load" => {
+                assert_eq!(
+                    library.load(&id).expect("load recovers").label,
+                    LabelId::new(2)
+                );
+            }
+            "update" => {
+                let updated = library
+                    .update(&id, |record| record.edited = 99)
+                    .expect("update recovers");
+                assert_eq!(updated.label, LabelId::new(2));
+            }
+            "labels" => {
+                let labels = library.labels().expect("labels recovers");
+                assert!(labels.contains(&LabelId::new(2)));
+            }
+            _ => {
+                let labels = library
+                    .rename_label(&LabelId::new(2), "変更")
+                    .expect("rename recovers");
+                assert_eq!(labels.name_of(&LabelId::new(2)), "変更");
+            }
+        }
+        let text = fs::read_to_string(&labels_path).expect("rebuilt labels file");
+        assert!(Labels::decode(&text).is_ok(), "{entry}");
+        assert_eq!(damaged_label_files(library.root()).len(), 1, "{entry}");
+    }
+}
+
+#[test]
+fn labels_io_error_is_an_error_and_rebuilds_nothing() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_record("kept", LabelId::new(2)))
+        .expect("create");
+    let labels_path = library.root().join("labels");
+    fs::create_dir(&labels_path).expect("directory blocks labels");
+
+    assert!(matches!(library.list(), Err(LibraryError::Io(_))));
+    assert!(matches!(library.load(&id), Err(LibraryError::Io(_))));
+    assert!(matches!(
+        library.update(&id, |record| record.name = "changed".to_owned()),
+        Err(LibraryError::Io(_))
+    ));
+    assert!(matches!(
+        library.remove_label(&LabelId::new(2), &LabelId::new(1)),
+        Err(LibraryError::Io(_))
+    ));
+    assert!(damaged_label_files(library.root()).is_empty());
+    assert!(labels_path.is_dir());
+    assert_eq!(raw_record(&library, &id).name, "kept");
+
+    fs::remove_dir(&labels_path).expect("remove blocker");
+    let listing = library.list().expect("list after removing blocker");
+    assert!(!listing.labels_rebuilt);
+    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.records[0].record.label, LabelId::new(2));
+}
+
+#[test]
+fn writes_replace_a_leftover_temporary_file() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_record("temp", LabelId::new(1)))
+        .expect("create");
+    let dir = library.root().join("records").join(id.as_str());
+    let record_temp = dir.join("record.tmp");
+    fs::write(&record_temp, b"leftover record temp").expect("leftover record temp");
+    let updated = library
+        .update(&id, |record| record.edited = 42)
+        .expect("update replaces temp");
+    assert_eq!(updated.edited, 42);
+    assert!(!record_temp.exists());
+    assert!(temp_files(&dir).is_empty());
+
+    let labels_temp = library.root().join("labels.tmp");
+    fs::write(&labels_temp, b"leftover labels temp").expect("leftover labels temp");
+    library.add_label("追加").expect("add replaces temp");
+    assert!(!labels_temp.exists());
+    assert!(temp_files(library.root()).is_empty());
 }
 
 #[test]
@@ -490,6 +815,95 @@ fn open_removes_leftover_tombstones_and_list_ignores_them() {
     let reopened = Library::open(&root).expect("reopen");
     assert!(!leftover.exists());
     assert_eq!(reopened.list().expect("list").records.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_is_done_once_renamed_even_when_removal_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let id = library
+        .create(sample_record("locked", LabelId::new(1)))
+        .expect("create");
+    let dir = root.join("records").join(id.as_str());
+    let nested = dir.join("nested");
+    fs::create_dir(&nested).expect("nested");
+    fs::write(nested.join("file"), b"held").expect("nested file");
+    let mut permissions = fs::metadata(&nested).expect("meta").permissions();
+    permissions.set_mode(0o500);
+    fs::set_permissions(&nested, permissions).expect("lock nested");
+
+    library.delete(&id).expect("delete returns after rename");
+    assert!(!dir.exists());
+    let mut leftovers: Vec<PathBuf> = fs::read_dir(root.join("records"))
+        .expect("records")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".deleting-"))
+        })
+        .collect();
+    for leftover in &leftovers {
+        let nested = leftover.join("nested");
+        if nested.exists() {
+            let mut permissions = fs::metadata(&nested).expect("meta").permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&nested, permissions).expect("unlock nested");
+        }
+    }
+    let reopened = Library::open(&root).expect("reopen");
+    for leftover in leftovers.drain(..) {
+        assert!(!leftover.exists());
+    }
+    assert!(reopened.list().expect("list").records.is_empty());
+}
+
+#[test]
+fn open_survives_a_leftover_it_cannot_remove_and_retries() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    library
+        .create(sample_record("kept", LabelId::new(1)))
+        .expect("create kept");
+    let leftover = root.join("records").join(".deleting-leftover-held");
+    let nested = leftover.join("nested");
+    fs::create_dir_all(&nested).expect("leftover");
+    let held_path = nested.join("held");
+    fs::write(&held_path, b"held").expect("held file");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let held = options.open(&held_path).expect("open held file");
+    drop(library);
+
+    let reopened = Library::open(&root).expect("open with held leftover");
+    let listing = reopened.list().expect("list with held leftover");
+    assert_eq!(listing.records.len(), 1);
+    assert!(listing.unreadable.is_empty());
+    #[cfg(windows)]
+    assert!(leftover.exists());
+    #[cfg(not(windows))]
+    assert!(!leftover.exists());
+    drop(held);
+
+    let reopened_again = Library::open(&root).expect("open after release");
+    assert!(!leftover.exists());
+    assert_eq!(
+        reopened_again
+            .list()
+            .expect("list after release")
+            .records
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -753,7 +1167,10 @@ fn killed_child_keeps_every_acknowledged_update() {
     let mut record = sample_record("killed", LabelId::new(1));
     record.edited = 0;
     record.last_viewed_row = None;
-    record.status = RecordStatus::Interrupted;
+    record.status = RecordStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    };
     let id = library.create(record).expect("create");
     let ack = temp.path().join("acks");
     let mut seed = 0x5eed_1234_u64;
@@ -793,6 +1210,15 @@ fn killed_child_keeps_every_acknowledged_update() {
         assert_eq!(
             stored.edited, stored_region,
             "trial {trial}: fields were not updated together"
+        );
+        let record_dir = root.join("records").join(id.as_str());
+        assert!(
+            temp_files(&record_dir).len() <= 1,
+            "trial {trial}: more than one temporary file in the record folder"
+        );
+        assert!(
+            temp_files(&root).len() <= 1,
+            "trial {trial}: more than one temporary file in the data root"
         );
     }
 }

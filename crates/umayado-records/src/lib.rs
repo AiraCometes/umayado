@@ -1,9 +1,9 @@
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use umayado_ui_model::record::{
     LabelError, LabelId, Labels, Record, RecordError, RecordId, RecordIdError,
@@ -15,8 +15,8 @@ const JOURNAL_FILE: &str = "recognition.rsm";
 const RECORD_LOCK: &str = "record.lock";
 const LABELS_FILE: &str = "labels";
 const LABELS_LOCK: &str = "labels.lock";
+const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
 const TOMBSTONE_PREFIX: &str = ".deleting-";
-static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum LibraryError {
@@ -127,6 +127,8 @@ pub struct UnreadableFolder {
 pub struct Listing {
     pub records: Vec<StoredRecord>,
     pub unreadable: Vec<UnreadableFolder>,
+    pub labels: Labels,
+    pub labels_rebuilt: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +145,7 @@ impl Library {
             root: root.to_path_buf(),
             records,
         };
-        library.clean_tombstones()?;
+        library.clean_tombstones();
         Ok(library)
     }
 
@@ -152,35 +154,29 @@ impl Library {
         &self.root
     }
 
-    fn clean_tombstones(&self) -> Result<(), LibraryError> {
-        let entries = match fs::read_dir(&self.records) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
+    fn clean_tombstones(&self) {
+        let Ok(entries) = fs::read_dir(&self.records) else {
+            return;
         };
         for entry in entries {
-            let entry = entry?;
+            let Ok(entry) = entry else {
+                continue;
+            };
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with(TOMBSTONE_PREFIX) {
                 continue;
             }
             let path = entry.path();
             match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_dir() => match fs::remove_dir_all(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Ok(_) => match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Ok(metadata) if metadata.is_dir() => {
+                    let _ = fs::remove_dir_all(&path);
+                }
+                Ok(_) => {
+                    let _ = fs::remove_file(&path);
+                }
+                Err(_) => {}
             }
         }
-        Ok(())
     }
 
     fn record_dir(&self, id: &RecordId) -> PathBuf {
@@ -200,14 +196,101 @@ impl Library {
         self.root.join(LABELS_FILE)
     }
 
-    fn read_labels_file(&self) -> Result<Labels, LibraryError> {
-        match fs::read_to_string(self.labels_path()) {
-            Ok(text) => Labels::decode(&text).map_err(LibraryError::Labels),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Labels::default()),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                Err(LibraryError::Labels(LabelError::Damaged))
+    fn read_labels_raw(&self) -> Result<LabelsRead, LibraryError> {
+        match fs::read(self.labels_path()) {
+            Ok(bytes) => {
+                let decoded = std::str::from_utf8(&bytes)
+                    .map_err(|_| LabelError::Damaged)
+                    .and_then(Labels::decode);
+                match decoded {
+                    Ok(labels) => Ok(LabelsRead::Present(labels)),
+                    Err(_) => Ok(LabelsRead::Damaged(bytes)),
+                }
             }
-            Err(error) => Err(LibraryError::Io(error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LabelsRead::Missing),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn keep_damaged_labels(&self, bytes: &[u8]) -> Result<(), LibraryError> {
+        let mut serial = 1_u64;
+        loop {
+            let path = self.root.join(format!("{LABELS_DAMAGED_PREFIX}{serial}"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    serial = serial.checked_add(1).ok_or_else(|| {
+                        LibraryError::Io(io::Error::other("no free name for damaged labels"))
+                    })?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn readable_record_label_ids(&self) -> Result<BTreeSet<LabelId>, LibraryError> {
+        let mut ids = BTreeSet::new();
+        let entries = match fs::read_dir(&self.records) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ids),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(TOMBSTONE_PREFIX) {
+                continue;
+            }
+            let Ok(id) = RecordId::parse(&name) else {
+                continue;
+            };
+            match entry.file_type() {
+                Ok(file_type) if file_type.is_dir() => {}
+                Ok(_) => continue,
+                Err(_) => continue,
+            }
+            if let Ok(record) = read_record_at(&self.record_file(&id)) {
+                ids.insert(record.label);
+            }
+        }
+        Ok(ids)
+    }
+
+    fn read_labels_locked(&self) -> Result<(Labels, bool), LibraryError> {
+        match self.read_labels_raw()? {
+            LabelsRead::Present(labels) => Ok((labels, false)),
+            LabelsRead::Missing => Ok((Labels::default(), false)),
+            LabelsRead::Damaged(bytes) => {
+                let ids = self.readable_record_label_ids()?;
+                self.keep_damaged_labels(&bytes)?;
+                let labels = Labels::rebuilt(ids);
+                self.write_labels_file(&labels)?;
+                Ok((labels, true))
+            }
+        }
+    }
+
+    fn read_labels(&self) -> Result<(Labels, bool), LibraryError> {
+        match self.read_labels_raw()? {
+            LabelsRead::Present(labels) => Ok((labels, false)),
+            LabelsRead::Missing => Ok((Labels::default(), false)),
+            LabelsRead::Damaged(_) => {
+                let _lock = ExclusiveLock::acquire(&self.root.join(LABELS_LOCK))?;
+                let (labels, _) = self.read_labels_locked()?;
+                Ok((labels, true))
+            }
+        }
+    }
+
+    fn read_labels_plain(&self) -> Result<Option<Labels>, LibraryError> {
+        match self.read_labels_raw()? {
+            LabelsRead::Present(labels) => Ok(Some(labels)),
+            LabelsRead::Missing => Ok(Some(Labels::default())),
+            LabelsRead::Damaged(_) => Ok(None),
         }
     }
 
@@ -217,7 +300,7 @@ impl Library {
     }
 
     pub fn labels(&self) -> Result<Labels, LibraryError> {
-        self.read_labels_file()
+        Ok(self.read_labels()?.0)
     }
 
     fn change_labels<T, F>(&self, change: F) -> Result<(T, Labels), LibraryError>
@@ -225,7 +308,7 @@ impl Library {
         F: FnOnce(&mut Labels) -> Result<T, LabelError>,
     {
         let _lock = ExclusiveLock::acquire(&self.root.join(LABELS_LOCK))?;
-        let mut labels = self.read_labels_file()?;
+        let (mut labels, _) = self.read_labels_locked()?;
         let value = change(&mut labels)?;
         self.write_labels_file(&labels)?;
         Ok((value, labels))
@@ -251,25 +334,14 @@ impl Library {
         Ok(labels)
     }
 
-    pub fn remove_label(&self, id: &LabelId) -> Result<Labels, LibraryError> {
+    pub fn remove_label(&self, id: &LabelId, to: &LabelId) -> Result<Labels, LibraryError> {
         let _lock = ExclusiveLock::acquire(&self.root.join(LABELS_LOCK))?;
-        let mut labels = self.read_labels_file()?;
-        if !labels.contains(id) {
-            return Err(LibraryError::Labels(LabelError::UnknownLabel));
-        }
-        if labels.len() == 1 {
-            return Err(LibraryError::Labels(LabelError::LastLabel));
-        }
-        let takeover = labels
-            .entries()
-            .iter()
-            .find(|label| label.id != *id)
-            .map(|label| label.id)
-            .ok_or(LibraryError::Labels(LabelError::LastLabel))?;
-        self.move_records_to_label(id, &takeover)?;
-        let _ = labels.remove(id)?;
-        self.write_labels_file(&labels)?;
-        Ok(labels)
+        let (labels, _) = self.read_labels_locked()?;
+        let mut after = labels.clone();
+        after.remove(id, to)?;
+        self.move_records_to_label(id, to)?;
+        self.write_labels_file(&after)?;
+        Ok(after)
     }
 
     fn move_records_to_label(&self, from: &LabelId, to: &LabelId) -> Result<(), LibraryError> {
@@ -351,7 +423,7 @@ impl Library {
 
     pub fn load(&self, id: &RecordId) -> Result<Record, LibraryError> {
         let mut record = self.load_record_raw(id)?;
-        let labels = self.read_labels_file()?;
+        let (labels, _) = self.read_labels()?;
         record.label = labels.resolve(&record.label);
         Ok(record)
     }
@@ -371,6 +443,7 @@ impl Library {
         if !metadata.is_dir() {
             return Err(LibraryError::UnsafePath);
         }
+        let (healed_labels, _) = self.read_labels()?;
         let lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK));
         let _lock = match lock {
             Ok(lock) => lock,
@@ -380,7 +453,7 @@ impl Library {
             Err(error) => return Err(error.into()),
         };
         let mut record = self.load_record_raw(id)?;
-        let labels = self.read_labels_file()?;
+        let labels = self.read_labels_plain()?.unwrap_or(healed_labels);
         record.label = labels.resolve(&record.label);
         change(&mut record);
         write_atomic(&self.record_file(id), record.encode().as_bytes())?;
@@ -411,31 +484,31 @@ impl Library {
             return Err(LibraryError::JournalBusy);
         }
         drop(lock);
-        let serial = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
         let tombstone = self.records.join(format!(
-            "{}{}-{}-{}",
+            "{}{}-{}",
             TOMBSTONE_PREFIX,
             id.as_str(),
-            std::process::id(),
-            serial
+            std::process::id()
         ));
         fs::rename(&dir, &tombstone)?;
         sync_directory(&self.records)?;
-        match fs::remove_dir_all(&tombstone) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        let _ = fs::remove_dir_all(&tombstone);
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Listing, LibraryError> {
-        let labels = self.read_labels_file()?;
+        let (labels, labels_rebuilt) = self.read_labels()?;
         let mut records = Vec::new();
         let mut unreadable = Vec::new();
         let entries = match fs::read_dir(&self.records) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Listing::default());
+                return Ok(Listing {
+                    records,
+                    unreadable,
+                    labels,
+                    labels_rebuilt,
+                });
             }
             Err(error) => return Err(error.into()),
         };
@@ -479,6 +552,8 @@ impl Library {
         Ok(Listing {
             records,
             unreadable,
+            labels,
+            labels_rebuilt,
         })
     }
 }
@@ -502,6 +577,12 @@ impl Drop for ExclusiveLock {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.0);
     }
+}
+
+enum LabelsRead {
+    Present(Labels),
+    Missing,
+    Damaged(Vec<u8>),
 }
 
 enum ReadError {
@@ -568,14 +649,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let (temp, mut file) = loop {
-        let temp = temp_path(path);
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
+    let temp = temp_path(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temp)?;
     if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&temp);
@@ -586,17 +665,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    if let Err(error) = sync_directory(parent) {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    Ok(())
+    sync_directory(parent)
 }
 
 fn temp_path(path: &Path) -> PathBuf {
-    let serial = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".tmp-{}-{serial}", std::process::id()));
+    name.push(".tmp");
     PathBuf::from(name)
 }
 

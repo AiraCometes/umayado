@@ -58,7 +58,12 @@ fn run_models() -> impl Strategy<Value = RunModels> {
 
 fn status() -> impl Strategy<Value = RecordStatus> {
     prop_oneof![
-        Just(RecordStatus::Interrupted),
+        (any::<u64>(), any::<u64>()).prop_map(|(reached, settled)| {
+            RecordStatus::Interrupted {
+                reached: SamplePos::new(reached),
+                settled: SamplePos::new(settled),
+            }
+        }),
         text().prop_map(|reason| RecordStatus::Failed { reason }),
         (
             any::<u64>(),
@@ -124,7 +129,7 @@ fn record() -> impl Strategy<Value = Record> {
 
 fn labels() -> impl Strategy<Value = Labels> {
     (any::<u64>(), prop::collection::vec(text(), 1..8)).prop_map(|(base, values)| {
-        let entries = values
+        let entries: Vec<Label> = values
             .into_iter()
             .enumerate()
             .map(|(index, value)| {
@@ -140,7 +145,15 @@ fn labels() -> impl Strategy<Value = Labels> {
                 }
             })
             .collect();
-        Labels { entries }
+        let max_id = entries
+            .iter()
+            .map(|label| label.id.value())
+            .max()
+            .unwrap_or(0);
+        Labels {
+            entries,
+            next_id: max_id.saturating_add(1),
+        }
     })
 }
 
@@ -281,10 +294,24 @@ fn labels_operations_validate_names_ids_and_order() {
     );
 
     assert_eq!(
-        labels.remove(&LabelId::new(99)),
+        labels.remove(&LabelId::new(99), &LabelId::new(1)),
         Err(LabelError::UnknownLabel)
     );
-    assert_eq!(labels.remove(&LabelId::new(2)), Ok(LabelId::new(1)));
+    assert_eq!(
+        labels.remove(&LabelId::new(2), &LabelId::new(2)),
+        Err(LabelError::SameLabel)
+    );
+    assert_eq!(
+        labels.remove(&LabelId::new(2), &LabelId::new(99)),
+        Err(LabelError::UnknownLabel)
+    );
+    let order: Vec<u64> = labels
+        .entries()
+        .iter()
+        .map(|label| label.id.value())
+        .collect();
+    assert_eq!(order, [1, 2, 3, 4]);
+    assert_eq!(labels.remove(&LabelId::new(2), &LabelId::new(1)), Ok(()));
     let order: Vec<u64> = labels
         .entries()
         .iter()
@@ -297,8 +324,12 @@ fn labels_operations_validate_names_ids_and_order() {
             id: LabelId::new(5),
             name: "only".to_owned(),
         }],
+        next_id: 6,
     };
-    assert_eq!(single.remove(&LabelId::new(5)), Err(LabelError::LastLabel));
+    assert_eq!(
+        single.remove(&LabelId::new(5), &LabelId::new(5)),
+        Err(LabelError::LastLabel)
+    );
     assert_eq!(single.len(), 1);
 
     let mut full = Labels {
@@ -306,6 +337,7 @@ fn labels_operations_validate_names_ids_and_order() {
             id: LabelId::new(u64::MAX),
             name: "last".to_owned(),
         }],
+        next_id: u64::MAX,
     };
     assert_eq!(full.add("another"), Err(LabelError::TooMany));
 }
@@ -315,6 +347,10 @@ fn label_errors_explain_themselves_in_japanese() {
     for (error, expected) in [
         (LabelError::EmptyName, "ラベル名を入力してください。"),
         (LabelError::DuplicateName, "同じ名前のラベルがあります。"),
+        (
+            LabelError::SameLabel,
+            "引き継ぎ先に同じラベルは選べません。",
+        ),
         (LabelError::UnknownLabel, "ラベルが見つかりません。"),
         (LabelError::LastLabel, "最後のラベルは削除できません。"),
         (LabelError::OutOfRange, "ラベルの位置が正しくありません。"),
@@ -414,11 +450,141 @@ fn new_record_derives_its_name_and_defaults() {
     assert_eq!(record.name, "会議 2026");
     assert_eq!(record.created, 123);
     assert_eq!(record.edited, 123);
-    assert_eq!(record.status, RecordStatus::Interrupted);
+    assert_eq!(
+        record.status,
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(0),
+            settled: SamplePos::new(0),
+        }
+    );
     assert_eq!(record.length, None);
     assert!(!record.archived);
     assert_eq!(record.last_viewed_row, None);
     assert_eq!(Record::decode(&record.encode()), Ok(record));
+}
+
+fn record_for_interrupted() -> Record {
+    let mut record = Record::new(
+        "/a/interrupted.wav",
+        "/a/interrupted.txt",
+        ModelSelection {
+            asr: ModelChoice::File(path("/m/asr")),
+            vad: ModelChoice::File(path("/m/vad")),
+            diarization: None,
+        },
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(1),
+        10,
+    );
+    record.status = RecordStatus::Interrupted {
+        reached: SamplePos::new(48_000),
+        settled: SamplePos::new(32_000),
+    };
+    record
+}
+
+#[test]
+fn interrupted_status_keeps_reached_and_settled() {
+    let record = record_for_interrupted();
+    let decoded = Record::decode(&record.encode()).expect("decode interrupted");
+    assert_eq!(decoded, record);
+    assert_eq!(
+        decoded.status,
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(48_000),
+            settled: SamplePos::new(32_000),
+        }
+    );
+}
+
+#[test]
+fn rebuilt_labels_keep_defaults_record_ids_and_next_id() {
+    let labels = Labels::rebuilt([
+        LabelId::new(7),
+        LabelId::new(4),
+        LabelId::new(0),
+        LabelId::new(1),
+    ]);
+    let entries: Vec<(u64, &str)> = labels
+        .entries()
+        .iter()
+        .map(|label| (label.id.value(), label.name.as_str()))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (0, "ラベル 0"),
+            (1, "未着手"),
+            (2, "修正中"),
+            (3, "仕上げ済み"),
+            (4, "ラベル 4"),
+            (7, "ラベル 7"),
+        ]
+    );
+    assert_eq!(labels.next_id, 8);
+    let mut next = labels;
+    assert_eq!(next.add("追加").expect("add"), LabelId::new(8));
+    assert_eq!(
+        Labels::rebuilt(std::iter::empty::<LabelId>()),
+        Labels::default()
+    );
+    let highest = Labels {
+        entries: vec![Label {
+            id: LabelId::new(u64::MAX),
+            name: "last".to_owned(),
+        }],
+        next_id: u64::MAX,
+    };
+    assert_eq!(Labels::decode(&highest.encode()), Ok(highest));
+    let invalid_high = Labels {
+        entries: vec![Label {
+            id: LabelId::new(u64::MAX),
+            name: "last".to_owned(),
+        }],
+        next_id: u64::MAX - 1,
+    };
+    assert_eq!(
+        Labels::decode(&invalid_high.encode()),
+        Err(LabelError::Damaged)
+    );
+    assert_eq!(Labels::rebuilt([LabelId::new(u64::MAX)]).next_id, u64::MAX);
+
+    let mut near_max = Labels {
+        entries: vec![Label {
+            id: LabelId::new(u64::MAX - 1),
+            name: "near".to_owned(),
+        }],
+        next_id: u64::MAX,
+    };
+    assert_eq!(Labels::decode(&near_max.encode()), Ok(near_max.clone()));
+    assert_eq!(
+        near_max.add("last").expect("last id"),
+        LabelId::new(u64::MAX)
+    );
+    assert_eq!(near_max.add("none"), Err(LabelError::TooMany));
+}
+
+#[test]
+fn removed_label_ids_are_never_reused() {
+    let mut labels = Labels::default();
+    labels
+        .remove(&LabelId::new(3), &LabelId::new(1))
+        .expect("remove highest default");
+    assert_eq!(labels.add("新しい").expect("add"), LabelId::new(4));
+    let mut decoded = Labels::decode(&labels.encode()).expect("decode");
+    decoded
+        .remove(&LabelId::new(4), &LabelId::new(1))
+        .expect("remove added");
+    assert_eq!(decoded.add("次").expect("add next"), LabelId::new(5));
+    let mut reopened = Labels::decode(&decoded.encode()).expect("decode again");
+    reopened
+        .remove(&LabelId::new(5), &LabelId::new(1))
+        .expect("remove second added");
+    assert_eq!(reopened.add("その次").expect("add third"), LabelId::new(6));
 }
 
 #[test]
@@ -485,6 +651,9 @@ fn a_damaged_value_is_an_error_for_a_record() {
         ),
         ("name=", "name=%"),
         ("name=", "name=%ZZ"),
+        ("interrupted.reached=0", "interrupted.reached=x"),
+        ("interrupted.settled=0", "interrupted.settled=x"),
+        ("interrupted.settled=0\n", ""),
         (
             "last_row.region=\nlast_row.line=",
             "last_row.region=1\nlast_row.line=",
@@ -532,6 +701,10 @@ fn labels_reject_damaged_text() {
         body.replace("count=3", "count=0"),
         body.replace("count=3", "count=x"),
         body.replace("count=3", "count=1000000"),
+        body.replace("next_id=4", "next_id=3"),
+        body.replace("next_id=4", "next_id=0"),
+        body.replace("next_id=4", "next_id=x"),
+        body.replace("next_id=4\n", ""),
         body.replace("label.0.id=1", "label.0.id=2"),
         body.replace("label.0.name=", "label.0.name=%"),
         body.replace("label.0.name=未着手", "label.0.name= 未着手"),
