@@ -496,7 +496,7 @@ fn run_demo_worker(
 mod tests {
     use std::sync::mpsc;
 
-    use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
+    use umayado_ui_model::protocol::{JobPath, JournalPlace, ModelChoice, ModelSelection};
     use umayado_ui_model::session::{Failure, Session, SessionEffect, SessionState};
 
     use super::*;
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn a_send_failure_on_a_started_worker_does_not_emit_its_own_exit() {
         use umayado_ui_model::protocol::{
-            JobPath, JobSpec, MAX_FRAME_BYTES, ModelChoice, ModelSelection,
+            JobPath, JobSpec, JournalPlace, MAX_FRAME_BYTES, ModelChoice, ModelSelection,
         };
 
         let (sender, receiver) = mpsc::channel();
@@ -612,8 +612,9 @@ mod tests {
                 vad: model.clone(),
                 diarization: Some(model),
             },
+            journal: JournalPlace::BesideOutput,
         };
-        host.send(HostCommand::Start(spec));
+        host.send(HostCommand::Start(Box::new(spec)));
         assert!(
             host.supervisor.is_none(),
             "send failure left the supervisor active"
@@ -702,6 +703,7 @@ mod tests {
                 vad: model,
                 diarization: None,
             },
+            journal: JournalPlace::BesideOutput,
         };
         host.discard_journal(spec);
         let action = receiver.recv_timeout(Duration::from_secs(5)).ok();
@@ -953,6 +955,7 @@ mod tests {
                         vad: ModelChoice::File(JobPath::from("model.gguf".to_owned())),
                         diarization: None,
                     },
+                    journal: JournalPlace::BesideOutput,
                 },
                 failure: Failure::Refused("消せません".to_owned()),
                 resumable: true,

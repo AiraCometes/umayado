@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{
-    JobSpec, ModelChoice, ModelSelection, SkippedAudio, Summary as WireSummary, WorkerEvent,
+    JobSpec, JournalPlace, ModelChoice, ModelSelection, SkippedAudio, Summary as WireSummary,
+    WorkerEvent,
 };
 
 use crate::core::{SamplePos, Span};
@@ -18,7 +19,8 @@ use crate::models::{Catalog, ModelSource, PinnedModel, Selector};
 use crate::pipeline::{self, PipelineError, Region};
 use crate::refuse::Refusal;
 use crate::resume::{
-    self, Ending, Journal, Key, Resume, ResumeSpeakers, SettleOutcome, StateError, StreamObserver,
+    self, Ending, Journal, Key, Resume, ResumeSpeakers, Retention, SettleOutcome, StateError,
+    StreamObserver,
 };
 use crate::speakers::{Recognition, Turn};
 
@@ -87,7 +89,18 @@ pub fn transcribe_with(
     dll: &Path,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Summary, Refusal> {
-    match run_job(input, models, output, dll, None, None, progress)? {
+    match run_job(
+        JobRun {
+            input,
+            models,
+            output,
+            place: &JournalPlace::BesideOutput,
+            dll,
+            control: None,
+            observer: None,
+        },
+        progress,
+    )? {
         StreamOutcome::Finished(summary) => Ok(summary),
         StreamOutcome::Paused | StreamOutcome::Cancelled => Err(Refusal::Internal {
             detail: String::from("中断要求のない処理が中断されました"),
@@ -179,6 +192,7 @@ pub fn transcribe_streaming(
     input: &Path,
     models: Models,
     output: &Path,
+    journal: &JournalPlace,
     dll: &Path,
     control: &JobControl,
     events: &mut dyn FnMut(WorkerEvent),
@@ -196,12 +210,15 @@ pub fn transcribe_streaming(
         }));
     };
     run_job(
-        input,
-        models,
-        output,
-        dll,
-        Some(control),
-        Some(&reporter),
+        JobRun {
+            input,
+            models,
+            output,
+            place: journal,
+            dll,
+            control: Some(control),
+            observer: Some(&reporter),
+        },
         &mut progress,
     )
 }
@@ -300,16 +317,45 @@ fn stopped_outcome(
     }
 }
 
-fn run_job(
-    input: &Path,
+fn checkpoint_path(output: &Path, place: &JournalPlace) -> PathBuf {
+    match place {
+        JournalPlace::BesideOutput => resume::journal_path(output),
+        JournalPlace::Kept(path) => path.as_path().to_path_buf(),
+    }
+}
+
+fn retention(place: &JournalPlace) -> Retention {
+    match place {
+        JournalPlace::BesideOutput => Retention::Remove,
+        JournalPlace::Kept(_) => Retention::Keep,
+    }
+}
+
+struct JobRun<'a> {
+    input: &'a Path,
     models: Models,
-    output: &Path,
-    dll: &Path,
-    control: Option<&JobControl>,
-    observer: Option<&dyn StreamObserver>,
+    output: &'a Path,
+    place: &'a JournalPlace,
+    dll: &'a Path,
+    control: Option<&'a JobControl>,
+    observer: Option<&'a dyn StreamObserver>,
+}
+
+fn run_job(
+    job: JobRun<'_>,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<StreamOutcome, Refusal> {
-    let checkpoint = resume::journal_path(output);
+    let JobRun {
+        input,
+        models,
+        output,
+        place,
+        dll,
+        control,
+        observer,
+    } = job;
+    let checkpoint = checkpoint_path(output, place);
+    let retention = retention(place);
     let output_taken = path_taken(output).map_err(|error| Refusal::output(output, error))?;
     let has_state = path_taken(&checkpoint).map_err(|error| Refusal::output(output, error))?;
     if output_taken && !has_state {
@@ -335,7 +381,7 @@ fn run_job(
     } = pinned;
 
     if output_taken {
-        return settle(&checkpoint, key, output, control, observer);
+        return settle(&checkpoint, key, output, retention, control, observer);
     }
     if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
         return Ok(outcome);
@@ -419,7 +465,11 @@ fn run_job(
         .end(ending)
         .map_err(|error| Refusal::journal(&checkpoint, error))?;
     let recalled = journal.replayed();
-    journal.publish(output).map_err(|error| {
+    let published = match retention {
+        Retention::Remove => journal.publish(output),
+        Retention::Keep => journal.publish_with(output, retention),
+    };
+    published.map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             Refusal::OutputExists {
                 path: output.to_path_buf(),
@@ -509,7 +559,7 @@ pub fn discard_job_checkpoint(
     let models =
         models_from_spec(spec.models.clone()).map_err(|detail| Refusal::Internal { detail })?;
     let pinned = pin_models(models)?;
-    let checkpoint = resume::journal_path(spec.output.as_path());
+    let checkpoint = checkpoint_path(spec.output.as_path(), &spec.journal);
     let key = compute_key(
         spec.input.as_path(),
         &pinned,
@@ -578,11 +628,20 @@ fn pipeline_refusal(
     output: &Path,
     error: PipelineError,
 ) -> Refusal {
+    let state_path = journal.path().to_path_buf();
     if matches!(
         error,
         PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
     ) {
         let _ = journal.discard();
+    }
+    if let PipelineError::Output(detail) = &error {
+        if let Some(reason) = resume::state_reason(detail) {
+            return Refusal::StateUnusable {
+                path: state_path,
+                reason: reason.to_owned(),
+            };
+        }
     }
     Refusal::pipeline(input, output, error)
 }
@@ -591,10 +650,15 @@ fn settle(
     checkpoint: &Path,
     key: impl Into<Key>,
     output: &Path,
+    retention: Retention,
     control: Option<&JobControl>,
     observer: Option<&dyn StreamObserver>,
 ) -> Result<StreamOutcome, Refusal> {
-    match resume::settle(checkpoint, key, output, observer) {
+    let outcome = match retention {
+        Retention::Remove => resume::settle(checkpoint, key, output, observer),
+        Retention::Keep => resume::settle_keeping(checkpoint, key, output, observer),
+    };
+    match outcome {
         Ok(SettleOutcome::Settled(ending, count)) => Ok(StreamOutcome::Finished(Summary {
             count,
             length: ending.length,
@@ -801,7 +865,7 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"").unwrap();
 
-        let outcome = settle(&state, ID, &output, None, None).unwrap();
+        let outcome = settle(&state, ID, &output, Retention::Remove, None, None).unwrap();
         assert!(matches!(outcome, StreamOutcome::Finished(_)));
         let StreamOutcome::Finished(summary) = outcome else {
             return;
@@ -819,8 +883,8 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"edited\n").unwrap();
 
-        let refusal =
-            settle(&state, ID, &output, None, None).expect_err("mismatched output settled");
+        let refusal = settle(&state, ID, &output, Retention::Remove, None, None)
+            .expect_err("mismatched output settled");
         assert!(
             matches!(refusal, Refusal::OutputExists { .. }),
             "{refusal:?}"
@@ -887,18 +951,32 @@ mod state_tests {
         assert!(state.exists());
         let control = JobControl::new();
         control.cancel();
-        let outcome =
-            transcribe_streaming(&input, models.clone(), &output, &dll, &control, &mut |_| {})
-                .expect("cancellation is not an error");
+        let outcome = transcribe_streaming(
+            &input,
+            models.clone(),
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert!(!state.exists(), "matching unlocked state survived cancel");
 
         let locked = Journal::open(state.clone(), key).unwrap();
         let control = JobControl::new();
         control.cancel();
-        let outcome =
-            transcribe_streaming(&input, models.clone(), &output, &dll, &control, &mut |_| {})
-                .expect("cancellation is not an error");
+        let outcome = transcribe_streaming(
+            &input,
+            models.clone(),
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert!(state.exists(), "locked state was removed");
         drop(locked);
@@ -909,8 +987,16 @@ mod state_tests {
         let before = fs::read(&state).unwrap();
         let control = JobControl::new();
         control.cancel();
-        let outcome = transcribe_streaming(&input, models, &output, &dll, &control, &mut |_| {})
-            .expect("cancellation is not an error");
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert_eq!(
             fs::read(&state).unwrap(),
@@ -936,6 +1022,7 @@ mod state_tests {
                 vad: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
                 diarization: None,
             },
+            journal: umayado_ui_model::protocol::JournalPlace::BesideOutput,
         };
         let state = state_path(&output);
         let key = job_key(&input, &models, &output, &dll, &worker_exe);
@@ -977,8 +1064,18 @@ mod state_tests {
     fn settle_ready_job(
         dir: &Path,
     ) -> Result<(PathBuf, PathBuf, PathBuf, Models, PathBuf), String> {
+        settle_ready_job_at(dir, &JournalPlace::BesideOutput)
+    }
+
+    fn settle_ready_job_at(
+        dir: &Path,
+        place: &JournalPlace,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, Models, PathBuf), String> {
         let (input, output, dll, models) = prepare_job(dir);
-        let state = state_path(&output);
+        let state = checkpoint_path(&output, place);
+        if let Some(parent) = state.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
         let key = job_key(&input, &models, &output, &dll, &exe);
         {
@@ -1024,12 +1121,20 @@ mod state_tests {
         let control = JobControl::new();
         let cancel = control.clone();
         let mut events = Vec::new();
-        let outcome = transcribe_streaming(&input, models, &output, &dll, &control, &mut |event| {
-            if matches!(event, WorkerEvent::RegionHeard(_)) {
-                cancel.cancel();
-            }
-            events.push(event);
-        })
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |event| {
+                if matches!(event, WorkerEvent::RegionHeard(_)) {
+                    cancel.cancel();
+                }
+                events.push(event);
+            },
+        )
         .expect("cancelling during settle replay is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert!(!state.exists(), "cancelled settle replay kept the journal");
@@ -1075,6 +1180,7 @@ mod state_tests {
             &input,
             models.clone(),
             &output,
+            &JournalPlace::BesideOutput,
             &dll,
             &control,
             &mut |event| {
@@ -1093,9 +1199,15 @@ mod state_tests {
 
         let healthy = JobControl::new();
         let mut events = Vec::new();
-        let outcome = transcribe_streaming(&input, models, &output, &dll, &healthy, &mut |event| {
-            events.push(event)
-        })
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &healthy,
+            &mut |event| events.push(event),
+        )
         .expect("the healthy retry settles");
         assert!(matches!(outcome, StreamOutcome::Finished(_)), "{outcome:?}");
         assert_eq!(
@@ -1112,5 +1224,147 @@ mod state_tests {
         );
         assert!(!state.exists(), "settled journal was not removed");
         assert_eq!(fs::read(&output).unwrap(), "前\n後\n".as_bytes());
+    }
+
+    #[test]
+    fn a_kept_journal_settles_twice_and_cancel_still_discards_it() {
+        use umayado_ui_model::protocol::JobPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("records/1/recognition.rsm");
+        let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
+        let (input, output, dll, models, state) = settle_ready_job_at(dir.path(), &place).unwrap();
+        assert_eq!(state, kept);
+        let journal_bytes = fs::read(&state).unwrap();
+        let output_bytes = fs::read(&output).unwrap();
+        for _ in 0..2 {
+            let mut events = Vec::new();
+            let outcome = transcribe_streaming(
+                &input,
+                models.clone(),
+                &output,
+                &place,
+                &dll,
+                &JobControl::new(),
+                &mut |event| events.push(event),
+            )
+            .expect("a published kept job settles");
+            assert!(matches!(outcome, StreamOutcome::Finished(_)), "{outcome:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, WorkerEvent::Ready)),
+                "settle replay did not announce readiness: {events:?}"
+            );
+            assert_eq!(fs::read(&state).unwrap(), journal_bytes);
+            assert_eq!(fs::read(&output).unwrap(), output_bytes);
+        }
+
+        let control = JobControl::new();
+        let cancel = control.clone();
+        let mut events = Vec::new();
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &place,
+            &dll,
+            &control,
+            &mut |event| {
+                if matches!(event, WorkerEvent::RegionHeard(_)) {
+                    cancel.cancel();
+                }
+                events.push(event);
+            },
+        )
+        .expect("cancelling a settle replay is not an error");
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(!state.exists(), "cancelled kept settle left the journal");
+        assert_eq!(fs::read(&output).unwrap(), output_bytes);
+    }
+
+    #[test]
+    fn cancelling_before_opening_discards_a_kept_journal_and_keeps_the_output_rule() {
+        use umayado_ui_model::protocol::JobPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let kept = dir.path().join("records/1/recognition.rsm");
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
+        let key = job_key(
+            &input,
+            &models,
+            &output,
+            &dll,
+            &std::env::current_exe().unwrap(),
+        );
+        drop(Journal::open(kept.clone(), key).unwrap());
+        assert!(kept.exists());
+        let control = JobControl::new();
+        control.cancel();
+        let outcome = transcribe_streaming(
+            &input,
+            models.clone(),
+            &output,
+            &place,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(!kept.exists(), "matching kept state survived cancel");
+        assert!(!state_path(&output).exists());
+
+        fs::write(&output, b"existing").unwrap();
+        let refusal = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &place,
+            &dll,
+            &JobControl::new(),
+            &mut |_| {},
+        )
+        .expect_err("an existing output without a kept journal was accepted");
+        assert!(
+            matches!(refusal, Refusal::OutputExists { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn discarding_a_job_checkpoint_uses_the_kept_journal_path() {
+        use umayado_ui_model::protocol::JobPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, _) = prepare_job(dir.path());
+        let worker_exe = dir.path().join("umayado.exe");
+        fs::write(&worker_exe, b"worker").unwrap();
+        let kept = dir.path().join("records/1/recognition.rsm");
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        let spec = JobSpec {
+            input: JobPath::try_from(input.clone()).unwrap(),
+            output: JobPath::try_from(output.clone()).unwrap(),
+            models: ModelSelection {
+                asr: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
+                vad: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
+                diarization: None,
+            },
+            journal: JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap()),
+        };
+        let models = Models {
+            asr: ModelSource::File(dir.path().join("model.gguf")),
+            vad: ModelSource::File(dir.path().join("model.gguf")),
+            diarization: None,
+        };
+        let key = job_key(&input, &models, &output, &dll, &worker_exe);
+        drop(Journal::open(kept.clone(), key).unwrap());
+        assert!(kept.exists());
+        discard_job_checkpoint(&spec, &worker_exe, &dll).unwrap();
+        assert!(!kept.exists(), "matching kept state was not removed");
+        assert!(!state_path(&output).exists());
     }
 }

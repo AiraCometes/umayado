@@ -5,12 +5,15 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use umayado_ui_model::projection::{Fact, HeardRegion, Mode, SettledTurns};
+use umayado_ui_model::protocol::SkippedAudio;
 
 use crate::app::move_without_replacing;
 use crate::core::{SamplePos, Span};
 use crate::decode::Damage;
 use crate::engine::{CancelFlag, STREAMING_MODE};
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
+use crate::reading::{Damaged, EndingSummary, ReadError, Recognised};
 use crate::speakers::{Labels, Recognition, Token, Turn, single_line};
 
 type Hash = [u8; 32];
@@ -66,6 +69,12 @@ pub(crate) struct Key {
 enum Layout {
     Plain,
     Speakers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retention {
+    Remove,
+    Keep,
 }
 
 impl From<Hash> for Key {
@@ -513,6 +522,50 @@ fn decode_turns(body: &[u8]) -> Option<Vec<Settled>> {
     Some(turns)
 }
 
+fn plain_checksum(nonce: &[u8; 16], bytes: &[u8]) -> Hash {
+    Sha256::new()
+        .chain_update(nonce)
+        .chain_update(bytes)
+        .finalize()
+        .into()
+}
+
+fn tagged_checksum(nonce: &[u8; 16], kind: Kind, body: &[u8]) -> Hash {
+    Sha256::new()
+        .chain_update(nonce)
+        .chain_update(kind.tag().to_le_bytes())
+        .chain_update(body)
+        .finalize()
+        .into()
+}
+
+fn decode_frame_body(kind: Kind, body: &[u8]) -> io::Result<Frame> {
+    if kind == Kind::Turns {
+        return decode_turns(body)
+            .map(Frame::Turns)
+            .ok_or_else(|| mismatch("復旧ファイルの話者の区間が不正です"));
+    }
+    let bytes: [u8; RECORD_FIELDS] = body
+        .get(..RECORD_FIELDS)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
+    let boundary =
+        Boundary::decode(bytes).ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
+    let heard = &body[RECORD_FIELDS..];
+    if kind == Kind::Timed {
+        return Record::decode_timed(boundary, heard)
+            .map(Frame::Record)
+            .ok_or_else(|| mismatch("復旧ファイルの単語の時刻が不正です"));
+    }
+    let text = std::str::from_utf8(heard)
+        .map_err(|_| mismatch("復旧ファイルの文字列が不正です"))?
+        .to_owned();
+    Ok(Frame::Record(Record {
+        boundary,
+        heard: Recognition::from(text),
+    }))
+}
+
 enum Frame {
     Record(Record),
     Turns(Vec<Settled>),
@@ -596,20 +649,11 @@ impl Journal {
     }
 
     fn plain_checksum(&self, bytes: &[u8]) -> Hash {
-        Sha256::new()
-            .chain_update(self.nonce)
-            .chain_update(bytes)
-            .finalize()
-            .into()
+        plain_checksum(&self.nonce, bytes)
     }
 
     fn tagged_checksum(&self, kind: Kind, body: &[u8]) -> Hash {
-        Sha256::new()
-            .chain_update(self.nonce)
-            .chain_update(kind.tag().to_le_bytes())
-            .chain_update(body)
-            .finalize()
-            .into()
+        tagged_checksum(&self.nonce, kind, body)
     }
 
     fn seal(&self, kind: Kind, body: &[u8]) -> Hash {
@@ -678,21 +722,7 @@ impl Journal {
                 .map(Frame::Turns)
                 .ok_or_else(|| mismatch("復旧ファイルの話者の区間が不正です"));
         }
-        let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))
-            .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
-        let heard = &body[RECORD_FIELDS..];
-        if kind == Kind::Timed {
-            return Record::decode_timed(boundary, heard)
-                .map(Frame::Record)
-                .ok_or_else(|| mismatch("復旧ファイルの単語の時刻が不正です"));
-        }
-        let text = std::str::from_utf8(heard)
-            .map_err(|_| mismatch("復旧ファイルの文字列が不正です"))?
-            .to_owned();
-        Ok(Frame::Record(Record {
-            boundary,
-            heard: Recognition::from(text),
-        }))
+        decode_frame_body(kind, body)
     }
 
     fn read_ending(&mut self, offset: u64) -> io::Result<Frame> {
@@ -1036,11 +1066,18 @@ impl Journal {
         &self.path
     }
 
-    pub(crate) fn publish(mut self, output: &Path) -> io::Result<()> {
+    pub(crate) fn publish(self, output: &Path) -> io::Result<()> {
+        self.publish_with(output, Retention::Remove)
+    }
+
+    pub(crate) fn publish_with(mut self, output: &Path, retention: Retention) -> io::Result<()> {
         let stage = self.render_stage(output)?;
         move_without_replacing(&stage, output)?;
         sync_directory(output)?;
-        let _ = self.discard();
+        if retention == Retention::Remove {
+            let _ = self.discard();
+            return Ok(());
+        }
         Ok(())
     }
 
@@ -1072,6 +1109,273 @@ impl fmt::Debug for Journal {
     }
 }
 
+fn read_only_bytes(path: &Path) -> Result<Vec<u8>, ReadError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+    }
+    let mut file = options.open(path).map_err(read_failure)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_failure)?;
+    Ok(bytes)
+}
+
+fn read_failure(error: io::Error) -> ReadError {
+    #[cfg(windows)]
+    let busy = matches!(error.raw_os_error(), Some(32) | Some(33));
+    #[cfg(not(windows))]
+    let busy = {
+        let _ = &error;
+        false
+    };
+    if busy {
+        ReadError::Busy
+    } else {
+        ReadError::Io(error)
+    }
+}
+
+fn written_end(bytes: &[u8]) -> usize {
+    let header = HEADER_LEN as usize;
+    bytes[header..]
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(header, |position| header + position + 1)
+}
+
+fn torn_tail(
+    expected: &Hash,
+    stored: &[u8],
+    checksum_start: usize,
+    frame_end: usize,
+    written_end: usize,
+) -> bool {
+    if frame_end <= written_end {
+        return false;
+    }
+    let written = written_end.saturating_sub(checksum_start);
+    written <= stored.len() && expected[..written] == stored[..written]
+}
+
+fn recognised(mode: Mode, mut facts: Vec<Fact>, ending: Option<Ending>) -> Recognised {
+    let ending = ending.map(|ending| EndingSummary {
+        length: ending.length,
+        lines: ending.count,
+        skipped: ending.damage.map(|damage| SkippedAudio {
+            count: damage.count,
+            first_at: damage.first_at,
+        }),
+    });
+    if ending.is_some() {
+        facts.push(Fact::Finished);
+    }
+    Recognised {
+        mode,
+        facts,
+        ending,
+    }
+}
+
+fn read_damage(
+    reason: impl Into<String>,
+    saw_turns: bool,
+    facts: &[Fact],
+    ending: Option<Ending>,
+) -> ReadError {
+    let mode = if saw_turns {
+        Mode::Diarized
+    } else {
+        Mode::Plain
+    };
+    ReadError::Damaged(Damaged {
+        reason: reason.into(),
+        read: recognised(mode, facts.to_vec(), ending),
+    })
+}
+
+pub(crate) fn read_recognition_file(path: &Path) -> Result<Recognised, ReadError> {
+    let bytes = read_only_bytes(path)?;
+    let Some(header) = bytes.get(..HEADER_LEN as usize) else {
+        return Err(ReadError::Header(String::from(
+            "再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）",
+        )));
+    };
+    if &header[..8] != MAGIC || Sha256::digest(&header[..56]).as_slice() != &header[56..] {
+        return Err(ReadError::Header(String::from(
+            "復旧ファイルの形式が壊れているか、このプログラムの再開用ファイルではありません",
+        )));
+    }
+    let nonce: [u8; 16] = std::array::from_fn(|index| header[40 + index]);
+    let written_end = written_end(&bytes);
+    let mut offset = HEADER_LEN as usize;
+    let mut facts = Vec::new();
+    let mut ending = None;
+    let mut saw_turns = false;
+
+    loop {
+        if offset >= written_end {
+            break;
+        }
+        let Some(header_end) = offset.checked_add(8) else {
+            break;
+        };
+        if header_end > written_end {
+            break;
+        }
+        let Some(frame_header) = bytes.get(offset..header_end) else {
+            break;
+        };
+        if frame_header == ENDING_MARK {
+            if ending.is_some() {
+                return Err(read_damage(
+                    "復旧ファイルの終了情報の後ろにデータがあります",
+                    saw_turns,
+                    &facts,
+                    ending,
+                ));
+            }
+            let body_end = header_end + ENDING_FIELDS;
+            let frame_end = body_end + 32;
+            if frame_end > bytes.len() {
+                break;
+            }
+            let Some(body) = bytes.get(header_end..body_end) else {
+                break;
+            };
+            let Some(stored) = bytes.get(body_end..frame_end) else {
+                break;
+            };
+            let mut authenticated = Vec::with_capacity(8 + ENDING_FIELDS);
+            authenticated.extend_from_slice(&ENDING_MARK);
+            authenticated.extend_from_slice(body);
+            let expected = plain_checksum(&nonce, &authenticated);
+            if expected.as_slice() != stored {
+                if torn_tail(&expected, stored, body_end, frame_end, written_end) {
+                    break;
+                }
+                return Err(read_damage(
+                    "復旧ファイルの終了情報が破損しています",
+                    saw_turns,
+                    &facts,
+                    ending,
+                ));
+            }
+            let decoded = match Ending::decode(body) {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    return Err(read_damage(
+                        format!("復旧ファイルの終了情報が不正です: {error}"),
+                        saw_turns,
+                        &facts,
+                        ending,
+                    ));
+                }
+            };
+            ending = Some(decoded);
+            offset = frame_end;
+            continue;
+        }
+        let len = u32::from_le_bytes(std::array::from_fn(|index| frame_header[index]));
+        let check = u32::from_le_bytes(std::array::from_fn(|index| frame_header[4 + index]));
+        let kind = Kind::read(check ^ !len).filter(|_| len as usize <= MAX_TEXT);
+        let Some(kind) = kind else {
+            return Err(read_damage(
+                "復旧ファイルのレコード長が不正です",
+                saw_turns,
+                &facts,
+                ending,
+            ));
+        };
+        if ending.is_some() {
+            return Err(read_damage(
+                "復旧ファイルの終了情報の後ろにデータがあります",
+                saw_turns,
+                &facts,
+                ending,
+            ));
+        }
+        let Some(body_end) = header_end.checked_add(kind.fields() + len as usize) else {
+            return Err(read_damage(
+                "復旧ファイルのレコード長が不正です",
+                saw_turns,
+                &facts,
+                ending,
+            ));
+        };
+        let Some(frame_end) = body_end.checked_add(32) else {
+            return Err(read_damage(
+                "復旧ファイルのレコード長が不正です",
+                saw_turns,
+                &facts,
+                ending,
+            ));
+        };
+        if frame_end > bytes.len() {
+            break;
+        }
+        let Some(body) = bytes.get(header_end..body_end) else {
+            break;
+        };
+        let Some(stored) = bytes.get(body_end..frame_end) else {
+            break;
+        };
+        let expected = if kind == Kind::Text {
+            plain_checksum(&nonce, body)
+        } else {
+            tagged_checksum(&nonce, kind, body)
+        };
+        if expected.as_slice() != stored {
+            if torn_tail(&expected, stored, body_end, frame_end, written_end) {
+                break;
+            }
+            return Err(read_damage(
+                "復旧ファイルのレコードが破損しています",
+                saw_turns,
+                &facts,
+                ending,
+            ));
+        }
+        match decode_frame_body(kind, body) {
+            Ok(Frame::Record(record)) => facts.push(Fact::RegionHeard(HeardRegion {
+                span: record.boundary.span,
+                heard: record.heard,
+            })),
+            Ok(Frame::Turns(batch)) => {
+                saw_turns = true;
+                facts.push(Fact::TurnsSettled(SettledTurns {
+                    turns: batch.into_iter().map(|settled| settled.turn).collect(),
+                    watermark: SamplePos::ZERO,
+                }));
+            }
+            Ok(_) => {
+                return Err(read_damage(
+                    "復旧ファイルの内容が不正です",
+                    saw_turns,
+                    &facts,
+                    ending,
+                ));
+            }
+            Err(error) => {
+                return Err(read_damage(error.to_string(), saw_turns, &facts, ending));
+            }
+        }
+        offset = frame_end;
+    }
+
+    let mode = if saw_turns {
+        Mode::Diarized
+    } else {
+        Mode::Plain
+    };
+    Ok(recognised(mode, facts, ending))
+}
+
 pub(crate) fn discard_matching(path: &Path, key: Key) -> Result<(), StateError> {
     match Journal::probe(path, key)? {
         Some(journal) => journal.discard().map_err(StateError::Io),
@@ -1091,6 +1395,25 @@ pub(crate) fn settle(
     key: impl Into<Key>,
     output: &Path,
     observer: Option<&dyn StreamObserver>,
+) -> Result<SettleOutcome, StateError> {
+    settle_with(path, key, output, observer, Retention::Remove)
+}
+
+pub(crate) fn settle_keeping(
+    path: &Path,
+    key: impl Into<Key>,
+    output: &Path,
+    observer: Option<&dyn StreamObserver>,
+) -> Result<SettleOutcome, StateError> {
+    settle_with(path, key, output, observer, Retention::Keep)
+}
+
+fn settle_with(
+    path: &Path,
+    key: impl Into<Key>,
+    output: &Path,
+    observer: Option<&dyn StreamObserver>,
+    retention: Retention,
 ) -> Result<SettleOutcome, StateError> {
     let Some(mut journal) = Journal::probe(path, key.into())? else {
         return Ok(SettleOutcome::NotReady);
@@ -1127,7 +1450,10 @@ pub(crate) fn settle(
         }
     }
     let _ = fs::remove_file(journal.stage_path(output));
-    journal.discard().map_err(StateError::Io)?;
+    match retention {
+        Retention::Remove => journal.discard().map_err(StateError::Io)?,
+        Retention::Keep => drop(journal),
+    }
     Ok(SettleOutcome::Settled(ending, count))
 }
 
@@ -1490,3 +1816,7 @@ mod tests;
 #[cfg(all(test, not(miri)))]
 #[path = "resume_speakers_tests.rs"]
 mod speakers_tests;
+
+#[cfg(all(test, not(miri)))]
+#[path = "reading_tests.rs"]
+mod reading_tests;

@@ -7,7 +7,9 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use crate::protocol::{HostCommand, JobPath, JobSpec, ModelSelection, Summary, WorkerEvent};
+use crate::protocol::{
+    HostCommand, JobPath, JobSpec, JournalPlace, ModelSelection, Summary, WorkerEvent,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
@@ -533,6 +535,7 @@ impl Session {
             input: chosen.input,
             output: chosen.output,
             models,
+            journal: JournalPlace::BesideOutput,
         })
     }
 
@@ -548,7 +551,7 @@ impl Session {
         });
         vec![
             SessionEffect::SpawnWorker(id),
-            SessionEffect::SendCommand(HostCommand::Start(spec)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec))),
         ]
     }
 
