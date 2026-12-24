@@ -612,7 +612,7 @@ mod tests {
                 vad: model.clone(),
                 diarization: Some(model),
             },
-            journal: JournalPlace::BesideOutput,
+            journal: JournalPlace::Kept(JobPath::from("output.txt.rsm".to_owned())),
         };
         host.send(HostCommand::Start(Box::new(spec)));
         assert!(
@@ -703,7 +703,7 @@ mod tests {
                 vad: model,
                 diarization: None,
             },
-            journal: JournalPlace::BesideOutput,
+            journal: JournalPlace::Kept(JobPath::from("missing-output.txt.rsm".to_owned())),
         };
         host.discard_journal(spec);
         let action = receiver.recv_timeout(Duration::from_secs(5)).ok();
@@ -836,7 +836,13 @@ mod tests {
                 diarization: None,
             }),
         );
-        apply_action(&mut session, host, &sink, &queue, UiAction::Start);
+        apply_action(
+            &mut session,
+            host,
+            &sink,
+            &queue,
+            UiAction::Start(JournalPlace::Kept(path("会議.txt.rsm"))),
+        );
         (session, sink, queue)
     }
 
@@ -955,7 +961,7 @@ mod tests {
                         vad: ModelChoice::File(JobPath::from("model.gguf".to_owned())),
                         diarization: None,
                     },
-                    journal: JournalPlace::BesideOutput,
+                    journal: JournalPlace::Kept(JobPath::from("会議.txt.rsm".to_owned())),
                 },
                 failure: Failure::Refused("消せません".to_owned()),
                 resumable: true,
