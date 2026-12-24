@@ -259,7 +259,7 @@ switch ($Command) {
         $State.pid = $p.Id
         $State.started = $p.StartTime.ToFileTimeUtc()
         Save-State
-        if (-not (Wait-Until { Find-Element 'workbench-open' } $Timeout)) { Stop-Verify 'the start screen did not appear' }
+        if (-not (Wait-Until { (Find-Element 'workbench-open') -or (Find-Element 'sidebar') } $Timeout)) { Stop-Verify 'the start screen did not appear' }
         Write-ActionLog "launch pid=$($p.Id)"
         "ready pid=$($p.Id)"
     }
@@ -349,7 +349,11 @@ switch ($Command) {
         if (-not (Test-Path -LiteralPath $Path)) { Stop-Verify "no such file: $Path" }
         $full = (Resolve-Path -LiteralPath $Path).Path
         $button = $Id
-        if (-not $button) { # the start screen and the transcript screen each have their own
+        if (-not $button) {
+            if (-not (Find-Element 'workbench-open') -and (Find-Element 'new-recording')) {
+                Invoke-Element (Find-Soon 'new-recording') '#new-recording'
+                Write-ActionLog 'click #new-recording'
+            }
             [void](Wait-Until { $script:button = @('workbench-open', 'open-button') | Where-Object { Find-Element $_ } | Select-Object -First 1; [bool]$script:button } 5)
             $button = $script:button
             if (-not $button) { Stop-Verify 'no open button on this screen; leave settings first' }

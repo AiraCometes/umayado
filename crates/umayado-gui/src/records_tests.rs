@@ -809,6 +809,7 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &root);
     state.open_record(&id);
+    state.wait_for_presence();
     assert_eq!(state.projection.rows().len(), 1);
     assert!(state.recording_missing);
     assert_eq!(
@@ -850,6 +851,27 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
             .map(|spec| spec.input.as_path().to_path_buf()),
         Some(moved)
     );
+}
+
+#[test]
+fn closing_the_window_while_running_saves_the_progress_of_that_moment() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_record.clone().expect("record id");
+    state.dispatch(progress(16_000, Some(32_000)));
+    state.on_window_close();
+    let record = load_record(&root, &id);
+    assert_eq!(
+        record.status,
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        }
+    );
+    assert_eq!(record.length, Some(SamplePos::new(32_000)));
 }
 
 #[test]
@@ -907,6 +929,7 @@ fn record_operations_refresh_the_shelf_data() {
         ))
         .unwrap();
     let mut state = state_at(&root);
+    state.wait_for_presence();
     let shelf = Shelf::new();
     let view = state.shelf_view(&shelf);
     assert_eq!(view.main.len(), 2);
@@ -1025,7 +1048,10 @@ fn missing_recording_disables_playback_and_resume_in_the_view() {
     fixture.write(&library.journal_path(&id));
     let state = state_at(&root);
     let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
-    runtime.update(|state, _| state.open_record(&id));
+    runtime.update(|state, _| {
+        state.open_record(&id);
+        state.wait_for_presence();
+    });
     settle(&mut runtime, 4);
     assert_eq!(
         element(&runtime, "playback-notice")

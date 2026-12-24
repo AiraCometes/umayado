@@ -62,6 +62,7 @@ fn main() {
         setup: Some(app::setup),
         poll: Some(app::poll),
         on_key: Some(app::on_key),
+        min_size: Some((640.0, 480.0)),
         ..AppSpec::without_init(title, (1000.0, 700.0), app::view)
     };
     let app = App::new(spec).args(Vec::<String>::new());

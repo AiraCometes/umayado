@@ -1,0 +1,647 @@
+use std::fs;
+use std::path::PathBuf;
+
+use rune::{Key, KeyEvent, Mods, Runtime};
+
+use super::*;
+
+fn settle(runtime: &mut Runtime<UiState>, frames: usize) {
+    for _ in 0..frames {
+        runtime.frame(1.0 / 60.0);
+    }
+}
+
+fn records_state() -> Runtime<UiState> {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.capture_load_records();
+    let mut runtime = Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    runtime.poll = Some(poll);
+    runtime.on_key = Some(on_key);
+    settle(&mut runtime, 4);
+    runtime.update(|_, tx| tx.blur());
+    settle(&mut runtime, 2);
+    runtime
+}
+
+fn element(runtime: &Runtime<UiState>, key: &str) -> Option<rune::ElementInfo> {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+}
+
+fn focused_key(runtime: &Runtime<UiState>) -> Option<String> {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .and_then(|element| element.key)
+}
+
+fn a11y_find<'a>(
+    value: &'a rune::rune_json::Value,
+    key: &str,
+) -> Option<&'a rune::rune_json::Value> {
+    if value["key"] == key {
+        return Some(value);
+    }
+    value["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| a11y_find(child, key))
+}
+
+fn a11y_state(node: &rune::rune_json::Value, state: &str) -> bool {
+    node["states"]
+        .as_array()
+        .is_some_and(|states| states.iter().any(|value| value == state))
+}
+
+fn transcript_scroll(runtime: &Runtime<UiState>) -> (f64, f64) {
+    let node = runtime
+        .tree
+        .nodes
+        .iter()
+        .find(|node| node.named("transcript"))
+        .expect("transcript node");
+    let scroll = runtime
+        .scroll
+        .scrolls
+        .get(&node.id)
+        .expect("transcript scroll");
+    (scroll.offset, scroll.max)
+}
+
+fn runtime_press(runtime: &mut Runtime<UiState>, key: Key, mods: Mods) {
+    runtime.key(KeyEvent { key, mods });
+    settle(runtime, 3);
+}
+
+fn close_open(runtime: &mut Runtime<UiState>) {
+    runtime.update(|state, _| state.capture_close_open());
+    settle(runtime, 4);
+}
+
+fn id_named(runtime: &Runtime<UiState>, name: &str) -> RecordId {
+    runtime
+        .state
+        .capture_record_id(name)
+        .expect("fixture record")
+}
+
+#[test]
+fn clicking_a_row_opens_it_and_marks_it_selected_in_the_listbox() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    assert!(runtime.state.open_record.is_none());
+    assert!(element(&runtime, "no-record-open").is_some());
+    assert!(element(&runtime, "record-list").is_some());
+
+    let id = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let key = sidebar::record_widget_key(&id);
+    runtime.click(&key);
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&id));
+    assert_eq!(
+        runtime
+            .state
+            .projection
+            .rows()
+            .first()
+            .map(|row| row.text.as_str()),
+        Some("今日は後半の三章を読みます。気になったところから話してください。")
+    );
+    let tree = runtime.accessibility_json();
+    let list = a11y_find(&tree, "record-list").expect("listbox");
+    assert_eq!(list["role"], "list-box");
+    let row = a11y_find(&tree, &key).expect("row");
+    assert!(a11y_state(row, "selected"));
+    assert_eq!(
+        element(&runtime, "file-name").and_then(|element| element.text),
+        Some("2026-12-19_読書会_第14回".to_owned())
+    );
+}
+
+#[test]
+fn enter_opens_the_focused_row_and_arrows_move_focus_inside_the_list() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let first = id_named(&runtime, "2026-12-08_座談会_街の本屋");
+    let second = id_named(&runtime, "2026-12-23_編集会議");
+    let first_key = sidebar::record_widget_key(&first);
+    runtime.update(|_, tx| tx.focus(first_key.clone(), true));
+    settle(&mut runtime, 4);
+    assert_eq!(focused_key(&runtime).as_deref(), Some(first_key.as_str()));
+
+    runtime_press(&mut runtime, Key::Down, Mods::default());
+    let second_key = sidebar::record_widget_key(&second);
+    assert_eq!(focused_key(&runtime).as_deref(), Some(second_key.as_str()));
+    assert!(
+        runtime.state.open_record.is_none(),
+        "moving focus opened a record"
+    );
+
+    runtime_press(&mut runtime, Key::Up, Mods::default());
+    assert_eq!(focused_key(&runtime).as_deref(), Some(first_key.as_str()));
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&first));
+}
+
+#[test]
+fn control_tab_walks_the_shown_order_and_wraps() {
+    let mut runtime = records_state();
+    let first = id_named(&runtime, "2026-12-08_座談会_街の本屋");
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&first));
+    let expected = runtime
+        .state
+        .shelf_view_cached()
+        .next_record(Some(&first))
+        .cloned()
+        .expect("next record");
+    runtime_press(&mut runtime, Key::Tab, Mods::CTRL);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&expected));
+    runtime_press(&mut runtime, Key::Tab, Mods::CTRL | Mods::SHIFT);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&first));
+}
+
+#[test]
+fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it() {
+    let mut runtime = records_state();
+    let opened = runtime.state.open_record.clone().expect("open record");
+    runtime_press(&mut runtime, Key::Text("n".into()), Mods::CTRL);
+    assert!(runtime.state.setup_open);
+    assert!(element(&runtime, "sidebar").is_none());
+    assert!(element(&runtime, "workbench-screen").is_some());
+    assert!(element(&runtime, "workbench-back").is_some());
+    assert!(runtime.state.session.state().active_job().is_none());
+
+    runtime.drop_files(
+        vec![PathBuf::from("demo/dropped.wav")],
+        Some((500.0, 400.0)),
+    );
+    settle(&mut runtime, 4);
+    assert!(runtime.state.setup_open);
+    assert!(runtime.state.session.state().active_job().is_none());
+    assert!(
+        runtime
+            .state
+            .session
+            .setup_input()
+            .is_some_and(|input| input.as_path().ends_with("dropped.wav"))
+    );
+
+    runtime.click("workbench-back");
+    settle(&mut runtime, 6);
+    assert!(!runtime.state.setup_open);
+    assert!(element(&runtime, "sidebar").is_some());
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&opened));
+}
+
+#[test]
+fn running_section_has_named_pause_and_stop_controls_and_collapses() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    let tree = runtime.accessibility_json();
+    let pause = a11y_find(&tree, "work-pause").expect("work pause");
+    assert_eq!(pause["name"], "一時停止");
+    let stop = a11y_find(&tree, "work-stop").expect("work stop");
+    assert_eq!(stop["name"], "中止");
+    let toggle = a11y_find(&tree, "work-toggle").expect("work toggle");
+    assert!(a11y_state(toggle, "expanded"));
+
+    runtime.click("work-toggle");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.work_open);
+    assert_eq!(
+        element(&runtime, "work-state").and_then(|element| element.text),
+        Some("文字起こし中 41%".to_owned())
+    );
+}
+
+#[test]
+fn new_recording_is_refused_while_a_job_runs() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Text("n".into()), Mods::CTRL);
+    assert!(!runtime.state.setup_open);
+    assert!(matches!(
+        runtime.state.session.state(),
+        SessionState::Running(_)
+    ));
+    assert!(element(&runtime, "sidebar").is_some());
+    assert!(runtime.state.open_busy);
+    assert!(matches!(
+        runtime.state.notice(),
+        Some((Notice::Local, ref message)) if message == Banner::OpenBusy.japanese()
+    ));
+}
+
+#[test]
+fn fold_hides_the_list_keeps_a_button_in_the_header_and_sizes_by_window() {
+    let mut runtime = records_state();
+    runtime.set_viewport((640.0, 700.0), 1.0);
+    settle(&mut runtime, 4);
+    assert_eq!(
+        element(&runtime, "sidebar").expect("sidebar").rect[2],
+        268.0
+    );
+    runtime.set_viewport((1000.0, 700.0), 1.0);
+    settle(&mut runtime, 4);
+    assert_eq!(
+        element(&runtime, "sidebar").expect("sidebar").rect[2],
+        288.0
+    );
+    runtime.set_viewport((1280.0, 800.0), 1.0);
+    settle(&mut runtime, 4);
+    assert_eq!(
+        element(&runtime, "sidebar").expect("sidebar").rect[2],
+        320.0
+    );
+    runtime.set_viewport((1000.0, 700.0), 1.0);
+    settle(&mut runtime, 4);
+
+    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    assert!(runtime.state.folded);
+    assert!(element(&runtime, "sidebar").is_none());
+    let fold = element(&runtime, "fold-sidebar").expect("fold button in header");
+    assert_eq!(fold.label.as_deref(), Some("一覧を出す"));
+    runtime.click("fold-sidebar");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.folded);
+    assert!(element(&runtime, "sidebar").is_some());
+    runtime.click("fold-sidebar");
+    settle(&mut runtime, 4);
+    assert!(runtime.state.folded);
+}
+
+#[test]
+fn pressing_another_record_while_running_shows_the_busy_text_and_changes_nothing() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    let running = id_named(&runtime, "2026-12-23_編集会議");
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&running));
+    assert!(matches!(
+        runtime.state.session.state(),
+        SessionState::Running(_)
+    ));
+
+    let other = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let key = sidebar::record_widget_key(&other);
+    runtime.click(&key);
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&running));
+    assert!(matches!(
+        runtime.state.session.state(),
+        SessionState::Running(_)
+    ));
+    assert!(runtime.state.open_busy);
+    assert!(matches!(
+        runtime.state.notice(),
+        Some((Notice::Local, ref message)) if message == Banner::OpenBusy.japanese()
+    ));
+    assert!(element(&runtime, "strip-notice").is_some());
+}
+
+#[test]
+fn progress_does_not_invalidate_the_shelf_cache() {
+    let temp = tempfile::tempdir().expect("temp");
+    let audio = temp.path().join("会議.wav");
+    fs::write(&audio, b"audio").expect("audio");
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.install_demo_models(demo_data::demo_catalog());
+    let (selection, _) = state.ready_selection().expect("models");
+    state.dispatch(UiAction::SelectModels(selection));
+    state.dispatch(UiAction::PickFile(audio));
+    state.start_job();
+    let _ = state.shelf_view_cached();
+    let version = state.shelf_version;
+    state.dispatch(UiAction::WorkerEvent(WorkerEvent::Progress(Progress {
+        decoded: SamplePos::new(16_000),
+        total: Some(SamplePos::new(32_000)),
+        replayed: false,
+    })));
+    assert_eq!(state.shelf_version, version);
+    let view = state.shelf_view_cached();
+    assert_eq!(view.work.len(), 1);
+    assert_eq!(
+        view.work[0].end,
+        umayado_ui_model::shelf::RowEnd::Running { percent: 50 }
+    );
+}
+
+#[test]
+fn five_hundred_records_redraw_the_list_from_cache() {
+    let temp = tempfile::tempdir().expect("temp");
+    let _root = temp.path().join("data");
+    let library = umayado_records::Library::open(&_root).expect("library");
+    let models = ModelSelection {
+        asr: ModelChoice::File(JobPath::from("models/asr.gguf".to_owned())),
+        vad: ModelChoice::File(JobPath::from("models/vad.gguf".to_owned())),
+        diarization: None,
+    };
+    let model_ids = RunModels {
+        asr: "asr".to_owned(),
+        vad: "vad".to_owned(),
+        diarization: None,
+    };
+    for index in 0..500_u64 {
+        let mut record = Record::new(
+            format!("/audio/{index}.wav"),
+            format!("/out/{index}.txt"),
+            models.clone(),
+            model_ids.clone(),
+            LabelId::new(1),
+            index,
+        );
+        record.name = format!("2026-12-{:02}_記録_{index:03}", (index % 28) + 1);
+        record.edited = index;
+        record.length = Some(SamplePos::new(16_000 * 60));
+        record.status = RecordStatus::Done {
+            lines: 3,
+            length: SamplePos::new(16_000 * 60),
+            skipped: None,
+        };
+        library.create(record).expect("create");
+    }
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::with_records(
+        handle,
+        host_for(true),
+        None,
+        false,
+        None,
+        RecordsOrigin::At(_root),
+    );
+    state.shelf_now_override = Some(LocalTime::new(2026, 12, 24, 15, 10, 0));
+    let resolved = ThemeSelection {
+        mode: ThemeMode::Light,
+        palette: PaletteId::Standard,
+    }
+    .resolve(false);
+    let _ = state.shelf_view_cached();
+    let mut times = Vec::new();
+    for _ in 0..60 {
+        let started = Instant::now();
+        let el = sidebar::sidebar_el(&state, &resolved, 1000.0);
+        std::hint::black_box(el);
+        times.push(started.elapsed());
+    }
+    times.sort();
+    let median = times[times.len() / 2];
+    let mut rebuild = Vec::new();
+    for _ in 0..20 {
+        state.bump_shelf();
+        let started = Instant::now();
+        let view = state.shelf_view_cached();
+        std::hint::black_box(view.shown.len());
+        rebuild.push(started.elapsed());
+    }
+    rebuild.sort();
+    let rebuild_median = rebuild[rebuild.len() / 2];
+    eprintln!("sidebar redraw with 500 records: cached={median:?} rebuilt={rebuild_median:?}");
+    if !cfg!(debug_assertions) {
+        assert!(
+            median < std::time::Duration::from_millis(4),
+            "sidebar redraw took {median:?}"
+        );
+        assert!(
+            rebuild_median < std::time::Duration::from_millis(4),
+            "sidebar rebuild took {rebuild_median:?}"
+        );
+    }
+}
+
+#[test]
+fn focus_moves_to_the_next_row_when_the_focused_row_leaves_the_list() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let leaving = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let key = sidebar::record_widget_key(&leaving);
+    let before: Vec<RecordId> = runtime.state.shelf_view_cached().shown.clone();
+    let index = before.iter().position(|id| id == &leaving).expect("row");
+    let expected = before.get(index + 1).cloned().expect("next row");
+
+    runtime.update(|_, tx| tx.focus(key.clone(), true));
+    settle(&mut runtime, 4);
+    assert_eq!(focused_key(&runtime).as_deref(), Some(key.as_str()));
+    assert_eq!(runtime.state.focus_record.as_ref(), Some(&leaving));
+    assert_ne!(expected, before[0]);
+
+    runtime.update(|state, _| state.archive_record(&leaving));
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.focus_record.as_ref(), Some(&expected));
+    assert_eq!(runtime.state.open_record.as_ref(), None);
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some(sidebar::record_widget_key(&expected).as_str())
+    );
+}
+
+#[test]
+fn closing_saves_the_top_row_when_away_from_selection_and_reopening_restores_both() {
+    let mut runtime = records_state();
+    let id = id_named(&runtime, "2026-12-08_座談会_街の本屋");
+    runtime.update(|_, tx| tx.scroll_to_y("transcript", 900.0));
+    settle(&mut runtime, 6);
+    let rows = runtime.state.projection.rows().to_vec();
+    let shown = runtime.state.shown.clone();
+    let top_index = runtime.state.visible.start;
+    assert!(top_index > 0, "transcript did not scroll");
+    let top_row = rows[shown[top_index]].id;
+    let selected_row = rows[shown[0]].id;
+
+    runtime.update(|state, _| {
+        state.selected = Some(selected_row);
+        state.flush_records();
+    });
+    runtime.update(|state, _| state.close_record());
+    runtime.update(|state, _| state.flush_records());
+    let saved = runtime.state.records.load(&id).expect("saved record");
+    assert_eq!(saved.last_viewed_row, Some(selected_row));
+    assert_eq!(saved.last_top_row, Some(top_row));
+
+    let short = id_named(&runtime, "2026-12-19_読書会_第14回");
+    runtime.update(|state, _| state.open_record(&short));
+    settle(&mut runtime, 6);
+    let (short_offset, short_max) = transcript_scroll(&runtime);
+    assert_eq!(short_max, 0.0, "short record scrolled: {short_offset}");
+
+    runtime.update(|state, _| state.open_record(&id));
+    settle(&mut runtime, 10);
+    assert_eq!(runtime.state.selected, Some(selected_row));
+    let (offset, _) = transcript_scroll(&runtime);
+    assert!(offset > 20.0, "scroll place was not restored: {offset}");
+    let rows = runtime.state.projection.rows();
+    let visible = runtime.state.visible.clone();
+    assert!(
+        visible.clone().any(|index| runtime
+            .state
+            .shown
+            .get(index)
+            .and_then(|&row_index| rows.get(row_index))
+            .is_some_and(|row| row.id == top_row)),
+        "the saved top row is not visible in {visible:?}"
+    );
+}
+
+#[test]
+fn focus_follows_a_focused_row_moved_to_the_open_archive() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    runtime.update(|state, _| state.capture_set_archive_open(true));
+    settle(&mut runtime, 4);
+    let moving = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let key = sidebar::record_widget_key(&moving);
+    runtime.update(|_, tx| tx.focus(key.clone(), true));
+    settle(&mut runtime, 4);
+    assert_eq!(focused_key(&runtime).as_deref(), Some(key.as_str()));
+
+    runtime.update(|state, _| state.archive_record(&moving));
+    settle(&mut runtime, 6);
+    assert_eq!(runtime.state.focus_record.as_ref(), Some(&moving));
+    assert_eq!(focused_key(&runtime).as_deref(), Some(key.as_str()));
+    assert!(
+        runtime
+            .state
+            .shelf_view_cached()
+            .archive
+            .iter()
+            .any(|row| row.id == moving)
+    );
+    assert!(
+        runtime
+            .state
+            .shelf_view_cached()
+            .main
+            .iter()
+            .all(|row| row.id != moving)
+    );
+}
+
+#[test]
+fn closing_saves_the_selected_row_alone_when_it_is_on_screen() {
+    let mut runtime = records_state();
+    let id = id_named(&runtime, "2026-12-08_座談会_街の本屋");
+    runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+    settle(&mut runtime, 6);
+    let row = runtime.state.projection.rows()[0].id;
+    runtime.update(|state, _| state.selected = Some(row));
+    runtime.update(|state, _| state.close_record());
+    runtime.update(|state, _| state.flush_records());
+    let saved = runtime.state.records.load(&id).expect("saved record");
+    assert_eq!(saved.last_viewed_row, Some(row));
+    assert_eq!(saved.last_top_row, None);
+
+    runtime.update(|state, _| state.open_record(&id));
+    settle(&mut runtime, 8);
+    assert_eq!(runtime.state.selected, Some(row));
+}
+
+#[test]
+fn drawing_never_checks_the_disk_and_window_check_finds_a_moved_recording() {
+    let mut runtime = records_state();
+    let id = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let path: PathBuf = runtime
+        .state
+        .records
+        .records()
+        .iter()
+        .find(|stored| stored.id == id)
+        .map(|stored| PathBuf::from(&stored.record.recording))
+        .expect("recording path");
+    assert!(path.is_file());
+    fs::remove_file(&path).expect("remove recording");
+
+    runtime.update(|state, _| {
+        state.shelf.archive_open = true;
+        state.bump_shelf();
+    });
+    settle(&mut runtime, 6);
+    let missing = runtime
+        .state
+        .shelf_view_cached()
+        .main
+        .iter()
+        .find(|row| row.id == id)
+        .map(|row| row.recording_missing);
+    assert_eq!(
+        missing,
+        Some(false),
+        "drawing found the deleted file without a background check"
+    );
+
+    runtime.update(|state, _| {
+        state.request_presence_all();
+        state.wait_for_presence();
+    });
+    settle(&mut runtime, 3);
+    let missing = runtime
+        .state
+        .shelf_view_cached()
+        .main
+        .iter()
+        .find(|row| row.id == id)
+        .map(|row| row.recording_missing);
+    assert_eq!(missing, Some(true));
+}
+
+#[test]
+fn unreadable_record_folders_are_reported_with_their_count() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = umayado_records::Library::open(&root).expect("open library");
+    fs::create_dir_all(root.join("records").join("not-a-record-id")).expect("bad folder");
+    let mut record = Record::new(
+        "/audio/ok.wav",
+        "/out/ok.txt",
+        ModelSelection {
+            asr: ModelChoice::File(JobPath::from("models/asr.gguf".to_owned())),
+            vad: ModelChoice::File(JobPath::from("models/vad.gguf".to_owned())),
+            diarization: None,
+        },
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        library.labels().expect("labels").first().id,
+        1_700_000_000_000,
+    );
+    record.status = RecordStatus::Done {
+        lines: 1,
+        length: SamplePos::new(u16::MAX as u64),
+        skipped: None,
+    };
+    library.create(record).expect("create");
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let state = UiState::with_records(
+        handle,
+        host_for(true),
+        None,
+        false,
+        None,
+        RecordsOrigin::At(root),
+    );
+    let mut runtime = Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle(&mut runtime, 4);
+    assert!(matches!(
+        runtime.state.notice(),
+        Some((Notice::Unreadable, ref message)) if message.contains('1')
+    ));
+    assert!(element(&runtime, "strip-notice").is_some());
+}

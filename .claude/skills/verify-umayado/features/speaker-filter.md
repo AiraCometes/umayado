@@ -11,14 +11,14 @@ When a transcript has speakers, the user can show only the rows of the people th
 
 ## How to get to it (user POV)
 
-- Press the 話者で絞り込み box above the transcript (it reads 全員 at first).
+- Press the 話者で絞り込み box in the header over the transcript (it reads 全員 at first).
 - Move focus to it with Tab and press Enter or Space.
 
 ## Driving it with umayado.ps1
 
 Preconditions:
 
-- `kaigi.wav` has been transcribed with speaker separation on, and 完了 is showing.
+- `kaigi.wav` has been transcribed with speaker separation on, and 文字起こし済み is showing.
 
 - **Open list.** Run `click -Run <id> -Id filter-trigger`. `tree -Id filter-list` shows `#filter-option-all` selected, `#filter-option-speaker-1` and `#filter-option-speaker-2`.
 - **Choose one.** Run `click -Run <id> -Id filter-option-speaker-2`. The option turns `selected` and 全員 does not. The list stays open.

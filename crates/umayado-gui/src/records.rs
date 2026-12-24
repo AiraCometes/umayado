@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -29,7 +31,10 @@ pub(crate) enum RecordEdit {
         length: Option<SamplePos>,
         edited: u64,
     },
-    LastViewedRow(Option<RowKey>),
+    LastView {
+        selected: Option<RowKey>,
+        top: Option<RowKey>,
+    },
 }
 
 impl RecordEdit {
@@ -56,8 +61,9 @@ impl RecordEdit {
                 record.status = status;
                 record.edited = edited;
             }
-            Self::LastViewedRow(row) => {
-                record.last_viewed_row = row;
+            Self::LastView { selected, top } => {
+                record.last_viewed_row = selected;
+                record.last_top_row = top;
             }
         }
     }
@@ -93,10 +99,78 @@ impl Drop for Saver {
     }
 }
 
+pub(crate) struct RecordingPresence {
+    entries: Arc<Mutex<HashMap<RecordId, (String, bool)>>>,
+    pending: Arc<AtomicUsize>,
+    generation: Arc<AtomicUsize>,
+    sender: Sender<Vec<(RecordId, String)>>,
+}
+
+impl RecordingPresence {
+    pub(crate) fn new(wake: impl Fn() + Send + 'static) -> Self {
+        let entries: Arc<Mutex<HashMap<RecordId, (String, bool)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let generation = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = mpsc::channel::<Vec<(RecordId, String)>>();
+        let shared = Arc::clone(&entries);
+        let left = Arc::clone(&pending);
+        let seen = Arc::clone(&generation);
+        let _ = thread::Builder::new()
+            .name("umayado-record-presence".to_owned())
+            .spawn(move || {
+                while let Ok(items) = receiver.recv() {
+                    for (id, path) in items {
+                        let exists = is_regular_file(Path::new(&path));
+                        if let Ok(mut map) = shared.lock() {
+                            map.insert(id, (path, exists));
+                        }
+                        left.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    seen.fetch_add(1, Ordering::AcqRel);
+                    wake();
+                }
+            });
+        Self {
+            entries,
+            pending,
+            generation,
+            sender,
+        }
+    }
+
+    pub(crate) fn request(&self, items: Vec<(RecordId, String)>) {
+        if items.is_empty() {
+            return;
+        }
+        let count = items.len();
+        self.pending.fetch_add(count, Ordering::AcqRel);
+        if self.sender.send(items).is_err() {
+            self.pending.fetch_sub(count, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> HashMap<RecordId, (String, bool)> {
+        self.entries
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn generation(&self) -> usize {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
 pub(crate) struct RecordStore {
     library: Option<Library>,
     _temp: Option<tempfile::TempDir>,
     listing: Listing,
+    unreadable_hidden: bool,
     open_error: Option<String>,
     open_error_hidden: bool,
     save_error: Arc<Mutex<Option<String>>>,
@@ -145,6 +219,7 @@ impl RecordStore {
             library,
             _temp: temp,
             listing,
+            unreadable_hidden: false,
             open_error,
             open_error_hidden: false,
             save_error,
@@ -180,6 +255,18 @@ impl RecordStore {
 
     pub(crate) fn records(&self) -> &[StoredRecord] {
         &self.listing.records
+    }
+
+    pub(crate) fn unreadable_count(&self) -> usize {
+        self.listing.unreadable.len()
+    }
+
+    pub(crate) fn dismiss_unreadable(&mut self) {
+        self.unreadable_hidden = true;
+    }
+
+    pub(crate) fn unreadable_hidden(&self) -> bool {
+        self.unreadable_hidden
     }
 
     pub(crate) fn default_label(&self) -> LabelId {
@@ -311,6 +398,7 @@ impl RecordStore {
         Ok((id, labels))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn rename_label(&mut self, id: &LabelId, name: &str) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {
@@ -323,6 +411,7 @@ impl RecordStore {
         Ok(labels)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn move_label(&mut self, id: &LabelId, to: usize) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {
@@ -335,6 +424,7 @@ impl RecordStore {
         Ok(labels)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remove_label(&mut self, id: &LabelId, to: &LabelId) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {

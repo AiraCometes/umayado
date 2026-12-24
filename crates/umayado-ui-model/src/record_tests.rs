@@ -107,7 +107,10 @@ fn record() -> impl Strategy<Value = Record> {
         prop::option::of(any::<u64>()),
         any::<u64>(),
         any::<bool>(),
-        prop::option::of((any::<usize>(), any::<usize>())),
+        (
+            prop::option::of((any::<usize>(), any::<usize>())),
+            prop::option::of((any::<usize>(), any::<usize>())),
+        ),
         status(),
     )
         .prop_map(
@@ -122,7 +125,7 @@ fn record() -> impl Strategy<Value = Record> {
                 length,
                 label,
                 archived,
-                row,
+                (row, top),
                 status,
             )| Record {
                 name,
@@ -136,6 +139,7 @@ fn record() -> impl Strategy<Value = Record> {
                 label: LabelId::new(label),
                 archived,
                 last_viewed_row: row.map(|(region, line)| RowKey { region, line }),
+                last_top_row: top.map(|(region, line)| RowKey { region, line }),
                 status,
             },
         )
@@ -209,6 +213,7 @@ fn record_round_trips_through_text() {
         label: LabelId::new(2),
         archived: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
+        last_top_row: Some(RowKey { region: 2, line: 1 }),
         status: RecordStatus::Done {
             lines: 12,
             length: SamplePos::new(48_000),
@@ -474,6 +479,7 @@ fn new_record_derives_its_name_and_defaults() {
     assert_eq!(record.length, None);
     assert!(!record.archived);
     assert_eq!(record.last_viewed_row, None);
+    assert_eq!(record.last_top_row, None);
     assert_eq!(Record::decode(&record.encode()), Ok(record));
 }
 
@@ -736,6 +742,14 @@ fn a_damaged_value_is_an_error_for_a_record() {
             "last_row.region=\nlast_row.line=",
             "last_row.region=\nlast_row.line=2",
         ),
+        (
+            "last_top.region=\nlast_top.line=",
+            "last_top.region=1\nlast_top.line=",
+        ),
+        (
+            "last_top.region=\nlast_top.line=",
+            "last_top.region=\nlast_top.line=2",
+        ),
         ("models.diarization.kind=none", "models.asr.kind=none"),
         (
             "models.asr.kind=file",
@@ -846,6 +860,7 @@ fn cut_or_altered_record_bytes_never_give_a_wrong_record() {
         label: LabelId::new(2),
         archived: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
+        last_top_row: Some(RowKey { region: 4, line: 2 }),
         status: RecordStatus::Done {
             lines: 12,
             length: SamplePos::new(48_000),
@@ -903,6 +918,7 @@ fn cut_or_altered_record_text_never_gives_a_wrong_record() {
         label: LabelId::new(1),
         archived: false,
         last_viewed_row: None,
+        last_top_row: None,
         status: RecordStatus::Failed {
             failure: Failure::Refused("理由\n".to_owned()),
             reached: SamplePos::new(9),
