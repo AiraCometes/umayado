@@ -245,6 +245,7 @@ switch ($Command) {
         Initialize-Ui
         $env:UMAYADO_SETTINGS = "$Work\settings.txt"
         $env:UMAYADO_MODELS = $State.models
+        $env:UMAYADO_RECORDS = "$Work\library"
         Remove-Item Env:UMAYADO_WORKER_EXE -ErrorAction SilentlyContinue
         # Through WMI, because an agent's shell may kill its own children when the command returns.
         $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{

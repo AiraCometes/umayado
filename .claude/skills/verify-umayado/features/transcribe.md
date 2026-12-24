@@ -29,7 +29,7 @@ Preconditions:
 - **Choose a model.** On a fresh run `#workbench-readiness` reads `音声認識のモデルを選んでください` and `#setup-start` is disabled. Run `click -Run <id> -Id asr-option-0`, then `wait -Run <id> -Id setup-start -Enabled`. `#workbench-readiness` reads `準備ができました`.
 - **Start.** Save `tree -Label setup` and `shot -Label setup`. Run `click -Run <id> -Id setup-start`.
 - **Finish.** Run `wait -Run <id> -Text 完了 -Timeout 120`. It takes about 25 s. Save `tree -Label done` and `shot -Label done`. `#row-count` reads `9 行`. Rows alternate between 話者1 and 話者2, and one reads `来月の予算は300万円を予定しています。`
-- **Check the file.** `<media>/kaigi.txt` has the same 9 lines, each starting `[話者1] ` or `[話者2] `, and no `kaigi.txt.rsm` or `kaigi.txt.part` is left. Copy it into `evidence`.
+- **Check the file.** `<media>/kaigi.txt` has the same 9 lines, each starting `[話者1] ` or `[話者2] `, and no `kaigi.txt.rsm` or `kaigi.txt.part` is left beside it. Its record folder under `work\library\records` holds `record` with `status=done` and `recognition.rsm`. Copy the `.txt`, `record` and `recognition.rsm` into `evidence`.
 - **Existing output.** Open `kaigi.wav` again and click `setup-start`. `wait -Text 出力先が既に存在します` succeeds and `kaigi.txt` keeps its contents and time.
 - **Unreadable file.** Open `<media>/not-audio.wav` and click `setup-start`. `wait -Text 音声ファイルとして読み取れません` succeeds and no `not-audio.txt` appears.
 - **Bad name.** Run `set -Run <id> -Id output-name-input -Text a/b.txt`. `#output-name-error` reads `ファイル名に扱えない文字が含まれています。` and `#setup-start` is disabled. Setting `second.txt` clears both.
