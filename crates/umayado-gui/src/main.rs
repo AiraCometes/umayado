@@ -6,6 +6,7 @@ mod audio;
 mod bridge;
 mod capture;
 mod demo_data;
+mod records;
 mod settings_file;
 
 use std::path::PathBuf;
@@ -44,6 +45,11 @@ fn main() {
     } else {
         settings_file::path()
     };
+    let records_origin = if demo || capture_requested {
+        records::RecordsOrigin::Temporary
+    } else {
+        records::RecordsOrigin::Default
+    };
 
     let title = if capture_requested {
         "umayado (capture)"
@@ -62,12 +68,13 @@ fn main() {
     let handle = app.handle();
     let init_handle = handle.clone();
     let app = app.init(move || {
-        app::UiState::new(
+        app::UiState::with_records(
             init_handle,
             host,
             models_folder,
             demo && !capture_requested,
             settings_path,
+            records_origin,
         )
     });
 
@@ -76,6 +83,8 @@ fn main() {
     let handle_ready = handle.clone();
 
     let app = app
+        .on_close(app::on_close)
+        .on_quit(app::on_close)
         .on_frame_encoded(move |frame| {
             if matches!(frame.outcome(), FrameOutcome::Drawn) {
                 first_drawn_frame.store(true, Ordering::Release);

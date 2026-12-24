@@ -14,7 +14,12 @@ umayado = { path = "../umayado" }
 umayado-core = { path = "../umayado-core" }
 umayado-decode = { path = "../umayado-decode" }
 umayado-models = { path = "../umayado-models" }
+umayado-records = { path = "../umayado-records" }
 umayado-ui-model = { path = "../umayado-ui-model" }
+tempfile = "3"
+
+[dev-dependencies]
+sha2 = "0.10"
 
 [lints.rust]
 unsafe_code = "forbid"
