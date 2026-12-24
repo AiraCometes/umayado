@@ -32,7 +32,6 @@ Preconditions:
 
 ## Gotchas
 
-- **Leave with Esc fails as of d691596 (2026-12-24).** The settings screen stays open. The same `key` command does close a notice and the speaker list, so the key arrives. The screen is a `modal_trap()`, which Rune documents as having no Escape dismissal, so the Escape branch in `on_key` is not reached. The unit test calls `on_key` directly and passes. Keep reporting this step as failed until the app is fixed. Use ← 戻る to go on.
 - `tree` without `-Id` prints every installed font here. Use `-Id preset-row`, `-Id theme-row`, `-Id palette-row` or `-Id size-row`.
 - Dark is not a fixed default. `mode=system` follows Windows, so choose `mode-light` or `mode-dark` before comparing screenshots.
 - 変更… for the models folder opens a folder dialog, which `open` does not drive.
