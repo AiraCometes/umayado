@@ -726,6 +726,34 @@ fn focus_moves_to_the_neighbour_when_the_focused_row_disappears() {
     assert_eq!(focus_after_leaving(&before, &id(2), &before.clone()), None);
     assert_eq!(focus_after_leaving(&before, &id(2), &[]), None);
     assert_eq!(focus_after_leaving(&[], &id(2), &[id(3)]), Some(id(3)));
+
+    let labels = Labels::default();
+    let all = vec![
+        stored(1, "one", LabelId::new(1), 3, None, done(), false),
+        stored(2, "two", LabelId::new(1), 2, None, done(), false),
+        stored(3, "three", LabelId::new(1), 1, None, done(), false),
+    ];
+    let remaining = vec![all[0].clone(), all[2].clone()];
+    let all_entries = entries(&all);
+    let remaining_entries = entries(&remaining);
+    let before_view = Shelf::new().view(&ShelfData {
+        records: &all_entries,
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    });
+    let after_view = Shelf::new().view(&ShelfData {
+        records: &remaining_entries,
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    });
+    assert_eq!(
+        before_view.focus_after_leaving(&id(2), &after_view),
+        Some(id(3))
+    );
 }
 
 #[test]
