@@ -1075,7 +1075,6 @@ impl Journal {
         sync_directory(output)?;
         if retention == Retention::Remove {
             let _ = self.discard();
-            return Ok(());
         }
         Ok(())
     }
@@ -1187,37 +1186,23 @@ pub(crate) fn read_recognition_file(path: &Path) -> Result<Recognised, ReadError
     loop {
         match frames.read_frame(&mut source) {
             Ok(Frame::Eof | Frame::Torn) => break,
+            Ok(_) if ending.is_some() => {
+                return Err(read_damage(
+                    "復旧ファイルの終了情報の後ろにデータがあります",
+                    &facts,
+                    ending,
+                ));
+            }
             Ok(Frame::Ending(decoded)) => {
-                if ending.is_some() {
-                    return Err(read_damage(
-                        "復旧ファイルの終了情報の後ろにデータがあります",
-                        &facts,
-                        ending,
-                    ));
-                }
                 ending = Some(decoded);
             }
             Ok(Frame::Record(record)) => {
-                if ending.is_some() {
-                    return Err(read_damage(
-                        "復旧ファイルの終了情報の後ろにデータがあります",
-                        &facts,
-                        ending,
-                    ));
-                }
                 facts.push(Fact::RegionHeard(HeardRegion {
                     span: record.boundary.span,
                     heard: record.heard,
                 }));
             }
             Ok(Frame::Turns(batch)) => {
-                if ending.is_some() {
-                    return Err(read_damage(
-                        "復旧ファイルの終了情報の後ろにデータがあります",
-                        &facts,
-                        ending,
-                    ));
-                }
                 facts.push(Fact::TurnsSettled(SettledTurns {
                     turns: batch.into_iter().map(|settled| settled.turn).collect(),
                     watermark: SamplePos::ZERO,
