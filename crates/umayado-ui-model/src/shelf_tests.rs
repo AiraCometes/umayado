@@ -1271,3 +1271,68 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn deleting_labels_plans_the_move_and_keeps_the_last_label() {
+    let labels = Labels::default();
+    let first = LabelId::new(1);
+    let second = LabelId::new(2);
+    assert_eq!(
+        plan_label_delete(&labels, second, false),
+        LabelDeletePlan::DeleteNow(first)
+    );
+    assert_eq!(
+        plan_label_delete(&labels, second, true),
+        LabelDeletePlan::Ask {
+            from: second,
+            to: first
+        }
+    );
+    let mut one = labels.clone();
+    one.remove(&second, &first).unwrap();
+    one.remove(&LabelId::new(3), &first).unwrap();
+    assert_eq!(
+        plan_label_delete(&one, first, false),
+        LabelDeletePlan::Unavailable
+    );
+}
+
+#[test]
+fn label_dialog_remembers_a_move_target_only_while_it_exists() {
+    let labels = Labels::default();
+    let first = LabelId::new(1);
+    let second = LabelId::new(2);
+    let mut state = LabelDialogState::new();
+    state.request_delete(second, first);
+    assert_eq!(state.move_target(&labels, second), first);
+    state.choose_move_target(LabelId::new(3));
+    assert!(!state.move_menu_open);
+    assert_eq!(state.move_target(&labels, second), LabelId::new(3));
+    assert!(state.toggle_move_menu());
+    assert!(state.close_move_menu());
+    assert!(!state.close_move_menu());
+    assert_eq!(state.cancel_delete(), Some(second));
+    assert_eq!(state.ask_delete, None);
+    assert_eq!(state.move_to, None);
+    assert_eq!(state.move_target(&labels, second), first);
+}
+
+#[test]
+fn undo_actions_name_the_record_and_previous_label_they_touch() {
+    let record = id(7);
+    let archive = UndoAction::Archive {
+        id: record.clone(),
+        archived: false,
+    };
+    assert!(archive.touches_record(&record));
+    assert!(!archive.touches_record(&id(8)));
+    assert_eq!(archive.previous_label(), None);
+    assert!(!archive.uses_label(LabelId::new(2)));
+    let label = UndoAction::Label {
+        id: record.clone(),
+        previous: LabelId::new(2),
+    };
+    assert!(label.touches_record(&record));
+    assert!(label.uses_label(LabelId::new(2)));
+    assert!(!label.uses_label(LabelId::new(1)));
+}

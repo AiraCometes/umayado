@@ -36,9 +36,9 @@ use umayado_ui_model::session::{
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
-use umayado_ui_model::shelf::RecordState;
 use umayado_ui_model::shelf::{
-    LocalTime, RowEnd, Running, Shelf, ShelfData, ShelfRecord, ShelfView,
+    LabelDeletePlan, LabelDialogState, LabelErrorTarget, LocalTime, RecordState, RowEnd, Running,
+    Shelf, ShelfData, ShelfRecord, ShelfView, UndoAction, plan_label_delete,
 };
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
@@ -182,25 +182,6 @@ pub(crate) struct PopupMenuState {
     pub(crate) opener: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LabelErrorTarget {
-    Label(LabelId),
-    Add,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LabelDialogError {
-    pub(crate) target: LabelErrorTarget,
-    pub(crate) message: String,
-}
-
-pub(crate) struct LabelDialogState {
-    pub(crate) error: Option<LabelDialogError>,
-    pub(crate) ask_delete: Option<LabelId>,
-    pub(crate) move_to: Option<LabelId>,
-    pub(crate) move_menu_open: bool,
-}
-
 pub(crate) enum DialogKind {
     Delete { id: RecordId },
     Labels(LabelDialogState),
@@ -209,26 +190,6 @@ pub(crate) enum DialogKind {
 pub(crate) struct DialogState {
     pub(crate) kind: DialogKind,
     pub(crate) opener: Option<String>,
-}
-
-pub(crate) enum UndoAction {
-    Archive { id: RecordId, archived: bool },
-    Label { id: RecordId, previous: LabelId },
-}
-
-impl UndoAction {
-    fn record_id(&self) -> &RecordId {
-        match self {
-            Self::Archive { id, .. } | Self::Label { id, .. } => id,
-        }
-    }
-
-    fn previous_label(&self) -> Option<LabelId> {
-        match self {
-            Self::Archive { .. } => None,
-            Self::Label { previous, .. } => Some(*previous),
-        }
-    }
 }
 
 pub(crate) struct UndoNote {
@@ -3070,14 +3031,12 @@ impl UiState {
             ..
         }) = self.dialog.as_mut()
         {
-            if dialog.move_menu_open {
-                dialog.move_menu_open = false;
+            if dialog.close_move_menu() {
                 tx.focus_when_shown("label-move-target", true);
                 tx.instant();
                 return;
             }
-            if let Some(id) = dialog.ask_delete.take() {
-                dialog.move_to = None;
+            if let Some(id) = dialog.cancel_delete() {
                 tx.focus_when_shown(label_delete_key(id), true);
                 tx.instant();
                 return;
@@ -3128,12 +3087,7 @@ impl UiState {
             .map(|label| label_input_key(label.id))
             .unwrap_or_else(|| "label-add".to_owned());
         self.dialog = Some(DialogState {
-            kind: DialogKind::Labels(LabelDialogState {
-                error: None,
-                ask_delete: None,
-                move_to: None,
-                move_menu_open: false,
-            }),
+            kind: DialogKind::Labels(LabelDialogState::new()),
             opener,
         });
         tx.focus_when_shown(first, true);
@@ -3163,7 +3117,7 @@ impl UiState {
             ..
         }) = self.dialog.as_mut()
         {
-            dialog.error = Some(LabelDialogError { target, message });
+            dialog.set_error(target, message);
         }
     }
 
@@ -3172,12 +3126,8 @@ impl UiState {
             kind: DialogKind::Labels(dialog),
             ..
         }) = self.dialog.as_mut()
-            && dialog
-                .error
-                .as_ref()
-                .is_some_and(|error| error.target == target)
         {
-            dialog.error = None;
+            dialog.clear_error(target);
         }
     }
 
@@ -3332,53 +3282,42 @@ impl UiState {
     }
 
     pub(crate) fn label_delete_pressed(&mut self, id: LabelId, tx: &mut Tx) {
-        let labels = self.records.labels().clone();
-        if labels.len() <= 1 {
-            return;
-        }
         let count = self
             .records
             .records()
             .iter()
             .filter(|stored| stored.record.label == id)
             .count();
-        let Some(to) = labels
-            .entries()
-            .iter()
-            .find(|label| label.id != id)
-            .map(|label| label.id)
-        else {
-            return;
-        };
-        if count == 0 {
-            self.finish_remove_label(id, to, tx);
-            return;
+        match plan_label_delete(self.records.labels(), id, count > 0) {
+            LabelDeletePlan::Unavailable => return,
+            LabelDeletePlan::DeleteNow(to) => {
+                self.finish_remove_label(id, to, tx);
+                return;
+            }
+            LabelDeletePlan::Ask { from, to } => {
+                if let Some(DialogState {
+                    kind: DialogKind::Labels(dialog),
+                    ..
+                }) = self.dialog.as_mut()
+                {
+                    dialog.request_delete(from, to);
+                }
+                tx.focus_when_shown("label-move-target", true);
+                tx.instant();
+            }
         }
-        if let Some(DialogState {
-            kind: DialogKind::Labels(dialog),
-            ..
-        }) = self.dialog.as_mut()
-        {
-            dialog.ask_delete = Some(id);
-            dialog.move_to = Some(to);
-            dialog.move_menu_open = false;
-        }
-        tx.focus_when_shown("label-move-target", true);
-        tx.instant();
     }
 
     pub(crate) fn label_delete_cancelled(&mut self, tx: &mut Tx) {
-        let mut focus = None;
-        if let Some(DialogState {
+        let focus = if let Some(DialogState {
             kind: DialogKind::Labels(dialog),
             ..
         }) = self.dialog.as_mut()
-            && let Some(id) = dialog.ask_delete.take()
         {
-            dialog.move_to = None;
-            dialog.move_menu_open = false;
-            focus = Some(id);
-        }
+            dialog.cancel_delete()
+        } else {
+            None
+        };
         if let Some(id) = focus {
             tx.focus_when_shown(label_delete_key(id), true);
         }
@@ -3386,24 +3325,19 @@ impl UiState {
     }
 
     pub(crate) fn label_move_menu_toggled(&mut self, tx: &mut Tx) {
-        let open = if let Some(DialogState {
+        let (open, target) = if let Some(DialogState {
             kind: DialogKind::Labels(dialog),
             ..
         }) = self.dialog.as_mut()
         {
-            dialog.move_menu_open = !dialog.move_menu_open;
-            dialog.move_menu_open
+            let open = dialog.toggle_move_menu();
+            (open, dialog.move_to)
         } else {
-            false
+            (false, None)
         };
         if !open {
             tx.focus_when_shown("label-move-target", true);
-        } else if let Some(DialogState {
-            kind: DialogKind::Labels(dialog),
-            ..
-        }) = self.dialog.as_ref()
-            && let Some(to) = dialog.move_to
-        {
+        } else if let Some(to) = target {
             tx.focus_when_shown(format!("label-move-choice-{}", to.value()), true);
         }
         tx.instant();
@@ -3415,8 +3349,7 @@ impl UiState {
             ..
         }) = self.dialog.as_mut()
         {
-            dialog.move_to = Some(id);
-            dialog.move_menu_open = false;
+            dialog.choose_move_target(id);
         }
         tx.focus_when_shown("label-move-target", true);
         tx.instant();
@@ -3453,7 +3386,7 @@ impl UiState {
                 if self
                     .undo_note
                     .as_ref()
-                    .is_some_and(|note| note.action.previous_label() == Some(id))
+                    .is_some_and(|note| note.action.uses_label(id))
                 {
                     self.undo_note = None;
                 }
@@ -3462,16 +3395,7 @@ impl UiState {
                     ..
                 }) = self.dialog.as_mut()
                 {
-                    dialog.ask_delete = None;
-                    dialog.move_to = None;
-                    dialog.move_menu_open = false;
-                    if dialog
-                        .error
-                        .as_ref()
-                        .is_some_and(|error| error.target == LabelErrorTarget::Label(id))
-                    {
-                        dialog.error = None;
-                    }
+                    dialog.finish_remove(id);
                 }
                 self.bump_shelf();
                 self.flow.invalidate_rest();
@@ -3549,7 +3473,7 @@ impl UiState {
         if self
             .undo_note
             .as_ref()
-            .is_some_and(|note| note.action.record_id() == id)
+            .is_some_and(|note| note.action.touches_record(id))
         {
             self.undo_note = None;
         }

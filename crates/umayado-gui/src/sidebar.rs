@@ -2424,17 +2424,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     ));
                 }
                 if dialog_state.ask_delete == Some(id) {
-                    let to = dialog_state
-                        .move_to
-                        .filter(|to| labels.contains(to))
-                        .unwrap_or_else(|| {
-                            labels
-                                .entries()
-                                .iter()
-                                .find(|other| other.id != id)
-                                .map(|other| other.id)
-                                .unwrap_or(id)
-                        });
+                    let to = dialog_state.move_target(labels, id);
                     let target = label_move_target(labels.name_of(&to), &t).on_press(
                         |state: &mut UiState, tx: &mut Tx| {
                             state.label_move_menu_toggled(tx);
