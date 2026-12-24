@@ -216,6 +216,21 @@ pub(crate) enum UndoAction {
     Label { id: RecordId, previous: LabelId },
 }
 
+impl UndoAction {
+    fn record_id(&self) -> &RecordId {
+        match self {
+            Self::Archive { id, .. } | Self::Label { id, .. } => id,
+        }
+    }
+
+    fn previous_label(&self) -> Option<LabelId> {
+        match self {
+            Self::Archive { .. } => None,
+            Self::Label { previous, .. } => Some(*previous),
+        }
+    }
+}
+
 pub(crate) struct UndoNote {
     pub(crate) message: String,
     pub(crate) action: UndoAction,
@@ -3435,6 +3450,13 @@ impl UiState {
             Ok(_) => {
                 self.shelf.filter.labels.remove(&id);
                 self.label_edits.retain(|(label, _)| *label != id);
+                if self
+                    .undo_note
+                    .as_ref()
+                    .is_some_and(|note| note.action.previous_label() == Some(id))
+                {
+                    self.undo_note = None;
+                }
                 if let Some(DialogState {
                     kind: DialogKind::Labels(dialog),
                     ..
@@ -3523,6 +3545,13 @@ impl UiState {
         if let Err(error) = result {
             self.transient_error = Some(error);
             return;
+        }
+        if self
+            .undo_note
+            .as_ref()
+            .is_some_and(|note| note.action.record_id() == id)
+        {
+            self.undo_note = None;
         }
         if was_open {
             self.dispatch(UiAction::Close);

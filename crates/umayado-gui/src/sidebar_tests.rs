@@ -1806,6 +1806,164 @@ fn row_center(runtime: &Runtime<UiState>, key: &str) -> (f32, f32) {
     )
 }
 
+fn assert_named_controls_show_text(runtime: &Runtime<UiState>, place: &str) {
+    let elements = runtime.elements();
+    let inside = |child: &rune::ElementInfo, parent: &rune::ElementInfo| {
+        child.rect[0] >= parent.rect[0] - 1.0
+            && child.rect[1] >= parent.rect[1] - 1.0
+            && child.rect[0] + child.rect[2] <= parent.rect[0] + parent.rect[2] + 1.0
+            && child.rect[1] + child.rect[3] <= parent.rect[1] + parent.rect[3] + 1.0
+    };
+    for control in &elements {
+        if control.exiting || control.inert || control.opacity < 0.05 {
+            continue;
+        }
+        if !matches!(
+            control.role,
+            "button" | "menuitem" | "menuitemradio" | "menuitemcheckbox"
+        ) {
+            continue;
+        }
+        let Some(name) = control
+            .accessible_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        else {
+            continue;
+        };
+        let is_menu_item = matches!(
+            control.role,
+            "menuitem" | "menuitemradio" | "menuitemcheckbox"
+        );
+        let shows_something = elements.iter().any(|child| {
+            let visible_text = child.role == "text"
+                && child
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty());
+            !child.exiting
+                && child.opacity >= 0.05
+                && inside(child, control)
+                && (visible_text
+                    || (!is_menu_item
+                        && (child.role == "image"
+                            || child.border_color.is_some()
+                            || child.effective_fill.is_some())))
+        });
+        assert!(
+            shows_something,
+            "{place}: named {} '{}' (#{}) shows no text",
+            control.role,
+            name,
+            control.key.as_deref().unwrap_or("")
+        );
+    }
+}
+
+#[test]
+fn named_menu_items_and_dialog_buttons_show_their_text() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let checking = label_id_named(&runtime, "確認待ち");
+    let done = label_id_named(&runtime, "仕上げ済み");
+
+    runtime.click("record-filter-trigger");
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "filter menu");
+    runtime.click("record-filter-edit-labels");
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "label dialog");
+    runtime.click("label-dialog-close");
+    settle(&mut runtime, 4);
+
+    runtime.click(&sidebar::row_more_key(&reading));
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "row menu");
+    runtime.click("row-menu-delete");
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "delete dialog");
+    runtime.click("delete-cancel");
+    settle(&mut runtime, 4);
+
+    runtime.click(&sidebar::row_label_key(&reading));
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "label menu");
+    runtime.click("label-menu-edit");
+    settle(&mut runtime, 4);
+    runtime.click(&format!("label-delete-{}", checking.value()));
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "label move panel");
+    runtime.click("label-move-target");
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "label move menu");
+    runtime.click(&format!("label-move-choice-{}", done.value()));
+    settle(&mut runtime, 4);
+    runtime.click("label-dialog-close");
+    settle(&mut runtime, 4);
+    assert_named_controls_show_text(&runtime, "list");
+}
+
+#[test]
+fn undo_note_leaves_when_its_record_is_deleted() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    runtime.click(&sidebar::row_more_key(&reading));
+    settle(&mut runtime, 4);
+    runtime.click("row-menu-archive");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "undo-note").is_some());
+    runtime.update(|state, _| state.capture_set_archive_open(true));
+    settle(&mut runtime, 4);
+    runtime.click(&sidebar::row_more_key(&reading));
+    settle(&mut runtime, 4);
+    runtime.click("row-menu-delete");
+    settle(&mut runtime, 4);
+    runtime.click("delete-confirm");
+    settle(&mut runtime, 6);
+    assert!(
+        runtime
+            .state
+            .records
+            .records()
+            .iter()
+            .all(|item| item.id != reading)
+    );
+    assert!(
+        element(&runtime, "undo-note").is_none(),
+        "the undo notice outlived its deleted record"
+    );
+    assert!(runtime.state.undo_note.is_none());
+}
+
+#[test]
+fn undo_note_leaves_when_its_previous_label_is_deleted() {
+    let mut runtime = records_state();
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let checking = label_id_named(&runtime, "確認待ち");
+    let done = label_id_named(&runtime, "仕上げ済み");
+    runtime.update(|state, _| state.toggle_record_label_filter(checking));
+    settle(&mut runtime, 4);
+    runtime.click(&sidebar::row_label_key(&reading));
+    settle(&mut runtime, 4);
+    runtime.click(&format!("label-menu-{}", done.value()));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "undo-note").is_some());
+    runtime.click("record-filter-trigger");
+    settle(&mut runtime, 4);
+    runtime.click("record-filter-edit-labels");
+    settle(&mut runtime, 4);
+    runtime.click(&format!("label-delete-{}", checking.value()));
+    settle(&mut runtime, 6);
+    assert!(runtime.state.records.labels().get(&checking).is_none());
+    assert!(
+        element(&runtime, "undo-note").is_none(),
+        "the undo notice outlived its deleted label"
+    );
+    assert!(runtime.state.undo_note.is_none());
+}
+
 #[test]
 fn row_menu_opens_from_more_button_right_click_and_keyboard_and_returns_focus_on_escape() {
     let mut runtime = records_state();

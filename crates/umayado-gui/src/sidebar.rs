@@ -498,30 +498,24 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
         first = false;
     }
     options = options.child(
-        el().key("record-filter-edit-labels")
-            .role("menuitem")
-            .label("ラベルを編集…")
-            .focusable(true)
-            .focus_on_press()
-            .cursor(Cursor::Pointer)
-            .w_full()
-            .h(27.0)
-            .pl(6.0)
-            .pr(10.0)
-            .gap(2.0)
-            .items_center()
-            .radius(3.0)
-            .fill(color(t.bg_elevated))
-            .hover_fill(color(resolved.flat(t.bg_elevated, Interaction::Hover).fill))
-            .press_fill(color(
-                resolved.flat(t.bg_elevated, Interaction::Active).fill,
-            ))
-            .focus_ring(2.0, -2.0, color(t.focus_ring))
-            .on_press(|state: &mut UiState, tx: &mut Tx| {
-                state.record_filter_menu_open = false;
-                state.open_label_dialog(Some("record-filter-trigger".to_owned()), tx);
-            })
-            .child(outlined_spacer()),
+        menu_item_el(
+            MenuItemSpec {
+                key: "record-filter-edit-labels".to_owned(),
+                label: "ラベルを編集…".to_owned(),
+                hint: None,
+                checked: None,
+                destructive: false,
+                disabled: false,
+                autofocus: false,
+                reserve_check: true,
+            },
+            &t,
+            resolved,
+        )
+        .on_press(|state: &mut UiState, tx: &mut Tx| {
+            state.record_filter_menu_open = false;
+            state.open_label_dialog(Some("record-filter-trigger".to_owned()), tx);
+        }),
     );
     options = options
         .child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)))
@@ -1767,6 +1761,7 @@ fn undo_note_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                     .cursor(Cursor::Pointer)
                     .h(24.0)
                     .px(7.0)
+                    .center()
                     .radius(3.0)
                     .fill(Color::TRANSPARENT)
                     .hover_fill(color(t.hover_surface()))
@@ -1780,10 +1775,6 @@ fn undo_note_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                     ),
             ),
     )
-}
-
-fn outlined_spacer() -> El {
-    el().w(20.0)
 }
 
 struct MenuItemSpec {
@@ -2142,7 +2133,6 @@ fn dialog_small_button(
     disabled: bool,
     danger: bool,
     t: &SemanticTokens,
-    resolved: &ResolvedTheme,
 ) -> El {
     let ink = if disabled {
         t.ink_muted
@@ -2187,8 +2177,42 @@ fn dialog_small_button(
     if disabled {
         button = button.aria_disabled(true).opacity(0.45);
     }
-    let _ = resolved;
     button
+}
+
+fn label_move_target(name: &str, t: &SemanticTokens) -> El {
+    el().key("label-move-target")
+        .role("button")
+        .label("移すラベル")
+        .focusable(true)
+        .focus_on_press()
+        .cursor(Cursor::Pointer)
+        .w(150.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .radius(3.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_strong))
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(name.to_owned())
+                .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate_fade()
+                .a11y_hidden(),
+        )
+        .child(
+            text("▼")
+                .font(TextStyle::new(7.0, 500.0).lh(16.0))
+                .color(color(t.ink_secondary))
+                .a11y_hidden(),
+        )
 }
 
 fn label_error_text(message: &str, key: Option<String>, t: &SemanticTokens) -> El {
@@ -2311,6 +2335,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     .min_w(0.0)
                     .h(28.0)
                     .px(7.0)
+                    .align_y(Align::Center)
                     .radius(4.0)
                     .fill(Color::TRANSPARENT)
                     .border(1.0, Color::TRANSPARENT)
@@ -2329,15 +2354,8 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     input = input.autofocus();
                 }
                 let up_disabled = first;
-                let up = dialog_small_button(
-                    &label_up_key(id),
-                    "上へ",
-                    "↑",
-                    up_disabled,
-                    false,
-                    &t,
-                    resolved,
-                );
+                let up =
+                    dialog_small_button(&label_up_key(id), "上へ", "↑", up_disabled, false, &t);
                 let up = if up_disabled {
                     up
                 } else {
@@ -2346,15 +2364,8 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     })
                 };
                 let down_disabled = last;
-                let down = dialog_small_button(
-                    &label_down_key(id),
-                    "下へ",
-                    "↓",
-                    down_disabled,
-                    false,
-                    &t,
-                    resolved,
-                );
+                let down =
+                    dialog_small_button(&label_down_key(id), "下へ", "↓", down_disabled, false, &t);
                 let down = if down_disabled {
                     down
                 } else {
@@ -2370,7 +2381,6 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     delete_disabled,
                     !delete_disabled,
                     &t,
-                    resolved,
                 );
                 let delete = if delete_disabled {
                     delete
@@ -2425,23 +2435,11 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                                 .map(|other| other.id)
                                 .unwrap_or(id)
                         });
-                    let target = dialog_small_button(
-                        "label-move-target",
-                        "移すラベル",
-                        &format!("{} ▼", labels.name_of(&to)),
-                        false,
-                        false,
-                        &t,
-                        resolved,
-                    )
-                    .focusable(true)
-                    .w(150.0)
-                    .justify_self(JustifySelf::Start)
-                    .border(1.0, color(t.border_strong))
-                    .fill(color(t.bg_base))
-                    .on_press(|state: &mut UiState, tx: &mut Tx| {
-                        state.label_move_menu_toggled(tx);
-                    });
+                    let target = label_move_target(labels.name_of(&to), &t).on_press(
+                        |state: &mut UiState, tx: &mut Tx| {
+                            state.label_move_menu_toggled(tx);
+                        },
+                    );
                     let move_cancel =
                         dialog_button("label-move-cancel", "やめる", false, &t, resolved).on_press(
                             |state: &mut UiState, tx: &mut Tx| {
@@ -2544,6 +2542,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                             .min_w(0.0)
                             .h(28.0)
                             .px(7.0)
+                            .align_y(Align::Center)
                             .radius(4.0)
                             .fill(color(t.bg_base))
                             .border(1.0, color(t.border_strong))
