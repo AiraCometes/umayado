@@ -18,8 +18,8 @@ pub struct Lead {
 
 impl Lead {
     pub const MEASURED: Self = Self {
-        from_stopped: 700 * SAMPLES_PER_MS,
-        while_playing: 700 * SAMPLES_PER_MS,
+        from_stopped: 300 * SAMPLES_PER_MS,
+        while_playing: 300 * SAMPLES_PER_MS,
     };
 }
 
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(
             listening.observe(Observed::Opened),
             vec![
-                AudioCommand::Seek(seek_time(pos(80_000), 11_200, off(0))),
+                AudioCommand::Seek(seek_time(pos(80_000), 4_800, off(0))),
                 AudioCommand::Play,
             ]
         );
@@ -442,7 +442,7 @@ mod tests {
         assert_eq!(
             listening.request(Intent::Toggle, settled(PlayerTime(9_000_000))),
             vec![
-                AudioCommand::Seek(seek_time(SamplePos::ZERO, 11_200, off(0))),
+                AudioCommand::Seek(seek_time(SamplePos::ZERO, 4_800, off(0))),
                 AudioCommand::Play,
             ]
         );
@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(
             listening.observe(Observed::Opened),
             vec![
-                AudioCommand::Seek(seek_time(pos(64_000), 11_200, off(0))),
+                AudioCommand::Seek(seek_time(pos(64_000), 4_800, off(0))),
                 AudioCommand::Play,
             ]
         );
@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(
             listening.request(Intent::Toggle, settled(PlayerTime(0))),
             vec![
-                AudioCommand::Seek(seek_time(SamplePos::ZERO, 11_200, off(0))),
+                AudioCommand::Seek(seek_time(SamplePos::ZERO, 4_800, off(0))),
                 AudioCommand::Play,
             ]
         );
@@ -950,10 +950,29 @@ mod tests {
     }
 
     #[test]
-    fn the_default_lead_is_700_ms_at_16_khz() {
-        assert_eq!(Lead::MEASURED.from_stopped, 11_200);
-        assert_eq!(Lead::MEASURED.while_playing, 11_200);
+    fn the_default_lead_is_300_ms_at_16_khz() {
+        assert_eq!(Lead::MEASURED.from_stopped, 4_800);
+        assert_eq!(Lead::MEASURED.while_playing, 4_800);
         assert_eq!(Lead::default(), Lead::MEASURED);
+    }
+
+    #[test]
+    fn a_row_less_than_the_lead_into_the_recording_starts_from_the_beginning() {
+        let mut listening = Listening::new(Lead::MEASURED);
+        let target = pos(2_000);
+        assert!(target.index() < Lead::MEASURED.from_stopped);
+        assert_eq!(
+            listening.request(Intent::PlayFrom(target), settled(PlayerTime(0))),
+            vec![AudioCommand::Open]
+        );
+        assert_eq!(
+            listening.observe(Observed::Opened),
+            vec![AudioCommand::Seek(PlayerTime(0)), AudioCommand::Play]
+        );
+        assert_eq!(
+            listening.request(Intent::PlayFrom(target), settled(PlayerTime(0))),
+            vec![AudioCommand::Seek(PlayerTime(0)), AudioCommand::Play]
+        );
     }
 
     #[test]
