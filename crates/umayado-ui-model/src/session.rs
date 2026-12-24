@@ -630,6 +630,13 @@ impl Session {
         }
     }
 
+    pub fn clear_setup(&mut self) {
+        if matches!(self.state, SessionState::Idle) {
+            self.chosen = None;
+            self.banner = None;
+        }
+    }
+
     fn close(&mut self) -> Vec<SessionEffect> {
         if matches!(
             &self.state,

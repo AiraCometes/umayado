@@ -420,6 +420,7 @@ pub struct Record {
     pub label: LabelId,
     pub archived: bool,
     pub last_viewed_row: Option<RowKey>,
+    pub last_top_row: Option<RowKey>,
     pub status: RecordStatus,
 }
 
@@ -447,6 +448,7 @@ impl Record {
             label,
             archived: false,
             last_viewed_row: None,
+            last_top_row: None,
             status: RecordStatus::Interrupted {
                 reached: SamplePos::ZERO,
                 settled: SamplePos::ZERO,
@@ -492,6 +494,13 @@ impl Record {
         push_line(&mut body, "last_row.present", row_present);
         push_line(&mut body, "last_row.region", &region);
         push_line(&mut body, "last_row.line", &line);
+        let (top_present, top_region, top_line) = match self.last_top_row {
+            Some(row) => ("true", row.region.to_string(), row.line.to_string()),
+            None => ("false", String::new(), String::new()),
+        };
+        push_line(&mut body, "last_top.present", top_present);
+        push_line(&mut body, "last_top.region", &top_region);
+        push_line(&mut body, "last_top.line", &top_line);
         match &self.status {
             RecordStatus::Interrupted { reached, settled } => {
                 push_line(&mut body, "status", "interrupted");
@@ -611,6 +620,20 @@ impl Record {
             }
             None
         };
+        let top_present = take_bool(&mut fields, "last_top.present")?;
+        let top_region_text = take(&mut fields, "last_top.region")?;
+        let top_line_text = take(&mut fields, "last_top.line")?;
+        let last_top_row = if top_present {
+            Some(RowKey {
+                region: parse_usize(top_region_text).ok_or(RecordError::Damaged)?,
+                line: parse_usize(top_line_text).ok_or(RecordError::Damaged)?,
+            })
+        } else {
+            if !top_region_text.is_empty() || !top_line_text.is_empty() {
+                return Err(RecordError::Damaged);
+            }
+            None
+        };
         let status = match take(&mut fields, "status")? {
             "interrupted" => RecordStatus::Interrupted {
                 reached: SamplePos::new(take_number(&mut fields, "interrupted.reached")?),
@@ -685,6 +708,7 @@ impl Record {
             label,
             archived,
             last_viewed_row,
+            last_top_row,
             status,
         })
     }
