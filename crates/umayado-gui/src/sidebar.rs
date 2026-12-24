@@ -350,6 +350,7 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
             el().grid_place(0, 1, 0, 1)
                 .justify_self(JustifySelf::End)
                 .group_opacity(1.0, 0.0)
+                .a11y_hidden()
                 .child(
                     text(eta)
                         .font(TextStyle::new(12.0, 400.0).lh(18.0))
@@ -360,7 +361,6 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
             el().grid_place(0, 1, 0, 1)
                 .justify_self(JustifySelf::End)
                 .group_opacity(0.0, 1.0)
-                .a11y_hidden()
                 .child(acts),
         );
     let second = row()
@@ -373,7 +373,8 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
             text(status)
                 .key("work-state")
                 .font(TextStyle::new(12.0, 600.0).lh(18.0))
-                .color(color(t.accent_primary)),
+                .color(color(t.accent_primary))
+                .a11y_hidden(),
         )
         .child(spacer())
         .child(end);
@@ -392,18 +393,19 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .h(2.0)
         .mt(4.0)
         .fill(color(t.border_subtle))
+        .a11y_hidden()
         .child(el().w_frac(fraction).h(2.0).fill(color(track_fill)));
     let content = col()
         .w_full()
         .min_w(0.0)
-        .a11y_hidden()
         .child(
             text(item.name.clone())
                 .font(TextStyle::new(13.0, 500.0).lh(19.0))
                 .color(color(t.ink_primary))
                 .w_full()
                 .min_w(0.0)
-                .truncate_fade(),
+                .truncate_fade()
+                .a11y_hidden(),
         )
         .child(second)
         .child(track);

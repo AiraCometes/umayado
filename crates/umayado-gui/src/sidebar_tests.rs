@@ -200,6 +200,30 @@ fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it()
 }
 
 #[test]
+fn running_section_has_named_pause_and_stop_controls_and_collapses() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    let tree = runtime.accessibility_json();
+    let pause = a11y_find(&tree, "work-pause").expect("work pause");
+    assert_eq!(pause["name"], "一時停止");
+    let stop = a11y_find(&tree, "work-stop").expect("work stop");
+    assert_eq!(stop["name"], "中止");
+    let toggle = a11y_find(&tree, "work-toggle").expect("work toggle");
+    assert!(a11y_state(toggle, "expanded"));
+
+    runtime.click("work-toggle");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.work_open);
+    assert_eq!(
+        element(&runtime, "work-state").and_then(|element| element.text),
+        Some("文字起こし中 41%".to_owned())
+    );
+}
+
+#[test]
 fn new_recording_is_refused_while_a_job_runs() {
     let mut runtime = records_state();
     runtime.update(|state, _| {
