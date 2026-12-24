@@ -6,6 +6,7 @@ use umayado_core::SamplePos;
 
 use crate::projection::RowKey;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
+use crate::session::Failure;
 use crate::settings::RunModels;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -395,7 +396,9 @@ pub enum RecordStatus {
         settled: SamplePos,
     },
     Failed {
-        reason: String,
+        failure: Failure,
+        reached: SamplePos,
+        settled: SamplePos,
     },
     Done {
         lines: u64,
@@ -503,9 +506,29 @@ impl Record {
                     &settled.index().to_string(),
                 );
             }
-            RecordStatus::Failed { reason } => {
+            RecordStatus::Failed {
+                failure,
+                reached,
+                settled,
+            } => {
                 push_line(&mut body, "status", "failed");
-                push_line(&mut body, "failed.reason", &escape(reason));
+                match failure {
+                    Failure::Refused(reason) => {
+                        push_line(&mut body, "failed.kind", "refused");
+                        push_line(&mut body, "failed.reason", &escape(reason));
+                    }
+                    Failure::Crashed { code } => {
+                        push_line(&mut body, "failed.kind", "crashed");
+                        let (present, text) = match code {
+                            Some(code) => ("true", code.to_string()),
+                            None => ("false", String::new()),
+                        };
+                        push_line(&mut body, "failed.code.present", present);
+                        push_line(&mut body, "failed.code", &text);
+                    }
+                }
+                push_line(&mut body, "failed.reached", &reached.index().to_string());
+                push_line(&mut body, "failed.settled", &settled.index().to_string());
             }
             RecordStatus::Done {
                 lines,
@@ -593,9 +616,32 @@ impl Record {
                 reached: SamplePos::new(take_number(&mut fields, "interrupted.reached")?),
                 settled: SamplePos::new(take_number(&mut fields, "interrupted.settled")?),
             },
-            "failed" => RecordStatus::Failed {
-                reason: take_string(&mut fields, "failed.reason")?,
-            },
+            "failed" => {
+                let failure = match take(&mut fields, "failed.kind")? {
+                    "refused" => Failure::Refused(take_string(&mut fields, "failed.reason")?),
+                    "crashed" => {
+                        let present = take_bool(&mut fields, "failed.code.present")?;
+                        let code_text = take(&mut fields, "failed.code")?;
+                        let code = if present {
+                            Some(parse_i32(code_text).ok_or(RecordError::Damaged)?)
+                        } else {
+                            if !code_text.is_empty() {
+                                return Err(RecordError::Damaged);
+                            }
+                            None
+                        };
+                        Failure::Crashed { code }
+                    }
+                    _ => return Err(RecordError::Damaged),
+                };
+                let reached = SamplePos::new(take_number(&mut fields, "failed.reached")?);
+                let settled = SamplePos::new(take_number(&mut fields, "failed.settled")?);
+                RecordStatus::Failed {
+                    failure,
+                    reached,
+                    settled,
+                }
+            }
             "done" => {
                 let lines = take_number(&mut fields, "done.lines")?;
                 let length = SamplePos::new(take_number(&mut fields, "done.length")?);
@@ -848,6 +894,19 @@ fn parse_u64(text: &str) -> Option<u64> {
         return None;
     }
     text.parse().ok()
+}
+
+fn parse_i32(text: &str) -> Option<i32> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits.parse().ok()?;
+    let signed = if negative { -value } else { value };
+    i32::try_from(signed).ok()
 }
 
 fn parse_usize(text: &str) -> Option<usize> {

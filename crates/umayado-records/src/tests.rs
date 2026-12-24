@@ -12,6 +12,7 @@ use umayado_core::SamplePos;
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
 use umayado_ui_model::record::{LabelError, LabelId, Labels, Record, RecordId, RecordStatus};
+use umayado_ui_model::session::Failure;
 use umayado_ui_model::settings::RunModels;
 
 use crate::{Library, LibraryError, data_root_from};
@@ -213,7 +214,9 @@ fn create_load_update_and_list_round_trip() {
             record.name = "renamed".to_owned();
             record.archived = false;
             record.status = RecordStatus::Failed {
-                reason: "理由\n".to_owned(),
+                failure: Failure::Refused("理由\n".to_owned()),
+                reached: SamplePos::new(160),
+                settled: SamplePos::new(80),
             };
             record.edited = 99;
         })
