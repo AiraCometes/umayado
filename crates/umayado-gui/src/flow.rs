@@ -144,7 +144,6 @@ impl FlowState {
         if self.run.as_ref().is_some_and(|run| run.key == key) {
             self.run = None;
         }
-        self.search_delay = 0;
     }
 
     pub(crate) fn forget_records(&mut self) {
@@ -155,8 +154,8 @@ impl FlowState {
             .chain(self.geometry.keys())
             .chain(self.marks.borrow().keys())
             .chain(self.rest.keys())
-            .cloned()
             .filter(|key| key.starts_with("record-"))
+            .cloned()
             .collect();
         for key in keys {
             self.forget(&key);

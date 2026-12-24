@@ -73,6 +73,30 @@ pub(crate) fn record_widget_key(id: &RecordId) -> String {
     format!("record-{}", id.as_str())
 }
 
+pub(crate) fn row_more_key(id: &RecordId) -> String {
+    format!("record-more-{}", id.as_str())
+}
+
+pub(crate) fn row_label_key(id: &RecordId) -> String {
+    format!("record-label-{}", id.as_str())
+}
+
+fn label_menu_key(label: LabelId) -> String {
+    format!("label-menu-{}", label.value())
+}
+
+fn label_move_choice_key(label: LabelId) -> String {
+    format!("label-move-choice-{}", label.value())
+}
+
+fn label_up_key(id: LabelId) -> String {
+    format!("label-up-{}", id.value())
+}
+
+fn label_down_key(id: LabelId) -> String {
+    format!("label-down-{}", id.value())
+}
+
 fn icon_button(key: &str, label: &str, icon: El, t: &SemanticTokens) -> El {
     el().key(key)
         .role("button")
@@ -473,6 +497,32 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
         );
         first = false;
     }
+    options = options.child(
+        el().key("record-filter-edit-labels")
+            .role("menuitem")
+            .label("ラベルを編集…")
+            .focusable(true)
+            .focus_on_press()
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(27.0)
+            .pl(6.0)
+            .pr(10.0)
+            .gap(2.0)
+            .items_center()
+            .radius(3.0)
+            .fill(color(t.bg_elevated))
+            .hover_fill(color(resolved.flat(t.bg_elevated, Interaction::Hover).fill))
+            .press_fill(color(
+                resolved.flat(t.bg_elevated, Interaction::Active).fill,
+            ))
+            .focus_ring(2.0, -2.0, color(t.focus_ring))
+            .on_press(|state: &mut UiState, tx: &mut Tx| {
+                state.record_filter_menu_open = false;
+                state.open_label_dialog(Some("record-filter-trigger".to_owned()), tx);
+            })
+            .child(outlined_spacer()),
+    );
     options = options
         .child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)))
         .child(
@@ -686,11 +736,154 @@ fn flow_name_el(
     if s.flow.reduced_motion() {
         viewport = viewport.help(name.to_owned());
     }
-    let unmount_key = flow_key.to_owned();
-    viewport = viewport.on_unmount(move |state: &mut UiState, _tx: &mut Tx| {
-        state.flow.forget(&unmount_key);
-    });
     viewport.child(content).child(left).child(right)
+}
+
+fn row_key_action(state: &mut UiState, id: &RecordId, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+        return false;
+    }
+    match &ev.key {
+        Key::Enter => {
+            state.focus_record = Some(id.clone());
+            state.open_record(id);
+            true
+        }
+        Key::Text(label) if label.eq_ignore_ascii_case("l") => {
+            state.focus_record = Some(id.clone());
+            state.list_focus_active = true;
+            let row_key = record_widget_key(id);
+            state.open_label_menu(id, MenuAnchor::Key(row_key.clone()), row_key, tx);
+            true
+        }
+        Key::Text(label) if label.eq_ignore_ascii_case("a") => {
+            state.focus_record = Some(id.clone());
+            state.list_focus_active = true;
+            if state.record_archived(id) {
+                state.unarchive_record(id);
+            } else {
+                state.archive_record(id);
+            }
+            true
+        }
+        Key::Delete => {
+            state.focus_record = Some(id.clone());
+            state.list_focus_active = true;
+            if !state.record_running(id) {
+                state.open_delete_dialog(id, record_widget_key(id), tx);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn row_more_button(id: &RecordId, t: &SemanticTokens) -> El {
+    let key = row_more_key(id);
+    let id = id.clone();
+    let anchor = key.clone();
+    el().key(key)
+        .role("button")
+        .label("この記録の操作")
+        .has_popup(HasPopup::Menu)
+        .focusable(false)
+        .cursor(Cursor::Pointer)
+        .h(20.0)
+        .min_w(22.0)
+        .px(5.0)
+        .center()
+        .radius(3.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.flow.clear_pressed();
+            state.focus_record = Some(id.clone());
+            state.list_focus_active = true;
+            state.open_row_menu(&id, MenuAnchor::Key(anchor.clone()), tx);
+        })
+        .child(
+            text("⋯")
+                .font(TextStyle::new(15.0, 500.0).lh(18.0))
+                .color(color(t.ink_secondary)),
+        )
+}
+
+fn row_label_button(item: &Row, t: &SemanticTokens) -> El {
+    let key = row_label_key(&item.id);
+    let id = item.id.clone();
+    let anchor = key.clone();
+    el().key(key)
+        .role("button")
+        .label(format!("ラベル {}", item.label))
+        .has_popup(HasPopup::Menu)
+        .focusable(false)
+        .cursor(Cursor::Pointer)
+        .h(18.0)
+        .px(5.0)
+        .ml(-5.0)
+        .gap(4.0)
+        .items_center()
+        .min_w(0.0)
+        .shrink()
+        .radius(3.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.flow.clear_pressed();
+            state.focus_record = Some(id.clone());
+            state.list_focus_active = true;
+            state.open_label_menu(
+                &id,
+                MenuAnchor::Key(anchor.clone()),
+                record_widget_key(&id),
+                tx,
+            );
+        })
+        .child(
+            text(item.label.clone())
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_secondary))
+                .min_w(0.0)
+                .shrink()
+                .truncate_fade(),
+        )
+        .child(
+            text("▼")
+                .font(TextStyle::new(7.0, 500.0).lh(18.0))
+                .color(color(t.ink_secondary)),
+        )
+}
+
+fn overlay_end(rest: Option<El>, acts: El, held: bool) -> El {
+    let rest = el()
+        .key("row-end-rest")
+        .grid_place(0, 1, 0, 1)
+        .justify_self(JustifySelf::End)
+        .a11y_hidden()
+        .child(rest.unwrap_or_else(el));
+    let rest = if held {
+        rest.group_opacity(0.0, 0.0)
+    } else {
+        rest.group_opacity(1.0, 0.0)
+    };
+    let acts_cell = el()
+        .key("row-end-acts")
+        .grid_place(0, 1, 0, 1)
+        .justify_self(JustifySelf::End)
+        .child(acts);
+    let acts_cell = if held {
+        acts_cell.group_opacity(1.0, 1.0)
+    } else {
+        acts_cell.group_opacity(0.0, 1.0)
+    };
+    el().key("row-end")
+        .h(18.0)
+        .grid_columns(&[GridTrack::auto()])
+        .justify_items(JustifyItems::End)
+        .child(rest)
+        .child(acts_cell)
 }
 
 fn list_row_el(
@@ -702,8 +895,9 @@ fn list_row_el(
 ) -> El {
     let t = resolved.tokens;
     let key = record_widget_key(&item.id);
-    let (fill, hover, press) = row_surface(item.open, &t);
+    let (_, hover, press) = row_surface(item.open, &t);
     let background = row_background(state, &key, item.open, &t);
+    let held = state.held_record().as_ref() == Some(&item.id) || state.flow.hovered(&key);
     let name = flow_name_el(
         state,
         resolved,
@@ -725,18 +919,13 @@ fn list_row_el(
         .mt(1.0)
         .gap(9.0)
         .items_center()
-        .child(
-            text(item.label.clone())
-                .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                .color(color(t.ink_secondary))
-                .shrink()
-                .truncate_fade(),
-        );
+        .child(row_label_button(item, &t));
     if let Some(length) = &item.length
         && !narrow
     {
         second = second.child(
             text(length.clone())
+                .key("row-length")
                 .font(TextStyle::new(12.0, 400.0).lh(18.0))
                 .color(color(t.ink_muted)),
         );
@@ -749,10 +938,12 @@ fn list_row_el(
                 .color(color(t.warning)),
         );
     }
-    second = second.child(spacer());
-    if let Some(end) = end_text(item, &t) {
-        second = second.child(end);
-    }
+    second = second.child(spacer().key("row-spacer"));
+    second = second.child(overlay_end(
+        end_text(item, &t),
+        row_more_button(&item.id, &t),
+        held,
+    ));
     let content = col()
         .w_full()
         .min_w(0.0)
@@ -767,6 +958,8 @@ fn list_row_el(
     let focus_flow = key.clone();
     let hover_flow = key.clone();
     let more_press_key = key.clone();
+    let unmount_key = key.clone();
+    let context_id = id.clone();
     let mut element = col()
         .key(key)
         .role("option")
@@ -783,23 +976,30 @@ fn list_row_el(
         .pl(10.0)
         .pr(5.0)
         .radius(4.0)
-        .fill(color(fill))
+        .fill(color(background))
         .hover_fill(color(hover))
         .press_fill(color(press))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
-        .on_any_press(move |state: &mut UiState, button, event, tx| {
-            if button == rune::PointerButton::Primary
-                && event.x >= 0.0
-                && event.y >= 0.0
-                && event.x <= event.w
-                && event.y <= event.h
-                && state.flow.set_pressed(Some(&more_press_key))
-            {
+        .on_pressing_change(move |state: &mut UiState, pressing, tx| {
+            let changed = state.flow.set_pressed(if pressing {
+                Some(&more_press_key)
+            } else {
+                None
+            });
+            if changed {
                 tx.instant();
             }
         })
         .on_hover_change(move |state: &mut UiState, hovered, tx: &mut Tx| {
             state.flow_hover(&hover_flow, hovered, tx);
+        })
+        .on_unmount(move |state: &mut UiState, _tx: &mut Tx| {
+            state.flow.forget(&unmount_key);
+        })
+        .on_secondary_press(move |state: &mut UiState, point, tx: &mut Tx| {
+            state.focus_record = Some(context_id.clone());
+            state.list_focus_active = true;
+            state.open_row_menu(&context_id, MenuAnchor::Point(point.x, point.y), tx);
         })
         .on_focus_change(move |state: &mut UiState, focused, tx: &mut Tx| {
             if focused {
@@ -820,13 +1020,8 @@ fn list_row_el(
             state.open_record(&press_id);
             tx.focus(press_key.clone(), false);
         })
-        .on_key(move |state: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| {
-            if matches!(ev.key, Key::Enter) && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
-                state.focus_record = Some(id.clone());
-                state.open_record(&id);
-                return true;
-            }
-            false
+        .on_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+            row_key_action(state, &id, ev, tx)
         })
         .child(content);
     if state.flow.reduced_motion() {
@@ -848,7 +1043,7 @@ enum ListSection {
 fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let t = resolved.tokens;
     let key = record_widget_key(&item.id);
-    let (fill, hover, press) = row_surface(item.open, &t);
+    let (_, hover, press) = row_surface(item.open, &t);
     let id = item.id.clone();
     let focus_id = id.clone();
     let blur_id = id.clone();
@@ -857,6 +1052,10 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let focus_flow = key.clone();
     let hover_flow = key.clone();
     let press_observer_key = key.clone();
+    let unmount_key = key.clone();
+    let context_id = id.clone();
+    let background = row_background(state, &key, item.open, &t);
+    let held = state.held_record().as_ref() == Some(&item.id) || state.flow.hovered(&key);
     let status = match &item.end {
         RowEnd::Running { percent } => format!("文字起こし中 {percent}%"),
         RowEnd::Paused => "一時停止".to_owned(),
@@ -917,28 +1116,16 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         )
         .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
     acts = acts.child(stop);
-    let end = el()
-        .w(100.0)
-        .h(18.0)
-        .grid_columns(&[GridTrack::fixed(100.0)])
-        .justify_items(JustifyItems::End)
-        .child(
-            el().grid_place(0, 1, 0, 1)
-                .justify_self(JustifySelf::End)
-                .group_opacity(1.0, 0.0)
-                .a11y_hidden()
-                .child(
-                    text(eta)
-                        .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                        .color(color(t.ink_secondary)),
-                ),
-        )
-        .child(
-            el().grid_place(0, 1, 0, 1)
-                .justify_self(JustifySelf::End)
-                .group_opacity(0.0, 1.0)
-                .child(acts),
-        );
+    acts = acts.child(row_more_button(&item.id, &t));
+    let end = overlay_end(
+        Some(
+            text(eta)
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_secondary)),
+        ),
+        acts,
+        held,
+    );
     let second = row()
         .w_full()
         .h(18.0)
@@ -971,7 +1158,6 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .fill(color(t.border_subtle))
         .a11y_hidden()
         .child(el().w_frac(fraction).h(2.0).fill(color(track_fill)));
-    let background = row_background(state, &key, item.open, &t);
     let name = flow_name_el(
         state,
         resolved,
@@ -1010,23 +1196,30 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .pl(10.0)
         .pr(5.0)
         .radius(4.0)
-        .fill(color(fill))
+        .fill(color(background))
         .hover_fill(color(hover))
         .press_fill(color(press))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
-        .on_any_press(move |state: &mut UiState, button, event, tx| {
-            if button == rune::PointerButton::Primary
-                && event.x >= 0.0
-                && event.y >= 0.0
-                && event.x <= event.w
-                && event.y <= event.h
-                && state.flow.set_pressed(Some(&press_observer_key))
-            {
+        .on_pressing_change(move |state: &mut UiState, pressing, tx| {
+            let changed = state.flow.set_pressed(if pressing {
+                Some(&press_observer_key)
+            } else {
+                None
+            });
+            if changed {
                 tx.instant();
             }
         })
         .on_hover_change(move |state: &mut UiState, hovered, tx: &mut Tx| {
             state.flow_hover(&hover_flow, hovered, tx);
+        })
+        .on_unmount(move |state: &mut UiState, _tx: &mut Tx| {
+            state.flow.forget(&unmount_key);
+        })
+        .on_secondary_press(move |state: &mut UiState, point, tx: &mut Tx| {
+            state.focus_record = Some(context_id.clone());
+            state.list_focus_active = true;
+            state.open_row_menu(&context_id, MenuAnchor::Point(point.x, point.y), tx);
         })
         .on_focus_change(move |state: &mut UiState, focused, tx: &mut Tx| {
             if focused {
@@ -1047,13 +1240,8 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
             state.open_record(&press_id);
             tx.focus(press_key.clone(), false);
         })
-        .on_key(move |state: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| {
-            if matches!(ev.key, Key::Enter) && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
-                state.focus_record = Some(id.clone());
-                state.open_record(&id);
-                return true;
-            }
-            false
+        .on_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+            row_key_action(state, &id, ev, tx)
         })
         .child(content)
 }
@@ -1536,7 +1724,891 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
     if let Some(line) = filter_line_el(s, resolved) {
         sidebar = sidebar.child(line);
     }
-    sidebar.child(main_list_el(s, resolved, narrow)).child(low)
+    let mut list_area = col()
+        .key("record-list-area")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(main_list_el(s, resolved, narrow));
+    if let Some(note) = undo_note_el(s, resolved) {
+        list_area = list_area.child(note);
+    }
+    sidebar.child(list_area).child(low)
+}
+
+fn undo_note_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
+    let note = s.undo_note.as_ref()?;
+    let t = resolved.tokens;
+    Some(
+        row()
+            .key("undo-note")
+            .role("status")
+            .pin(Some(8.0), None, Some(8.0), Some(8.0))
+            .max_w(330.0)
+            .h(34.0)
+            .pl(11.0)
+            .pr(5.0)
+            .gap(8.0)
+            .items_center()
+            .fill(color(t.bg_elevated))
+            .border(1.0, color(t.border_strong))
+            .radius(4.0)
+            .child(
+                text(note.message.clone())
+                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                    .color(color(t.ink_primary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_fade(),
+            )
+            .child(
+                el().key("undo-action")
+                    .role("button")
+                    .label("元に戻す")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .h(24.0)
+                    .px(7.0)
+                    .radius(3.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(color(t.hover_surface()))
+                    .press_fill(color(t.press_surface()))
+                    .focus_ring(2.0, -2.0, color(t.focus_ring))
+                    .on_press(|state: &mut UiState, tx: &mut Tx| state.apply_undo(tx))
+                    .child(
+                        text("元に戻す")
+                            .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                            .color(color(t.accent_primary)),
+                    ),
+            ),
+    )
+}
+
+fn outlined_spacer() -> El {
+    el().w(20.0)
+}
+
+struct MenuItemSpec {
+    key: String,
+    label: String,
+    hint: Option<&'static str>,
+    checked: Option<bool>,
+    destructive: bool,
+    disabled: bool,
+    autofocus: bool,
+    reserve_check: bool,
+}
+
+fn menu_item_el(spec: MenuItemSpec, t: &SemanticTokens, resolved: &ResolvedTheme) -> El {
+    let selected = spec.checked == Some(true);
+    let base = if selected {
+        t.accent_surface
+    } else {
+        t.bg_elevated
+    };
+    let hover = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_elevated, Interaction::Hover).fill
+    };
+    let press = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_elevated, Interaction::Active).fill
+    };
+    let fg = if spec.disabled {
+        t.ink_secondary
+    } else if spec.destructive {
+        t.danger
+    } else {
+        t.ink_primary
+    };
+    let role = if spec.checked.is_some() {
+        "menuitemradio"
+    } else {
+        "menuitem"
+    };
+    let mut item = el()
+        .key(spec.key)
+        .role(role)
+        .label(spec.label.clone())
+        .focusable(!spec.disabled)
+        .focus_on_press()
+        .cursor(if spec.disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .w_full()
+        .h(27.0)
+        .pl(6.0)
+        .pr(10.0)
+        .gap(2.0)
+        .items_center()
+        .radius(3.0)
+        .fill(color(base))
+        .hover_fill(color(if spec.disabled { base } else { hover }))
+        .press_fill(color(if spec.disabled { base } else { press }))
+        .focus_ring(2.0, -2.0, color(t.focus_ring));
+    if let Some(checked) = spec.checked {
+        item = item.checked(checked);
+    }
+    if spec.disabled {
+        item = item.aria_disabled(true).opacity(0.45);
+    }
+    if spec.autofocus && !spec.disabled {
+        item = item.autofocus();
+    }
+    if spec.reserve_check {
+        let mark = if selected { "✓" } else { "" };
+        item = item.child(
+            text(mark)
+                .font(TextStyle::new(12.0, 600.0).lh(16.0))
+                .color(color(t.ink_primary))
+                .w(20.0)
+                .a11y_hidden(),
+        );
+    } else {
+        item = item.child(el().w(4.0));
+    }
+    item = item.child(
+        text(spec.label)
+            .font(TextStyle::new(12.0, if selected { 600.0 } else { 400.0 }).lh(16.0))
+            .color(color(fg))
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate_fade()
+            .a11y_hidden(),
+    );
+    if let Some(hint) = spec.hint {
+        item = item.child(
+            text(hint)
+                .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                .color(color(t.ink_secondary))
+                .pl(22.0)
+                .a11y_hidden(),
+        );
+    }
+    item
+}
+
+pub(crate) fn popup_scrim_el() -> El {
+    el().key("popup-scrim")
+        .role("none")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_popup_menu(tx))
+        .on_secondary_press_local(|state: &mut UiState, _event, tx: &mut Tx| {
+            state.dismiss_popup_menu(tx);
+        })
+}
+
+pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let Some(menu) = s.popup_menu.as_ref() else {
+        return el();
+    };
+    let (title, sealed, body): (&str, bool, El) = match &menu.kind {
+        PopupKind::Row { id } => {
+            let archived = s.record_archived(id);
+            let running = s.record_running(id);
+            let open_id = id.clone();
+            let archive_id = id.clone();
+            let delete_id = id.clone();
+            let mut items = col().w_full().gap(1.0);
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "row-menu-open".to_owned(),
+                        label: "開く".to_owned(),
+                        hint: Some("Enter"),
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: true,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.menu_open_record(&open_id, tx);
+                }),
+            );
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "row-menu-label".to_owned(),
+                        label: "ラベル…".to_owned(),
+                        hint: Some("L"),
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.switch_to_label_menu(tx);
+                }),
+            );
+            items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
+            let archive_disabled = !archived && running;
+            let archive_item = menu_item_el(
+                MenuItemSpec {
+                    key: "row-menu-archive".to_owned(),
+                    label: if archived {
+                        "アーカイブから戻す".to_owned()
+                    } else {
+                        "アーカイブ".to_owned()
+                    },
+                    hint: Some("A"),
+                    checked: None,
+                    destructive: false,
+                    disabled: archive_disabled,
+                    autofocus: false,
+                    reserve_check: false,
+                },
+                &t,
+                resolved,
+            );
+            let archive_item = if archive_disabled {
+                archive_item
+            } else {
+                archive_item.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.menu_archive(&archive_id, tx);
+                })
+            };
+            items = items.child(archive_item);
+            let delete_item = menu_item_el(
+                MenuItemSpec {
+                    key: "row-menu-delete".to_owned(),
+                    label: "削除…".to_owned(),
+                    hint: Some("Delete"),
+                    checked: None,
+                    destructive: true,
+                    disabled: running,
+                    autofocus: false,
+                    reserve_check: false,
+                },
+                &t,
+                resolved,
+            );
+            let delete_item = if running {
+                delete_item
+            } else {
+                delete_item.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.menu_delete(&delete_id, tx);
+                })
+            };
+            items = items.child(delete_item);
+            ("記録の操作", false, items)
+        }
+        PopupKind::Label { id } => {
+            let current = s
+                .records
+                .records()
+                .iter()
+                .find(|stored| &stored.id == id)
+                .map(|stored| stored.record.label);
+            let mut items = col().w_full().gap(1.0);
+            for label in s.records.labels().entries() {
+                let checked = current == Some(label.id);
+                let choose_id = id.clone();
+                let label_id = label.id;
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: label_menu_key(label.id),
+                            label: label.name.clone(),
+                            hint: None,
+                            checked: Some(checked),
+                            destructive: false,
+                            disabled: false,
+                            autofocus: checked,
+                            reserve_check: true,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.choose_record_label(&choose_id, label_id, tx);
+                    }),
+                );
+            }
+            items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
+            let opener = menu.opener.clone();
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "label-menu-edit".to_owned(),
+                        label: "ラベルを編集…".to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: true,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.open_label_dialog(Some(opener.clone()), tx);
+                }),
+            );
+            ("ラベル", true, items)
+        }
+    };
+    let panel = col()
+        .key(if sealed { "label-menu" } else { "row-menu" })
+        .role("menu")
+        .label(title.to_owned())
+        .focus_group()
+        .focus_group_wrap(true)
+        .on_key(|state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+            if matches!(ev.key, Key::Tab)
+                && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
+            {
+                state.dismiss_popup_menu(tx);
+                return true;
+            }
+            false
+        })
+        .w(210.0)
+        .padding(4.0)
+        .gap(1.0)
+        .radius(4.0)
+        .fill(color(t.bg_elevated))
+        .border(1.0, color(t.border_strong))
+        .on_escape(|state: &mut UiState, tx: &mut Tx| state.dismiss_popup_menu(tx))
+        .anchored_round()
+        .child(body);
+    match &menu.anchor {
+        MenuAnchor::Key(key) => panel.anchored_fit(key.clone(), Side::Bottom, Align::Start, 2.0),
+        MenuAnchor::Point(x, y) => {
+            panel.anchored_rect_fit([*x, *y, 0.0, 0.0], Side::Bottom, Align::Start, 0.0)
+        }
+    }
+}
+
+fn dialog_button(
+    key: &str,
+    label: &str,
+    danger: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = if danger { t.bg_base } else { t.bg_chrome };
+    let hover = if danger {
+        t.danger_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Hover).fill
+    };
+    let press = if danger {
+        t.danger_surface.mix(t.bg_base, 30)
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Active).fill
+    };
+    let ink = if danger { t.danger } else { t.ink_primary };
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .focus_on_press()
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .min_w(84.0)
+        .px(12.0)
+        .center()
+        .radius(4.0)
+        .fill(color(base))
+        .border(1.0, color(if danger { t.danger } else { t.border_subtle }))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(13.0, 500.0))
+                .color(color(ink)),
+        )
+}
+
+fn dialog_small_button(
+    key: &str,
+    label: &str,
+    glyph: &str,
+    disabled: bool,
+    danger: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let ink = if disabled {
+        t.ink_muted
+    } else if danger {
+        t.danger
+    } else {
+        t.ink_primary
+    };
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(!disabled)
+        .focus_on_press()
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .h(26.0)
+        .min_w(28.0)
+        .px(7.0)
+        .center()
+        .radius(3.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(if disabled {
+            Color::TRANSPARENT
+        } else {
+            color(t.hover_surface())
+        })
+        .press_fill(if disabled {
+            Color::TRANSPARENT
+        } else {
+            color(t.press_surface())
+        })
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(glyph.to_owned())
+                .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                .color(color(ink)),
+        );
+    if disabled {
+        button = button.aria_disabled(true).opacity(0.45);
+    }
+    let _ = resolved;
+    button
+}
+
+fn label_error_text(message: &str, key: Option<String>, t: &SemanticTokens) -> El {
+    let mut error = text(message.to_owned())
+        .font(TextStyle::new(12.0, 400.0).lh(16.0))
+        .color(color(t.danger))
+        .wrap();
+    if let Some(key) = key {
+        error = error.key(key);
+    }
+    error
+}
+
+pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let Some(dialog) = s.dialog.as_ref() else {
+        return el();
+    };
+    let scrim_color = color(t.bg_scrim.color).alpha(f32::from(t.bg_scrim.opacity_percent) / 100.0);
+    let outer = col()
+        .key("dialog-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .fill(scrim_color)
+        .items_center()
+        .justify_center()
+        .modal_tx(false, |state: &mut UiState, tx: &mut Tx| {
+            state.dismiss_dialog_or_ask(tx);
+        });
+    match &dialog.kind {
+        DialogKind::Delete { id } => {
+            let name = s
+                .records
+                .records()
+                .iter()
+                .find(|stored| &stored.id == id)
+                .map(|stored| stored.record.name.clone())
+                .unwrap_or_default();
+            let cancel = dialog_button("delete-cancel", "やめる", false, &t, resolved)
+                .autofocus()
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let delete_id = id.clone();
+            let confirm = dialog_button("delete-confirm", "削除する", true, &t, resolved).on_press(
+                move |state: &mut UiState, tx: &mut Tx| {
+                    state.confirm_delete(&delete_id, tx);
+                },
+            );
+            let card = col()
+                .key("delete-dialog")
+                .w(440.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("記録を削除")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .gap(8.0)
+                        .child(
+                            text(name)
+                                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                                .color(color(t.ink_primary))
+                                .wrap(),
+                        )
+                        .child(
+                            text("録音と TXT は残ります。文字起こしはこのアプリから消えます。")
+                                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                                .color(color(t.ink_primary))
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(cancel)
+                        .child(confirm),
+                );
+            outer.role("alertdialog").label("記録を削除").child(card)
+        }
+        DialogKind::Labels(dialog_state) => {
+            let labels = s.records.labels();
+            let label_count = labels.len();
+            let mut rows = col().key("label-dialog-body").w_full().px(20.0).gap(2.0);
+            let mut move_menu = None;
+            for (index, label) in labels.entries().iter().enumerate() {
+                let id = label.id;
+                let first = index == 0;
+                let last = index + 1 == label_count;
+                let count = s
+                    .records
+                    .records()
+                    .iter()
+                    .filter(|stored| stored.record.label == id)
+                    .count();
+                let Some(edit) = s.label_edit(id) else {
+                    continue;
+                };
+                let mut input = text_input(edit, TextStyle::new(13.0, 500.0).lh(18.0))
+                    .key(label_input_key(id))
+                    .single_line()
+                    .label("ラベルの名前")
+                    .max_len(20)
+                    .color(color(t.ink_primary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(28.0)
+                    .px(7.0)
+                    .radius(4.0)
+                    .fill(Color::TRANSPARENT)
+                    .border(1.0, Color::TRANSPARENT)
+                    .hover_border(color(t.border_subtle))
+                    .focus_ring(2.0, 1.0, color(t.focus_ring))
+                    .on_edit(move |state: &mut UiState| state.label_edit_mut(id))
+                    .on_input_key(move |state: &mut UiState, ev, tx| {
+                        state.label_rename_key(id, ev, tx)
+                    })
+                    .on_focus_change(move |state: &mut UiState, focused, tx| {
+                        if !focused {
+                            state.label_rename_blurred(id, tx);
+                        }
+                    });
+                if first {
+                    input = input.autofocus();
+                }
+                let up_disabled = first;
+                let up = dialog_small_button(
+                    &label_up_key(id),
+                    "上へ",
+                    "↑",
+                    up_disabled,
+                    false,
+                    &t,
+                    resolved,
+                );
+                let up = if up_disabled {
+                    up
+                } else {
+                    up.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.move_label_in_dialog(id, -1, tx);
+                    })
+                };
+                let down_disabled = last;
+                let down = dialog_small_button(
+                    &label_down_key(id),
+                    "下へ",
+                    "↓",
+                    down_disabled,
+                    false,
+                    &t,
+                    resolved,
+                );
+                let down = if down_disabled {
+                    down
+                } else {
+                    down.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.move_label_in_dialog(id, 1, tx);
+                    })
+                };
+                let delete_disabled = label_count == 1;
+                let delete = dialog_small_button(
+                    &label_delete_key(id),
+                    "削除",
+                    "削除",
+                    delete_disabled,
+                    !delete_disabled,
+                    &t,
+                    resolved,
+                );
+                let delete = if delete_disabled {
+                    delete
+                } else {
+                    delete.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.label_delete_pressed(id, tx);
+                    })
+                };
+                let label_row = row()
+                    .w_full()
+                    .h(30.0)
+                    .items_center()
+                    .gap(2.0)
+                    .child(input)
+                    .child(
+                        text(format!("{count} 件"))
+                            .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                            .color(color(t.ink_secondary))
+                            .w(52.0)
+                            .align(Align::End)
+                            .pr(12.0),
+                    )
+                    .child(up)
+                    .child(down)
+                    .child(delete);
+                let mut row_col = col()
+                    .key(format!("label-row-{}", id.value()))
+                    .w_full()
+                    .gap(0.0)
+                    .pt(5.0)
+                    .pb(5.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle))
+                    .child(label_row);
+                if let Some(error) = &dialog_state.error
+                    && error.target == LabelErrorTarget::Label(id)
+                {
+                    row_col = row_col.child(label_error_text(
+                        &error.message,
+                        Some(format!("label-error-{}", id.value())),
+                        &t,
+                    ));
+                }
+                if dialog_state.ask_delete == Some(id) {
+                    let to = dialog_state
+                        .move_to
+                        .filter(|to| labels.contains(to))
+                        .unwrap_or_else(|| {
+                            labels
+                                .entries()
+                                .iter()
+                                .find(|other| other.id != id)
+                                .map(|other| other.id)
+                                .unwrap_or(id)
+                        });
+                    let target = dialog_small_button(
+                        "label-move-target",
+                        "移すラベル",
+                        &format!("{} ▼", labels.name_of(&to)),
+                        false,
+                        false,
+                        &t,
+                        resolved,
+                    )
+                    .focusable(true)
+                    .w(150.0)
+                    .justify_self(JustifySelf::Start)
+                    .border(1.0, color(t.border_strong))
+                    .fill(color(t.bg_base))
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.label_move_menu_toggled(tx);
+                    });
+                    let move_cancel =
+                        dialog_button("label-move-cancel", "やめる", false, &t, resolved).on_press(
+                            |state: &mut UiState, tx: &mut Tx| {
+                                state.label_delete_cancelled(tx);
+                            },
+                        );
+                    let move_confirm =
+                        dialog_button("label-move-confirm", "移して削除", true, &t, resolved)
+                            .on_press(|state: &mut UiState, tx: &mut Tx| {
+                                state.label_delete_confirmed(tx);
+                            });
+                    row_col = row_col.child(
+                        col()
+                            .key("label-move-panel")
+                            .w_full()
+                            .pb(6.0)
+                            .gap(6.0)
+                            .child(
+                                text(format!("この {count} 件を移すラベル"))
+                                    .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                                    .color(color(t.ink_secondary)),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(4.0)
+                                    .items_center()
+                                    .child(target)
+                                    .child(spacer())
+                                    .child(move_cancel)
+                                    .child(move_confirm),
+                            ),
+                    );
+                    if dialog_state.move_menu_open {
+                        let mut choices = col()
+                            .key("label-move-menu")
+                            .role("menu")
+                            .label("移すラベル")
+                            .focus_group()
+                            .focus_group_wrap(true)
+                            .w(180.0)
+                            .padding(4.0)
+                            .gap(1.0)
+                            .radius(4.0)
+                            .fill(color(t.bg_elevated))
+                            .border(1.0, color(t.border_strong))
+                            .anchored_fit("label-move-target", Side::Bottom, Align::Start, 2.0)
+                            .anchored_round()
+                            .gap(1.0);
+                        for other in labels.entries() {
+                            if other.id == id {
+                                continue;
+                            }
+                            let checked = other.id == to;
+                            let other_id = other.id;
+                            choices = choices.child(
+                                menu_item_el(
+                                    MenuItemSpec {
+                                        key: label_move_choice_key(other.id),
+                                        label: other.name.clone(),
+                                        hint: None,
+                                        checked: Some(checked),
+                                        destructive: false,
+                                        disabled: false,
+                                        autofocus: checked,
+                                        reserve_check: true,
+                                    },
+                                    &t,
+                                    resolved,
+                                )
+                                .on_press(
+                                    move |state: &mut UiState, tx: &mut Tx| {
+                                        state.label_move_target_chosen(other_id, tx);
+                                    },
+                                ),
+                            );
+                        }
+                        move_menu = Some(choices);
+                    }
+                }
+                rows = rows.child(row_col);
+            }
+            rows = rows.child(
+                row()
+                    .key("label-add-row")
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .pt(11.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle))
+                    .child(
+                        text_input(&s.label_add_edit, TextStyle::new(13.0, 500.0))
+                            .key("label-add")
+                            .single_line()
+                            .label("新しいラベル")
+                            .placeholder("新しいラベル", color(t.ink_muted))
+                            .max_len(20)
+                            .color(color(t.ink_primary))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(28.0)
+                            .px(7.0)
+                            .radius(4.0)
+                            .fill(color(t.bg_base))
+                            .border(1.0, color(t.border_strong))
+                            .focus_ring(2.0, 1.0, color(t.focus_ring))
+                            .on_edit(|state: &mut UiState| &mut state.label_add_edit)
+                            .on_input_key(|state: &mut UiState, ev, tx| {
+                                state.label_add_key(ev, tx)
+                            }),
+                    )
+                    .child(
+                        dialog_button("label-add-button", "追加", false, &t, resolved)
+                            .min_w(60.0)
+                            .on_press(|state: &mut UiState, tx: &mut Tx| {
+                                state.commit_label_add(tx);
+                            }),
+                    ),
+            );
+            if let Some(error) = &dialog_state.error
+                && error.target == LabelErrorTarget::Add
+            {
+                rows = rows.child(label_error_text(
+                    &error.message,
+                    Some("label-add-error".to_owned()),
+                    &t,
+                ));
+            }
+            rows = rows.max_h(430.0).scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+            let close = dialog_button("label-dialog-close", "閉じる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let mut card = col()
+                .key("label-dialog")
+                .w(440.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("ラベルを編集")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(rows)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(close),
+                );
+            if let Some(menu) = move_menu {
+                card = card.child(menu);
+            }
+            outer.role("dialog").label("ラベルを編集").child(card)
+        }
+    }
 }
 
 fn header_button(
@@ -1998,10 +3070,48 @@ pub(crate) fn strip_row_el(
             );
         }
         strip = strip.child(
-            text(s.records.labels().name_of(&record.record.label).to_owned())
-                .key("strip-label")
-                .font(TextStyle::new(12.0, 400.0))
-                .color(color(t.ink_primary)),
+            el().key("strip-label-button")
+                .role("button")
+                .label(format!(
+                    "ラベル {}",
+                    s.records.labels().name_of(&record.record.label)
+                ))
+                .has_popup(HasPopup::Menu)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(22.0)
+                .px(5.0)
+                .ml(-5.0)
+                .gap(4.0)
+                .items_center()
+                .radius(3.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
+                .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
+                .focus_ring(2.0, -2.0, color(t.focus_ring))
+                .on_press(|state: &mut UiState, tx: &mut Tx| {
+                    let Some(id) = state.open_record.clone() else {
+                        return;
+                    };
+                    state.list_focus_active = false;
+                    state.open_label_menu(
+                        &id,
+                        MenuAnchor::Key("strip-label-button".to_owned()),
+                        "strip-label-button".to_owned(),
+                        tx,
+                    );
+                })
+                .child(
+                    text(s.records.labels().name_of(&record.record.label).to_owned())
+                        .key("strip-label")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text("▼")
+                        .font(TextStyle::new(7.0, 500.0).lh(16.0))
+                        .color(color(t.ink_secondary)),
+                ),
         );
     }
     if !small {

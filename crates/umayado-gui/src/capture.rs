@@ -1062,38 +1062,33 @@ fn run_capture(
 
     update(handle, |state| {
         state.capture_set_filter(&[], &[]);
+        state.capture_clear_flow();
     });
     settle(180);
-    let long_key = record_key(handle, long_name)?;
-    let freeze_key = long_key.clone();
+    let hover_name = long_name.to_owned();
     update(handle, move |state| {
-        state.capture_freeze_flow(&freeze_key, 0.0);
+        let _ = state.capture_set_hover(&hover_name, true);
     });
-    settle(140);
-    hover_key(handle, window, &long_key)?;
-    settle(120);
-    let freeze_key = long_key.clone();
-    update(handle, move |state| {
-        state.capture_freeze_flow(&freeze_key, 0.0);
-    });
-    settle(220);
-    shot_clean(handle, out_dir, "r27-name-rest-light-1000x700.png")?;
+    settle(160);
+    shot(handle, out_dir, "r27-name-rest-light-1000x700.png")?;
 
-    let long_key = record_key(handle, long_name)?;
+    settle(1250);
+    shot(handle, out_dir, "r28-name-half-light-1000x700.png")?;
+
+    settle(1000);
+    shot(handle, out_dir, "r29-name-end-light-1000x700.png")?;
+
+    let press_name = long_name.to_owned();
     update(handle, move |state| {
-        state.capture_freeze_flow(&long_key, 0.5);
+        let _ = state.capture_set_pressed(&press_name);
     });
     settle(180);
-    shot_clean(handle, out_dir, "r28-name-half-light-1000x700.png")?;
+    shot(handle, out_dir, "r33-name-pressed-light-1000x700.png")?;
+    update(handle, |state| state.capture_clear_pressed());
 
-    let long_key = record_key(handle, long_name)?;
+    let hover_name = long_name.to_owned();
     update(handle, move |state| {
-        state.capture_freeze_flow(&long_key, 1.0);
-    });
-    settle(180);
-    shot_clean(handle, out_dir, "r29-name-end-light-1000x700.png")?;
-
-    update(handle, |state| {
+        let _ = state.capture_set_hover(&hover_name, false);
         state.capture_clear_flow();
     });
     park_pointer(handle, window)?;
@@ -1135,7 +1130,93 @@ fn run_capture(
     shot_clean(handle, out_dir, "r32-header-long-light-640x700.png")?;
     update(handle, |state| state.capture_clear_flow());
     park_pointer(handle, window)?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        state.capture_load_records();
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.scroll_to_y("transcript", 0.0);
+    });
+    park_pointer(handle, window)?;
+    settle(220);
+    let undo_name = "2026-12-19_読書会_第14回";
+    update(handle, move |state| {
+        if let Some(id) = state.capture_record_id(undo_name) {
+            state.archive_record(&id);
+        }
+    });
+    settle(200);
+    shot(handle, out_dir, "r34-archive-undo-light-1000x700.png")?;
+
+    let overlays = [
+        (OverlayShot::RowMenu, "16-row-menu"),
+        (OverlayShot::Delete, "17-delete"),
+        (OverlayShot::LabelMenu, "18-label-menu"),
+        (OverlayShot::Labels, "19-labels"),
+    ];
+    for (kind, prefix) in overlays {
+        for (mode, mode_name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            for (width, width_name) in [(1000.0, "1000"), (640.0, "640")] {
+                let name = format!("{prefix}-{mode_name}-{width_name}x700.png");
+                overlay_shot(handle, window, out_dir, kind, mode, width, &name)?;
+            }
+        }
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum OverlayShot {
+    RowMenu,
+    Delete,
+    LabelMenu,
+    Labels,
+}
+
+fn overlay_shot(
+    handle: &AppHandle<UiState>,
+    window: &WindowHandle,
+    out_dir: &Path,
+    kind: OverlayShot,
+    mode: ThemeMode,
+    width: f32,
+    name: &str,
+) -> Result<(), String> {
+    resize(window, width, 700.0);
+    update(handle, move |state| {
+        state.capture_load_records();
+        state.set_capture_view(
+            ViewPreset::Taku,
+            mode,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    update_tx(handle, move |state, tx| match kind {
+        OverlayShot::RowMenu => {
+            let _ = state.capture_open_row_menu("2026-12-11_書店員アンケート聞き取り", tx);
+        }
+        OverlayShot::Delete => {
+            let _ = state.capture_open_delete_dialog("2026-12-08_座談会_街の本屋", tx);
+        }
+        OverlayShot::LabelMenu => {
+            let _ = state.capture_open_label_menu("2026-12-19_読書会_第14回", tx);
+        }
+        OverlayShot::Labels => {
+            state.capture_open_labels_dialog(Some("修正中"), tx);
+        }
+    });
+    park_pointer(handle, window)?;
+    settle(220);
+    shot(handle, out_dir, name)
 }
 
 fn shot_clean(handle: &AppHandle<UiState>, out_dir: &Path, name: &str) -> Result<(), String> {
@@ -1333,19 +1414,6 @@ fn load_fixture_top(handle: &AppHandle<UiState>) {
         state.load_completed_fixture();
         tx.scroll_to_y("transcript", 0.0);
     });
-}
-
-fn record_key(handle: &AppHandle<UiState>, name: &str) -> Result<String, String> {
-    let (sender, receiver) = mpsc::channel();
-    let wanted = name.to_owned();
-    handle.update(move |state, _tx| {
-        let _ = sender.send(state.capture_record_id(&wanted));
-    });
-    let id = receiver
-        .recv_timeout(Duration::from_secs(4))
-        .map_err(|error| format!("record id: {error}"))?;
-    let id = id.ok_or_else(|| format!("record not found: {name}"))?;
-    Ok(format!("record-{}", id.as_str()))
 }
 
 fn park_pointer(handle: &AppHandle<UiState>, window: &WindowHandle) -> Result<(), String> {
