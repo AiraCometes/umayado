@@ -75,15 +75,24 @@ pub struct ModelSelection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalPlace {
+    /// Beside the transcript, removed after publishing.
+    BesideOutput,
+    /// At the given path, kept after publishing.
+    Kept(JobPath),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobSpec {
     pub input: JobPath,
     pub output: JobPath,
     pub models: ModelSelection,
+    pub journal: JournalPlace,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCommand {
-    Start(JobSpec),
+    Start(Box<JobSpec>),
     Pause,
     Cancel,
 }
@@ -269,9 +278,9 @@ impl<M: Message> FrameDecoder<M> {
 
 mod wire {
     use super::{
-        HeardRegion, HostCommand, Invalid, JobPath, JobSpec, ModelChoice, ModelSelection, Progress,
-        Recognition, SamplePos, SettledTurns, SkippedAudio, Span, Summary, Token, TooLong, Turn,
-        WorkerEvent,
+        HeardRegion, HostCommand, Invalid, JobPath, JobSpec, JournalPlace, ModelChoice,
+        ModelSelection, Progress, Recognition, SamplePos, SettledTurns, SkippedAudio, Span,
+        Summary, Token, TooLong, Turn, WorkerEvent,
     };
 
     pub trait Wire: Sized {
@@ -323,12 +332,35 @@ mod wire {
     }
     fields! {
         ModelSelection { asr, vad, diarization }
-        JobSpec { input, output, models }
+        JobSpec { input, output, models, journal }
         Progress { decoded, total, replayed }
         HeardRegion { span, heard }
         SettledTurns { turns, watermark }
         SkippedAudio { count, first_at }
         Summary { lines, length, skipped }
+    }
+
+    impl Wire for JournalPlace {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            match self {
+                Self::BesideOutput => {
+                    out.push(0);
+                    Ok(())
+                }
+                Self::Kept(path) => {
+                    out.push(1);
+                    path.write(out)
+                }
+            }
+        }
+
+        fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
+            match u8::read(bytes)? {
+                0 => Ok(Self::BesideOutput),
+                1 => Wire::read(bytes).map(Self::Kept),
+                tag => Err(Invalid::Tag(tag)),
+            }
+        }
     }
 
     impl Wire for bool {
@@ -527,7 +559,7 @@ mod wire {
 
         fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
             match u8::read(bytes)? {
-                1 => Wire::read(bytes).map(Self::Start),
+                1 => Wire::read(bytes).map(Box::new).map(Self::Start),
                 2 => Ok(Self::Pause),
                 3 => Ok(Self::Cancel),
                 tag => Err(Invalid::Tag(tag)),

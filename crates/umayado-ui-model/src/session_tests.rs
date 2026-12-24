@@ -21,6 +21,7 @@ fn spec() -> JobSpec {
         input: path("会議.wav"),
         output: path("会議.txt"),
         models: models(),
+        journal: JournalPlace::BesideOutput,
     }
 }
 
@@ -94,7 +95,7 @@ fn starting_spawns_a_worker_and_hands_it_the_job() {
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(spec())),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
         ]
     );
     let stage = |session: &Session| session.state().active_job().map(|job| job.stage);
@@ -327,7 +328,7 @@ fn setting_the_output_changes_where_the_job_writes() {
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(expected)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(expected))),
         ]
     );
 }
@@ -438,7 +439,7 @@ fn a_paused_job_goes_on_with_the_same_files_and_models() {
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(spec())),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
         ]
     );
 }
@@ -618,7 +619,7 @@ fn a_stale_cancel_timeout_from_an_older_job_does_not_kill_the_new_one() {
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(spec())),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
         ]
     );
     let second = session.state().active_job().map(|job| job.id()).unwrap();
@@ -735,7 +736,7 @@ fn a_failed_discard_can_be_set_up_again_and_says_the_reason() {
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(spec())),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
         ]
     );
 }

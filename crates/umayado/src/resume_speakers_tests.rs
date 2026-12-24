@@ -320,7 +320,7 @@ fn a_finished_projection_matches_the_published_journal_bytes() {
     facts.push(Fact::Finished);
     let mut projection = TranscriptProjection::new(Mode::Diarized);
     projection.ingest(facts);
-    journal.publish(&job.output).unwrap();
+    journal.publish(&job.output, Retention::Remove).unwrap();
     let published = fs::read_to_string(&job.output).unwrap();
     assert_eq!(published, TRANSCRIPT);
     assert_eq!(projection.render_final_txt(), Some(published));
@@ -365,7 +365,7 @@ fn a_run_cut_at_any_frame_resumes_to_the_same_bytes_without_repeating_the_asr() 
     let mut journal = job.open();
     drive(&job.input, &mut journal, Delayed::new(), &calls).unwrap();
     assert_eq!(calls.get(), 0);
-    journal.publish(&job.output).unwrap();
+    journal.publish(&job.output, Retention::Remove).unwrap();
     assert_eq!(fs::read_to_string(&job.output).unwrap(), TRANSCRIPT);
     assert!(!job.state.exists());
 }
@@ -733,7 +733,7 @@ fn drive_in_chunks(chunk_size: usize) -> (Vec<Turn>, String) {
         damage: None,
     };
     journal.end(ending).unwrap();
-    journal.publish(&job.output).unwrap();
+    journal.publish(&job.output, Retention::Remove).unwrap();
     (turns, fs::read_to_string(&job.output).unwrap())
 }
 
@@ -828,7 +828,7 @@ fn the_models_own_numbers_do_not_reach_the_transcript() {
         let mut journal = job.open();
         let run = drive(&job.input, &mut journal, diarizer, &Cell::new(0)).unwrap();
         end(&mut journal, &run);
-        journal.publish(&job.output).unwrap();
+        journal.publish(&job.output, Retention::Remove).unwrap();
         fs::read(&job.output).unwrap()
     };
     assert_eq!(bytes(Delayed::new()), TRANSCRIPT.as_bytes());
@@ -868,15 +868,15 @@ fn a_crash_after_publishing_settles_from_the_journal_alone() {
 
     fs::write(&job.output, TRANSCRIPT.replacen('1', "2", 1)).unwrap();
     assert!(matches!(
-        settle(&job.state, key(), &job.output, None).unwrap(),
+        settle(&job.state, key(), &job.output, Retention::Remove, None).unwrap(),
         SettleOutcome::NotReady
     ));
     assert!(fs::read(&job.state).unwrap() == complete);
 
     fs::write(&job.output, TRANSCRIPT).unwrap();
-    assert!(settle(&job.state, PLAIN, &job.output, None).is_err());
+    assert!(settle(&job.state, PLAIN, &job.output, Retention::Remove, None).is_err());
     let SettleOutcome::Settled(ending, count) =
-        settle(&job.state, key(), &job.output, None).unwrap()
+        settle(&job.state, key(), &job.output, Retention::Remove, None).unwrap()
     else {
         panic!("the finished journal did not settle");
     };
@@ -954,9 +954,14 @@ fn settling_a_published_journal_replays_regions_and_turns_to_the_observer() {
     drop(journal);
 
     let observer = ProjectionObserver::new();
-    let SettleOutcome::Settled(_, count) =
-        settle(&job.state, key(), &job.output, Some(&observer)).unwrap()
-    else {
+    let SettleOutcome::Settled(_, count) = settle(
+        &job.state,
+        key(),
+        &job.output,
+        Retention::Remove,
+        Some(&observer),
+    )
+    .unwrap() else {
         panic!("the finished journal did not settle");
     };
     assert_eq!(count, 5);

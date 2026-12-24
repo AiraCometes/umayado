@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use umayado::supervisor::WorkerSupervisor;
 use umayado_ui_model::protocol::{
-    HostCommand, JobPath, JobSpec, ModelChoice, ModelSelection, WorkerEvent,
+    HostCommand, JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -23,6 +23,7 @@ fn missing_job(directory: &Path) -> JobSpec {
             vad: model,
             diarization: None,
         },
+        journal: JournalPlace::BesideOutput,
     }
 }
 
@@ -42,7 +43,7 @@ fn a_refused_start_is_reported_and_the_worker_exits_cleanly()
         },
     )?;
 
-    supervisor.send(&HostCommand::Start(missing_job(directory.path())))?;
+    supervisor.send(&HostCommand::Start(Box::new(missing_job(directory.path()))))?;
     let event = event_rx.recv_timeout(WAIT)?;
     assert!(
         matches!(&event, WorkerEvent::Refused(_)),

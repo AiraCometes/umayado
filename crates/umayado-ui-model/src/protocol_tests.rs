@@ -16,6 +16,13 @@ fn model() -> impl Strategy<Value = ModelChoice> {
     ]
 }
 
+fn journal() -> impl Strategy<Value = JournalPlace> {
+    prop_oneof![
+        Just(JournalPlace::BesideOutput),
+        path().prop_map(JournalPlace::Kept),
+    ]
+}
+
 fn command() -> impl Strategy<Value = HostCommand> {
     let models =
         (model(), model(), proptest::option::of(model())).prop_map(|(asr, vad, diarization)| {
@@ -28,11 +35,14 @@ fn command() -> impl Strategy<Value = HostCommand> {
     prop_oneof![
         Just(HostCommand::Pause),
         Just(HostCommand::Cancel),
-        (path(), path(), models).prop_map(|(input, output, models)| HostCommand::Start(JobSpec {
-            input,
-            output,
-            models,
-        })),
+        (path(), path(), models, journal()).prop_map(|(input, output, models, journal)| {
+            HostCommand::Start(Box::new(JobSpec {
+                input,
+                output,
+                models,
+                journal,
+            }))
+        }),
     ]
 }
 
@@ -230,6 +240,28 @@ fn a_corrupt_payload_says_what_is_wrong() {
     progress.extend_from_slice(&[0; 8]);
     progress.extend_from_slice(&[0, 2]);
     assert_eq!(refused(&framed(&progress)), Invalid::Tag(2));
+
+    let mut start = encode_frame(&HostCommand::Start(Box::new(JobSpec {
+        input: JobPath::from(String::new()),
+        output: JobPath::from(String::new()),
+        models: ModelSelection {
+            asr: ModelChoice::File(JobPath::from(String::new())),
+            vad: ModelChoice::File(JobPath::from(String::new())),
+            diarization: None,
+        },
+        journal: JournalPlace::BesideOutput,
+    })))
+    .unwrap();
+    for tag in [2, 255] {
+        *start.last_mut().unwrap() = tag;
+        assert!(
+            matches!(
+                decode_frame::<HostCommand>(&start),
+                Err(DecodeError::Invalid(Invalid::Tag(found))) if found == tag
+            ),
+            "tag {tag}"
+        );
+    }
 }
 
 #[test]
