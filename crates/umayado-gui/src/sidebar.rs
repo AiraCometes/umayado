@@ -785,7 +785,6 @@ fn row_more_button(id: &RecordId, t: &SemanticTokens) -> El {
     el().key(key)
         .role("button")
         .label("この記録の操作")
-        .has_popup(HasPopup::Menu)
         .focusable(false)
         .cursor(Cursor::Pointer)
         .h(20.0)
@@ -816,7 +815,6 @@ fn row_label_button(item: &Row, t: &SemanticTokens) -> El {
     el().key(key)
         .role("button")
         .label(format!("ラベル {}", item.label))
-        .has_popup(HasPopup::Menu)
         .focusable(false)
         .cursor(Cursor::Pointer)
         .h(18.0)
@@ -3076,7 +3074,6 @@ pub(crate) fn strip_row_el(
                     "ラベル {}",
                     s.records.labels().name_of(&record.record.label)
                 ))
-                .has_popup(HasPopup::Menu)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .h(22.0)
