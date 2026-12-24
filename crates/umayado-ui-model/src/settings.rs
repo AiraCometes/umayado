@@ -24,6 +24,23 @@ pub struct Settings {
     pub view: ViewSettings,
     pub jk_direction: JkDirection,
     pub models_folder: Option<String>,
+    pub sidebar: SidebarSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SidebarSettings {
+    pub width: Option<u16>,
+    pub folded: bool,
+}
+
+impl SidebarSettings {
+    pub const MIN_WIDTH: u16 = 220;
+    pub const MAX_WIDTH: u16 = 460;
+
+    #[must_use]
+    pub fn width_px(&self) -> Option<f32> {
+        self.width.map(f32::from)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +191,14 @@ impl Settings {
         if let Some(folder) = &self.models_folder {
             push_line(&mut out, "models_folder", folder);
         }
+        if let Some(width) = self.sidebar.width {
+            push_line(&mut out, "sidebar_width", &width.to_string());
+        }
+        push_line(
+            &mut out,
+            "sidebar_folded",
+            if self.sidebar.folded { "true" } else { "false" },
+        );
         out
     }
 
@@ -206,6 +231,12 @@ impl Settings {
                         parse_line_height(value).unwrap_or(defaults.line_height_percent());
                 }
                 "models_folder" => settings.models_folder = parse_value(value),
+                "sidebar_width" => {
+                    settings.sidebar.width = value.parse::<u16>().ok().filter(|width| {
+                        (SidebarSettings::MIN_WIDTH..=SidebarSettings::MAX_WIDTH).contains(width)
+                    });
+                }
+                "sidebar_folded" => settings.sidebar.folded = value == "true",
                 _ => {}
             }
         }

@@ -807,3 +807,112 @@ fn unreadable_record_folders_are_reported_with_their_count() {
     ));
     assert!(element(&runtime, "strip-notice").is_some());
 }
+
+fn sidebar_width(runtime: &Runtime<UiState>) -> f32 {
+    element(runtime, "sidebar").expect("sidebar").rect[2]
+}
+
+fn drag_grip(runtime: &mut Runtime<UiState>, from: (f32, f32), to: (f32, f32)) {
+    runtime.pointer_move(from.0, from.1);
+    runtime.frame(1.0 / 60.0);
+    runtime.pointer_down(from.0, from.1);
+    runtime.frame(1.0 / 60.0);
+    runtime.pointer_move(to.0, to.1);
+    runtime.frame(1.0 / 60.0);
+    runtime.pointer_up(to.0, to.1);
+    settle(runtime, 4);
+}
+
+#[test]
+fn dragging_the_edge_sets_the_width_clamps_it_and_folds_past_fifty_points() {
+    let mut runtime = records_state();
+    assert_eq!(sidebar_width(&runtime), 288.0);
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 + 52.0, start.1));
+    assert_eq!(sidebar_width(&runtime), 340.0);
+
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 + 500.0, start.1));
+    assert_eq!(sidebar_width(&runtime), 460.0);
+
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 - 240.0, start.1));
+    assert_eq!(sidebar_width(&runtime), 220.0);
+    assert!(!runtime.state.folded);
+
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 - 100.0, start.1));
+    assert!(runtime.state.folded);
+    assert_eq!(runtime.state.settings.sidebar.width, Some(220));
+    assert!(element(&runtime, "sidebar").is_none());
+    let grip = element(&runtime, "sidebar-grip").expect("folded grip");
+    assert_eq!(grip.rect[0], -3.0);
+
+    drag_grip(&mut runtime, (1.0, 100.0), (301.0, 100.0));
+    assert!(!runtime.state.folded);
+    assert_eq!(sidebar_width(&runtime), 301.0);
+}
+
+#[test]
+fn arrow_keys_move_the_focused_edge_and_fold_at_the_minimum() {
+    let mut runtime = records_state();
+    runtime.update(|_, tx| tx.focus("sidebar-grip", true));
+    settle(&mut runtime, 3);
+    for expected in [272.0, 256.0, 240.0, 224.0] {
+        runtime_press(&mut runtime, Key::Left, Mods::default());
+        assert_eq!(sidebar_width(&runtime), expected);
+    }
+    runtime_press(&mut runtime, Key::Left, Mods::default());
+    assert_eq!(sidebar_width(&runtime), 220.0);
+    runtime_press(&mut runtime, Key::Left, Mods::default());
+    assert!(runtime.state.folded);
+    runtime_press(&mut runtime, Key::Right, Mods::default());
+    assert!(!runtime.state.folded);
+    assert_eq!(sidebar_width(&runtime), 220.0);
+    for expected in [236.0, 252.0] {
+        runtime_press(&mut runtime, Key::Right, Mods::default());
+        assert_eq!(sidebar_width(&runtime), expected);
+    }
+}
+
+#[test]
+fn fold_keeps_the_width_from_before_and_saves_width_and_fold_in_the_settings_file() {
+    let temp = tempfile::tempdir().expect("temp");
+    let settings_path = temp.path().join("settings.txt");
+    let mut runtime = records_state();
+    runtime.state.settings_path = Some(settings_path.clone());
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 + 52.0, start.1));
+    assert_eq!(sidebar_width(&runtime), 340.0);
+    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    assert!(runtime.state.folded);
+    let saved = settings_file::load(&settings_path).expect("saved settings");
+    assert_eq!(saved.sidebar.width, Some(340));
+    assert!(saved.sidebar.folded);
+    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    assert!(!runtime.state.folded);
+    assert_eq!(sidebar_width(&runtime), 340.0);
+
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let reloaded = UiState::new(handle, host_for(true), None, false, Some(settings_path));
+    assert_eq!(reloaded.settings.sidebar.width, Some(340));
+    assert!(!reloaded.folded);
+}
+
+#[test]
+fn at_six_hundred_forty_a_wide_drag_stops_at_the_window_minus_340() {
+    let mut runtime = records_state();
+    runtime.set_viewport((640.0, 700.0), 1.0);
+    settle(&mut runtime, 4);
+    assert_eq!(sidebar_width(&runtime), 268.0);
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 + 200.0, start.1));
+    assert_eq!(sidebar_width(&runtime), 300.0);
+}

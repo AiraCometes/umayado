@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use rune::text::installed_families;
 use rune::{
-    Align, AppHandle, Color, ColorSpan, Cursor, Cx, El, Family, FileDialogOptions, GridTrack,
-    HelpLook, KeepAwakeGuard, Key, KeyEvent, ScrollPos, ScrollSource, ScrollSpec, Side, TextEdit,
-    TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Align, AppHandle, Color, ColorSpan, Cursor, Cx, Drag, El, Family, FileDialogOptions, GridTrack,
+    HelpLook, KeepAwakeGuard, Key, KeyEvent, Orientation, ScrollPos, ScrollSource, ScrollSpec,
+    Side, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -119,6 +119,15 @@ impl Default for ShelfCache {
             },
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarDrag {
+    start_x: f32,
+    start_width: f32,
+    started_folded: bool,
+    was_width: Option<u16>,
+    was_folded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,6 +531,8 @@ pub(crate) struct UiState {
     focus_record: Option<RecordId>,
     fixture_media: Option<tempfile::TempDir>,
     folded: bool,
+    grip_hovered: bool,
+    sidebar_drag: Option<SidebarDrag>,
     setup_open: bool,
     setup_back_record: Option<RecordId>,
     work_open: bool,
@@ -708,6 +719,7 @@ impl UiState {
             },
             None => (Settings::default(), None),
         };
+        let sidebar_folded = settings.sidebar.folded;
         let (models_folder, models_folder_is_custom) = resolve_models_folder(
             settings.models_folder.as_deref(),
             env_models.as_ref().map(|path| path.as_os_str()),
@@ -759,7 +771,9 @@ impl UiState {
             shelf_shown: Vec::new(),
             focus_record: None,
             fixture_media: None,
-            folded: false,
+            folded: sidebar_folded,
+            grip_hovered: false,
+            sidebar_drag: None,
             setup_open: false,
             setup_back_record: None,
             work_open: true,
@@ -958,14 +972,121 @@ impl UiState {
         self.shelf_shown = shown;
     }
 
-    pub(crate) fn toggle_fold(&mut self) {
-        self.folded = !self.folded;
-        if !self.folded {
+    pub(crate) fn sidebar_width(&self, window_width: f32) -> f32 {
+        sidebar::width(window_width, self.settings.sidebar.width_px())
+    }
+
+    fn save_sidebar_settings(&mut self) {
+        self.settings.sidebar.folded = self.folded;
+        self.persist_settings();
+    }
+
+    fn set_folded(&mut self, folded: bool) {
+        self.folded = folded;
+        self.settings.sidebar.folded = folded;
+        if !folded {
             if let Some(open) = self.open_record.clone() {
                 self.focus_record = Some(open);
             }
             self.sync_shelf_focus();
         }
+    }
+
+    fn set_sidebar_width(&mut self, window_width: f32, width: f32) {
+        let width = width.clamp(sidebar::SIDEBAR_MIN, sidebar::widest(window_width));
+        self.settings.sidebar.width = Some(width.round() as u16);
+    }
+
+    fn drag_sidebar(&mut self, drag: &Drag, window_width: f32) {
+        use rune::Phase;
+        let pointer_x = drag.window_point()[0];
+        match drag.phase {
+            Phase::Down => {
+                self.sidebar_drag = Some(SidebarDrag {
+                    start_x: pointer_x,
+                    start_width: if self.folded {
+                        0.0
+                    } else {
+                        self.sidebar_width(window_width)
+                    },
+                    started_folded: self.folded,
+                    was_width: self.settings.sidebar.width,
+                    was_folded: self.folded,
+                });
+            }
+            Phase::Move => {
+                let Some(drag_state) = self.sidebar_drag else {
+                    return;
+                };
+                let target = if drag_state.started_folded {
+                    pointer_x
+                } else {
+                    drag_state.start_width + (pointer_x - drag_state.start_x)
+                };
+                if target < sidebar::SIDEBAR_MIN - sidebar::SIDEBAR_FOLD_MARGIN {
+                    self.folded = true;
+                    self.settings.sidebar.width = drag_state.was_width;
+                } else {
+                    self.folded = false;
+                    self.set_sidebar_width(window_width, target);
+                }
+                self.settings.sidebar.folded = self.folded;
+            }
+            Phase::Up => {
+                let Some(drag_state) = self.sidebar_drag.take() else {
+                    return;
+                };
+                if drag.cancelled() {
+                    self.folded = drag_state.was_folded;
+                    self.settings.sidebar.width = drag_state.was_width;
+                    self.settings.sidebar.folded = self.folded;
+                } else {
+                    self.save_sidebar_settings();
+                }
+            }
+        }
+    }
+
+    fn sidebar_grip_key(&mut self, ev: &KeyEvent, window_width: f32, tx: &mut Tx) -> bool {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match ev.key {
+            Key::Left => {
+                if self.folded {
+                    return true;
+                }
+                let current = self.sidebar_width(window_width);
+                if current <= sidebar::SIDEBAR_MIN + 0.01 {
+                    self.set_folded(true);
+                    self.save_sidebar_settings();
+                } else {
+                    let width = current - sidebar::SIDEBAR_STEP;
+                    self.set_sidebar_width(window_width, width);
+                    self.save_sidebar_settings();
+                }
+                tx.instant();
+                true
+            }
+            Key::Right => {
+                if self.folded {
+                    self.set_folded(false);
+                } else {
+                    let current = self.sidebar_width(window_width);
+                    self.set_sidebar_width(window_width, current + sidebar::SIDEBAR_STEP);
+                }
+                self.save_sidebar_settings();
+                tx.instant();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn toggle_fold(&mut self) {
+        let folded = !self.folded;
+        self.set_folded(folded);
+        self.save_sidebar_settings();
     }
 
     pub(crate) fn open_step(&mut self, delta: i32) {
@@ -3013,7 +3134,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let main_width = if s.folded {
         window_size.0
     } else {
-        window_size.0 - sidebar::width(window_size.0)
+        window_size.0 - s.sidebar_width(window_size.0)
     };
     let body_width = body_width_px(
         s.settings.view.preset,
@@ -3072,6 +3193,9 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     .fill(color(t.accent_primary))
                     .a11y_hidden(),
             );
+        }
+        if s.screen == ActiveScreen::Workspace {
+            root = root.child(sidebar::grip_el(s, &resolved, window_size.0));
         }
     }
     if s.filter_list_shown() {

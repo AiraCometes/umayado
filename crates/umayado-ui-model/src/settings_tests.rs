@@ -36,6 +36,20 @@ fn clean_text() -> impl Strategy<Value = String> {
 }
 
 fn settings() -> impl Strategy<Value = Settings> {
+    let sidebar =
+        (
+            proptest::option::of(any::<u16>().prop_map(|width| {
+                width.clamp(SidebarSettings::MIN_WIDTH, SidebarSettings::MAX_WIDTH)
+            })),
+            any::<bool>(),
+        )
+            .prop_map(|(width, folded)| SidebarSettings { width, folded });
+    let font = (
+        proptest::option::of(clean_text()),
+        any::<u16>(),
+        any::<u16>(),
+    )
+        .prop_map(|(family, size, line_height)| FontConfig::new(family, size, line_height));
     (
         proptest::option::of(clean_text()),
         proptest::option::of(clean_text()),
@@ -45,10 +59,9 @@ fn settings() -> impl Strategy<Value = Settings> {
         proptest::sample::select([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].to_vec()),
         proptest::sample::select(PaletteId::ALL.to_vec()),
         proptest::sample::select([JkDirection::JUpKDown, JkDirection::JDownKUp].to_vec()),
+        font,
         proptest::option::of(clean_text()),
-        any::<u16>(),
-        any::<u16>(),
-        proptest::option::of(clean_text()),
+        sidebar,
     )
         .prop_map(
             |(
@@ -60,10 +73,9 @@ fn settings() -> impl Strategy<Value = Settings> {
                 mode,
                 palette,
                 jk_direction,
-                family,
-                size,
-                line_height,
+                font,
                 models_folder,
+                sidebar,
             )| {
                 Settings {
                     job: JobSettings {
@@ -75,10 +87,11 @@ fn settings() -> impl Strategy<Value = Settings> {
                     view: ViewSettings {
                         preset,
                         theme: ThemeSelection { mode, palette },
-                        font: FontConfig::new(family, size, line_height),
+                        font,
                     },
                     jk_direction,
                     models_folder,
+                    sidebar,
                 }
             },
         )
@@ -99,6 +112,7 @@ fn defaults_are_taku_system_standard_and_diarize_on() {
     assert_eq!(settings.view.font.size_px(), 15);
     assert_eq!(settings.view.font.line_height_percent(), 160);
     assert_eq!(settings.models_folder, None);
+    assert_eq!(settings.sidebar, SidebarSettings::default());
     assert_eq!(Settings::decode(""), settings);
 }
 
@@ -259,6 +273,7 @@ fn empty_values_are_not_written_and_read_as_missing() {
         view: ViewSettings::default(),
         jk_direction: JkDirection::default(),
         models_folder: Some(String::new()),
+        sidebar: SidebarSettings::default(),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("asr="));
@@ -324,6 +339,7 @@ fn values_with_a_line_break_are_not_written() {
         },
         jk_direction: JkDirection::default(),
         models_folder: Some("folder\nbreak".to_owned()),
+        sidebar: SidebarSettings::default(),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("break"));
@@ -356,6 +372,7 @@ fn a_diarizer_survives_an_off_and_on_round_trip() {
         view: ViewSettings::default(),
         jk_direction: JkDirection::default(),
         models_folder: None,
+        sidebar: SidebarSettings::default(),
     };
     let encoded = settings.encode();
     assert!(encoded.contains("diarize=false\n"));
@@ -445,6 +462,33 @@ fn diarization_is_off_when_turned_off_or_when_no_diarizer_is_installed() {
 
     let many = installed(&["a"], &["v"], &["d1", "d2"]);
     assert_eq!(on.settle(&many), ModelPlan::Missing(Slot::Diarizer));
+}
+
+#[test]
+fn sidebar_width_and_folded_round_trip_and_bad_values_give_defaults() {
+    let settings = Settings {
+        sidebar: SidebarSettings {
+            width: Some(347),
+            folded: true,
+        },
+        ..Settings::default()
+    };
+    let encoded = settings.encode();
+    assert!(encoded.contains("sidebar_width=347\n"));
+    assert!(encoded.contains("sidebar_folded=true\n"));
+    assert_eq!(Settings::decode(&encoded).sidebar, settings.sidebar);
+    assert!(!Settings::decode("").sidebar.folded);
+    assert_eq!(Settings::decode("").sidebar.width, None);
+    for text in [
+        "sidebar_width=219\n",
+        "sidebar_width=461\n",
+        "sidebar_width=abc\n",
+        "sidebar_folded=yes\n",
+    ] {
+        let decoded = Settings::decode(text);
+        assert_eq!(decoded.sidebar.width, None, "{text:?}");
+        assert!(!decoded.sidebar.folded, "{text:?}");
+    }
 }
 
 proptest! {

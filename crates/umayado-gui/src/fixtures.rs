@@ -341,6 +341,8 @@ impl UiState {
         self.shelf_now_override = Some(at(2026, 12, 24, 15, 10));
         self.setup_open = false;
         self.folded = false;
+        self.settings.sidebar.folded = false;
+        self.settings.sidebar.width = None;
         self.work_open = true;
         self.shelf.archive_open = false;
         self.failure_hidden = true;
@@ -607,9 +609,15 @@ impl UiState {
 
     pub(crate) fn capture_set_folded(&mut self, folded: bool) {
         self.folded = folded;
+        self.settings.sidebar.folded = folded;
         if !folded {
             self.sync_shelf_focus();
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn capture_set_sidebar_width(&mut self, width: Option<u16>) {
+        self.settings.sidebar.width = width;
     }
 
     pub(crate) fn capture_set_archive_open(&mut self, open: bool) {

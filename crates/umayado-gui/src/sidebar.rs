@@ -11,18 +11,62 @@ use super::*;
 pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
 pub(crate) const SIDEBAR_NARROW: f32 = 268.0;
 pub(crate) const SIDEBAR_WIDE: f32 = 320.0;
+pub(crate) const SIDEBAR_MIN: f32 = 220.0;
+pub(crate) const SIDEBAR_MAX: f32 = 460.0;
+pub(crate) const SIDEBAR_FOLD_MARGIN: f32 = 50.0;
+pub(crate) const SIDEBAR_STEP: f32 = 16.0;
 pub(crate) const RECORD_HEADER_HEIGHT: f32 = 47.0;
 pub(crate) const PLAY_BUTTON_WIDTH_SMALL: f32 = 64.0;
 const ROW_STEP: f32 = 52.0;
 
-pub(crate) fn width(window_width: f32) -> f32 {
-    if window_width >= 1200.0 {
+pub(crate) fn widest(window_width: f32) -> f32 {
+    (window_width - 340.0).clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+}
+
+pub(crate) fn width(window_width: f32, saved: Option<f32>) -> f32 {
+    let default = if window_width >= 1200.0 {
         SIDEBAR_WIDE
     } else if window_width <= 800.0 {
         SIDEBAR_NARROW
     } else {
         SIDEBAR_WIDTH
-    }
+    };
+    saved
+        .unwrap_or(default)
+        .clamp(SIDEBAR_MIN, widest(window_width))
+}
+
+pub(crate) fn grip_el(s: &UiState, resolved: &ResolvedTheme, window_width: f32) -> El {
+    let t = resolved.tokens;
+    let current = width(window_width, s.settings.sidebar.width_px());
+    let left = if s.folded { -3.0 } else { current - 4.0 };
+    let line = if s.grip_hovered || s.sidebar_drag.is_some() {
+        color(t.border_strong)
+    } else {
+        Color::TRANSPARENT
+    };
+    el().key("sidebar-grip")
+        .role("separator")
+        .label("一覧の幅")
+        .orientation(Orientation::Vertical)
+        .range_value(
+            if s.folded { 0.0 } else { f64::from(current) },
+            0.0,
+            f64::from(widest(window_width)),
+        )
+        .focusable(true)
+        .cursor(Cursor::ResizeColumn)
+        .pin(Some(left), Some(0.0), None, Some(0.0))
+        .w(7.0)
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_hover_change(|state: &mut UiState, hovered, _tx| {
+            state.grip_hovered = hovered;
+        })
+        .on_drag(move |state: &mut UiState, drag, _tx| {
+            state.drag_sidebar(drag, window_width);
+        })
+        .on_key(move |state: &mut UiState, ev, tx| state.sidebar_grip_key(ev, window_width, tx))
+        .child(el().w(1.0).h_full().ml(3.0).fill(line).a11y_hidden())
 }
 
 pub(crate) fn record_widget_key(id: &RecordId) -> String {
@@ -732,7 +776,7 @@ fn archive_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
 pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f32) -> El {
     let t = resolved.tokens;
-    let width = width(window_width);
+    let width = width(window_width, s.settings.sidebar.width_px());
     let mut low = col()
         .key("sidebar-low")
         .w_full()
