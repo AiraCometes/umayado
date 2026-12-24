@@ -4584,7 +4584,13 @@ fn settings_screen_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsSe
         .h_full()
         .min_h(0.0)
         .fill(color(t.bg_base))
-        .modal_trap()
+        .modal_tx(false, |state: &mut UiState, tx: &mut Tx| {
+            if let Some((notice, _)) = state.notice() {
+                state.dismiss(notice);
+            } else {
+                state.leave_settings(tx);
+            }
+        })
         .child(settings_header_el(resolved));
     if let Some(notice) = notice_strip_el(s, resolved) {
         screen = screen.child(notice);
@@ -4723,10 +4729,6 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
         if let Some((notice, _)) = s.notice() {
             s.dismiss(notice);
-            return true;
-        }
-        if s.screen != ActiveScreen::Workspace {
-            s.leave_settings(tx);
             return true;
         }
         return false;
@@ -4873,30 +4875,29 @@ mod tests {
 
     #[test]
     fn escape_leaves_settings_only_after_the_notice_on_screen() {
-        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
+        let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_completed_fixture();
         state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
         state.transient_error = Some("開けません".to_owned());
-        let escape = KeyEvent {
-            key: Key::Escape,
-            mods: rune::Mods::default(),
-        };
-        let mut tx = Tx::default();
-        assert!(on_key(&mut state, &escape, &mut tx));
-        assert_eq!(state.notice().map(|(notice, _)| notice), None);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+        runtime.on_key = Some(on_key);
+        settle_frames(&mut runtime, 4);
+
+        runtime_press(&mut runtime, Key::Escape);
+        assert_eq!(runtime.state.notice().map(|(notice, _)| notice), None);
         assert_eq!(
-            state.screen,
+            runtime.state.screen,
             ActiveScreen::Settings(SettingsSection::Models)
         );
-        assert!(on_key(&mut state, &escape, &mut tx));
-        assert_eq!(state.screen, ActiveScreen::Workspace);
+        runtime_press(&mut runtime, Key::Escape);
+        assert_eq!(runtime.state.screen, ActiveScreen::Workspace);
         assert!(matches!(
-            state.session.state(),
+            runtime.state.session.state(),
             SessionState::Completed { .. }
         ));
-        assert!(!on_key(&mut state, &escape, &mut tx));
     }
 
     #[test]
