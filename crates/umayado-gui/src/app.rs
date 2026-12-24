@@ -122,6 +122,12 @@ impl Default for ShelfCache {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingScroll {
+    Top(RowKey),
+    Reveal(RowKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Appearance,
     Controls,
@@ -519,7 +525,7 @@ pub(crate) struct UiState {
     setup_open: bool,
     setup_back_record: Option<RecordId>,
     work_open: bool,
-    pending_scroll: Option<RowKey>,
+    pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
     pending_focus: Option<String>,
     list_focus_active: bool,
@@ -1185,12 +1191,15 @@ impl UiState {
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
         let typed = self.sync_output_name_from_edit();
         self.sync_presence();
-        if let Some(row) = self.pending_scroll {
+        if let Some(pending) = self.pending_scroll {
             if self.pending_scroll_delay > 0 {
                 self.pending_scroll_delay -= 1;
             } else {
                 self.pending_scroll = None;
-                tx.scroll_into_view(row_widget_key(row));
+                match pending {
+                    PendingScroll::Top(row) => tx.scroll_key_to(row_widget_key(row), 0.0),
+                    PendingScroll::Reveal(row) => tx.scroll_into_view(row_widget_key(row)),
+                }
             }
         }
         if let Some(key) = self.pending_focus.take() {
@@ -2190,21 +2199,21 @@ impl UiState {
         self.recording_missing = self.missing_for(id, &recording);
         self.set_listening_path(Some(PathBuf::from(&recording)));
         self.projection = projection;
-        self.selected = record.last_viewed_row.filter(|row| {
+        let has_row = |row: &RowKey| {
             self.projection
                 .rows()
                 .iter()
                 .any(|candidate| candidate.id == *row)
-        });
-        self.pending_scroll = record
-            .last_top_row
-            .or(record.last_viewed_row)
-            .filter(|row| {
-                self.projection
-                    .rows()
-                    .iter()
-                    .any(|candidate| candidate.id == *row)
-            });
+        };
+        self.selected = record.last_viewed_row.filter(|row| has_row(row));
+        let top_row = record.last_top_row.filter(|row| has_row(row));
+        self.pending_scroll = match top_row {
+            Some(row) => Some(PendingScroll::Top(row)),
+            None => record
+                .last_viewed_row
+                .filter(|row| has_row(row))
+                .map(PendingScroll::Reveal),
+        };
         self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
         self.visible = 0..0;
         self.rows_version = self.rows_version.wrapping_add(1);
@@ -3037,7 +3046,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
-            .child(sidebar::header_el(s, &resolved));
+            .child(sidebar::header_el(s, &resolved, main_width));
         if let Some(notice) = notice_strip_el(s, &resolved) {
             main = main.child(notice);
         } else if let Some(id) = &s.open_record {
@@ -5752,6 +5761,9 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.dismiss(notice);
         return true;
     }
+    if s.screen != ActiveScreen::Workspace {
+        return false;
+    }
     if ev.is_command('o') {
         open_dialog(s, tx);
         return true;
@@ -5761,9 +5773,6 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.leave_setup();
             return true;
         }
-        return false;
-    }
-    if s.screen != ActiveScreen::Workspace {
         return false;
     }
     if ev.mods.ctrl && matches!(&ev.key, Key::Tab) {
@@ -9402,7 +9411,7 @@ mod tests {
         runtime.set_viewport((640.0, 700.0), 1.0);
         settle_frames(&mut runtime, 4);
         let idle = element(&runtime, "play-button").expect("play button");
-        assert_eq!(idle.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(idle.rect[2], sidebar::PLAY_BUTTON_WIDTH_SMALL);
         assert_eq!(idle.label.as_deref(), Some("▶ 再生"));
         let idle_label = element(&runtime, "play-button-label").expect("play label");
         assert_eq!(idle_label.text.as_deref(), Some("▶ 再生"));
@@ -9418,7 +9427,7 @@ mod tests {
 
         let play = element(&runtime, "play-button").expect("play button");
         let primary = element(&runtime, "primary-action").expect("primary action");
-        assert_eq!(play.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(play.rect[2], sidebar::PLAY_BUTTON_WIDTH_SMALL);
         assert_eq!(play.label.as_deref(), Some("⏸ 止める"));
         assert_eq!(primary.label.as_deref(), Some("一時停止"));
         assert_ne!(play.label, primary.label);

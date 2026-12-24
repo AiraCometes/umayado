@@ -554,6 +554,9 @@ impl UiState {
     ) {
         self.open_record(id);
         let _ = self.session.handle(UiAction::Resume);
+        let _ = self
+            .session
+            .handle(UiAction::WorkerEvent(WorkerEvent::Ready));
         let length = self
             .records
             .records()
@@ -582,7 +585,7 @@ impl UiState {
 
     pub(crate) fn capture_present_failed(&mut self, id: &RecordId) {
         self.open_record(id);
-        self.failure_hidden = true;
+        self.failure_hidden = false;
         self.bump_shelf();
     }
 

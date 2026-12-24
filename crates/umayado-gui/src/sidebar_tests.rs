@@ -487,14 +487,176 @@ fn closing_saves_the_top_row_when_away_from_selection_and_reopening_restores_bot
     assert!(offset > 20.0, "scroll place was not restored: {offset}");
     let rows = runtime.state.projection.rows();
     let visible = runtime.state.visible.clone();
+    assert_eq!(
+        visible.start, top_index,
+        "the saved top row must sit at the top of the transcript, visible={visible:?}"
+    );
     assert!(
-        visible.clone().any(|index| runtime
+        runtime
             .state
             .shown
-            .get(index)
+            .get(visible.start)
             .and_then(|&row_index| rows.get(row_index))
-            .is_some_and(|row| row.id == top_row)),
-        "the saved top row is not visible in {visible:?}"
+            .is_some_and(|row| row.id == top_row),
+        "the saved top row is not the top row in {visible:?}"
+    );
+}
+
+#[test]
+fn rows_keep_an_eight_point_margin_and_line_up_with_section_labels() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let sidebar = element(&runtime, "sidebar").expect("sidebar");
+    assert_eq!(sidebar.rect[0], 0.0);
+    let id = id_named(&runtime, "2026-12-08_座談会_街の本屋");
+    let row = element(&runtime, &sidebar::record_widget_key(&id)).expect("row");
+    assert_eq!(row.rect[0], 8.0, "row left margin");
+    assert!(
+        row.rect[0] + row.rect[2] <= sidebar.rect[2] - 8.0 + 0.01,
+        "row paints over the sidebar border: {row:?} inside {sidebar:?}"
+    );
+    let name = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("2026-12-08_座談会_街の本屋"))
+        .expect("row name");
+    assert_eq!(
+        name.rect[0], 18.0,
+        "row name starts 18px from the window edge"
+    );
+    runtime.update(|state, _| state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540));
+    settle(&mut runtime, 4);
+    for label in ["文字起こし", "アーカイブ", "詳細設定"] {
+        let text = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.text.as_deref() == Some(label))
+            .expect("section label text");
+        assert_eq!(text.rect[0], 18.0, "{label} starts at the same 18px edge");
+    }
+}
+
+#[test]
+fn folded_running_shows_the_percentage_once_in_the_strip() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+        state.capture_set_folded(true);
+    });
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "header-running").is_none());
+    assert!(element(&runtime, "sidebar").is_none());
+    let strip = element(&runtime, "strip-state").expect("strip state");
+    assert_eq!(strip.text.as_deref(), Some("文字起こし中"));
+}
+
+#[test]
+fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_action() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_paused_named("2026-12-23_編集会議");
+        let _ = state.session.handle(UiAction::Resume);
+    });
+    settle(&mut runtime, 4);
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("モデルを読み込み中".to_owned())
+    );
+    runtime.update(|state, _| {
+        let _ = state
+            .session
+            .handle(UiAction::WorkerEvent(WorkerEvent::Ready));
+    });
+    settle(&mut runtime, 3);
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("文字起こし中".to_owned())
+    );
+
+    runtime.update(|_, tx| tx.focus("primary-action", true));
+    settle(&mut runtime, 2);
+    runtime.update(|state, _| state.dispatch(UiAction::Pause));
+    settle(&mut runtime, 3);
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("一時停止中…".to_owned())
+    );
+    let primary = element(&runtime, "primary-action").expect("primary action stays");
+    assert_eq!(primary.label.as_deref(), Some("一時停止中…"));
+    assert!(primary.disabled);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("primary-action"));
+
+    runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+    settle(&mut runtime, 3);
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("中止しています…".to_owned())
+    );
+    let primary = element(&runtime, "primary-action").expect("primary action stays");
+    assert_eq!(primary.label.as_deref(), Some("中止しています…"));
+    assert!(primary.disabled);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("primary-action"));
+
+    runtime.update(|state, _| {
+        let _ = state
+            .session
+            .handle(UiAction::WorkerEvent(WorkerEvent::Cancelled));
+        let _ = state.session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: true,
+        });
+    });
+    settle(&mut runtime, 3);
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("一時データを破棄中…".to_owned())
+    );
+    let primary = element(&runtime, "primary-action").expect("primary action stays");
+    assert_eq!(primary.label.as_deref(), Some("一時データを破棄中…"));
+    assert!(primary.disabled);
+}
+
+#[test]
+fn ctrl_o_does_not_open_the_file_dialog_over_settings() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
+    });
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Text("o".into()), Mods::CTRL);
+    assert!(!runtime.state.file_dialog_open);
+}
+
+#[test]
+fn opening_a_failed_record_shows_its_reason_and_then_the_failed_strip() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| state.capture_failed_named("2026-12-17_定例打ち合わせ"));
+    settle(&mut runtime, 4);
+    let notice = element(&runtime, "strip-notice").expect("failure notice");
+    assert!(!notice.exiting);
+    let dismiss = element(&runtime, "notice-dismiss").expect("close notice");
+    assert_eq!(dismiss.label.as_deref(), Some("閉じる"));
+    assert!(element(&runtime, "failure-resume").is_some());
+    assert!(element(&runtime, "failure-setup-again").is_some());
+    assert!(runtime.elements().into_iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("音声ファイルを開けませんでした"))
+    }));
+    runtime.click("notice-dismiss");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "strip-notice").is_none());
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("失敗".to_owned())
+    );
+    let times = element(&runtime, "strip-times").expect("failed progress");
+    assert!(
+        times
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("0:12:33") && t.contains("0:46:10"))
     );
 }
 

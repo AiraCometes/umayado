@@ -12,6 +12,7 @@ pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
 pub(crate) const SIDEBAR_NARROW: f32 = 268.0;
 pub(crate) const SIDEBAR_WIDE: f32 = 320.0;
 pub(crate) const RECORD_HEADER_HEIGHT: f32 = 47.0;
+pub(crate) const PLAY_BUTTON_WIDTH_SMALL: f32 = 64.0;
 const ROW_STEP: f32 = 52.0;
 
 pub(crate) fn width(window_width: f32) -> f32 {
@@ -517,8 +518,9 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .label("記録")
             .focusable(true)
             .w_full()
-            .px(8.0)
-            .pt(4.0)
+            .px(18.0)
+            .pt(14.0)
+            .pb(14.0)
             .child(
                 text(message)
                     .font(TextStyle::new(12.0, 400.0).lh(18.0))
@@ -538,6 +540,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .focus_group_wrap(false)
         .on_focus_group_move(list_focus_handler(ListSection::Main))
         .w_full()
+        .px(8.0)
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
@@ -812,14 +815,14 @@ fn header_button(
         )
 }
 
-fn header_danger_button(text_value: &str, t: &SemanticTokens) -> El {
+fn header_danger_button(text_value: &str, t: &SemanticTokens, small: bool) -> El {
     el().key("cancel-button")
         .role("button")
         .label(text_value.to_owned())
         .focusable(true)
         .cursor(Cursor::Pointer)
         .h(28.0)
-        .px(9.0)
+        .px(if small { 6.0 } else { 9.0 })
         .radius(4.0)
         .center()
         .fill(Color::TRANSPARENT)
@@ -833,14 +836,15 @@ fn header_danger_button(text_value: &str, t: &SemanticTokens) -> El {
         )
 }
 
-pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) -> El {
     let t = resolved.tokens;
+    let small = main_width < 480.0;
     let mut bar = row()
         .key("toolbar")
         .w_full()
         .h(RECORD_HEADER_HEIGHT)
         .pl(if s.folded { 8.0 } else { 16.0 })
-        .pr(10.0)
+        .pr(if small { 6.0 } else { 10.0 })
         .gap(2.0)
         .items_center()
         .fill(color(t.bg_base));
@@ -861,7 +865,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .color(color(t.ink_primary))
                 .grow(1.0)
                 .min_w(0.0)
-                .mr(10.0)
+                .mr(if small { 6.0 } else { 10.0 })
                 .truncate_fade(),
         );
     } else if let Some(input) = s.session.input() {
@@ -872,20 +876,11 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .color(color(t.ink_primary))
                 .grow(1.0)
                 .min_w(0.0)
-                .mr(10.0)
+                .mr(if small { 6.0 } else { 10.0 })
                 .truncate_fade(),
         );
     } else {
         bar = bar.child(spacer());
-    }
-    let running_id = s.shelf_running_id();
-    if s.folded && running_id.is_some() {
-        bar = bar.child(
-            text(format!("文字起こし中 {}%", s.shelf_percent()))
-                .key("header-running")
-                .font(TextStyle::new(12.0, 600.0).lh(18.0))
-                .color(color(t.accent_primary)),
-        );
     }
     let controls =
         open_id.is_some() || s.session.input().is_some() || !s.projection.rows().is_empty();
@@ -896,6 +891,11 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         } else {
             "▶ 再生"
         };
+        let play_width = if small {
+            PLAY_BUTTON_WIDTH_SMALL
+        } else {
+            PLAY_BUTTON_WIDTH
+        };
         let play = if s.recording_missing {
             el().key("play-button")
                 .role("button")
@@ -903,7 +903,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .focusable(true)
                 .aria_disabled(true)
                 .cursor(Cursor::Default)
-                .w(PLAY_BUTTON_WIDTH)
+                .w(play_width)
                 .h(28.0)
                 .center()
                 .radius(4.0)
@@ -920,7 +920,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .label(play_label)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .w(PLAY_BUTTON_WIDTH)
+                .w(play_width)
                 .h(28.0)
                 .center()
                 .radius(4.0)
@@ -949,49 +949,72 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             );
         }
         if s.filter_control_visible() {
-            bar = bar.child(filter_trigger_el_inline(s, &t, resolved));
+            bar = bar.child(filter_trigger_el_inline(s, &t, resolved, small));
         }
         let state = s.session.state();
         let primary = match state {
-            SessionState::Running(_) => Some(("一時停止", UiAction::Pause)),
-            SessionState::Pausing(_) => Some(("一時停止中…", UiAction::Pause)),
-            SessionState::Paused(_) => Some(("再開", UiAction::Resume)),
-            SessionState::Failed { .. } if state.resumable_job().is_some() => {
-                Some(("再開", UiAction::Resume))
-            }
+            SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
+            SessionState::Pausing(_) => Some(("一時停止中…", None)),
+            SessionState::Paused(_) => Some((
+                "再開",
+                if s.recording_missing {
+                    None
+                } else {
+                    Some(UiAction::Resume)
+                },
+            )),
+            SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
+            SessionState::Cancelling { .. } => Some(("中止しています…", None)),
+            SessionState::Failed { .. } if state.resumable_job().is_some() => Some((
+                "再開",
+                if s.recording_missing {
+                    None
+                } else {
+                    Some(UiAction::Resume)
+                },
+            )),
             _ => None,
         };
         if let Some((label, action)) = primary {
-            let enabled = !matches!(state, SessionState::Pausing(_))
-                && !(matches!(action, UiAction::Resume) && s.recording_missing);
             let rest = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Rest);
             let hover = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Hover);
             let press = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Active);
+            let pad_x = if small { 8.0 } else { 13.0 };
+            let margin_left = if small { 2.0 } else { 4.0 };
             let mut button = el()
                 .key("primary-action")
                 .role("button")
                 .label(label)
                 .focusable(true)
                 .h(28.0)
-                .px(13.0)
-                .ml(4.0)
+                .px(pad_x)
+                .ml(margin_left)
                 .radius(4.0)
-                .center()
-                .fill(color(rest.fill))
-                .child(
-                    text(label)
-                        .font(text_style(MASTER_FONT))
-                        .color(color(rest.ink)),
-                );
-            if enabled {
+                .center();
+            if let Some(action) = action {
                 button = button
                     .cursor(Cursor::Pointer)
+                    .fill(color(rest.fill))
                     .hover_fill(color(hover.fill))
                     .press_fill(color(press.fill))
                     .focus_ring(2.0, -2.0, color(t.focus_ring))
-                    .on_press(move |state: &mut UiState| state.dispatch(action.clone()));
+                    .on_press(move |state: &mut UiState| state.dispatch(action.clone()))
+                    .child(
+                        text(label)
+                            .font(text_style(MASTER_FONT))
+                            .color(color(rest.ink)),
+                    );
             } else {
-                button = button.aria_disabled(true).cursor(Cursor::Default);
+                button = button
+                    .aria_disabled(true)
+                    .cursor(Cursor::Default)
+                    .fill(color(t.bg_chrome))
+                    .border(1.0, color(t.border_subtle))
+                    .child(
+                        text(label)
+                            .font(text_style(MASTER_FONT))
+                            .color(color(t.ink_secondary)),
+                    );
             }
             bar = bar.child(button);
         }
@@ -1002,7 +1025,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             } else {
                 "中止"
             };
-            let cancel = header_danger_button(cancel_label, &t)
+            let cancel = header_danger_button(cancel_label, &t, small)
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
             bar = bar.child(cancel);
         }
@@ -1021,7 +1044,12 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     bar
 }
 
-fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, _resolved: &ResolvedTheme) -> El {
+fn filter_trigger_el_inline(
+    s: &UiState,
+    t: &SemanticTokens,
+    _resolved: &ResolvedTheme,
+    small: bool,
+) -> El {
     let label = filter_label(s);
     let full_label = filter_full_label(s);
     let mut trigger = row()
@@ -1036,7 +1064,7 @@ fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, _resolved: &Resolve
         .press_on_return()
         .cursor(Cursor::Pointer)
         .h(28.0)
-        .px(9.0)
+        .px(if small { 5.0 } else { 9.0 })
         .gap(4.0)
         .max_w(160.0)
         .min_w(0.0)
@@ -1094,13 +1122,20 @@ pub(crate) fn strip_row_el(
     let record = s.records.records().iter().find(|stored| &stored.id == id)?;
     let state = s.session.state();
     let (label, label_color) = match state {
-        SessionState::Running(_) | SessionState::Pausing(_) => ("文字起こし中", t.accent_primary),
+        SessionState::Running(job) => (
+            match job.stage {
+                Stage::LoadingModels => "モデルを読み込み中",
+                Stage::Transcribing => "文字起こし中",
+            },
+            t.accent_primary,
+        ),
+        SessionState::Pausing(_) => ("一時停止中…", t.warning),
         SessionState::Paused(_) => ("一時停止", t.warning),
         SessionState::Failed { .. } => ("失敗", t.danger),
         SessionState::Completed { .. } => ("文字起こし済み", t.success),
-        SessionState::Idle | SessionState::Discarding(_) | SessionState::Cancelling { .. } => {
-            ("待機中", t.ink_secondary)
-        }
+        SessionState::Discarding(_) => ("一時データを破棄中…", t.warning),
+        SessionState::Cancelling { .. } => ("中止しています…", t.warning),
+        SessionState::Idle => ("待機中", t.ink_secondary),
     };
     let (decoded_text, total_text) = match state {
         SessionState::Completed { summary, .. } => {
@@ -1129,7 +1164,7 @@ pub(crate) fn strip_row_el(
             .clamp(0.0, 1.0),
     };
     let bar_fill = match state {
-        SessionState::Running(_) | SessionState::Pausing(_) => t.accent_primary,
+        SessionState::Running(_) => t.accent_primary,
         SessionState::Failed { .. } => t.danger,
         SessionState::Completed { .. } => t.success,
         _ => t.ink_muted,
@@ -1146,12 +1181,14 @@ pub(crate) fn strip_row_el(
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
         .child(
             text(label)
+                .key("strip-state")
                 .font(TextStyle::new(12.0, 600.0))
                 .color(color(label_color)),
         );
     if !times.is_empty() {
         strip = strip.child(
             text(times)
+                .key("strip-times")
                 .font(TextStyle::new(12.0, 500.0).mono())
                 .color(color(t.ink_secondary)),
         );
