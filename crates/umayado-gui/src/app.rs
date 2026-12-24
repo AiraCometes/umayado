@@ -26,7 +26,9 @@ use umayado_ui_model::listen::{
 use umayado_ui_model::projection::{
     DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
 };
-use umayado_ui_model::protocol::{JobPath, JobSpec, ModelChoice, ModelSelection, WorkerEvent};
+use umayado_ui_model::protocol::{
+    JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
+};
 use umayado_ui_model::session::{
     Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
 };
@@ -1097,7 +1099,7 @@ impl UiState {
             &action,
             UiAction::PickFile(_)
                 | UiAction::DropFiles(_)
-                | UiAction::Start
+                | UiAction::Start(_)
                 | UiAction::Resume
                 | UiAction::SelectModels(_)
         ) {
@@ -1120,6 +1122,12 @@ impl UiState {
             self.speaker_filter.clear();
         }
         self.apply_effects(effects);
+        if was_active
+            && let SessionState::Completed { spec, .. } = self.session.state()
+            && let JournalPlace::Kept(path) = &spec.journal
+        {
+            let _ = std::fs::remove_file(path.as_path());
+        }
         let state = self.session.state();
         let discarded = (!was_idle && matches!(state, SessionState::Idle))
             || (was_active
@@ -1378,11 +1386,16 @@ impl UiState {
         };
         self.remember_models(&models);
         self.dispatch(UiAction::SelectModels(selection));
-        self.dispatch(UiAction::Start);
+        self.start_job();
         self.persist_settings();
         if matches!(self.session.state(), SessionState::Running(_)) {
             tx.focus("primary-action", true);
         }
+    }
+
+    fn start_job(&mut self) {
+        let action = start_action(&self.session);
+        self.dispatch(action);
     }
 
     fn change_view(&mut self, change: impl FnOnce(&mut ViewSettings)) {
@@ -1613,7 +1626,7 @@ impl UiState {
         };
         self.remember_models(&models);
         self.dispatch(UiAction::SelectModels(selection));
-        self.dispatch(UiAction::Start);
+        self.start_job();
     }
 
     pub(crate) fn load_completed_fixture(&mut self) {
@@ -1624,7 +1637,8 @@ impl UiState {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = start_action(&session);
+        let _ = session.handle(action);
         let mut projection = TranscriptProjection::new(Mode::Diarized);
         let mut eta = EtaEstimator::new();
         let mut now_ms = 0u64;
@@ -1657,7 +1671,8 @@ impl UiState {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(PathBuf::from("demo/refuse.m4a")));
-        let _ = session.handle(UiAction::Start);
+        let action = start_action(&session);
+        let _ = session.handle(action);
         let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
             "音声ファイルを開けませんでした（デモ）。".to_owned(),
         )));
@@ -2044,6 +2059,17 @@ fn display_file_name(path: &Path) -> String {
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+fn start_action(session: &Session) -> UiAction {
+    let journal = session.setup_output().map_or_else(
+        || JobPath::from(String::new()),
+        |output| {
+            let path = umayado::app::state_path(output.as_path());
+            JobPath::from(path.to_string_lossy().into_owned())
+        },
+    );
+    UiAction::Start(JournalPlace::Kept(journal))
 }
 
 fn state_spec(state: &SessionState) -> Option<&JobSpec> {
@@ -5278,7 +5304,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = start_action(&session);
+        let _ = session.handle(action);
         runtime.state.session = session;
         settle_frames(&mut runtime, 4);
         runtime
@@ -5398,7 +5425,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = start_action(&session);
+        let _ = session.handle(action);
         let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Paused));
         let _ = session.handle(UiAction::WorkerExited {
             code: Some(0),
@@ -6309,7 +6337,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = start_action(&session);
+        let _ = session.handle(action);
         runtime.state.session = session;
         let ids = shown_ids(&runtime);
         assert!(ids.len() >= 3);
@@ -6450,7 +6479,7 @@ mod tests {
         assert!(element(&runtime, "filter-trigger").is_none());
 
         runtime.update(|state, _| {
-            state.dispatch(UiAction::Start);
+            state.start_job();
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
             state.projection.apply(Fact::RegionHeard(
                 umayado_ui_model::projection::HeardRegion {
@@ -6613,7 +6642,7 @@ mod tests {
             "filter survived discarding an empty resumed transcript"
         );
 
-        runtime.update(|state, _| state.dispatch(UiAction::Start));
+        runtime.update(|state, _| state.start_job());
         settle_frames(&mut runtime, 4);
         assert!(matches!(
             runtime.state.session.state(),
@@ -7552,7 +7581,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = start_action(&session);
+        let _ = session.handle(action);
         runtime.state.session = session;
         settle_frames(&mut runtime, 4);
         (runtime, fake)
@@ -8225,7 +8255,7 @@ mod tests {
         take_commands(&fake);
         runtime.update(|state, _| {
             state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
-            state.dispatch(UiAction::Start);
+            state.start_job();
         });
         settle_frames(&mut runtime, 4);
         let commands = take_commands(&fake);
@@ -8431,7 +8461,7 @@ mod tests {
         let (selection, _) = state.ready_selection().expect("demo models");
         state.dispatch(UiAction::SelectModels(selection));
         state.dispatch(UiAction::PickFile(PathBuf::from("demo/録音.OGG")));
-        state.dispatch(UiAction::Start);
+        state.start_job();
         assert!(matches!(state.session.state(), SessionState::Running(_)));
     }
 
@@ -9273,7 +9303,7 @@ mod tests {
         take_commands(&fake);
         runtime.update(|state, _| {
             state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
-            state.dispatch(UiAction::Start);
+            state.start_job();
         });
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| {

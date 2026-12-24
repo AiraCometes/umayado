@@ -15,6 +15,7 @@ examine_globs = [
   "crates/umayado-ui-model/src/record.rs",
   "crates/umayado-ui-model/src/session.rs",
   "crates/umayado-ui-model/src/settings.rs",
+  "crates/umayado-ui-model/src/shelf.rs",
   "crates/umayado-ui-model/src/shown.rs",
   "crates/umayado-ui-model/src/theme.rs",
 ]

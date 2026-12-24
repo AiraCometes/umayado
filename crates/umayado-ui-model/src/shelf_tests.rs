@@ -1,0 +1,1247 @@
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+use umayado_core::SamplePos;
+
+use super::*;
+use crate::protocol::{JobPath, ModelChoice, ModelSelection};
+use crate::record::{LabelId, Labels, Record, RecordId, RecordStatus};
+use crate::settings::RunModels;
+use crate::test_config;
+
+fn path(text: &str) -> JobPath {
+    JobPath::from(text.to_owned())
+}
+
+fn models() -> ModelSelection {
+    ModelSelection {
+        asr: ModelChoice::File(path("asr.gguf")),
+        vad: ModelChoice::File(path("vad.gguf")),
+        diarization: None,
+    }
+}
+
+fn run_models() -> RunModels {
+    RunModels {
+        asr: "asr".to_owned(),
+        vad: "vad".to_owned(),
+        diarization: None,
+    }
+}
+
+fn id(value: u32) -> RecordId {
+    RecordId::parse(&format!("{value:032x}")).expect("record id")
+}
+
+fn local(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> LocalTime {
+    LocalTime::new(year, month, day, hour, minute, 0)
+}
+
+fn interrupted() -> RecordStatus {
+    RecordStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    }
+}
+
+fn failed() -> RecordStatus {
+    RecordStatus::Failed {
+        reason: "理由".to_owned(),
+    }
+}
+
+fn done() -> RecordStatus {
+    RecordStatus::Done {
+        lines: 3,
+        length: SamplePos::new(16_000),
+        skipped: None,
+    }
+}
+
+fn make_record(
+    name: &str,
+    label: LabelId,
+    edited: u64,
+    length: Option<SamplePos>,
+    status: RecordStatus,
+    archived: bool,
+) -> Record {
+    let mut record = Record::new(
+        format!("/audio/{name}.wav"),
+        format!("/out/{name}.txt"),
+        models(),
+        run_models(),
+        label,
+        0,
+    );
+    record.name = name.to_owned();
+    record.edited = edited;
+    record.length = length;
+    record.status = status;
+    record.archived = archived;
+    record
+}
+
+type Stored = (RecordId, Record, LocalTime, bool);
+
+fn stored(
+    value: u32,
+    name: &str,
+    label: LabelId,
+    edited: u64,
+    length: Option<SamplePos>,
+    status: RecordStatus,
+    archived: bool,
+) -> Stored {
+    (
+        id(value),
+        make_record(name, label, edited, length, status, archived),
+        local(2026, 12, 24, 14, 52),
+        false,
+    )
+}
+
+fn entries(records: &[Stored]) -> Vec<ShelfRecord<'_>> {
+    records
+        .iter()
+        .map(|(id, record, edited_local, missing)| ShelfRecord {
+            id,
+            record,
+            edited_local: *edited_local,
+            recording_missing: *missing,
+        })
+        .collect()
+}
+
+fn ids(rows: &[Row]) -> Vec<RecordId> {
+    rows.iter().map(|row| row.id.clone()).collect()
+}
+
+fn folded_text(text: &str) -> String {
+    fold_with_sources(text).0.into_iter().collect()
+}
+
+#[test]
+fn width_and_case_folding_matches_the_mock() {
+    let filter = |search: &str| Filter {
+        search: search.to_owned(),
+        ..Filter::default()
+    };
+    assert!(filter("２０２６").matches_name("2026-12-19_読書会"));
+    assert!(filter("2026").matches_name("２０２６年"));
+    assert!(filter("ｱｲｳ").matches_name("アイウ"));
+    assert!(filter("アイウ").matches_name("ｱｲｳ"));
+    assert!(filter("ｶﾞｯｺｳ").matches_name("ガッコウ"));
+    assert!(filter("ガッコウ").matches_name("ｶﾞｯｺｳ"));
+    assert!(filter("ﾊﾟﾝ").matches_name("パン"));
+    assert!(filter("ABC").matches_name("abc"));
+    assert!(filter("ａｂｃ").matches_name("ABC"));
+    assert!(filter("会議　録音").matches_name("会議の録音"));
+    assert!(filter("会議 録音").matches_name("会議の録音"));
+    assert!(!filter("会議 電話").matches_name("会議の録音"));
+    assert_eq!(folded_text("ＡＢＣ！～０９ａｚ"), "abc!~09az".to_owned());
+    assert_eq!(folded_text("　"), " ");
+    assert_eq!(folded_text("￥￠￡￢￣￤￦"), "¥¢£¬¯¦₩");
+
+    let half: String = ('\u{FF61}'..='\u{FF9F}').collect();
+    assert_eq!(
+        folded_text(&half),
+        "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン\u{3099}\u{309A}"
+    );
+
+    let mut voiced_input = String::new();
+    let mut voiced_expected = String::new();
+    for &(base, voiced) in VOICED {
+        voiced_input.push(base);
+        voiced_input.push('\u{3099}');
+        voiced_expected.push(voiced);
+    }
+    assert_eq!(folded_text(&voiced_input), voiced_expected);
+
+    let mut semi_input = String::new();
+    let mut semi_expected = String::new();
+    for &(base, semi) in SEMI_VOICED {
+        semi_input.push(base);
+        semi_input.push('\u{309A}');
+        semi_expected.push(semi);
+    }
+    assert_eq!(folded_text(&semi_input), semi_expected);
+
+    for (index, &full_base) in HALF_WIDTH_TO_FULL.iter().enumerate() {
+        let half_char = char::from_u32(0xFF61 + index as u32).expect("half width");
+        if let Some(&(_, voiced)) = VOICED.iter().find(|(base, _)| *base == full_base) {
+            assert_eq!(
+                folded_text(&format!("{half_char}\u{FF9E}")),
+                voiced.to_string()
+            );
+        }
+        if let Some(&(_, semi)) = SEMI_VOICED.iter().find(|(base, _)| *base == full_base) {
+            assert_eq!(
+                folded_text(&format!("{half_char}\u{FF9F}")),
+                semi.to_string()
+            );
+        }
+    }
+    assert_eq!(folded_text("ｳﾞ"), "ヴ");
+    assert_eq!(folded_text("ﾜﾞ"), "ヷ");
+    assert_eq!(folded_text("ヰﾞ"), "ヸ");
+    assert_eq!(folded_text("ヱﾞ"), "ヹ");
+    assert_eq!(folded_text("ｦﾞ"), "ヺ");
+    assert_eq!(folded_text("か\u{3099}"), "が");
+    assert_eq!(folded_text("\u{3099}"), "\u{3099}");
+}
+
+#[test]
+fn time_text_reads_today_yesterday_this_year_and_another_year() {
+    let now = local(2026, 12, 24, 15, 10);
+    assert_eq!(time_text(now, local(2026, 12, 24, 14, 52)), "14:52");
+    assert_eq!(time_text(now, local(2026, 12, 24, 5, 3)), "5:03");
+    assert_eq!(time_text(now, local(2026, 12, 23, 18, 5)), "昨日");
+    assert_eq!(time_text(now, local(2026, 12, 20, 12, 0)), "12月20日");
+    assert_eq!(time_text(now, local(2025, 12, 20, 12, 0)), "2025年12月20日");
+    assert_eq!(
+        time_text(local(2025, 1, 1, 0, 0), local(2024, 12, 31, 23, 59)),
+        "昨日"
+    );
+    assert_eq!(
+        time_text(local(2024, 3, 1, 0, 0), local(2024, 2, 29, 12, 0)),
+        "昨日"
+    );
+    assert_eq!(
+        time_text(local(2025, 3, 1, 0, 0), local(2025, 2, 28, 12, 0)),
+        "昨日"
+    );
+    assert_eq!(
+        time_text(local(2024, 3, 1, 0, 0), local(2024, 2, 28, 12, 0)),
+        "2月28日"
+    );
+    for (month, previous) in [(5, 4), (7, 6), (10, 9), (12, 11)] {
+        assert_eq!(
+            time_text(
+                local(2026, month, 1, 0, 0),
+                local(2026, previous, 30, 12, 0)
+            ),
+            "昨日"
+        );
+    }
+    assert_eq!(
+        time_text(local(2026, 8, 1, 0, 0), local(2026, 7, 31, 12, 0)),
+        "昨日"
+    );
+    assert_eq!(
+        time_text(local(2026, 2, 1, 0, 0), local(2026, 1, 31, 12, 0)),
+        "昨日"
+    );
+    assert_eq!(time_text(now, local(2026, 12, 24, 18, 0)), "18:00");
+    assert_eq!(time_text(now, local(2026, 12, 25, 0, 0)), "12月25日");
+    assert_eq!(time_text(now, local(2027, 1, 1, 0, 0)), "2027年1月1日");
+    assert!(!time_text(now, local(2027, 1, 1, 0, 0)).contains('-'));
+    assert!(is_leap_year(2000));
+    assert!(!is_leap_year(1900));
+    assert!(!is_leap_year(2026));
+    assert_eq!(days_in_month(2024, 2), 29);
+    assert_eq!(days_in_month(2026, 2), 28);
+}
+
+#[test]
+fn duration_text_pads_minutes_and_seconds() {
+    assert_eq!(duration_text(SamplePos::ZERO), "0:00:00");
+    assert_eq!(duration_text(SamplePos::new(16_000)), "0:00:01");
+    assert_eq!(
+        duration_text(SamplePos::new((3600 + 32 * 60 + 18) * 16_000)),
+        "1:32:18"
+    );
+    assert_eq!(
+        duration_text(SamplePos::new((24 * 60 + 39) * 16_000)),
+        "0:24:39"
+    );
+}
+
+#[test]
+fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
+    let labels = Labels::default();
+    let mut records = vec![
+        stored(
+            1,
+            "古い",
+            LabelId::new(1),
+            10,
+            Some(SamplePos::new(3_600 * 16_000)),
+            done(),
+            false,
+        ),
+        stored(
+            2,
+            "新しい",
+            LabelId::new(2),
+            30,
+            Some(SamplePos::new(7_200 * 16_000)),
+            done(),
+            false,
+        ),
+        stored(3, "同時A", LabelId::new(1), 30, None, done(), false),
+        stored(4, "同時B", LabelId::new(1), 30, None, done(), false),
+        stored(5, "走る", LabelId::new(1), 40, None, interrupted(), false),
+        stored(6, "止まる", LabelId::new(2), 20, None, failed(), false),
+        stored(8, "アーカイブ", LabelId::new(3), 50, None, done(), true),
+    ];
+    records[0].3 = true;
+    let entries = entries(&records);
+    let running = Running::new(id(5), 41);
+    let open = id(2);
+    let data = ShelfData {
+        records: &entries,
+        labels: &labels,
+        open: Some(&open),
+        running: Some(&running),
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let mut shelf = Shelf::new();
+    let view = shelf.view(&data);
+    assert_eq!(ids(&view.main), vec![id(2), id(3), id(4), id(6), id(1)]);
+    assert_eq!(ids(&view.work), vec![id(5)]);
+    assert_eq!(view.archive_count, 1);
+    assert!(view.archive.is_empty());
+    assert!(!view.narrowed);
+    assert_eq!(view.empty, EmptyList::None);
+    assert_eq!(view.shown, vec![id(2), id(3), id(4), id(6), id(1), id(5)]);
+
+    let first = &view.main[0];
+    assert!(first.open);
+    assert_eq!(first.label, "修正中");
+    assert_eq!(first.length.as_deref(), Some("2:00:00"));
+    assert_eq!(first.end, RowEnd::Time("14:52".to_owned()));
+    assert_eq!(first.state, RecordState::Done);
+    assert!(!first.recording_missing);
+    assert!(view.main[1].length.is_none());
+
+    let old = &view.main[4];
+    assert!(!old.open);
+    assert_eq!(old.label, "未着手");
+    assert_eq!(old.length.as_deref(), Some("1:00:00"));
+    assert!(old.recording_missing);
+
+    let paused = &view.main[3];
+    assert_eq!(paused.state, RecordState::Failed);
+    assert_eq!(paused.end, RowEnd::Failed);
+    assert_eq!(paused.end.japanese(), "失敗");
+
+    let work = &view.work[0];
+    assert_eq!(work.state, RecordState::Running);
+    assert_eq!(work.end, RowEnd::Running { percent: 41 });
+    assert_eq!(work.end.japanese(), "文字起こし中 41%");
+
+    shelf.archive_open = true;
+    let opened = shelf.view(&data);
+    assert_eq!(ids(&opened.archive), vec![id(8)]);
+    assert!(opened.archive_open);
+    assert_eq!(opened.shown.last(), Some(&id(8)));
+
+    let data_without_run = ShelfData {
+        records: &entries,
+        labels: &labels,
+        open: Some(&open),
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let idle = shelf.view(&data_without_run);
+    assert!(idle.work.is_empty());
+    assert_eq!(
+        ids(&idle.main),
+        vec![id(5), id(2), id(3), id(4), id(6), id(1)]
+    );
+    assert_eq!(idle.main[0].state, RecordState::Paused);
+    assert_eq!(idle.main[0].end, RowEnd::Paused);
+    assert_eq!(idle.main[0].end.japanese(), "一時停止");
+}
+
+#[test]
+fn search_and_filter_rules_match_the_mock() {
+    let labels = Labels::default();
+    let records = vec![
+        stored(
+            1,
+            "2026-12-08_座談会_街の本屋",
+            LabelId::new(2),
+            9,
+            None,
+            done(),
+            false,
+        ),
+        stored(
+            2,
+            "2026-12-23_編集会議",
+            LabelId::new(1),
+            8,
+            None,
+            done(),
+            false,
+        ),
+        stored(
+            3,
+            "2026-12-18_電話取材_佐藤さん",
+            LabelId::new(2),
+            7,
+            None,
+            failed(),
+            false,
+        ),
+        stored(
+            4,
+            "2026-12-15_対談_装丁の話",
+            LabelId::new(3),
+            6,
+            None,
+            done(),
+            false,
+        ),
+        stored(
+            5,
+            "2026-12-17_定例打ち合わせ",
+            LabelId::new(1),
+            5,
+            None,
+            failed(),
+            false,
+        ),
+        stored(
+            6,
+            "2026-11-28_座談会_古書市",
+            LabelId::new(3),
+            4,
+            None,
+            done(),
+            true,
+        ),
+        stored(
+            7,
+            "2026-11-20_電話取材_印刷所",
+            LabelId::new(3),
+            3,
+            None,
+            done(),
+            true,
+        ),
+    ];
+    let entries = entries(&records);
+    let running = Running::new(id(2), 41);
+    let data = ShelfData {
+        records: &entries,
+        labels: &labels,
+        open: None,
+        running: Some(&running),
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let mut shelf = Shelf::new();
+    let view = shelf.view(&data);
+    assert_eq!(ids(&view.main), vec![id(1), id(3), id(4), id(5)]);
+    assert_eq!(ids(&view.work), vec![id(2)]);
+    assert_eq!(view.archive_count, 2);
+
+    shelf.filter.toggle_label(LabelId::new(1));
+    let one_label = shelf.view(&data);
+    assert!(one_label.narrowed);
+    assert_eq!(ids(&one_label.main), vec![id(2), id(5)]);
+    assert!(one_label.work.is_empty());
+    assert_eq!(one_label.archive_count, 0);
+    assert!(one_label.archive.is_empty());
+
+    shelf.filter.toggle_label(LabelId::new(2));
+    let two_labels = shelf.view(&data);
+    assert_eq!(ids(&two_labels.main), vec![id(1), id(2), id(3), id(5)]);
+    assert_eq!(two_labels.archive_count, 0);
+
+    shelf.filter.toggle_state(RecordState::Failed);
+    let label_and_state = shelf.view(&data);
+    assert_eq!(ids(&label_and_state.main), vec![id(3), id(5)]);
+    assert_eq!(label_and_state.archive_count, 0);
+
+    shelf.filter = Filter {
+        labels: [LabelId::new(3)].into_iter().collect(),
+        states: BTreeSet::new(),
+        search: String::new(),
+    };
+    let archive_filtered = shelf.view(&data);
+    assert_eq!(ids(&archive_filtered.main), vec![id(4)]);
+    assert_eq!(archive_filtered.archive_count, 2);
+    assert!(archive_filtered.archive.is_empty());
+    assert!(!archive_filtered.archive_open);
+    assert_eq!(archive_filtered.empty, EmptyList::None);
+    shelf.archive_open = true;
+    let archive_opened = shelf.view(&data);
+    assert_eq!(ids(&archive_opened.archive), vec![id(6), id(7)]);
+    assert!(archive_opened.archive_open);
+
+    shelf.filter = Filter {
+        labels: BTreeSet::new(),
+        states: BTreeSet::new(),
+        search: "電話".to_owned(),
+    };
+    shelf.archive_open = false;
+    let searched_archive = shelf.view(&data);
+    assert!(searched_archive.narrowed);
+    assert!(searched_archive.search_active);
+    assert_eq!(ids(&searched_archive.main), vec![id(3)]);
+    assert!(searched_archive.work.is_empty());
+    assert_eq!(searched_archive.archive_count, 1);
+    assert_eq!(ids(&searched_archive.archive), vec![id(7)]);
+    assert!(searched_archive.archive_open);
+    assert_eq!(searched_archive.main[0].marks, vec![11..17]);
+
+    shelf.filter.search = "会議".to_owned();
+    let searched_running = shelf.view(&data);
+    assert_eq!(ids(&searched_running.main), vec![id(2)]);
+    assert!(searched_running.work.is_empty());
+    assert_eq!(searched_running.archive_count, 0);
+    assert!(!searched_running.archive_open);
+
+    shelf.filter.search = "2026 座談会".to_owned();
+    let two_terms = shelf.view(&data);
+    assert_eq!(ids(&two_terms.main), vec![id(1)]);
+    assert_eq!(ids(&two_terms.archive), vec![id(6)]);
+
+    shelf.filter.search = "２０２６-12-19".to_owned();
+    assert_eq!(shelf.view(&data).empty, EmptyList::NoMatches);
+
+    shelf.filter.search = "未着手".to_owned();
+    assert_eq!(shelf.view(&data).empty, EmptyList::NoMatches);
+
+    shelf.filter.search = "　 ".to_owned();
+    let blank_search = shelf.view(&data);
+    assert!(!blank_search.narrowed);
+    assert!(!blank_search.search_active);
+
+    shelf.filter.search = "ｄ2026-99".to_owned();
+    let nothing = shelf.view(&data);
+    assert_eq!(nothing.empty, EmptyList::NoMatches);
+    assert!(nothing.main.is_empty());
+    assert!(nothing.archive.is_empty());
+}
+
+#[test]
+fn filter_counts_ignore_their_own_group_and_archived_records() {
+    let labels = Labels::default();
+    let records = vec![
+        stored(1, "a done", LabelId::new(2), 9, None, done(), false),
+        stored(2, "b running", LabelId::new(1), 8, None, done(), false),
+        stored(3, "c failed", LabelId::new(2), 7, None, failed(), false),
+        stored(4, "d failed", LabelId::new(1), 6, None, failed(), false),
+        stored(
+            5,
+            "e paused",
+            LabelId::new(3),
+            5,
+            None,
+            interrupted(),
+            false,
+        ),
+        stored(
+            6,
+            "f archived failed",
+            LabelId::new(1),
+            4,
+            None,
+            failed(),
+            true,
+        ),
+    ];
+    let entries = entries(&records);
+    let running = Running::new(id(2), 41);
+    let data = ShelfData {
+        records: &entries,
+        labels: &labels,
+        open: None,
+        running: Some(&running),
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let shelf = Shelf {
+        filter: Filter {
+            labels: [LabelId::new(1), LabelId::new(2)].into_iter().collect(),
+            states: [RecordState::Failed].into_iter().collect(),
+            search: String::new(),
+        },
+        archive_open: false,
+    };
+    let counts = shelf.counts(&data);
+    assert_eq!(counts.label(&LabelId::new(1)), 1);
+    assert_eq!(counts.label(&LabelId::new(2)), 1);
+    assert_eq!(counts.label(&LabelId::new(3)), 0);
+    assert_eq!(counts.state(RecordState::Running), 1);
+    assert_eq!(counts.state(RecordState::Paused), 0);
+    assert_eq!(counts.state(RecordState::Failed), 2);
+    assert_eq!(counts.state(RecordState::Done), 1);
+
+    let searched = Shelf {
+        filter: Filter {
+            labels: [LabelId::new(1), LabelId::new(2)].into_iter().collect(),
+            states: [RecordState::Failed].into_iter().collect(),
+            search: "failed".to_owned(),
+        },
+        archive_open: false,
+    };
+    let searched_counts = searched.counts(&data);
+    assert_eq!(searched_counts.label(&LabelId::new(1)), 1);
+    assert_eq!(searched_counts.label(&LabelId::new(2)), 1);
+    assert_eq!(searched_counts.state(RecordState::Failed), 2);
+    assert_eq!(searched_counts.state(RecordState::Running), 0);
+
+    let all = Shelf::new();
+    let all_counts = all.counts(&data);
+    assert_eq!(all_counts.label(&LabelId::new(1)), 2);
+    assert_eq!(all_counts.label(&LabelId::new(2)), 2);
+    assert_eq!(all_counts.label(&LabelId::new(3)), 1);
+    assert_eq!(all_counts.state(RecordState::Running), 1);
+    assert_eq!(all_counts.state(RecordState::Paused), 1);
+    assert_eq!(all_counts.state(RecordState::Failed), 2);
+    assert_eq!(all_counts.state(RecordState::Done), 1);
+}
+
+#[test]
+fn filter_toggles_and_clears_by_groups() {
+    let mut filter = Filter::new();
+    assert!(!filter.is_filtered());
+    assert!(!filter.is_narrowed());
+    filter.toggle_label(LabelId::new(1));
+    filter.toggle_label(LabelId::new(2));
+    assert_eq!(
+        filter.labels,
+        [LabelId::new(1), LabelId::new(2)].into_iter().collect()
+    );
+    filter.toggle_label(LabelId::new(1));
+    assert_eq!(filter.labels, [LabelId::new(2)].into_iter().collect());
+    filter.toggle_state(RecordState::Paused);
+    filter.toggle_state(RecordState::Done);
+    filter.toggle_state(RecordState::Paused);
+    assert_eq!(filter.states, [RecordState::Done].into_iter().collect());
+    assert!(filter.is_filtered());
+    assert!(filter.is_narrowed());
+    let names: Vec<&str> = RecordState::ALL
+        .iter()
+        .map(|state| state.japanese())
+        .collect();
+    assert_eq!(
+        names,
+        ["文字起こし中", "一時停止", "失敗", "文字起こし済み"]
+    );
+    assert_eq!(RowEnd::Running { percent: 7 }.japanese(), "文字起こし中 7%");
+    assert_eq!(RowEnd::Paused.japanese(), "一時停止");
+    assert_eq!(RowEnd::Failed.japanese(), "失敗");
+    assert_eq!(RowEnd::Time("昨日".to_owned()).japanese(), "昨日");
+}
+
+#[test]
+fn marks_are_byte_ranges_on_character_borders_covering_found_words() {
+    assert_eq!(highlight_ranges("会議の会議", "会議"), vec![0..6, 9..15]);
+    assert_eq!(
+        highlight_ranges("2026-12-19_読書会", "2026 読書会"),
+        vec![0..4, 11..20]
+    );
+    assert_eq!(highlight_ranges("２０２６年", "2026"), vec![0..12]);
+    assert_eq!(highlight_ranges("ｶﾞｯｺｳ", "ガッコウ"), vec![0..15]);
+    assert_eq!(highlight_ranges("xｱｲｳy", "アイウ"), vec![1..10]);
+    assert_eq!(highlight_ranges("会議録音", "会議 録音"), vec![0..12]);
+    assert_eq!(highlight_ranges("aaaa", "aa"), vec![0..4]);
+    assert_eq!(highlight_ranges("ABC", "abc"), vec![0..3]);
+    assert_eq!(highlight_ranges("会議", ""), Vec::<Range<usize>>::new());
+    assert_eq!(highlight_ranges("会議", "　 "), Vec::<Range<usize>>::new());
+    assert_eq!(highlight_ranges("会議", "電話"), Vec::<Range<usize>>::new());
+    for (name, search) in [
+        ("会議の会議", "会議"),
+        ("2026-12-19_読書会", "2026 読書会"),
+        ("ｶﾞｯｺｳx", "ガッコウ"),
+    ] {
+        for found in highlight_ranges(name, search) {
+            assert!(name.is_char_boundary(found.start));
+            assert!(name.is_char_boundary(found.end));
+            assert!(found.start < found.end);
+        }
+    }
+}
+
+#[test]
+fn next_and_previous_wrap_in_the_shown_order() {
+    let labels = Labels::default();
+    let records = vec![
+        stored(1, "one", LabelId::new(1), 3, None, done(), false),
+        stored(2, "two", LabelId::new(1), 2, None, done(), false),
+        stored(3, "three", LabelId::new(1), 1, None, done(), false),
+        stored(4, "archived", LabelId::new(1), 4, None, done(), true),
+    ];
+    let entries = entries(&records);
+    let data = ShelfData {
+        records: &entries,
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let mut shelf = Shelf::new();
+    let view = shelf.view(&data);
+    assert_eq!(view.shown, vec![id(1), id(2), id(3)]);
+    assert_eq!(view.next_record(Some(&id(1))), Some(&id(2)));
+    assert_eq!(view.next_record(Some(&id(3))), Some(&id(1)));
+    assert_eq!(view.previous_record(Some(&id(1))), Some(&id(3)));
+    assert_eq!(view.previous_record(Some(&id(2))), Some(&id(1)));
+    assert_eq!(view.next_record(None), Some(&id(1)));
+    assert_eq!(view.previous_record(None), Some(&id(3)));
+    assert_eq!(view.next_record(Some(&id(99))), Some(&id(1)));
+    assert_eq!(view.previous_record(Some(&id(99))), Some(&id(3)));
+
+    shelf.archive_open = true;
+    let opened = shelf.view(&data);
+    assert_eq!(opened.shown, vec![id(1), id(2), id(3), id(4)]);
+    assert_eq!(opened.next_record(Some(&id(3))), Some(&id(4)));
+
+    let empty_data = ShelfData {
+        records: &[],
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let empty = shelf.view(&empty_data);
+    assert_eq!(empty.next_record(None), None);
+    assert_eq!(empty.previous_record(None), None);
+}
+
+#[test]
+fn focus_moves_to_the_neighbour_when_the_focused_row_disappears() {
+    let before = vec![id(1), id(2), id(3)];
+    assert_eq!(
+        focus_after_leaving(&before, &id(2), &[id(1), id(3)]),
+        Some(id(3))
+    );
+    assert_eq!(
+        focus_after_leaving(&before, &id(3), &[id(1), id(2)]),
+        Some(id(2))
+    );
+    assert_eq!(
+        focus_after_leaving(&before, &id(1), &[id(2), id(3)]),
+        Some(id(2))
+    );
+    assert_eq!(
+        focus_after_leaving(&before, &id(99), &[id(2), id(3)]),
+        Some(id(2))
+    );
+    assert_eq!(focus_after_leaving(&before, &id(2), &before.clone()), None);
+    assert_eq!(focus_after_leaving(&before, &id(2), &[]), None);
+    assert_eq!(focus_after_leaving(&[], &id(2), &[id(3)]), Some(id(3)));
+
+    let labels = Labels::default();
+    let all = vec![
+        stored(1, "one", LabelId::new(1), 3, None, done(), false),
+        stored(2, "two", LabelId::new(1), 2, None, done(), false),
+        stored(3, "three", LabelId::new(1), 1, None, done(), false),
+    ];
+    let remaining = vec![all[0].clone(), all[2].clone()];
+    let all_entries = entries(&all);
+    let remaining_entries = entries(&remaining);
+    let before_view = Shelf::new().view(&ShelfData {
+        records: &all_entries,
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    });
+    let after_view = Shelf::new().view(&ShelfData {
+        records: &remaining_entries,
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    });
+    assert_eq!(
+        before_view.focus_after_leaving(&id(2), &after_view),
+        Some(id(3))
+    );
+}
+
+#[test]
+fn empty_lists_say_which_kind_of_empty_they_are() {
+    let labels = Labels::default();
+    let empty_entries: Vec<ShelfRecord<'_>> = Vec::new();
+    let data = ShelfData {
+        records: &empty_entries,
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let shelf = Shelf::new();
+    let view = shelf.view(&data);
+    assert_eq!(view.empty, EmptyList::NoRecords);
+    assert!(view.main.is_empty());
+    assert_eq!(view.archive_count, 0);
+
+    let records = vec![stored(
+        1,
+        "archived",
+        LabelId::new(1),
+        1,
+        None,
+        done(),
+        true,
+    )];
+    let entries = entries(&records);
+    let data = ShelfData {
+        records: &entries,
+        labels: &labels,
+        open: None,
+        running: None,
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let only_archive = shelf.view(&data);
+    assert_eq!(only_archive.empty, EmptyList::NoRecords);
+    assert_eq!(only_archive.archive_count, 1);
+
+    let filtered = Shelf {
+        filter: Filter {
+            labels: [LabelId::new(2)].into_iter().collect(),
+            ..Filter::default()
+        },
+        archive_open: false,
+    };
+    assert_eq!(filtered.view(&data).empty, EmptyList::NoMatches);
+}
+
+fn reference_marks(name: &str, search: &str) -> Vec<Range<usize>> {
+    let (chars, sources) = fold_with_sources(name);
+    let terms = term_list(search);
+    let mut hit = vec![false; chars.len()];
+    for start in 0..chars.len() {
+        for end in start + 1..=chars.len() {
+            if terms.iter().any(|term| chars[start..end] == term[..]) {
+                for marked in &mut hit[start..end] {
+                    *marked = true;
+                }
+            }
+        }
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (index, marked) in hit.iter().enumerate() {
+        if !marked {
+            continue;
+        }
+        let (start, end) = sources[index];
+        match ranges.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => ranges.push(start..end),
+        }
+    }
+    ranges
+}
+
+#[derive(Clone, Debug)]
+struct Case {
+    id: RecordId,
+    name: String,
+    label: LabelId,
+    edited: u64,
+    length: Option<SamplePos>,
+    status: RecordStatus,
+    archived: bool,
+    missing: bool,
+    edited_local: LocalTime,
+}
+
+fn name_text() -> impl Strategy<Value = String> {
+    let pieces = prop_oneof![
+        Just("会議".to_owned()),
+        Just("録音".to_owned()),
+        Just("2026".to_owned()),
+        Just("２０２６".to_owned()),
+        Just("ｱｲｳ".to_owned()),
+        Just("アイウ".to_owned()),
+        Just("ｶﾞ".to_owned()),
+        Just("ガ".to_owned()),
+        Just("電話".to_owned()),
+        Just("ABC".to_owned()),
+        Just("abc".to_owned()),
+        Just("_".to_owned()),
+        Just("-".to_owned()),
+        Just(" ".to_owned()),
+        Just("　".to_owned()),
+    ];
+    prop_oneof![
+        proptest::collection::vec(pieces, 0..7).prop_map(|parts| parts.concat()),
+        proptest::collection::vec(any::<char>(), 0..if cfg!(miri) { 3 } else { 12 })
+            .prop_map(|chars| chars.into_iter().collect()),
+    ]
+}
+
+fn label_pick() -> impl Strategy<Value = LabelId> {
+    prop_oneof![
+        Just(LabelId::new(1)),
+        Just(LabelId::new(2)),
+        Just(LabelId::new(3)),
+        Just(LabelId::new(9)),
+    ]
+}
+
+fn status_pick() -> impl Strategy<Value = RecordStatus> {
+    prop_oneof![Just(interrupted()), Just(failed()), Just(done()),]
+}
+
+fn local_pick() -> impl Strategy<Value = LocalTime> {
+    (2024_i32..=2027, 1_u8..=12, 1_u8..=28, 0_u8..24, 0_u8..60).prop_map(
+        |(year, month, day, hour, minute)| LocalTime::new(year, month, day, hour, minute, 0),
+    )
+}
+
+fn case_strategy() -> impl Strategy<Value = Vec<Case>> {
+    proptest::collection::vec(
+        (
+            name_text(),
+            label_pick(),
+            any::<u64>(),
+            prop::option::of(0_u64..10_000),
+            status_pick(),
+            any::<bool>(),
+            any::<bool>(),
+            local_pick(),
+        ),
+        0..=if cfg!(miri) { 3 } else { 7 },
+    )
+    .prop_map(|items| {
+        items
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, (name, label, edited, length, status, archived, missing, local))| Case {
+                    id: id(index as u32 + 1),
+                    name,
+                    label,
+                    edited,
+                    length: length.map(SamplePos::new),
+                    status,
+                    archived,
+                    missing,
+                    edited_local: local,
+                },
+            )
+            .collect()
+    })
+}
+
+fn filter_strategy() -> impl Strategy<Value = Filter> {
+    (
+        proptest::collection::vec(any::<bool>(), 3),
+        proptest::collection::vec(any::<bool>(), 4),
+        name_text(),
+    )
+        .prop_map(|(labels, states, search)| Filter {
+            labels: labels
+                .into_iter()
+                .enumerate()
+                .filter(|(_, chosen)| *chosen)
+                .map(|(index, _)| LabelId::new(index as u64 + 1))
+                .collect(),
+            states: states
+                .into_iter()
+                .enumerate()
+                .filter(|(_, chosen)| *chosen)
+                .map(|(index, _)| RecordState::ALL[index])
+                .collect(),
+            search,
+        })
+}
+
+proptest! {
+    #![proptest_config(test_config())]
+
+    #[test]
+    fn view_and_counts_match_a_plain_reference(
+        cases in case_strategy(),
+        filter in filter_strategy(),
+        archive_open in any::<bool>(),
+        open_index in prop::option::of(0_usize..10),
+        running_index in prop::option::of(0_usize..10),
+        percent in 0_u8..=120,
+    ) {
+        let labels = Labels::default();
+        let records: Vec<Stored> = cases
+            .iter()
+            .map(|case| {
+                (
+                    case.id.clone(),
+                    make_record(
+                        &case.name,
+                        case.label,
+                        case.edited,
+                        case.length,
+                        case.status.clone(),
+                        case.archived,
+                    ),
+                    case.edited_local,
+                    case.missing,
+                )
+            })
+            .collect();
+        let mut entries = entries(&records);
+        for (entry, case) in entries.iter_mut().zip(&cases) {
+            entry.recording_missing = case.missing;
+        }
+        let running = running_index
+            .and_then(|index| cases.get(index))
+            .map(|case| Running::new(case.id.clone(), percent));
+        let open = open_index.and_then(|index| cases.get(index)).map(|case| &case.id);
+        let now = local(2026, 12, 24, 15, 10);
+        let data = ShelfData {
+            records: &entries,
+            labels: &labels,
+            open,
+            running: running.as_ref(),
+            now,
+        };
+        let shelf = Shelf { filter: filter.clone(), archive_open };
+        let view = shelf.view(&data);
+        let counts = shelf.counts(&data);
+
+        let terms = term_list(&filter.search);
+        let search_active = !terms.is_empty();
+        let filtered = !filter.labels.is_empty() || !filter.states.is_empty();
+        let narrowed = filtered || search_active;
+        let resolve = |label: &LabelId| labels.resolve(label);
+        let ref_state = |case: &Case| {
+            if running.as_ref().is_some_and(|running| running.id == case.id) {
+                RecordState::Running
+            } else {
+                match case.status {
+                    RecordStatus::Interrupted { .. } => RecordState::Paused,
+                    RecordStatus::Failed { .. } => RecordState::Failed,
+                    RecordStatus::Done { .. } => RecordState::Done,
+                }
+            }
+        };
+        let effective_archived = |case: &Case| {
+            case.archived && !running.as_ref().is_some_and(|running| running.id == case.id)
+        };
+        let folded = |case: &Case| fold_with_sources(&case.name).0;
+        let matches_filter = |case: &Case| {
+            let label = resolve(&case.label);
+            (filter.labels.is_empty() || filter.labels.contains(&label))
+                && (filter.states.is_empty() || filter.states.contains(&ref_state(case)))
+                && matches_terms(&folded(case), &terms)
+        };
+        let mut live: Vec<&Case> = cases.iter().filter(|case| !effective_archived(case)).collect();
+        let mut archived: Vec<&Case> = cases.iter().filter(|case| effective_archived(case)).collect();
+        let recent = |left: &Case, right: &Case| {
+            right.edited.cmp(&left.edited).then_with(|| left.id.cmp(&right.id))
+        };
+        live.sort_by(|left, right| recent(left, right));
+        archived.sort_by(|left, right| recent(left, right));
+
+        let expected_main: Vec<&Case>;
+        let expected_work: Vec<&Case>;
+        let expected_archive: Vec<&Case>;
+        let expected_archive_count: usize;
+        let expected_archive_open: bool;
+        let expected_empty: EmptyList;
+        if narrowed {
+            expected_main = live.iter().copied().filter(|case| matches_filter(case)).collect();
+            let matching: Vec<&Case> = archived.iter().copied().filter(|case| matches_filter(case)).collect();
+            expected_archive_count = matching.len();
+            expected_archive_open = if search_active {
+                !matching.is_empty()
+            } else {
+                archive_open
+            };
+            expected_archive = if expected_archive_open { matching } else { Vec::new() };
+            expected_work = Vec::new();
+            expected_empty = if expected_main.is_empty() && expected_archive_count == 0 {
+                EmptyList::NoMatches
+            } else {
+                EmptyList::None
+            };
+        } else {
+            expected_main = live
+                .iter()
+                .copied()
+                .filter(|case| !running.as_ref().is_some_and(|running| running.id == case.id))
+                .collect();
+            expected_work = running
+                .as_ref()
+                .and_then(|running| cases.iter().find(|case| case.id == running.id))
+                .into_iter()
+                .collect();
+            expected_archive_count = archived.len();
+            expected_archive_open = archive_open;
+            expected_archive = if archive_open { archived } else { Vec::new() };
+            expected_empty = if expected_main.is_empty() {
+                EmptyList::NoRecords
+            } else {
+                EmptyList::None
+            };
+        }
+        let id_list = |cases: &[&Case]| -> Vec<RecordId> {
+            cases.iter().map(|case| case.id.clone()).collect()
+        };
+        prop_assert_eq!(ids(&view.main), id_list(&expected_main));
+        prop_assert_eq!(ids(&view.work), id_list(&expected_work));
+        prop_assert_eq!(ids(&view.archive), id_list(&expected_archive));
+        prop_assert_eq!(view.archive_count, expected_archive_count);
+        prop_assert_eq!(view.archive_open, expected_archive_open);
+        prop_assert_eq!(view.narrowed, narrowed);
+        prop_assert_eq!(view.search_active, search_active);
+        prop_assert_eq!(view.empty, expected_empty);
+
+        let mut seen = BTreeSet::new();
+        for row in view.main.iter().chain(&view.work).chain(&view.archive) {
+            prop_assert!(seen.insert(row.id.clone()), "a record appeared twice");
+            let case = cases.iter().find(|case| case.id == row.id).expect("known row");
+            prop_assert_eq!(&row.name, &case.name);
+            prop_assert_eq!(row.marks.clone(), reference_marks(&case.name, &filter.search));
+            for range in &row.marks {
+                prop_assert!(case.name.is_char_boundary(range.start));
+                prop_assert!(case.name.is_char_boundary(range.end));
+            }
+            prop_assert_eq!(row.open, open.is_some_and(|id| *id == case.id));
+            prop_assert_eq!(row.label_id, resolve(&case.label));
+            prop_assert_eq!(&row.label, labels.name_of(&row.label_id));
+            prop_assert_eq!(row.length.clone(), case.length.map(duration_text));
+            prop_assert_eq!(row.recording_missing, case.missing);
+            prop_assert_eq!(row.state, ref_state(case));
+            let end = match ref_state(case) {
+                RecordState::Running => RowEnd::Running {
+                    percent: running.as_ref().map_or(0, |running| running.percent.min(100)),
+                },
+                RecordState::Paused => RowEnd::Paused,
+                RecordState::Failed => RowEnd::Failed,
+                RecordState::Done => RowEnd::Time(time_text(now, case.edited_local)),
+            };
+            prop_assert_eq!(row.end.clone(), end);
+        }
+        for row in view.main.iter().chain(&view.work).chain(&view.archive) {
+            prop_assert!(view.shown.contains(&row.id));
+        }
+        let mut expected_shown = id_list(&expected_main);
+        expected_shown.extend(id_list(&expected_work));
+        expected_shown.extend(id_list(&expected_archive));
+        prop_assert_eq!(view.shown, expected_shown);
+
+        for label in labels.entries() {
+            let expected = cases
+                .iter()
+                .filter(|case| {
+                    !effective_archived(case)
+                        && resolve(&case.label) == label.id
+                        && (filter.states.is_empty() || filter.states.contains(&ref_state(case)))
+                        && matches_terms(&folded(case), &terms)
+                })
+                .count();
+            prop_assert_eq!(counts.label(&label.id), expected);
+        }
+        for state in RecordState::ALL {
+            let expected = cases
+                .iter()
+                .filter(|case| {
+                    !effective_archived(case)
+                        && ref_state(case) == state
+                        && (filter.labels.is_empty() || filter.labels.contains(&resolve(&case.label)))
+                        && matches_terms(&folded(case), &terms)
+                })
+                .count();
+            prop_assert_eq!(counts.state(state), expected);
+        }
+    }
+
+    #[test]
+    fn marks_always_lie_on_character_borders_and_cover_every_found_word(
+        name in name_text(),
+        search in name_text(),
+    ) {
+        let found = highlight_ranges(&name, &search);
+        let terms = term_list(&search);
+        let (chars, sources) = fold_with_sources(&name);
+        let mut marked = vec![false; name.len()];
+        for range in &found {
+            prop_assert!(name.is_char_boundary(range.start));
+            prop_assert!(name.is_char_boundary(range.end));
+            prop_assert!(range.start < range.end);
+            for marked_byte in marked.iter_mut().take(range.end).skip(range.start) {
+                *marked_byte = true;
+            }
+        }
+        for start in 0..chars.len() {
+            for term in &terms {
+                let end = start + term.len();
+                if end <= chars.len() && chars[start..end] == term[..] {
+                    for &(byte_start, byte_end) in sources.iter().take(end).skip(start) {
+                        for marked_byte in marked.iter_mut().take(byte_end).skip(byte_start) {
+                            prop_assert!(*marked_byte, "found word was not marked");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_record_is_in_exactly_one_place(
+        cases in case_strategy(),
+        filter in filter_strategy(),
+        archive_open in any::<bool>(),
+        running_index in prop::option::of(0_usize..10),
+        percent in 0_u8..=100,
+    ) {
+        let labels = Labels::default();
+        let records: Vec<Stored> = cases
+            .iter()
+            .map(|case| {
+                (
+                    case.id.clone(),
+                    make_record(
+                        &case.name,
+                        case.label,
+                        case.edited,
+                        case.length,
+                        case.status.clone(),
+                        case.archived,
+                    ),
+                    case.edited_local,
+                    case.missing,
+                )
+            })
+            .collect();
+        let entries = entries(&records);
+        let running = running_index
+            .and_then(|index| cases.get(index))
+            .map(|case| Running::new(case.id.clone(), percent));
+        let data = ShelfData {
+            records: &entries,
+            labels: &labels,
+            open: None,
+            running: running.as_ref(),
+            now: local(2026, 12, 24, 15, 10),
+        };
+        let shelf = Shelf { filter, archive_open };
+        let view = shelf.view(&data);
+        let mut seen = BTreeSet::new();
+        for row in view.main.iter().chain(&view.work).chain(&view.archive) {
+            prop_assert!(seen.insert(row.id.clone()), "the same record appeared twice");
+            prop_assert!(cases.iter().any(|case| case.id == row.id));
+        }
+        for case in &cases {
+            let rows = view
+                .main
+                .iter()
+                .chain(&view.work)
+                .chain(&view.archive)
+                .filter(|row| row.id == case.id)
+                .count();
+            prop_assert!(rows <= 1);
+        }
+        if !view.narrowed {
+            let mut shown_live = BTreeSet::new();
+            for row in view.main.iter().chain(&view.work) {
+                let case = cases.iter().find(|case| case.id == row.id).expect("known");
+                let running_here = running.as_ref().is_some_and(|running| running.id == case.id);
+                prop_assert!(!case.archived || running_here);
+                prop_assert!(shown_live.insert(row.id.clone()));
+            }
+            for case in cases.iter().filter(|case| !case.archived || running.as_ref().is_some_and(|r| r.id == case.id)) {
+                prop_assert!(shown_live.contains(&case.id));
+            }
+        }
+    }
+}
