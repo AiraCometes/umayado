@@ -2364,6 +2364,10 @@ fn label_rename_does_not_save_the_enter_that_ends_ime_conversion() {
     runtime.update(|state, tx| state.open_label_dialog(None, tx));
     settle(&mut runtime, 4);
     let first = LabelId::new(1);
+    runtime.update(|state, _| {
+        state.label_edit_mut(first).replace_text("変更");
+    });
+    settle(&mut runtime, 2);
     runtime.ime(rune::Ime::Preedit(
         "へんこう".to_owned(),
         Some((0, 12)),
@@ -2586,4 +2590,18 @@ fn pressing_a_row_sets_the_press_fill_behind_the_faded_name() {
         runtime.state.open_record.is_none(),
         "cancelled press opened the row"
     );
+}
+
+#[test]
+fn row_label_and_more_buttons_are_named_buttons_in_the_accessibility_tree() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let tree = runtime.accessibility_json();
+    let label = a11y_find(&tree, &sidebar::row_label_key(&reading)).expect("label button");
+    assert_eq!(label["role"], "button");
+    assert_eq!(label["name"], "ラベル 確認待ち");
+    let more = a11y_find(&tree, &sidebar::row_more_key(&reading)).expect("more button");
+    assert_eq!(more["role"], "button");
+    assert_eq!(more["name"], "この記録の操作");
 }

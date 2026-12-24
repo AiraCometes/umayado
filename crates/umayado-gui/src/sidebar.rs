@@ -847,12 +847,14 @@ fn row_label_button(item: &Row, t: &SemanticTokens) -> El {
                 .color(color(t.ink_secondary))
                 .min_w(0.0)
                 .shrink()
-                .truncate_fade(),
+                .truncate_fade()
+                .a11y_hidden(),
         )
         .child(
             text("▼")
                 .font(TextStyle::new(7.0, 500.0).lh(18.0))
-                .color(color(t.ink_secondary)),
+                .color(color(t.ink_secondary))
+                .a11y_hidden(),
         )
 }
 
@@ -912,7 +914,8 @@ fn list_row_el(
     )
     .w_full()
     .min_w(0.0)
-    .mr(5.0);
+    .mr(5.0)
+    .a11y_hidden();
     let mut second = row()
         .w_full()
         .h(18.0)
@@ -927,7 +930,8 @@ fn list_row_el(
             text(length.clone())
                 .key("row-length")
                 .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                .color(color(t.ink_muted)),
+                .color(color(t.ink_muted))
+                .a11y_hidden(),
         );
     }
     if item.recording_missing {
@@ -935,7 +939,8 @@ fn list_row_el(
             text("録音なし")
                 .key("recording-missing")
                 .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                .color(color(t.warning)),
+                .color(color(t.warning))
+                .a11y_hidden(),
         );
     }
     second = second.child(spacer().key("row-spacer"));
@@ -944,12 +949,7 @@ fn list_row_el(
         row_more_button(&item.id, &t),
         held,
     ));
-    let content = col()
-        .w_full()
-        .min_w(0.0)
-        .a11y_hidden()
-        .child(name)
-        .child(second);
+    let content = col().w_full().min_w(0.0).child(name).child(second);
     let id = item.id.clone();
     let focus_id = id.clone();
     let blur_id = id.clone();
