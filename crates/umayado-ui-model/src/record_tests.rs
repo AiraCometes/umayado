@@ -6,6 +6,7 @@ use super::{
     RecordStatus, RowKey, RunModels, SkippedAudio, escape, name_from_recording, unescape,
 };
 use crate::protocol::JobPath;
+use crate::session::Failure;
 use crate::test_config;
 
 fn path(text: &str) -> JobPath {
@@ -56,6 +57,13 @@ fn run_models() -> impl Strategy<Value = RunModels> {
     })
 }
 
+fn failure() -> impl Strategy<Value = Failure> {
+    prop_oneof![
+        text().prop_map(Failure::Refused),
+        prop::option::of(any::<i32>()).prop_map(|code| Failure::Crashed { code }),
+    ]
+}
+
 fn status() -> impl Strategy<Value = RecordStatus> {
     prop_oneof![
         (any::<u64>(), any::<u64>()).prop_map(|(reached, settled)| {
@@ -64,7 +72,13 @@ fn status() -> impl Strategy<Value = RecordStatus> {
                 settled: SamplePos::new(settled),
             }
         }),
-        text().prop_map(|reason| RecordStatus::Failed { reason }),
+        (failure(), any::<u64>(), any::<u64>()).prop_map(|(failure, reached, settled)| {
+            RecordStatus::Failed {
+                failure,
+                reached: SamplePos::new(reached),
+                settled: SamplePos::new(settled),
+            }
+        }),
         (
             any::<u64>(),
             any::<u64>(),
@@ -502,6 +516,66 @@ fn interrupted_status_keeps_reached_and_settled() {
 }
 
 #[test]
+fn failed_status_keeps_how_it_failed_and_how_far_it_got() {
+    let mut record = record_for_interrupted();
+    for failure in [
+        Failure::Refused("理由\n".to_owned()),
+        Failure::Crashed { code: Some(3) },
+        Failure::Crashed { code: Some(-1) },
+        Failure::Crashed { code: None },
+    ] {
+        record.status = RecordStatus::Failed {
+            failure: failure.clone(),
+            reached: SamplePos::new(48_000),
+            settled: SamplePos::new(32_000),
+        };
+        let decoded = Record::decode(&record.encode()).expect("decode failed");
+        assert_eq!(decoded, record);
+        assert_eq!(
+            decoded.status,
+            RecordStatus::Failed {
+                failure,
+                reached: SamplePos::new(48_000),
+                settled: SamplePos::new(32_000),
+            }
+        );
+    }
+    let mut crashed = record_for_interrupted();
+    crashed.status = RecordStatus::Failed {
+        failure: Failure::Crashed { code: Some(7) },
+        reached: SamplePos::new(1),
+        settled: SamplePos::new(2),
+    };
+    let encoded = crashed.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    for (from, to) in [
+        ("failed.kind=crashed", "failed.kind=other"),
+        ("failed.code.present=true", "failed.code.present=false"),
+        ("failed.code=7", "failed.code=x"),
+        ("failed.code=7", "failed.code=999999999999"),
+        ("failed.reached=1", "failed.reached=x"),
+        ("failed.settled=2\n", ""),
+    ] {
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body, "{from}");
+        assert!(
+            Record::decode(&super::sign(changed)).is_err(),
+            "{from} -> {to} decoded"
+        );
+    }
+    let changed = body.replace("failed.kind=crashed", "failed.kind=refused");
+    assert!(Record::decode(&super::sign(changed)).is_err());
+    assert_eq!(super::parse_i32(""), None);
+    assert_eq!(super::parse_i32("-"), None);
+    assert_eq!(super::parse_i32("+1"), None);
+    assert_eq!(super::parse_i32("1a"), None);
+    assert_eq!(super::parse_i32("2147483648"), None);
+    assert_eq!(super::parse_i32("12"), Some(12));
+    assert_eq!(super::parse_i32("-12"), Some(-12));
+    assert_eq!(super::parse_i32("-2147483648"), Some(i32::MIN));
+}
+
+#[test]
 fn rebuilt_labels_keep_defaults_record_ids_and_next_id() {
     let labels = Labels::rebuilt([
         LabelId::new(7),
@@ -830,7 +904,9 @@ fn cut_or_altered_record_text_never_gives_a_wrong_record() {
         archived: false,
         last_viewed_row: None,
         status: RecordStatus::Failed {
-            reason: "理由\n".to_owned(),
+            failure: Failure::Refused("理由\n".to_owned()),
+            reached: SamplePos::new(9),
+            settled: SamplePos::new(5),
         },
     };
     let text = record.encode();

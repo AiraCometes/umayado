@@ -6,6 +6,7 @@ use umayado_core::SamplePos;
 use super::*;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection};
 use crate::record::{LabelId, Labels, Record, RecordId, RecordStatus};
+use crate::session::Failure;
 use crate::settings::RunModels;
 use crate::test_config;
 
@@ -46,7 +47,9 @@ fn interrupted() -> RecordStatus {
 
 fn failed() -> RecordStatus {
     RecordStatus::Failed {
-        reason: "理由".to_owned(),
+        failure: Failure::Refused("理由".to_owned()),
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
     }
 }
 
@@ -782,9 +785,9 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
         done(),
         true,
     )];
-    let entries = entries(&records);
+    let archive_entries = entries(&records);
     let data = ShelfData {
-        records: &entries,
+        records: &archive_entries,
         labels: &labels,
         open: None,
         running: None,
@@ -802,6 +805,29 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
         archive_open: false,
     };
     assert_eq!(filtered.view(&data).empty, EmptyList::NoMatches);
+
+    let running_only = vec![stored(
+        2,
+        "running",
+        LabelId::new(1),
+        2,
+        None,
+        interrupted(),
+        false,
+    )];
+    let running_entries = entries(&running_only);
+    let running = Running::new(id(2), 20);
+    let data = ShelfData {
+        records: &running_entries,
+        labels: &labels,
+        open: None,
+        running: Some(&running),
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let running_view = shelf.view(&data);
+    assert!(running_view.main.is_empty());
+    assert_eq!(ids(&running_view.work), vec![id(2)]);
+    assert_eq!(running_view.empty, EmptyList::None);
 }
 
 fn reference_marks(name: &str, search: &str) -> Vec<Range<usize>> {
@@ -1067,7 +1093,7 @@ proptest! {
             expected_archive_count = archived.len();
             expected_archive_open = archive_open;
             expected_archive = if archive_open { archived } else { Vec::new() };
-            expected_empty = if expected_main.is_empty() {
+            expected_empty = if expected_main.is_empty() && expected_work.is_empty() {
                 EmptyList::NoRecords
             } else {
                 EmptyList::None

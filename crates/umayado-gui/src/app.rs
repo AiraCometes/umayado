@@ -14,7 +14,7 @@ use rune::{
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
-use umayado_ui_model::eta::{EtaEstimator, ProgressSnapshot};
+use umayado_ui_model::eta::{EtaEstimator, Progress, ProgressSnapshot};
 use umayado_ui_model::layout::{
     FontConfig, FontMetricsKey, LabelStyle, LayoutMetrics, RowLook, STRIP_HEIGHT_PX,
     TOOLBAR_HEIGHT_PX, ViewPreset,
@@ -24,17 +24,19 @@ use umayado_ui_model::listen::{
     Unplayable, seek_time,
 };
 use umayado_ui_model::projection::{
-    DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
+    DisplayRow, Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
 use umayado_ui_model::protocol::{
     JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
 };
+use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus, name_from_recording};
 use umayado_ui_model::session::{
-    Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
+    Banner, Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
 };
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
+use umayado_ui_model::shelf::{Running, Shelf, ShelfData, ShelfRecord, ShelfView};
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
     Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
@@ -43,6 +45,7 @@ use umayado_ui_model::theme::{
 use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
 use crate::demo_data;
+use crate::records::{RecordEdit, RecordStore, RecordsOrigin, now_ms};
 use crate::settings_file;
 
 const MASTER_FONT: (f32, f32) = (13.0, 500.0);
@@ -93,6 +96,8 @@ pub(crate) enum ActiveScreen {
 enum Notice {
     Banner,
     Failure,
+    Record,
+    Library,
     Settings,
     Local,
 }
@@ -430,7 +435,15 @@ pub(crate) struct UiState {
     output_name_edit: TextEdit,
     output_name_synced: String,
     output_name_error: Option<&'static str>,
-    resume_checkpoint_exists: bool,
+    records: RecordStore,
+    open_record: Option<RecordId>,
+    reached: SamplePos,
+    settled: SamplePos,
+    length: Option<SamplePos>,
+    last_progress_save: Option<Instant>,
+    record_notice: Option<String>,
+    recording_missing: bool,
+    closed: bool,
     settings_path: Option<PathBuf>,
     settings_write_failed: bool,
     persistent_settings_error: Option<String>,
@@ -487,11 +500,6 @@ fn resolve_models_folder(
         return (PathBuf::from(folder), false);
     }
     (default_dir.to_path_buf(), false)
-}
-
-pub(crate) fn has_regular_state_file(output: &Path) -> bool {
-    std::fs::symlink_metadata(umayado::app::state_path(output))
-        .is_ok_and(|meta| meta.file_type().is_file())
 }
 
 fn scan_models(folder: &Path) -> (Result<ModelOptions, String>, Vec<(String, String)>) {
@@ -567,12 +575,31 @@ fn demo_job(options: &ModelOptions) -> JobSettings {
 }
 
 impl UiState {
+    #[cfg(test)]
     pub(crate) fn new(
         handle: AppHandle<UiState>,
         host: Box<dyn WorkerHost>,
         env_models: Option<PathBuf>,
         prepare_demo: bool,
         settings_path: Option<PathBuf>,
+    ) -> Self {
+        Self::with_records(
+            handle,
+            host,
+            env_models,
+            prepare_demo,
+            settings_path,
+            RecordsOrigin::Temporary,
+        )
+    }
+
+    pub(crate) fn with_records(
+        handle: AppHandle<UiState>,
+        host: Box<dyn WorkerHost>,
+        env_models: Option<PathBuf>,
+        prepare_demo: bool,
+        settings_path: Option<PathBuf>,
+        records_origin: RecordsOrigin,
     ) -> Self {
         let (settings, load_error) = match &settings_path {
             Some(path) => match settings_file::load(path) {
@@ -620,7 +647,15 @@ impl UiState {
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
             output_name_error: None,
-            resume_checkpoint_exists: false,
+            records: RecordStore::open(records_origin),
+            open_record: None,
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+            length: None,
+            last_progress_save: None,
+            record_notice: None,
+            recording_missing: false,
+            closed: false,
             settings_path,
             settings_write_failed: false,
             persistent_settings_error: load_error,
@@ -652,7 +687,6 @@ impl UiState {
             .handle(UiAction::PickFile(demo_data::demo_input_path()));
         self.panel_input = None;
         let _ = self.sync_setup_panel();
-        self.refresh_resume_checkpoint();
     }
 
     fn install_demo_models(&mut self, catalog: demo_data::DemoCatalog) {
@@ -699,14 +733,6 @@ impl UiState {
     fn set_output_name(&mut self, name: String) {
         self.output_name_edit.replace_text(name.clone());
         self.output_name_synced = name;
-    }
-
-    fn refresh_resume_checkpoint(&mut self) {
-        self.resume_checkpoint_exists = self.output_name_error.is_none()
-            && self
-                .session
-                .setup_output()
-                .is_some_and(|output| has_regular_state_file(output.as_path()));
     }
 
     fn sync_output_name_from_edit(&mut self) -> bool {
@@ -816,6 +842,7 @@ impl UiState {
         let typed = self.sync_output_name_from_edit();
         let changed = self.flush_replay_if_due(now);
         let playback_changed = self.poll_playback(tx);
+        self.maybe_save_progress(now);
         self.arm_replay_wake_at(tx, now);
         if self.listening.is_playing() {
             self.follow_heard(tx);
@@ -962,6 +989,9 @@ impl UiState {
     }
 
     fn request_playback(&mut self, intent: Intent) {
+        if self.recording_missing {
+            return;
+        }
         if matches!(intent, Intent::Toggle)
             && matches!(self.listening.transport(), Transport::Stopped)
         {
@@ -977,11 +1007,17 @@ impl UiState {
 
     fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
         self.selected = Some(id);
+        if self.recording_missing {
+            return;
+        }
         self.pressed = Some(id);
         self.request_playback(Intent::PlayFrom(start));
     }
 
     fn play_selected_row(&mut self) -> bool {
+        if self.recording_missing {
+            return false;
+        }
         let Some(id) = self.selected else {
             return false;
         };
@@ -1039,8 +1075,14 @@ impl UiState {
         let mut facts = Vec::with_capacity(events.len() + self.replay_batch.pending.len());
         let mut relayout = false;
         let now = Instant::now();
+        let mut stage_changed = false;
         for event in events {
+            let stage_before = self.session.state().active_job().map(|job| job.stage);
             if let WorkerEvent::Progress(progress) = &event {
+                self.reached = self.reached.max(progress.decoded);
+                if let Some(total) = progress.total {
+                    self.length = Some(total);
+                }
                 let now_ms = self.clock_ms();
                 self.progress = self.eta.update(now_ms, *progress);
             }
@@ -1052,6 +1094,10 @@ impl UiState {
             }
             let effects = self.session.handle(UiAction::WorkerEvent(event));
             self.apply_effects(effects);
+            let stage_after = self.session.state().active_job().map(|job| job.stage);
+            if stage_before != stage_after {
+                stage_changed = true;
+            }
         }
         if !facts.is_empty() {
             self.projection.ingest(facts);
@@ -1059,6 +1105,12 @@ impl UiState {
             if relayout {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
+        }
+        self.settled = self.settled.max(self.projection.diar_watermark());
+        if stage_changed {
+            self.save_progress_now(now);
+        } else {
+            self.maybe_save_progress(now);
         }
     }
 
@@ -1078,15 +1130,90 @@ impl UiState {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
         }
+        self.settled = self.settled.max(self.projection.diar_watermark());
+    }
+
+    fn save_progress_now(&mut self, now: Instant) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        if self.session.state().active_job().is_none() {
+            return;
+        }
+        self.records.enqueue(
+            id,
+            RecordEdit::Progress {
+                reached: self.reached,
+                settled: self.settled,
+                length: self.length,
+            },
+        );
+        self.last_progress_save = Some(now);
+    }
+
+    fn maybe_save_progress(&mut self, now: Instant) {
+        if self.session.state().active_job().is_none() {
+            return;
+        }
+        let due = match self.last_progress_save {
+            Some(last) => now.duration_since(last) >= Duration::from_secs(10),
+            None => true,
+        };
+        if due {
+            self.save_progress_now(now);
+        }
+    }
+
+    fn save_final_for_state(&mut self, state: &SessionState) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        let (status, length) = match state {
+            SessionState::Completed { summary, .. } => (
+                RecordStatus::Done {
+                    lines: summary.lines,
+                    length: summary.length,
+                    skipped: summary.skipped,
+                },
+                Some(summary.length),
+            ),
+            SessionState::Paused(_) => (
+                RecordStatus::Interrupted {
+                    reached: self.reached,
+                    settled: self.settled,
+                },
+                self.length,
+            ),
+            SessionState::Failed { failure, .. } => (
+                RecordStatus::Failed {
+                    failure: failure.clone(),
+                    reached: self.reached,
+                    settled: self.settled,
+                },
+                self.length,
+            ),
+            _ => return,
+        };
+        self.records.enqueue(
+            id,
+            RecordEdit::Final {
+                status,
+                length,
+                edited: now_ms(),
+            },
+        );
+        self.last_progress_save = Some(Instant::now());
     }
 
     fn dispatch_other(&mut self, action: UiAction) {
+        if matches!(&action, UiAction::Resume) && self.recording_missing {
+            self.transient_error = Some("録音が見つかりません（移動か削除）。".to_owned());
+            return;
+        }
         let is_selection = matches!(&action, UiAction::PickFile(_) | UiAction::DropFiles(_));
-        let refresh_checkpoint_other = matches!(
-            &action,
-            UiAction::SetOutput(_) | UiAction::WorkerExited { .. } | UiAction::JournalDiscarded(_)
-        );
-        let flushed = if matches!(&action, UiAction::WorkerExited { .. }) {
+        let is_exit = matches!(&action, UiAction::WorkerExited { .. });
+        let is_setup_again = matches!(&action, UiAction::SetupAgain);
+        let flushed = if is_exit {
             self.replay_batch.finish()
         } else {
             self.replay_batch.drain()
@@ -1102,6 +1229,7 @@ impl UiState {
                 | UiAction::Start(_)
                 | UiAction::Resume
                 | UiAction::SelectModels(_)
+                | UiAction::SetupAgain
         ) {
             self.failure_hidden = false;
         }
@@ -1111,10 +1239,10 @@ impl UiState {
             self.eta.on_paused(self.clock_ms());
         }
         let resumes = matches!(&action, UiAction::Resume);
-        let was_active = self.session.state().active_job().is_some();
-        let was_idle = matches!(self.session.state(), SessionState::Idle);
+        let before_state = self.session.state().clone();
+        let was_active = before_state.active_job().is_some();
+        let was_idle = matches!(before_state, SessionState::Idle);
         let (effects, selection_accepted) = self.session.handle_with_acceptance(action);
-        let refresh_checkpoint = refresh_checkpoint_other || (is_selection && selection_accepted);
         let spawns = effects
             .iter()
             .any(|effect| matches!(effect, SessionEffect::SpawnWorker(_)));
@@ -1122,13 +1250,13 @@ impl UiState {
             self.speaker_filter.clear();
         }
         self.apply_effects(effects);
-        if was_active
-            && let SessionState::Completed { spec, .. } = self.session.state()
-            && let JournalPlace::Kept(path) = &spec.journal
-        {
-            let _ = std::fs::remove_file(path.as_path());
+        if is_selection && selection_accepted {
+            self.leave_record_for_new_input();
         }
-        let state = self.session.state();
+        let state = self.session.state().clone();
+        if is_setup_again && let Some(id) = self.open_record.clone() {
+            self.save_last_viewed_row(Some(&id));
+        }
         let discarded = (!was_idle && matches!(state, SessionState::Idle))
             || (was_active
                 && matches!(state, SessionState::Failed { .. })
@@ -1139,10 +1267,43 @@ impl UiState {
         if selection_accepted {
             self.panel_input = None;
         }
-        let input_changed = self.sync_setup_panel();
-        if input_changed || refresh_checkpoint {
-            self.refresh_resume_checkpoint();
+        if is_exit {
+            match &state {
+                SessionState::Idle | SessionState::Discarding(_) => {}
+                _ => self.save_final_for_state(&state),
+            }
+        } else if before_state != state {
+            match &state {
+                SessionState::Running(_)
+                | SessionState::Pausing(_)
+                | SessionState::Cancelling { .. } => self.save_progress_now(Instant::now()),
+                SessionState::Paused(_) | SessionState::Failed { .. } => {
+                    self.save_final_for_state(&state);
+                }
+                _ => {}
+            }
         }
+        let _ = self.sync_setup_panel();
+    }
+
+    fn leave_record_for_new_input(&mut self) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        if self.is_reusable_failed(&id) {
+            return;
+        }
+        self.save_last_viewed_row(Some(&id));
+        self.open_record = None;
+        self.recording_missing = false;
+        self.record_notice = None;
+    }
+
+    fn is_reusable_failed(&mut self, id: &RecordId) -> bool {
+        let Ok(record) = self.records.load(id) else {
+            return false;
+        };
+        matches!(record.status, RecordStatus::Failed { .. }) && !self.records.journal_exists(id)
     }
 
     fn reset_transcript(&mut self, mode: Mode) {
@@ -1250,26 +1411,54 @@ impl UiState {
                 SessionEffect::SpawnWorker(job_id) => {
                     let leftover = self.replay_batch.finish();
                     self.ingest_events(leftover);
-                    let (mode, output) = match self.session.state().active_job() {
+                    let (mode, journal) = match self.session.state().active_job() {
                         Some(job) => (
                             if job.spec.models.diarization.is_some() {
                                 Mode::Diarized
                             } else {
                                 Mode::Plain
                             },
-                            job.spec.output.as_path().to_path_buf(),
+                            match &job.spec.journal {
+                                JournalPlace::Kept(path) => path.as_path().to_path_buf(),
+                                JournalPlace::BesideOutput => {
+                                    umayado::app::state_path(job.spec.output.as_path())
+                                }
+                            },
                         ),
                         None => (Mode::Plain, PathBuf::new()),
                     };
                     self.restart_transcript(mode);
                     let sink = self.action_sink();
-                    self.host.spawn(job_id, output, sink);
+                    self.host.spawn(job_id, journal, sink);
                 }
                 SessionEffect::SendCommand(command) => self.host.send(command),
                 SessionEffect::ForceKillWorker => self.host.force_kill(),
-                SessionEffect::DiscardJournal(spec) => self.host.discard_journal(spec),
+                SessionEffect::DiscardJournal(_spec) => {
+                    if self.open_record.is_some() {
+                        let result = self.discard_current_record();
+                        let effects = self.session.handle(UiAction::JournalDiscarded(result));
+                        self.apply_effects(effects);
+                    }
+                }
             }
         }
+    }
+
+    fn discard_current_record(&mut self) -> Result<(), String> {
+        let Some(id) = self.open_record.clone() else {
+            return Ok(());
+        };
+        let result = self.records.delete(&id);
+        if result.is_ok() {
+            self.open_record = None;
+            self.recording_missing = false;
+            self.record_notice = None;
+            self.selected = None;
+            self.reached = SamplePos::ZERO;
+            self.settled = SamplePos::ZERO;
+            self.length = None;
+        }
+        result
     }
 
     fn rescan_models(&mut self) {
@@ -1331,14 +1520,27 @@ impl UiState {
         if let SessionState::Failed { failure, .. } = self.session.state()
             && !self.failure_hidden
         {
-            let message = match failure {
+            let mut message = match failure {
                 Failure::Refused(reason) => reason.clone(),
                 Failure::Crashed { code: Some(code) } => {
                     format!("処理が中断されました（終了コード {code}）。")
                 }
                 Failure::Crashed { code: None } => "処理が中断されました。".to_owned(),
             };
+            if let Some(extra) = &self.record_notice {
+                message.push('\n');
+                message.push_str(extra);
+            }
+            if self.recording_missing {
+                message.push_str("\n録音が見つかりません（移動か削除）。");
+            }
             return Some((Notice::Failure, message));
+        }
+        if let Some(error) = self.records.error() {
+            return Some((Notice::Library, error));
+        }
+        if let Some(error) = &self.record_notice {
+            return Some((Notice::Record, error.clone()));
         }
         if let Some(error) = &self.persistent_settings_error {
             return Some((Notice::Settings, error.clone()));
@@ -1352,6 +1554,8 @@ impl UiState {
         match notice {
             Notice::Banner => self.dispatch(UiAction::DismissBanner),
             Notice::Failure => self.failure_hidden = true,
+            Notice::Record => self.record_notice = None,
+            Notice::Library => self.records.dismiss_error(),
             Notice::Settings => self.persistent_settings_error = None,
             Notice::Local => self.transient_error = None,
         }
@@ -1394,8 +1598,427 @@ impl UiState {
     }
 
     fn start_job(&mut self) {
-        let action = start_action(&self.session);
-        self.dispatch(action);
+        if self.session.is_busy() || !self.records.usable() {
+            return;
+        }
+        let Some(input) = self.session.setup_input().cloned() else {
+            return;
+        };
+        let Some(output) = self.session.setup_output().cloned() else {
+            return;
+        };
+        let Some((models, model_ids)) = self.ready_selection() else {
+            return;
+        };
+        let now = Instant::now();
+        let recording = input.as_path().to_string_lossy().into_owned();
+        let output_text = output.as_path().to_string_lossy().into_owned();
+        let reuse = self
+            .open_record
+            .clone()
+            .filter(|id| self.is_reusable_failed(id));
+        let id = match reuse {
+            Some(id) => {
+                let update = self.records.update_now(&id, |record| {
+                    record.name = name_from_recording(&recording);
+                    record.recording = recording.clone();
+                    record.output = output_text.clone();
+                    record.models = models.clone();
+                    record.model_ids = model_ids.clone();
+                    record.length = None;
+                    record.status = RecordStatus::Interrupted {
+                        reached: SamplePos::ZERO,
+                        settled: SamplePos::ZERO,
+                    };
+                    record.last_viewed_row = None;
+                });
+                match update {
+                    Ok(_) => id,
+                    Err(error) => {
+                        self.transient_error = Some(error);
+                        return;
+                    }
+                }
+            }
+            None => {
+                if let Some(previous) = self.open_record.clone() {
+                    self.save_last_viewed_row(Some(&previous));
+                    self.open_record = None;
+                    self.recording_missing = false;
+                    self.record_notice = None;
+                }
+                let record = Record::new(
+                    recording,
+                    output_text,
+                    models,
+                    model_ids,
+                    self.records.default_label(),
+                    now_ms(),
+                );
+                match self.records.create(record) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        self.transient_error = Some(error);
+                        return;
+                    }
+                }
+            }
+        };
+        let Some(journal_path) = self.records.journal_path(&id) else {
+            self.transient_error = Some("記録の保存先を開けません。".to_owned());
+            return;
+        };
+        let journal = match JobPath::try_from(journal_path) {
+            Ok(path) => path,
+            Err(_) => {
+                self.transient_error = Some("記録の保存先のパスを使えません。".to_owned());
+                return;
+            }
+        };
+        self.open_record = Some(id);
+        self.reached = SamplePos::ZERO;
+        self.settled = SamplePos::ZERO;
+        self.length = None;
+        self.last_progress_save = Some(now);
+        self.record_notice = None;
+        self.recording_missing = false;
+        self.dispatch(UiAction::Start(JournalPlace::Kept(journal)));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_record(&mut self, id: &RecordId) {
+        if self.session.is_busy() {
+            self.transient_error = Some(Banner::OpenBusy.japanese().to_owned());
+            return;
+        }
+        let record = match self.records.load(id) {
+            Ok(record) => record,
+            Err(error) => {
+                self.transient_error = Some(error);
+                return;
+            }
+        };
+        let Some(journal_path) = self.records.journal_path(id) else {
+            self.transient_error = Some("記録の保存先を開けません。".to_owned());
+            return;
+        };
+        let journal = match JobPath::try_from(journal_path.clone()) {
+            Ok(journal) => journal,
+            Err(_) => {
+                self.transient_error = Some("記録の保存先のパスを使えません。".to_owned());
+                return;
+            }
+        };
+        let journal_exists = self.records.journal_exists(id);
+        let (facts, ending, damage) = match umayado::read_recognition(&journal_path) {
+            Ok(recognised) => (recognised.facts, recognised.ending, None),
+            Err(umayado::ReadError::Damaged(damaged)) => (
+                damaged.read.facts,
+                damaged.read.ending,
+                Some(format!(
+                    "書き起こし記録の一部が壊れています: {}",
+                    damaged.reason
+                )),
+            ),
+            Err(error) => (Vec::new(), None, Some(error.to_string())),
+        };
+        let mode = if record.models.diarization.is_some() {
+            Mode::Diarized
+        } else {
+            Mode::Plain
+        };
+        let mut projection = TranscriptProjection::new(mode);
+        projection.ingest(facts);
+        if let RecordStatus::Interrupted { settled, .. } | RecordStatus::Failed { settled, .. } =
+            &record.status
+        {
+            projection.ingest([Fact::TurnsSettled(SettledTurns {
+                turns: Vec::new(),
+                watermark: *settled,
+            })]);
+        }
+        if self.open_record.as_ref() != Some(id)
+            && let Some(previous) = self.open_record.clone()
+        {
+            self.save_last_viewed_row(Some(&previous));
+        }
+        let (reached, settled, length) = match &record.status {
+            RecordStatus::Interrupted { reached, settled } => (
+                *reached,
+                *settled,
+                record.length.or(ending.map(|ending| ending.length)),
+            ),
+            RecordStatus::Failed {
+                reached, settled, ..
+            } => (
+                *reached,
+                *settled,
+                record.length.or(ending.map(|ending| ending.length)),
+            ),
+            RecordStatus::Done { length, .. } => {
+                (*length, SamplePos::ZERO, record.length.or(Some(*length)))
+            }
+        };
+        let mut eta = EtaEstimator::new();
+        let progress = eta.update(
+            0,
+            Progress {
+                decoded: reached,
+                total: length,
+                replayed: false,
+            },
+        );
+        self.eta = eta;
+        self.progress = progress;
+        self.reached = reached;
+        self.settled = settled;
+        self.length = length;
+        self.last_progress_save = Some(Instant::now());
+        self.recording_missing = !Path::new(&record.recording).is_file();
+        self.set_listening_path(Some(PathBuf::from(&record.recording)));
+        self.projection = projection;
+        self.selected = record.last_viewed_row.filter(|row| {
+            self.projection
+                .rows()
+                .iter()
+                .any(|candidate| candidate.id == *row)
+        });
+        self.visible = 0..0;
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.speaker_filter.clear();
+        self.filter_menu_open = false;
+        self.refresh_shown();
+        self.failure_hidden = false;
+        self.open_record = Some(id.clone());
+        let effects = self.session.handle(UiAction::OpenRecord {
+            record: Box::new(record),
+            journal,
+            journal_exists,
+        });
+        self.apply_effects(effects);
+        self.record_notice = damage;
+        let _ = self.sync_setup_panel();
+        self.set_screen(ActiveScreen::Workspace);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close_record(&mut self) {
+        if self.session.is_busy() {
+            return;
+        }
+        if let Some(id) = self.open_record.clone() {
+            self.save_last_viewed_row(Some(&id));
+        }
+        self.dispatch(UiAction::Close);
+        self.open_record = None;
+        self.recording_missing = false;
+        self.record_notice = None;
+        self.selected = None;
+        self.reached = SamplePos::ZERO;
+        self.settled = SamplePos::ZERO;
+        self.length = None;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn archive_record(&mut self, id: &RecordId) {
+        let result = self.records.update_now(id, |record| record.archived = true);
+        if let Err(error) = result {
+            self.transient_error = Some(error);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn unarchive_record(&mut self, id: &RecordId) {
+        let result = self
+            .records
+            .update_now(id, |record| record.archived = false);
+        if let Err(error) = result {
+            self.transient_error = Some(error);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_record_label(&mut self, id: &RecordId, label: LabelId) {
+        let result = self.records.update_now(id, |record| record.label = label);
+        if let Err(error) = result {
+            self.transient_error = Some(error);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn add_label(&mut self, name: &str) -> Result<LabelId, String> {
+        let result = self.records.add_label(name).map(|(id, _)| id);
+        if let Err(error) = &result {
+            self.transient_error = Some(error.clone());
+        }
+        result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn rename_label(&mut self, id: &LabelId, name: &str) -> Result<(), String> {
+        let result = self.records.rename_label(id, name).map(|_| ());
+        if let Err(error) = &result {
+            self.transient_error = Some(error.clone());
+        }
+        result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn move_label(&mut self, id: &LabelId, to: usize) -> Result<(), String> {
+        let result = self.records.move_label(id, to).map(|_| ());
+        if let Err(error) = &result {
+            self.transient_error = Some(error.clone());
+        }
+        result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_label(&mut self, id: &LabelId, to: &LabelId) -> Result<(), String> {
+        let result = self.records.remove_label(id, to).map(|_| ());
+        if let Err(error) = &result {
+            self.transient_error = Some(error.clone());
+        }
+        result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn delete_record(&mut self, id: &RecordId) {
+        if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
+            self.transient_error = Some("処理中の記録は削除できません。".to_owned());
+            return;
+        }
+        let was_open = self.open_record.as_ref() == Some(id);
+        let result = self.records.delete(id);
+        if let Err(error) = result {
+            self.transient_error = Some(error);
+            return;
+        }
+        if was_open {
+            self.dispatch(UiAction::Close);
+            self.open_record = None;
+            self.recording_missing = false;
+            self.record_notice = None;
+            self.selected = None;
+            self.reached = SamplePos::ZERO;
+            self.settled = SamplePos::ZERO;
+            self.length = None;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn relink_record(&mut self, id: &RecordId, path: PathBuf) {
+        if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
+            self.transient_error = Some("処理中の記録の録音は変更できません。".to_owned());
+            return;
+        }
+        let path = match JobPath::try_from(path) {
+            Ok(path) => path,
+            Err(_) => {
+                self.transient_error = Some(Banner::PathNotUnicode.japanese().to_owned());
+                return;
+            }
+        };
+        let recording = path.as_path().to_string_lossy().into_owned();
+        let updated = match self
+            .records
+            .update_now(id, |record| record.recording = recording.clone())
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                self.transient_error = Some(error);
+                return;
+            }
+        };
+        if self.open_record.as_ref() != Some(id) {
+            return;
+        }
+        let actual = path.as_path().to_path_buf();
+        self.recording_missing = !actual.is_file();
+        self.set_listening_path(Some(actual));
+        let Some(journal_path) = self.records.journal_path(id) else {
+            return;
+        };
+        let Ok(journal) = JobPath::try_from(journal_path) else {
+            return;
+        };
+        let journal_exists = self.records.journal_exists(id);
+        let effects = self.session.handle(UiAction::OpenRecord {
+            record: Box::new(updated),
+            journal,
+            journal_exists,
+        });
+        self.apply_effects(effects);
+        let _ = self.sync_setup_panel();
+    }
+
+    pub(crate) fn relink_open_record(&mut self, path: PathBuf) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        self.relink_record(&id, path);
+    }
+
+    pub(crate) fn save_last_viewed_row(&mut self, id: Option<&RecordId>) {
+        let Some(id) = id else {
+            return;
+        };
+        self.records
+            .enqueue(id.clone(), RecordEdit::LastViewedRow(self.selected));
+    }
+
+    pub(crate) fn on_window_close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let id = self.open_record.clone();
+        self.save_last_viewed_row(id.as_ref());
+        self.records.finish();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_records(&mut self) {
+        self.records.flush();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_shelf_data<R>(&self, f: impl FnOnce(&ShelfData<'_>) -> R) -> R {
+        let entries: Vec<ShelfRecord<'_>> = self
+            .records
+            .records()
+            .iter()
+            .map(|stored| ShelfRecord {
+                id: &stored.id,
+                record: &stored.record,
+                edited_local: umayado::app::local_time(stored.record.edited),
+                recording_missing: !Path::new(&stored.record.recording).is_file(),
+            })
+            .collect();
+        let percent = self
+            .progress
+            .fraction_permille
+            .map_or(0, |permille| u8::try_from(permille / 10).unwrap_or(100));
+        let running = (self.session.state().active_job().is_some())
+            .then(|| {
+                self.open_record
+                    .as_ref()
+                    .map(|id| Running::new(id.clone(), percent))
+            })
+            .flatten();
+        let now = umayado::app::local_time(now_ms());
+        let data = ShelfData {
+            records: &entries,
+            labels: self.records.labels(),
+            open: self.open_record.as_ref(),
+            running: running.as_ref(),
+            now,
+        };
+        f(&data)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn shelf_view(&self, shelf: &Shelf) -> ShelfView {
+        self.with_shelf_data(|data| shelf.view(data))
     }
 
     fn change_view(&mut self, change: impl FnOnce(&mut ViewSettings)) {
@@ -1516,7 +2139,10 @@ impl UiState {
     }
 
     fn can_start(&self, has_input: bool, plan: &ModelPlan) -> bool {
-        has_input && self.output_name_error.is_none() && matches!(plan, ModelPlan::Ready(_))
+        has_input
+            && self.records.usable()
+            && self.output_name_error.is_none()
+            && matches!(plan, ModelPlan::Ready(_))
     }
 
     fn leave_settings(&mut self, _tx: &mut Tx) {
@@ -1637,8 +2263,7 @@ impl UiState {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let action = start_action(&session);
-        let _ = session.handle(action);
+        let _ = session.handle(fixture_start_action());
         let mut projection = TranscriptProjection::new(Mode::Diarized);
         let mut eta = EtaEstimator::new();
         let mut now_ms = 0u64;
@@ -1671,8 +2296,7 @@ impl UiState {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(PathBuf::from("demo/refuse.m4a")));
-        let action = start_action(&session);
-        let _ = session.handle(action);
+        let _ = session.handle(fixture_start_action());
         let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
             "音声ファイルを開けませんでした（デモ）。".to_owned(),
         )));
@@ -1696,7 +2320,6 @@ impl UiState {
         self.set_output_for_capture(PathBuf::from(
             "D:\\録音\\2026-12\\2026-12-08_座談会_街の本屋.txt",
         ));
-        self.resume_checkpoint_exists = true;
     }
 
     pub(crate) fn load_setup_many_models_fixture(&mut self) {
@@ -1745,7 +2368,6 @@ impl UiState {
         self.panel_input = None;
         self.restart_listening();
         let _ = self.sync_setup_panel();
-        self.refresh_resume_checkpoint();
     }
 
     pub(crate) fn capture_play_row(&mut self, shown_index: usize) {
@@ -1881,6 +2503,10 @@ pub(crate) fn poll(s: &mut UiState, _clock: f64, tx: &mut Tx) -> bool {
 
 pub(crate) fn setup(s: &mut UiState, waker: rune::Waker) {
     s.waker = Some(waker);
+}
+
+pub(crate) fn on_close(s: &mut UiState, _tx: &mut Tx) {
+    s.on_window_close();
 }
 
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
@@ -2028,6 +2654,30 @@ fn open_dialog(state: &mut UiState, tx: &mut Tx) {
     });
 }
 
+fn open_relink_dialog(state: &mut UiState, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "録音を選び直す".to_owned(),
+        ..Default::default()
+    }
+    .filter(
+        "音声ファイル",
+        &[
+            "wav", "mp3", "m4a", "mp4", "flac", "ogg", "oga", "opus", "aac", "mkv", "webm",
+        ],
+    );
+    state.file_dialog_open = true;
+    tx.open_file(options, |state: &mut UiState, result, _tx: &mut Tx| {
+        state.file_dialog_open = false;
+        match result {
+            Ok(Some(path)) => state.relink_open_record(path),
+            Ok(None) => {}
+            Err(error) => {
+                state.transient_error = Some(format!("ファイル選択を開けませんでした: {error}"));
+            }
+        }
+    });
+}
+
 fn clip_chars(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         return value.to_owned();
@@ -2061,15 +2711,10 @@ fn display_file_name(path: &Path) -> String {
     )
 }
 
-fn start_action(session: &Session) -> UiAction {
-    let journal = session.setup_output().map_or_else(
-        || JobPath::from(String::new()),
-        |output| {
-            let path = umayado::app::state_path(output.as_path());
-            JobPath::from(path.to_string_lossy().into_owned())
-        },
-    );
-    UiAction::Start(JournalPlace::Kept(journal))
+fn fixture_start_action() -> UiAction {
+    UiAction::Start(JournalPlace::Kept(JobPath::from(
+        "fixture/recognition.rsm".to_owned(),
+    )))
 }
 
 fn state_spec(state: &SessionState) -> Option<&JobSpec> {
@@ -2091,12 +2736,24 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let primary = match state {
         SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
         SessionState::Pausing(_) => Some(("一時停止中…", None)),
-        SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
+        SessionState::Paused(_) => Some((
+            "再開",
+            if s.recording_missing {
+                None
+            } else {
+                Some(UiAction::Resume)
+            },
+        )),
         SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
         SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-        SessionState::Failed { .. } if state.resumable_job().is_some() => {
-            Some(("再開", Some(UiAction::Resume)))
-        }
+        SessionState::Failed { .. } if state.resumable_job().is_some() => Some((
+            "再開",
+            if s.recording_missing {
+                None
+            } else {
+                Some(UiAction::Resume)
+            },
+        )),
         SessionState::Idle | SessionState::Completed { .. } | SessionState::Failed { .. } => None,
     };
     let primary = primary.map(|(label, action)| match action {
@@ -2189,6 +2846,19 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .truncate(),
         );
     }
+    if s.recording_missing && s.open_record.is_some() {
+        let relink = flat_button(
+            "relink-recording",
+            "録音を選び直す",
+            t.bg_chrome,
+            t.ink_primary,
+            &t,
+            resolved,
+            text_style(CONTROL_FONT),
+        )
+        .on_press(|state: &mut UiState, tx: &mut Tx| open_relink_dialog(state, tx));
+        bar = bar.child(relink);
+    }
     bar = bar.children(primary);
 
     if cancel_state {
@@ -2240,6 +2910,9 @@ fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 }
 
 fn playback_notice(s: &UiState) -> Option<&'static str> {
+    if s.recording_missing {
+        return Some("録音が見つかりません（移動か削除）");
+    }
     match s.listening.transport() {
         Transport::Unplayable(Unplayable::Missing) => Some("録音が見つかりません（移動か削除）"),
         Transport::Unplayable(Unplayable::Format) => {
@@ -2257,17 +2930,28 @@ fn play_button_el(s: &UiState, t: &SemanticTokens, resolved: &ResolvedTheme) -> 
         "▶ 再生"
     };
     let base = t.bg_chrome;
-    el().key("play-button")
+    let mut button = el()
+        .key("play-button")
         .role("button")
         .label(label.to_owned())
         .focusable(true)
-        .cursor(Cursor::Pointer)
         .w(PLAY_BUTTON_WIDTH)
         .px(10.0)
         .py(6.0)
         .radius(4.0)
         .center()
-        .fill(color(base))
+        .fill(color(base));
+    if s.recording_missing {
+        button = button.aria_disabled(true).cursor(Cursor::Default).child(
+            text(label.to_owned())
+                .key("play-button-label")
+                .font(text_style(CONTROL_FONT))
+                .color(color(t.ink_secondary)),
+        );
+        return button;
+    }
+    button
+        .cursor(Cursor::Pointer)
         .hover_fill(color(resolved.flat(base, Interaction::Hover).fill))
         .press_fill(color(resolved.flat(base, Interaction::Active).fill))
         .focus_ring(2.0, 1.0, color(t.focus_ring))
@@ -2573,10 +3257,17 @@ fn notice_strip_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let t = resolved.tokens;
     let (notice, message) = s.notice()?;
     let mut actions = Vec::new();
-    if notice == Notice::Failure && s.session.state().resumable_job().is_some() {
-        let resume = danger_strip_action("failure-resume", "再開", &t)
-            .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
-        actions.push(resume);
+    if notice == Notice::Failure {
+        if s.session.state().resumable_job().is_some() && !s.recording_missing {
+            let resume = danger_strip_action("failure-resume", "再開", &t)
+                .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
+            actions.push(resume);
+        }
+        if s.session.state().resumable_job().is_some() {
+            let setup = danger_strip_action("failure-setup-again", "設定し直す", &t)
+                .on_press(|state: &mut UiState| state.dispatch(UiAction::SetupAgain));
+            actions.push(setup);
+        }
     }
     let close = danger_strip_action("notice-dismiss", "閉じる", &t)
         .on_press(move |state: &mut UiState| state.dismiss(notice));
@@ -3985,7 +4676,7 @@ fn workbench_body_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
 fn workbench_left_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let mut content = col()
+    let content = col()
         .key("workbench-left-content")
         .w_full()
         .grow(1.0)
@@ -3993,11 +4684,9 @@ fn workbench_left_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .padding(28.0)
         .gap(24.0)
         .child(recording_section_el(s, resolved))
-        .child(output_section_el(s, resolved));
-    if shows_resume_notice(s) {
-        content = content.child(resume_notice_el(s, resolved));
-    }
-    content = content.child(spacer()).child(formats_note_el(resolved));
+        .child(output_section_el(s, resolved))
+        .child(spacer())
+        .child(formats_note_el(resolved));
     col()
         .key("workbench-left")
         .w_frac(WORKBENCH_LEFT_FRAC)
@@ -4203,52 +4892,6 @@ fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             )
             .child(folder_button),
     )
-}
-
-fn shows_resume_notice(s: &UiState) -> bool {
-    s.output_name_error.is_none()
-        && s.resume_checkpoint_exists
-        && !matches!(s.notice(), Some((Notice::Failure, _)))
-}
-
-fn resume_notice_el(s: &UiState, resolved: &ResolvedTheme) -> El {
-    let t = resolved.tokens;
-    let file_name = s
-        .session
-        .setup_output()
-        .map(|output| format!("{}.rsm", display_file_name(output.as_path())))
-        .unwrap_or_else(|| ".rsm".to_owned());
-    col()
-        .key("resume-notice")
-        .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(3.0)
-        .fill(color(t.bg_base))
-        .border(1.0, color(t.border_subtle))
-        .radius(4.0)
-        .child(
-            text("途中までの記録があります")
-                .font(TextStyle::new(12.5, 600.0))
-                .color(color(t.ink_primary))
-                .w_full()
-                .wrap(),
-        )
-        .child(
-            text(file_name)
-                .font(TextStyle::new(11.0, 500.0).mono())
-                .color(color(t.ink_secondary))
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        )
-        .child(
-            text("同じ設定なら続きから再開します")
-                .font(TextStyle::new(11.5, 400.0))
-                .color(color(t.ink_secondary))
-                .w_full()
-                .wrap(),
-        )
 }
 
 fn formats_note_el(resolved: &ResolvedTheme) -> El {
@@ -4471,7 +5114,9 @@ fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let installed = s.installed_models();
     let plan = s.settings.job.settle(&installed);
     let ready = s.can_start(has_input, &plan);
-    let (message, message_color) = if let Some(error) = s.output_name_error {
+    let (message, message_color) = if let Some(error) = s.records.error() {
+        (error, t.danger)
+    } else if let Some(error) = s.output_name_error {
         (error.to_owned(), t.danger)
     } else if !has_input {
         ("録音を入れると開始できます".to_owned(), t.ink_secondary)
@@ -4781,7 +5426,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.dispatch(UiAction::Pause);
                 true
             }
-            state if state.resumable_job().is_some() => {
+            state if state.resumable_job().is_some() && !s.recording_missing => {
                 s.dispatch(UiAction::Resume);
                 true
             }
@@ -4854,6 +5499,10 @@ pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
         Box::new(ProcessWorkerHost::new(worker_program()))
     }
 }
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod records_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4974,39 +5623,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_checkpoint_cache_refreshes_when_the_output_changes_or_the_worker_exits() {
-        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
-        let handle = rune::App::new(spec).handle();
-        let mut state = UiState::new(handle, host_for(true), None, false, None);
-        let dir = std::env::temp_dir().join(format!("umayado-gui-resume-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("会議.wav");
-        let output = dir.join("会議.txt");
-        std::fs::write(&input, b"audio").unwrap();
-        state.dispatch(UiAction::PickFile(input));
-        assert_eq!(state.output_name_edit.text, "会議.txt");
-        assert!(!state.resume_checkpoint_exists);
-
-        let journal = umayado::app::state_path(&output);
-        std::fs::write(&journal, b"state").unwrap();
-        state.output_name_edit.replace_text("会議2.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert!(!state.resume_checkpoint_exists);
-        state.output_name_edit.replace_text("会議.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert!(state.resume_checkpoint_exists);
-
-        std::fs::remove_file(&journal).unwrap();
-        state.dispatch(UiAction::WorkerExited {
-            code: Some(0),
-            journal_exists: false,
-        });
-        assert!(!state.resume_checkpoint_exists);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn refused_drop_keeps_edited_output_name_and_disabled_start() {
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
@@ -5055,44 +5671,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_notice_ignores_directories_and_hides_on_invalid_output_name() {
-        let dir =
-            std::env::temp_dir().join(format!("umayado-gui-resume-dir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("会議.wav");
-        let output = dir.join("会議.txt");
-        std::fs::write(&input, b"audio").unwrap();
-        let journal = umayado::app::state_path(&output);
-        std::fs::create_dir(&journal).unwrap();
-        assert!(!has_regular_state_file(&output));
-
-        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
-        let handle = rune::App::new(spec).handle();
-        let mut state = UiState::new(handle, host_for(true), None, false, None);
-        state.dispatch(UiAction::PickFile(input.clone()));
-        assert!(!state.resume_checkpoint_exists);
-
-        std::fs::remove_dir(&journal).unwrap();
-        std::fs::write(&journal, b"state").unwrap();
-        assert!(has_regular_state_file(&output));
-        state.dispatch(UiAction::PickFile(input));
-        assert!(state.resume_checkpoint_exists);
-        assert!(shows_resume_notice(&state));
-
-        state.output_name_edit.replace_text("会議/不良.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert!(state.output_name_error.is_some());
-        assert!(!shows_resume_notice(&state));
-
-        state.output_name_edit.replace_text("会議.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert_eq!(state.output_name_error, None);
-        assert!(shows_resume_notice(&state));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn leading_whitespace_default_output_name_is_normalized_before_it_can_overflow() {
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
@@ -5127,7 +5705,6 @@ mod tests {
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_setup_fixture();
-        state.resume_checkpoint_exists = true;
 
         let input = format!("{}.wav", "a".repeat(248));
         assert_eq!(input.encode_utf16().count(), 252);
@@ -5143,8 +5720,6 @@ mod tests {
             Some(umayado_ui_model::session::OutputNameError::TooLong.japanese())
         );
         assert!(!state.start_ready());
-        assert!(!state.resume_checkpoint_exists);
-        assert!(!shows_resume_notice(&state));
 
         state.output_name_edit.replace_text("短い.txt");
         assert!(state.poll(Instant::now(), &mut Tx::default()));
@@ -5304,7 +5879,7 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let action = start_action(&session);
+        let action = fixture_start_action();
         let _ = session.handle(action);
         runtime.state.session = session;
         settle_frames(&mut runtime, 4);
@@ -5416,8 +5991,6 @@ mod tests {
         fn send(&mut self, _command: umayado_ui_model::protocol::HostCommand) {}
 
         fn force_kill(&mut self) {}
-
-        fn discard_journal(&mut self, _spec: JobSpec) {}
     }
 
     fn pause_fixture_recording(state: &mut UiState) {
@@ -5425,7 +5998,7 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let action = start_action(&session);
+        let action = fixture_start_action();
         let _ = session.handle(action);
         let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Paused));
         let _ = session.handle(UiAction::WorkerExited {
@@ -6337,7 +6910,7 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let action = start_action(&session);
+        let action = fixture_start_action();
         let _ = session.handle(action);
         runtime.state.session = session;
         let ids = shown_ids(&runtime);
@@ -7581,7 +8154,7 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let action = start_action(&session);
+        let action = fixture_start_action();
         let _ = session.handle(action);
         runtime.state.session = session;
         settle_frames(&mut runtime, 4);

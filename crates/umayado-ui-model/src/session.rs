@@ -103,7 +103,11 @@ pub enum UiAction {
     OpenRecord {
         record: Box<Record>,
         journal: JobPath,
+        journal_exists: bool,
     },
+    /// Leaves a failed job on the transcript screen for the setup screen,
+    /// keeping its recording and settings as the starting point.
+    SetupAgain,
     /// Closes the open job and returns to idle without touching any file.
     Close,
     Pause,
@@ -253,17 +257,16 @@ impl SessionState {
         }
     }
 
-    /// The job that can go on with the settings it had. A refused one cannot,
-    /// even with a journal: a journal made with other models is one reason to
-    /// refuse, so its settings have to be open to change.
+    /// The job that can go on with the settings it had. A failed job can go on
+    /// whenever its journal is still there, whatever made it fail.
     #[must_use]
     pub fn resumable_job(&self) -> Option<&JobSpec> {
         match self {
             Self::Paused(spec)
             | Self::Failed {
                 spec,
-                failure: Failure::Crashed { .. },
                 resumable: true,
+                ..
             } => Some(spec),
             _ => None,
         }
@@ -279,7 +282,6 @@ impl SessionState {
         if cancelled {
             return match ending {
                 Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
-                _ if !journal_exists => (Self::Idle, Vec::new()),
                 Some(Ending::Refused(reason)) => (
                     Self::Failed {
                         spec,
@@ -423,7 +425,12 @@ impl Session {
                 (Vec::new(), false)
             }
             UiAction::Start(journal) => (self.start(journal), false),
-            UiAction::OpenRecord { record, journal } => self.open_record(record, journal),
+            UiAction::OpenRecord {
+                record,
+                journal,
+                journal_exists,
+            } => self.open_record(record, journal, journal_exists),
+            UiAction::SetupAgain => (self.setup_again(), false),
             UiAction::Close => (self.close(), false),
             UiAction::Resume => match self.state.resumable_job().cloned() {
                 Some(spec) => (self.run(spec), false),
@@ -552,7 +559,12 @@ impl Session {
         })
     }
 
-    fn open_record(&mut self, record: Box<Record>, journal: JobPath) -> (Vec<SessionEffect>, bool) {
+    fn open_record(
+        &mut self,
+        record: Box<Record>,
+        journal: JobPath,
+        journal_exists: bool,
+    ) -> (Vec<SessionEffect>, bool) {
         if self.is_busy() {
             return (self.refuse(Banner::OpenBusy), false);
         }
@@ -577,10 +589,10 @@ impl Session {
         self.banner = None;
         self.state = match status {
             RecordStatus::Interrupted { .. } => SessionState::Paused(spec),
-            RecordStatus::Failed { reason } => SessionState::Failed {
+            RecordStatus::Failed { failure, .. } => SessionState::Failed {
                 spec,
-                failure: Failure::Refused(reason),
-                resumable: true,
+                failure,
+                resumable: journal_exists,
             },
             RecordStatus::Done {
                 lines,
@@ -596,6 +608,26 @@ impl Session {
             },
         };
         (Vec::new(), true)
+    }
+
+    fn setup_again(&mut self) -> Vec<SessionEffect> {
+        match mem::take(&mut self.state) {
+            SessionState::Failed {
+                spec,
+                resumable: true,
+                ..
+            } => {
+                self.chosen = Some(ChosenPaths {
+                    input: spec.input,
+                    output: spec.output,
+                });
+                self.models = Some(spec.models);
+                self.banner = None;
+                self.state = SessionState::Idle;
+                Vec::new()
+            }
+            other => self.stay(other),
+        }
     }
 
     fn close(&mut self) -> Vec<SessionEffect> {

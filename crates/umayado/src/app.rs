@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{
-    JobSpec, JournalPlace, ModelChoice, ModelSelection, SkippedAudio, Summary as WireSummary,
-    WorkerEvent,
+    JournalPlace, ModelChoice, ModelSelection, SkippedAudio, Summary as WireSummary, WorkerEvent,
 };
 use umayado_ui_model::shelf::LocalTime;
 
@@ -616,41 +615,6 @@ fn model_source(choice: ModelChoice) -> Result<ModelSource, String> {
     })
 }
 
-/// Deletes the resumable state file for `spec` only when it belongs to the
-/// same job and no worker holds it.
-///
-/// # Errors
-///
-/// Returns a [`Refusal`] when the job cannot be identified or the state file
-/// is busy, mismatched or cannot be removed.
-pub fn discard_job_checkpoint(
-    spec: &JobSpec,
-    worker_exe: &Path,
-    dll: &Path,
-) -> Result<(), Refusal> {
-    let models =
-        models_from_spec(spec.models.clone()).map_err(|detail| Refusal::Internal { detail })?;
-    let pinned = pin_models(models)?;
-    let checkpoint = checkpoint_path(spec.output.as_path(), &spec.journal);
-    let key = compute_key(
-        spec.input.as_path(),
-        &pinned,
-        spec.output.as_path(),
-        dll,
-        worker_exe,
-        Engine::worker_threads(),
-    )?;
-    match resume::discard_matching(&checkpoint, key) {
-        Ok(()) => Ok(()),
-        Err(StateError::Busy) => Err(Refusal::StateBusy { path: checkpoint }),
-        Err(StateError::Unusable(reason)) => Err(Refusal::StateUnusable {
-            path: checkpoint,
-            reason,
-        }),
-        Err(StateError::Io(error)) => Err(Refusal::journal(&checkpoint, error)),
-    }
-}
-
 fn pin_models(models: Models) -> Result<Pinned, Refusal> {
     let mut catalog = None;
     let mut pin = |source: ModelSource, task| match source {
@@ -1075,61 +1039,6 @@ mod state_tests {
         fs::remove_file(&state).unwrap();
     }
 
-    #[test]
-    fn discarding_a_job_checkpoint_uses_the_worker_exe_and_reports_refusals() {
-        use umayado_ui_model::protocol::JobPath;
-
-        let dir = tempfile::tempdir().unwrap();
-        let (input, output, dll, models) = prepare_job(dir.path());
-        let worker_exe = dir.path().join("umayado.exe");
-        fs::write(&worker_exe, b"worker").unwrap();
-        let spec = JobSpec {
-            input: JobPath::try_from(input.clone()).unwrap(),
-            output: JobPath::try_from(output.clone()).unwrap(),
-            models: ModelSelection {
-                asr: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
-                vad: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
-                diarization: None,
-            },
-            journal: umayado_ui_model::protocol::JournalPlace::BesideOutput,
-        };
-        let state = state_path(&output);
-        let key = job_key(&input, &models, &output, &dll, &worker_exe);
-        drop(Journal::open(state.clone(), key).unwrap());
-        assert!(state.exists());
-        discard_job_checkpoint(&spec, &worker_exe, &dll).unwrap();
-        assert!(!state.exists(), "matching state was not removed");
-
-        let held = Journal::open(state.clone(), key).unwrap();
-        let refusal =
-            discard_job_checkpoint(&spec, &worker_exe, &dll).expect_err("busy state was discarded");
-        assert!(matches!(refusal, Refusal::StateBusy { .. }), "{refusal:?}");
-        assert!(state.exists());
-        drop(held);
-        fs::remove_file(&state).unwrap();
-
-        let other = Journal::open(state.clone(), Key::from([0; 32])).unwrap();
-        drop(other);
-        let before = fs::read(&state).unwrap();
-        let refusal = discard_job_checkpoint(&spec, &worker_exe, &dll)
-            .expect_err("mismatched state was discarded");
-        assert!(
-            matches!(refusal, Refusal::StateUnusable { .. }),
-            "{refusal:?}"
-        );
-        assert_eq!(fs::read(&state).unwrap(), before);
-
-        fs::remove_file(&state).unwrap();
-        fs::create_dir(&state).unwrap();
-        let refusal = discard_job_checkpoint(&spec, &worker_exe, &dll)
-            .expect_err("directory at journal path was discarded");
-        assert!(
-            matches!(refusal, Refusal::StateUnusable { .. }),
-            "{refusal:?}"
-        );
-        assert!(state.is_dir());
-    }
-
     fn settle_ready_job(
         dir: &Path,
     ) -> Result<(PathBuf, PathBuf, PathBuf, Models, PathBuf), String> {
@@ -1405,36 +1314,32 @@ mod state_tests {
     }
 
     #[test]
-    fn discarding_a_job_checkpoint_uses_the_kept_journal_path() {
-        use umayado_ui_model::protocol::JobPath;
-
+    fn moving_the_recording_keeps_the_resume_key_and_a_different_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let (input, output, dll, _) = prepare_job(dir.path());
-        let worker_exe = dir.path().join("umayado.exe");
-        fs::write(&worker_exe, b"worker").unwrap();
-        let kept = dir.path().join("records/1/recognition.rsm");
-        fs::create_dir_all(kept.parent().unwrap()).unwrap();
-        let spec = JobSpec {
-            input: JobPath::try_from(input.clone()).unwrap(),
-            output: JobPath::try_from(output.clone()).unwrap(),
-            models: ModelSelection {
-                asr: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
-                vad: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
-                diarization: None,
-            },
-            journal: JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap()),
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        let journal_path = dir.path().join("records/1/recognition.rsm");
+        fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+        drop(Journal::open(journal_path.clone(), key).unwrap());
+        let moved = dir.path().join("renamed.wav");
+        fs::rename(&input, &moved).unwrap();
+        let moved_key = job_key(&moved, &models, &output, &dll, &exe);
+        assert_eq!(moved_key, key, "moving the recording changed the key");
+        drop(
+            Journal::open(journal_path.clone(), moved_key).expect("moved recording did not resume"),
+        );
+        fs::write(&moved, b"different audio").unwrap();
+        let changed_key = job_key(&moved, &models, &output, &dll, &exe);
+        assert_ne!(changed_key, key);
+        let reason = match Journal::open(journal_path, changed_key) {
+            Err(StateError::Unusable(reason)) => reason,
+            _ => String::new(),
         };
-        let models = Models {
-            asr: ModelSource::File(dir.path().join("model.gguf")),
-            vad: ModelSource::File(dir.path().join("model.gguf")),
-            diarization: None,
-        };
-        let key = job_key(&input, &models, &output, &dll, &worker_exe);
-        drop(Journal::open(kept.clone(), key).unwrap());
-        assert!(kept.exists());
-        discard_job_checkpoint(&spec, &worker_exe, &dll).unwrap();
-        assert!(!kept.exists(), "matching kept state was not removed");
-        assert!(!state_path(&output).exists());
+        assert!(
+            reason.contains("前回の実行と入力ファイル") && reason.contains("違います"),
+            "a different recording was not refused clearly: {reason:?}"
+        );
     }
 }
 

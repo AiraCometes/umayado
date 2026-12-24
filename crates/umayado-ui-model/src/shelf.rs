@@ -660,7 +660,7 @@ impl Shelf {
             } else {
                 Vec::new()
             };
-            let empty = if main.is_empty() {
+            let empty = if main.is_empty() && work.is_empty() {
                 EmptyList::NoRecords
             } else {
                 EmptyList::None

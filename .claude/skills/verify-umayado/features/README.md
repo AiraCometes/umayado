@@ -31,7 +31,7 @@ Each file has an H1, one paragraph on the visible behavior, then four H2s in thi
 ## Features
 
 - [Transcribe a recording](./transcribe.md): open, choose models, start, read the result, the refusals, and the CLI.
-- [Pause, resume and cancel](./pause-resume.md): stop a long job, continue it after a restart, or throw it away.
+- [Pause, resume and cancel](./pause-resume.md): stop a long job, keep its record on disk, or throw it away.
 - [Filter by speaker](./speaker-filter.md): show only the chosen people's rows.
 - [Play the recording from a row](./playback.md): listen from a transcript row and stop.
 - [Settings](./settings.md): layout, theme, `j`/`k` direction, models folder, and that they are remembered.
