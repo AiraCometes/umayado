@@ -12,7 +12,7 @@
 
 ## How to get to it (user POV)
 
-- Press 詳細設定 at the top right of the start screen or the transcript.
+- Press 詳細設定 at the bottom of the record list, at the top right of the start screen, or on the transcript header.
 - Press `1`, `2` or `3` over a transcript to change only the layout.
 - Leave with ← 戻る or Esc.
 

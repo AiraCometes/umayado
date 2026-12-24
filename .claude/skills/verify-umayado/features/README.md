@@ -5,7 +5,7 @@ The maintained source for verifying what a umayado user sees. Read this index, t
 ## Baseline preconditions
 
 - `umayado.ps1 prepare` has printed a run id, written `<id>` below.
-- `umayado.ps1 launch -Run <id>` has printed `ready`, and `doctor` has no `BAD` line.
+- `umayado.ps1 launch -Run <id>` has printed `ready`, and `doctor` has no `BAD` line. A fresh library opens the setup screen; a library with records opens the list beside the empty transcript.
 - `<media>` is `V:/tmp/umayado-verify/<id>/work/media`.
 - The models folder holds two ASR models, one VAD model and one diarization model. With two ASR models none is chosen at first, so a fresh run must pick one.
 - Never drive a window this run did not start.
@@ -35,3 +35,4 @@ Each file has an H1, one paragraph on the visible behavior, then four H2s in thi
 - [Filter by speaker](./speaker-filter.md): show only the chosen people's rows.
 - [Play the recording from a row](./playback.md): listen from a transcript row and stop.
 - [Settings](./settings.md): layout, theme, `j`/`k` direction, models folder, and that they are remembered.
+- [Keep and reopen records](./records.md): the list beside the transcript, reopening after quit, resuming a kept record, folding and the new recording screen.
