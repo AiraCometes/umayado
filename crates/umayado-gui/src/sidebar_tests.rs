@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rune::{Key, KeyEvent, Mods, Runtime};
+use umayado_ui_model::record::LabelError;
 
 use super::*;
 
@@ -76,6 +77,16 @@ fn transcript_scroll(runtime: &Runtime<UiState>) -> (f64, f64) {
 
 fn runtime_press(runtime: &mut Runtime<UiState>, key: Key, mods: Mods) {
     runtime.key(KeyEvent { key, mods });
+    settle(runtime, 3);
+}
+
+fn press_command(runtime: &mut Runtime<UiState>, letter: char) {
+    runtime.key(command_event(letter));
+    settle(runtime, 3);
+}
+
+fn press_control_tab(runtime: &mut Runtime<UiState>, shift: bool) {
+    runtime.key(control_tab_event(shift));
     settle(runtime, 3);
 }
 
@@ -160,9 +171,9 @@ fn control_tab_walks_the_shown_order_and_wraps() {
         .next_record(Some(&first))
         .cloned()
         .expect("next record");
-    runtime_press(&mut runtime, Key::Tab, Mods::CTRL);
+    press_control_tab(&mut runtime, false);
     assert_eq!(runtime.state.open_record.as_ref(), Some(&expected));
-    runtime_press(&mut runtime, Key::Tab, Mods::CTRL | Mods::SHIFT);
+    press_control_tab(&mut runtime, true);
     assert_eq!(runtime.state.open_record.as_ref(), Some(&first));
 }
 
@@ -170,7 +181,7 @@ fn control_tab_walks_the_shown_order_and_wraps() {
 fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it() {
     let mut runtime = records_state();
     let opened = runtime.state.open_record.clone().expect("open record");
-    runtime_press(&mut runtime, Key::Text("n".into()), Mods::CTRL);
+    press_command(&mut runtime, 'n');
     assert!(runtime.state.setup_open);
     assert!(element(&runtime, "sidebar").is_none());
     assert!(element(&runtime, "workbench-screen").is_some());
@@ -230,7 +241,7 @@ fn new_recording_is_refused_while_a_job_runs() {
         state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
     });
     settle(&mut runtime, 4);
-    runtime_press(&mut runtime, Key::Text("n".into()), Mods::CTRL);
+    press_command(&mut runtime, 'n');
     assert!(!runtime.state.setup_open);
     assert!(matches!(
         runtime.state.session.state(),
@@ -268,7 +279,7 @@ fn fold_hides_the_list_keeps_a_button_in_the_header_and_sizes_by_window() {
     runtime.set_viewport((1000.0, 700.0), 1.0);
     settle(&mut runtime, 4);
 
-    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    press_command(&mut runtime, 'b');
     assert!(runtime.state.folded);
     assert!(element(&runtime, "sidebar").is_none());
     let fold = element(&runtime, "fold-sidebar").expect("fold button in header");
@@ -631,11 +642,11 @@ fn ctrl_o_does_not_open_the_file_dialog_over_settings() {
         state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
     settle(&mut runtime, 4);
-    runtime_press(&mut runtime, Key::Command('o'), Mods::CTRL);
+    press_command(&mut runtime, 'o');
     assert!(!runtime.state.file_dialog_open);
     runtime.update(|state, _| state.set_screen(ActiveScreen::Workspace));
     settle(&mut runtime, 4);
-    runtime_press(&mut runtime, Key::Command('o'), Mods::CTRL);
+    press_command(&mut runtime, 'o');
     assert!(
         runtime.state.file_dialog_open,
         "Ctrl+O opens the dialog on the workspace"
@@ -904,12 +915,12 @@ fn fold_keeps_the_width_from_before_and_saves_width_and_fold_in_the_settings_fil
     let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
     drag_grip(&mut runtime, start, (start.0 + 52.0, start.1));
     assert_eq!(sidebar_width(&runtime), 340.0);
-    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    press_command(&mut runtime, 'b');
     assert!(runtime.state.folded);
     let saved = settings_file::load(&settings_path).expect("saved settings");
     assert_eq!(saved.sidebar.width, Some(340));
     assert!(saved.sidebar.folded);
-    runtime_press(&mut runtime, Key::Text("b".into()), Mods::CTRL);
+    press_command(&mut runtime, 'b');
     assert!(!runtime.state.folded);
     assert_eq!(sidebar_width(&runtime), 340.0);
 
@@ -938,7 +949,7 @@ fn commit_search(runtime: &mut Runtime<UiState>, text: &str) {
 }
 
 fn focus_search(runtime: &mut Runtime<UiState>) {
-    runtime_press(runtime, Key::Text("k".into()), Mods::CTRL);
+    press_command(runtime, 'k');
     settle(runtime, 4);
 }
 
@@ -970,6 +981,55 @@ fn ctrl_k_unfolds_focuses_search_and_typing_narrows_the_list() {
     assert_eq!(runtime.state.search_edit.text, "対談f");
     assert!(element(&runtime, "record-filter-menu").is_none());
     assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+}
+
+#[test]
+fn ctrl_k_selects_existing_search_text_and_shortcuts_work_while_search_has_focus() {
+    let mut runtime = records_state();
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "対談");
+    focus_search(&mut runtime);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    assert_eq!(runtime.state.search_edit.selected(), "対談");
+    commit_search(&mut runtime, "読書会");
+    assert_eq!(runtime.state.search_edit.text, "読書会");
+
+    press_command(&mut runtime, 'b');
+    assert!(runtime.state.folded);
+    assert!(!runtime.state.search_focused);
+    press_command(&mut runtime, 'b');
+    assert!(!runtime.state.folded);
+    assert_ne!(focused_key(&runtime).as_deref(), Some("search-input"));
+    assert!(
+        focused_key(&runtime)
+            .as_deref()
+            .is_some_and(|key| key.starts_with("record-")),
+        "unfolding did not focus a row: {:?}",
+        focused_key(&runtime)
+    );
+
+    let first = runtime.state.open_record.clone().expect("open record");
+    let expected = runtime
+        .state
+        .shelf_view_cached()
+        .next_record(Some(&first))
+        .cloned()
+        .expect("next record");
+    focus_search(&mut runtime);
+    press_control_tab(&mut runtime, false);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&expected));
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+
+    press_command(&mut runtime, 'o');
+    assert!(runtime.state.file_dialog_open);
+
+    let mut setup = records_state();
+    focus_search(&mut setup);
+    commit_search(&mut setup, "対談");
+    press_command(&mut setup, 'n');
+    assert!(setup.state.setup_open);
+    assert!(!setup.state.search_focused);
+    assert!(element(&setup, "workbench-screen").is_some());
 }
 
 #[test]
@@ -1488,6 +1548,198 @@ fn folding_happens_fifty_points_below_the_minimum() {
 }
 
 #[test]
+fn narrow_width_hides_the_length_so_the_label_and_recording_missing_remain_whole() {
+    let mut runtime = records_state();
+    let id = id_named(&runtime, "2026-12-18_電話取材_佐藤さん");
+    let key = sidebar::record_widget_key(&id);
+    let length = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("0:24:39"));
+    assert!(length.is_some(), "length missing at the normal width");
+    let _ = key;
+    runtime.update(|state, _| state.capture_set_sidebar_width(Some(220)));
+    settle(&mut runtime, 6);
+    assert!(
+        sidebar_width(&runtime) < 264.0,
+        "sidebar was not narrow: {}",
+        sidebar_width(&runtime)
+    );
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .filter(|element| !element.exiting)
+            .all(|element| element.text.as_deref() != Some("0:24:39")),
+        "length still shown at 220 px"
+    );
+    let label = runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.text.as_deref() == Some("修正中"))
+        .expect("row label");
+    assert!(!label.text_cut, "label was cut at 220 px: {label:?}");
+    let missing = runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.text.as_deref() == Some("録音なし"))
+        .expect("recording missing sign");
+    assert!(!missing.text_cut, "録音なし was cut: {missing:?}");
+}
+
+fn start_flow(runtime: &mut Runtime<UiState>, key: &str) {
+    let row = element(runtime, key).expect("flow row");
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    settle(runtime, 3);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(800));
+    });
+    settle(runtime, 2);
+    assert!(runtime.state.flow.offset_if_present(key).unwrap_or(0.0) > 1.0);
+    assert!(runtime.wake_deadline().is_some());
+}
+
+fn assert_flow_stopped(runtime: &mut Runtime<UiState>, key: &str) {
+    settle(runtime, 6);
+    assert!(
+        !runtime.state.flow.tracks(key),
+        "flow kept state for a row that left the screen"
+    );
+    assert_eq!(runtime.state.flow.offset_if_present(key), None);
+    assert_eq!(
+        runtime.state.flow.last_wake(),
+        None,
+        "flow still asks for frames for a row that left the screen"
+    );
+}
+
+#[test]
+fn flow_stops_and_forgets_when_the_hovered_row_is_filtered_out() {
+    let mut runtime = records_state();
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    start_flow(&mut runtime, &key);
+    runtime.update(|state, _| state.capture_set_search("ないはず"));
+    assert_flow_stopped(&mut runtime, &key);
+}
+
+#[test]
+fn flow_stops_and_forgets_when_the_hovered_row_is_folded_or_deleted_or_setup_opens() {
+    for action in 0..3 {
+        let mut runtime = records_state();
+        let id = id_named(
+            &runtime,
+            "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+        );
+        let key = sidebar::record_widget_key(&id);
+        start_flow(&mut runtime, &key);
+        match action {
+            0 => runtime.update(|state, _| state.capture_set_folded(true)),
+            1 => runtime.update(|state, _| state.delete_record(&id)),
+            _ => runtime.update(|state, tx| state.new_recording(tx)),
+        }
+        if action == 1 {
+            let _ = id;
+        }
+        assert_flow_stopped(&mut runtime, &key);
+    }
+}
+
+#[test]
+fn flow_forgets_rows_that_scroll_away_and_does_not_grow_as_rows_come_and_go() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        let first = state.records.records()[0].record.clone();
+        for index in 0..30_u64 {
+            let mut record = Record::new(
+                format!("/audio/extra-{index}.wav"),
+                format!("/out/extra-{index}.txt"),
+                first.models.clone(),
+                first.model_ids.clone(),
+                first.label,
+                1 + index,
+            );
+            record.edited = 1 + index;
+            record.status = RecordStatus::Done {
+                lines: 1,
+                length: SamplePos::new(16_000),
+                skipped: None,
+            };
+            let _ = state.records.create(record);
+        }
+        state.bump_shelf();
+        state.sync_shelf_focus();
+    });
+    settle(&mut runtime, 4);
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    let row = element(&runtime, &key).expect("long row");
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    settle(&mut runtime, 3);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(800));
+    });
+    settle(&mut runtime, 2);
+    assert!(runtime.state.flow.offset_if_present(&key).unwrap_or(0.0) > 1.0);
+    runtime.update(|_, tx| tx.scroll_to_y("record-list-scroll", 100_000.0));
+    settle(&mut runtime, 6);
+    assert!(
+        element(&runtime, &key).is_none(),
+        "the row did not scroll out of the virtual list"
+    );
+    assert_flow_stopped(&mut runtime, &key);
+
+    let mut steady = records_state();
+    let before = steady.state.flow.tracked_count();
+    for _ in 0..4 {
+        steady.update(|state, _| state.capture_set_search("ないはず"));
+        settle(&mut steady, 4);
+        steady.update(|state, _| state.capture_set_search(""));
+        settle(&mut steady, 4);
+    }
+    let after = steady.state.flow.tracked_count();
+    assert!(
+        after <= before + 1,
+        "flow grew from {before} to {after} as rows came and went"
+    );
+}
+
+#[test]
+fn fade_background_matches_the_real_rest_hover_press_and_open_fill() {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.capture_load_records();
+    let theme = state.settings.view.theme.resolve(false);
+    let t = theme.tokens;
+    let key = "record-test";
+    let (fill, hover, press) = sidebar::row_surface(false, &t);
+    assert_eq!(sidebar::row_background(&state, key, false, &t), fill);
+    state.flow.hover_changed(key, true);
+    assert_eq!(sidebar::row_background(&state, key, false, &t), hover);
+    state.flow.set_pressed(Some(key));
+    assert_eq!(sidebar::row_background(&state, key, false, &t), press);
+    state.flow.set_pressed(None);
+    state.flow.hover_changed(key, false);
+    let (open_fill, open_hover, open_press) = sidebar::row_surface(true, &t);
+    assert_eq!(sidebar::row_background(&state, key, true, &t), open_fill);
+    state.flow.hover_changed(key, true);
+    assert_eq!(sidebar::row_background(&state, key, true, &t), open_hover);
+    state.flow.set_pressed(Some(key));
+    assert_eq!(sidebar::row_background(&state, key, true, &t), open_press);
+}
+
+#[test]
 fn flowing_frames_do_not_rebuild_the_view() {
     let mut runtime = records_state();
     let id = id_named(
@@ -1532,4 +1784,824 @@ fn flowing_frames_do_not_rebuild_the_view() {
             "flow frame median took {median:?}"
         );
     }
+}
+
+fn label_id_named(runtime: &Runtime<UiState>, name: &str) -> LabelId {
+    runtime
+        .state
+        .records
+        .labels()
+        .entries()
+        .iter()
+        .find(|label| label.name == name)
+        .map(|label| label.id)
+        .expect("label by name")
+}
+
+fn row_center(runtime: &Runtime<UiState>, key: &str) -> (f32, f32) {
+    let row = element(runtime, key).expect("row");
+    (
+        row.rect[0] + row.rect[2] * 0.5,
+        row.rect[1] + row.rect[3] * 0.5,
+    )
+}
+
+#[test]
+fn row_menu_opens_from_more_button_right_click_and_keyboard_and_returns_focus_on_escape() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let row_key = sidebar::record_widget_key(&reading);
+    runtime.click(&sidebar::row_more_key(&reading));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "row-menu").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-menu-open"));
+    assert!(element(&runtime, "row-menu-label").is_some());
+    let archive = element(&runtime, "row-menu-archive").expect("archive item");
+    assert_eq!(archive.label.as_deref(), Some("アーカイブ"));
+    assert!(!archive.disabled);
+    assert!(element(&runtime, "row-menu-delete").is_some());
+    runtime_press(&mut runtime, Key::Down, Mods::default());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-menu-label"));
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "row-menu").is_none());
+    assert_eq!(focused_key(&runtime).as_deref(), Some(row_key.as_str()));
+
+    runtime.update(|_, tx| tx.focus(row_key.clone(), true));
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Function(10), Mods::SHIFT);
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "row-menu").is_some());
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    assert_eq!(focused_key(&runtime).as_deref(), Some(row_key.as_str()));
+
+    runtime_press(&mut runtime, Key::ContextMenu, Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "row-menu").is_some());
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+
+    let (x, y) = row_center(&runtime, &row_key);
+    runtime.pointer_move(x, y);
+    runtime.secondary_down(x, y);
+    runtime.secondary_up(x, y);
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "row-menu").is_some());
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    settle(&mut runtime, 4);
+    assert_eq!(focused_key(&runtime).as_deref(), Some(row_key.as_str()));
+}
+
+#[test]
+fn running_row_menu_disables_archive_and_delete() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    let running = id_named(&runtime, "2026-12-23_編集会議");
+    runtime.click(&sidebar::row_more_key(&running));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "row-menu").is_some());
+    assert!(
+        !element(&runtime, "row-menu-open")
+            .expect("open item")
+            .disabled
+    );
+    assert!(
+        !element(&runtime, "row-menu-label")
+            .expect("label item")
+            .disabled
+    );
+    assert!(
+        element(&runtime, "row-menu-archive")
+            .expect("archive item")
+            .disabled,
+        "running record archive item should be disabled"
+    );
+    assert!(
+        element(&runtime, "row-menu-delete")
+            .expect("delete item")
+            .disabled,
+        "running record delete item should be disabled"
+    );
+}
+
+#[test]
+fn row_label_menu_changes_label_and_undo_restores_a_filtered_row() {
+    let mut runtime = records_state();
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let checking = label_id_named(&runtime, "確認待ち");
+    let done = label_id_named(&runtime, "仕上げ済み");
+    runtime.update(|state, _| state.toggle_record_label_filter(checking));
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.shelf_view_cached().main.len(), 1);
+    runtime.click(&sidebar::row_label_key(&reading));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-menu").is_some());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some(format!("label-menu-{}", checking.value()).as_str())
+    );
+    runtime.click(&format!("label-menu-{}", done.value()));
+    settle(&mut runtime, 4);
+    assert!(runtime.state.shelf_view_cached().main.is_empty());
+    assert!(element(&runtime, "undo-note").is_some());
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("ラベルを「仕上げ済み」にしました"))
+    );
+    let record = runtime.state.records.load(&reading).expect("record");
+    assert_eq!(record.label, done);
+    runtime.click("undo-action");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "undo-note").is_none());
+    assert_eq!(
+        runtime.state.records.load(&reading).expect("record").label,
+        checking
+    );
+    assert_eq!(runtime.state.shelf_view_cached().main.len(), 1);
+}
+
+#[test]
+fn strip_label_opens_the_label_menu_and_label_dialog_when_the_row_is_not_visible() {
+    let mut runtime = records_state();
+    let opened = runtime.state.open_record.clone().expect("open record");
+    let done = label_id_named(&runtime, "仕上げ済み");
+    runtime.update(|state, _| state.toggle_record_label_filter(done));
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.shelf_view_cached().shown.contains(&opened));
+    assert!(element(&runtime, "strip-label-button").is_some());
+    runtime.click("strip-label-button");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-menu").is_some());
+    runtime.click("label-menu-edit");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-dialog").is_some());
+    assert!(element(&runtime, "label-menu").is_none());
+    runtime.click("label-dialog-close");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-dialog").is_none());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("strip-label-button"));
+}
+
+#[test]
+fn focused_row_l_a_and_delete_work_only_on_rows() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let row_key = sidebar::record_widget_key(&reading);
+    runtime.update(|_, tx| tx.focus(row_key.clone(), true));
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Text("l".into()), Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-menu").is_some());
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    assert_eq!(focused_key(&runtime).as_deref(), Some(row_key.as_str()));
+
+    runtime_press(&mut runtime, Key::Text("a".into()), Mods::default());
+    settle(&mut runtime, 4);
+    assert!(runtime.state.record_archived(&reading));
+    assert!(element(&runtime, "undo-note").is_some());
+    runtime.click("undo-action");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.record_archived(&reading));
+
+    runtime.update(|_, tx| tx.focus(row_key.clone(), true));
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Delete, Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "delete-dialog").is_some());
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "delete-dialog").is_none());
+    assert_eq!(focused_key(&runtime).as_deref(), Some(row_key.as_str()));
+
+    runtime.update(|_, tx| tx.focus("fold-sidebar", true));
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Text("l".into()), Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-menu").is_none());
+    runtime_press(&mut runtime, Key::Delete, Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "delete-dialog").is_none());
+}
+
+#[test]
+fn archive_bring_back_and_undo_last_eight_seconds() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let row_key = sidebar::record_widget_key(&reading);
+    runtime.click(&sidebar::row_more_key(&reading));
+    settle(&mut runtime, 4);
+    runtime.click("row-menu-archive");
+    settle(&mut runtime, 4);
+    assert!(runtime.state.record_archived(&reading));
+    assert!(
+        runtime
+            .state
+            .shelf_view_cached()
+            .main
+            .iter()
+            .all(|row| row.id != reading)
+    );
+    assert!(element(&runtime, "undo-note").is_some());
+    runtime.click("undo-action");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.record_archived(&reading));
+    assert!(
+        runtime
+            .state
+            .shelf_view_cached()
+            .main
+            .iter()
+            .any(|row| row.id == reading)
+    );
+
+    runtime.click(&sidebar::row_more_key(&reading));
+    settle(&mut runtime, 4);
+    runtime.click("row-menu-archive");
+    settle(&mut runtime, 4);
+    runtime.update(|state, _| state.capture_set_archive_open(true));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, &row_key).is_some());
+    runtime.click(&sidebar::row_more_key(&reading));
+    settle(&mut runtime, 4);
+    let label = element(&runtime, "row-menu-archive")
+        .expect("archive item")
+        .label;
+    assert_eq!(label.as_deref(), Some("アーカイブから戻す"));
+    runtime.click("row-menu-archive");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.record_archived(&reading));
+    assert!(element(&runtime, "undo-note").is_some());
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("アーカイブから戻しました"))
+    );
+    runtime.update(|state, _| {
+        if let Some(note) = state.undo_note.as_mut() {
+            note.deadline = Instant::now() - Duration::from_secs(1);
+        }
+    });
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "undo-note").is_none());
+}
+
+#[test]
+fn delete_dialog_focuses_safe_button_deletes_a_paused_open_record_and_leaves_files() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| state.capture_paused_named("2026-12-23_編集会議"));
+    settle(&mut runtime, 4);
+    let paused = id_named(&runtime, "2026-12-23_編集会議");
+    let stored = runtime
+        .state
+        .records
+        .records()
+        .iter()
+        .find(|item| item.id == paused)
+        .expect("paused record")
+        .record
+        .clone();
+    let recording = PathBuf::from(&stored.recording);
+    let output = PathBuf::from(&stored.output);
+    fs::write(&output, b"the text stays").expect("write txt");
+    let record_dir = runtime
+        .state
+        .records
+        .journal_path(&paused)
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .expect("record dir");
+    assert!(record_dir.is_dir());
+    let audio_bytes = fs::read(&recording).expect("audio bytes");
+    let txt_bytes = fs::read(&output).expect("txt bytes");
+    let audio_mtime = fs::metadata(&recording)
+        .expect("audio metadata")
+        .modified()
+        .expect("audio mtime");
+    let txt_mtime = fs::metadata(&output)
+        .expect("txt metadata")
+        .modified()
+        .expect("txt mtime");
+
+    runtime.click(&sidebar::row_more_key(&paused));
+    settle(&mut runtime, 4);
+    runtime.click("row-menu-delete");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "delete-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("delete-cancel"));
+    assert!(runtime.elements().into_iter().any(|element| {
+        element.text.as_deref()
+            == Some("録音と TXT は残ります。文字起こしはこのアプリから消えます。")
+    }));
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("2026-12-23_編集会議"))
+    );
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "delete-dialog").is_none());
+    assert!(
+        runtime
+            .state
+            .records
+            .records()
+            .iter()
+            .any(|item| item.id == paused)
+    );
+
+    runtime.click(&sidebar::row_more_key(&paused));
+    settle(&mut runtime, 4);
+    runtime.click("row-menu-delete");
+    settle(&mut runtime, 4);
+    runtime.click("delete-confirm");
+    settle(&mut runtime, 6);
+    assert!(element(&runtime, "delete-dialog").is_none());
+    assert!(runtime.state.open_record.is_none());
+    assert!(element(&runtime, "no-record-open").is_some());
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("開いている記録はありません"))
+    );
+    assert!(!record_dir.exists(), "the record folder should be gone");
+    assert_eq!(
+        fs::read(&recording).expect("audio bytes after"),
+        audio_bytes
+    );
+    assert_eq!(fs::read(&output).expect("txt bytes after"), txt_bytes);
+    assert_eq!(
+        fs::metadata(&recording)
+            .expect("audio metadata after")
+            .modified()
+            .expect("audio mtime after"),
+        audio_mtime
+    );
+    assert_eq!(
+        fs::metadata(&output)
+            .expect("txt metadata after")
+            .modified()
+            .expect("txt mtime after"),
+        txt_mtime
+    );
+}
+
+#[test]
+fn label_dialog_renames_adds_moves_deletes_and_keeps_errors() {
+    let mut runtime = records_state();
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let checking = label_id_named(&runtime, "確認待ち");
+    let fixing = label_id_named(&runtime, "修正中");
+    let done = label_id_named(&runtime, "仕上げ済み");
+    let first = LabelId::new(1);
+
+    runtime.click("record-filter-trigger");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "record-filter-edit-labels").is_some());
+    runtime.click("record-filter-edit-labels");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-dialog").is_some());
+    assert!(element(&runtime, "record-filter-menu").is_none());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("label-input-1"));
+    assert!(
+        runtime
+            .state
+            .label_edit(first)
+            .is_some_and(|edit| edit.text == "未着手")
+    );
+
+    runtime.update(|state, _| {
+        state.label_edit_mut(first).replace_text("新規");
+    });
+    settle(&mut runtime, 2);
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.records.labels().name_of(&first), "新規");
+    assert!(
+        runtime
+            .state
+            .label_edit(first)
+            .is_some_and(|edit| edit.text == "新規")
+    );
+
+    runtime.update(|state, _| {
+        state.label_edit_mut(first).replace_text("   ");
+    });
+    settle(&mut runtime, 2);
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.records.labels().name_of(&first), "新規");
+    assert_eq!(
+        element(&runtime, "label-error-1").and_then(|element| element.text),
+        Some(LabelError::EmptyName.japanese().to_owned())
+    );
+    assert!(
+        runtime
+            .state
+            .label_edit(first)
+            .is_some_and(|edit| edit.text == "   ")
+    );
+
+    runtime.update(|state, _| {
+        state.label_edit_mut(first).replace_text("修正中");
+    });
+    settle(&mut runtime, 2);
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.records.labels().name_of(&first), "新規");
+    assert_eq!(
+        element(&runtime, "label-error-1").and_then(|element| element.text),
+        Some(LabelError::DuplicateName.japanese().to_owned())
+    );
+    assert!(
+        runtime
+            .state
+            .label_edit(first)
+            .is_some_and(|edit| edit.text == "修正中")
+    );
+
+    runtime.update(|state, _| {
+        state.label_edit_mut(first).replace_text("新規");
+    });
+    settle(&mut runtime, 2);
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    settle(&mut runtime, 3);
+    assert!(element(&runtime, "label-error-1").is_none());
+
+    assert!(
+        element(&runtime, &format!("label-up-{}", first.value()))
+            .unwrap()
+            .disabled
+    );
+    runtime.click(&format!("label-down-{}", first.value()));
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.records.labels().entries()[0].id, fixing);
+    assert_eq!(runtime.state.records.labels().entries()[1].id, first);
+    runtime.click(&format!("label-up-{}", first.value()));
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.records.labels().entries()[0].id, first);
+
+    runtime.update(|_, tx| tx.focus("label-add", true));
+    settle(&mut runtime, 2);
+    runtime.ime(rune::Ime::Commit("追加ラベル".to_owned()));
+    settle(&mut runtime, 3);
+    runtime.click("label-add-button");
+    settle(&mut runtime, 4);
+    let added = label_id_named(&runtime, "追加ラベル");
+    assert_eq!(runtime.state.records.labels().len(), 5);
+    assert_eq!(runtime.state.label_add_edit.text, "");
+    assert_eq!(focused_key(&runtime).as_deref(), Some("label-add"));
+    assert!(
+        runtime
+            .state
+            .label_edit(added)
+            .is_some_and(|edit| edit.text == "追加ラベル")
+    );
+
+    runtime.update(|_, tx| tx.focus("label-add", true));
+    settle(&mut runtime, 2);
+    runtime.ime(rune::Ime::Commit("修正中".to_owned()));
+    settle(&mut runtime, 3);
+    runtime.click("label-add-button");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.records.labels().len(), 5);
+    assert_eq!(
+        element(&runtime, "label-add-error").and_then(|element| element.text),
+        Some(LabelError::DuplicateName.japanese().to_owned())
+    );
+    assert_eq!(runtime.state.label_add_edit.text, "修正中");
+
+    runtime.click(&format!("label-delete-{}", added.value()));
+    settle(&mut runtime, 4);
+    assert!(runtime.state.records.labels().get(&added).is_none());
+    assert!(element(&runtime, "label-move-panel").is_none());
+
+    runtime.update(|state, _| state.toggle_record_label_filter(fixing));
+    runtime.update(|_, tx| tx.focus("label-input-2", true));
+    settle(&mut runtime, 2);
+    runtime.click(&format!("label-delete-{}", fixing.value()));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-move-panel").is_some());
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("この 3 件を移すラベル"))
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("label-move-target"));
+    runtime.click("label-move-target");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-move-menu").is_some());
+    runtime.click(&format!("label-move-choice-{}", done.value()));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-move-menu").is_none());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("label-move-target"));
+    runtime.click("label-move-confirm");
+    settle(&mut runtime, 6);
+    assert!(runtime.state.records.labels().get(&fixing).is_none());
+    assert!(!runtime.state.shelf.filter.labels.contains(&fixing));
+    assert_eq!(
+        runtime.state.records.load(&reading).expect("reading").label,
+        checking
+    );
+    let moved = runtime
+        .state
+        .records
+        .records()
+        .iter()
+        .filter(|stored| stored.id != reading)
+        .filter(|stored| stored.record.name.contains("座談会_街の本屋"))
+        .map(|stored| stored.record.label)
+        .next()
+        .expect("street book record");
+    assert_eq!(moved, done);
+    assert!(element(&runtime, "label-dialog").is_some());
+}
+
+#[test]
+fn label_dialog_last_label_cannot_be_deleted() {
+    let mut runtime = records_state();
+    runtime.update(|state, tx| state.open_label_dialog(None, tx));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-delete-1").is_some());
+    for id in [4_u64, 3, 2] {
+        let label = LabelId::new(id);
+        if id == 4 {
+            runtime.click(&format!("label-delete-{id}"));
+            settle(&mut runtime, 4);
+            runtime.click("label-move-confirm");
+            settle(&mut runtime, 4);
+        } else {
+            runtime.click(&format!("label-delete-{id}"));
+            settle(&mut runtime, 4);
+            if element(&runtime, "label-move-confirm").is_some() {
+                runtime.click("label-move-confirm");
+                settle(&mut runtime, 4);
+            }
+        }
+        let _ = label;
+    }
+    assert_eq!(runtime.state.records.labels().len(), 1);
+    let last = runtime.state.records.labels().entries()[0].id;
+    let button = element(&runtime, &format!("label-delete-{}", last.value())).expect("last delete");
+    assert!(button.disabled, "the last label can still be deleted");
+    runtime.click(&format!("label-delete-{}", last.value()));
+    settle(&mut runtime, 2);
+    assert_eq!(runtime.state.records.labels().len(), 1);
+}
+
+#[test]
+fn label_rename_does_not_save_the_enter_that_ends_ime_conversion() {
+    let mut runtime = records_state();
+    runtime.update(|state, tx| state.open_label_dialog(None, tx));
+    settle(&mut runtime, 4);
+    let first = LabelId::new(1);
+    runtime.update(|state, _| {
+        state.label_edit_mut(first).replace_text("変更");
+    });
+    settle(&mut runtime, 2);
+    runtime.ime(rune::Ime::Preedit(
+        "へんこう".to_owned(),
+        Some((0, 12)),
+        Vec::new(),
+    ));
+    settle(&mut runtime, 2);
+    assert!(
+        runtime
+            .state
+            .label_edit(first)
+            .is_some_and(|edit| edit.is_composing())
+    );
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.records.labels().name_of(&first), "未着手");
+    assert!(element(&runtime, "label-error-1").is_none());
+    runtime.ime(rune::Ime::Commit("変更".to_owned()));
+    settle(&mut runtime, 3);
+    let final_text = runtime.state.label_edit(first).expect("edit").text.clone();
+    assert!(final_text.contains("変更"));
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.records.labels().name_of(&first), final_text);
+}
+
+#[test]
+fn rebuilt_labels_show_in_the_notice_strip_until_dismissed() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = umayado_records::Library::open(&root).expect("library");
+    let path = |name: &str| JobPath::from(name.to_owned());
+    let mut record = Record::new(
+        "/audio/one.wav",
+        "/out/one.txt",
+        ModelSelection {
+            asr: ModelChoice::File(path("asr.gguf")),
+            vad: ModelChoice::File(path("vad.gguf")),
+            diarization: None,
+        },
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(9),
+        1,
+    );
+    record.status = RecordStatus::Done {
+        lines: 1,
+        length: SamplePos::new(16_000),
+        skipped: None,
+    };
+    library.create(record).expect("record");
+    fs::write(root.join("labels"), b"broken labels").expect("damaged labels");
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let state = UiState::with_records(
+        handle,
+        host_for(true),
+        None,
+        false,
+        None,
+        RecordsOrigin::At(root),
+    );
+    let mut runtime = Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle(&mut runtime, 4);
+    assert!(matches!(
+        runtime.state.notice(),
+        Some((Notice::LabelsRebuilt, ref message)) if message.contains("作り直しました")
+    ));
+    assert!(element(&runtime, "strip-notice").is_some());
+    runtime.click("notice-dismiss");
+    settle(&mut runtime, 4);
+    assert!(runtime.state.notice().is_none());
+    assert!(element(&runtime, "strip-notice").is_none());
+}
+
+#[test]
+fn more_button_shows_on_hover_and_keyboard_focus_and_stays_while_the_menu_is_open() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let row_key = sidebar::record_widget_key(&reading);
+    let more = sidebar::row_more_key(&reading);
+    assert!(
+        element(&runtime, &more).expect("more").opacity < 0.05,
+        "more button visible without hover or focus"
+    );
+    let (x, y) = row_center(&runtime, &row_key);
+    runtime.pointer_move(x, y);
+    settle(&mut runtime, 4);
+    assert!(
+        element(&runtime, &more).expect("more").opacity > 0.95,
+        "more button hidden on hover"
+    );
+    runtime.pointer_move(900.0, 650.0);
+    settle(&mut runtime, 15);
+    assert!(
+        element(&runtime, &more).expect("more").opacity < 0.05,
+        "more button stayed after hover left: {}",
+        element(&runtime, &more).expect("more").opacity
+    );
+    runtime.update(|_, tx| tx.focus(row_key.clone(), true));
+    settle(&mut runtime, 4);
+    assert!(
+        element(&runtime, &more).expect("more").opacity > 0.95,
+        "more button hidden on keyboard focus"
+    );
+    runtime_press(&mut runtime, Key::ContextMenu, Mods::default());
+    settle(&mut runtime, 4);
+    runtime.update(|_, tx| tx.focus("row-menu-open", true));
+    settle(&mut runtime, 2);
+    runtime.pointer_move(900.0, 650.0);
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "row-menu").is_some());
+    assert!(
+        element(&runtime, &more).expect("held more").opacity > 0.95,
+        "held row hid its more button"
+    );
+}
+
+#[test]
+fn archiving_the_open_record_keeps_it_open_and_running_cannot_archive() {
+    let mut runtime = records_state();
+    let opened = runtime.state.open_record.clone().expect("open record");
+    runtime.click(&sidebar::row_more_key(&opened));
+    settle(&mut runtime, 4);
+    runtime.click("row-menu-archive");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&opened));
+    assert!(runtime.state.record_archived(&opened));
+    assert!(element(&runtime, "strip-label-button").is_some());
+    assert!(
+        runtime
+            .state
+            .projection
+            .rows()
+            .first()
+            .is_some_and(|row| !row.text.is_empty())
+    );
+    runtime.click("undo-action");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&opened));
+    assert!(!runtime.state.record_archived(&opened));
+
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    let running = id_named(&runtime, "2026-12-23_編集会議");
+    let before = runtime.state.record_archived(&running);
+    runtime.update(|state, _| state.archive_record(&running));
+    settle(&mut runtime, 2);
+    assert_eq!(runtime.state.record_archived(&running), before);
+}
+
+#[test]
+fn strip_label_menu_chooses_a_label_without_a_row_on_screen() {
+    let mut runtime = records_state();
+    let opened = runtime.state.open_record.clone().expect("open record");
+    let done = label_id_named(&runtime, "仕上げ済み");
+    let fixing = label_id_named(&runtime, "修正中");
+    runtime.update(|state, _| state.toggle_record_label_filter(done));
+    settle(&mut runtime, 4);
+    assert_eq!(
+        runtime.state.records.load(&opened).expect("record").label,
+        fixing
+    );
+    runtime.click("strip-label-button");
+    settle(&mut runtime, 4);
+    runtime.click(&format!("label-menu-{}", fixing.value()));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "label-menu").is_none());
+    assert_eq!(
+        runtime.state.records.load(&opened).expect("record").label,
+        fixing
+    );
+    assert!(element(&runtime, "undo-note").is_none());
+}
+
+#[test]
+fn pressing_a_row_sets_the_press_fill_behind_the_faded_name() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let long = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&long);
+    let (x, y) = row_center(&runtime, &key);
+    runtime.pointer_move(x, y);
+    settle(&mut runtime, 3);
+    assert!(runtime.state.flow.hovered(&key));
+    runtime.pointer_down(x, y);
+    settle(&mut runtime, 15);
+    assert!(
+        runtime.state.flow.pressed(&key),
+        "real press was not tracked"
+    );
+    let theme = runtime.state.settings.view.theme.resolve(true);
+    let t = theme.tokens;
+    let (fill, hover, press) = sidebar::row_surface(false, &t);
+    let row = element(&runtime, &key).expect("pressed row");
+    assert_eq!(
+        row.effective_fill,
+        Some(color(press)),
+        "row did not paint its press fill: fill={fill:?} hover={hover:?} press={press:?} bg={:?}",
+        sidebar::row_background(&runtime.state, &key, false, &t)
+    );
+    assert_eq!(
+        sidebar::row_background(&runtime.state, &key, false, &t),
+        press,
+        "fade background did not match the pressed row"
+    );
+    runtime.pointer_move(900.0, 650.0);
+    runtime.pointer_up(900.0, 650.0);
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.flow.pressed(&key));
+    assert!(
+        runtime.state.open_record.is_none(),
+        "cancelled press opened the row"
+    );
+}
+
+#[test]
+fn row_label_and_more_buttons_are_named_buttons_in_the_accessibility_tree() {
+    let mut runtime = records_state();
+    close_open(&mut runtime);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    let tree = runtime.accessibility_json();
+    let label = a11y_find(&tree, &sidebar::row_label_key(&reading)).expect("label button");
+    assert_eq!(label["role"], "button");
+    assert_eq!(label["name"], "ラベル 確認待ち");
+    let more = a11y_find(&tree, &sidebar::row_more_key(&reading)).expect("more button");
+    assert_eq!(more["role"], "button");
+    assert_eq!(more["name"], "この記録の操作");
 }

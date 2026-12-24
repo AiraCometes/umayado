@@ -324,6 +324,8 @@ fn write_journal(
 
 impl UiState {
     pub(crate) fn capture_load_records(&mut self) -> Vec<RecordId> {
+        self.capture_close_overlays();
+        self.undo_note = None;
         self.session = Session::new();
         self.open_record = None;
         self.open_busy = false;
@@ -642,6 +644,92 @@ impl UiState {
 
     pub(crate) fn capture_clear_flow(&mut self) {
         self.flow.capture_clear();
+    }
+
+    pub(crate) fn capture_set_hover(&mut self, name: &str, hovered: bool) -> bool {
+        let Some(id) = self.capture_record_id(name) else {
+            return false;
+        };
+        let key = format!("record-{}", id.as_str());
+        self.flow.hover_changed(&key, hovered);
+        true
+    }
+
+    pub(crate) fn capture_set_pressed(&mut self, name: &str) -> bool {
+        let Some(id) = self.capture_record_id(name) else {
+            return false;
+        };
+        let key = format!("record-{}", id.as_str());
+        self.flow.set_pressed(Some(&key))
+    }
+
+    pub(crate) fn capture_clear_pressed(&mut self) {
+        self.flow.clear_pressed();
+    }
+
+    pub(crate) fn capture_open_row_menu(&mut self, name: &str, tx: &mut Tx) -> bool {
+        let Some(id) = self.capture_record_id(name) else {
+            return false;
+        };
+        self.open_row_menu(&id, MenuAnchor::Key(super::sidebar::row_more_key(&id)), tx);
+        true
+    }
+
+    pub(crate) fn capture_open_label_menu(&mut self, name: &str, tx: &mut Tx) -> bool {
+        let Some(id) = self.capture_record_id(name) else {
+            return false;
+        };
+        self.open_label_menu(
+            &id,
+            MenuAnchor::Key(super::sidebar::row_label_key(&id)),
+            super::sidebar::record_widget_key(&id),
+            tx,
+        );
+        true
+    }
+
+    pub(crate) fn capture_open_delete_dialog(&mut self, name: &str, tx: &mut Tx) -> bool {
+        let Some(id) = self.capture_record_id(name) else {
+            return false;
+        };
+        self.open_delete_dialog(&id, super::sidebar::record_widget_key(&id), tx);
+        true
+    }
+
+    pub(crate) fn capture_open_labels_dialog(&mut self, ask: Option<&str>, tx: &mut Tx) {
+        self.open_label_dialog(None, tx);
+        if let Some(name) = ask {
+            let labels = self.records.labels().clone();
+            if let Some(id) = labels
+                .entries()
+                .iter()
+                .find(|label| label.name == name)
+                .map(|label| label.id)
+            {
+                let to = labels
+                    .entries()
+                    .iter()
+                    .find(|label| label.id != id)
+                    .map(|label| label.id);
+                if let Some(DialogState {
+                    kind: DialogKind::Labels(dialog),
+                    ..
+                }) = self.dialog.as_mut()
+                {
+                    dialog.ask_delete = Some(id);
+                    dialog.move_to = to;
+                }
+                tx.focus_when_shown("label-move-target", true);
+            }
+        }
+    }
+
+    pub(crate) fn capture_close_overlays(&mut self) {
+        self.popup_menu = None;
+        self.dialog = None;
+        self.label_edits.clear();
+        self.label_add_edit.replace_text("");
+        self.flow.clear_pressed();
     }
 
     pub(crate) fn capture_set_search(&mut self, text: &str) {

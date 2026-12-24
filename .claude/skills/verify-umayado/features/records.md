@@ -1,6 +1,6 @@
 # Keep and reopen records
 
-Every transcription job is saved as a record in the temporary library. Closing and launching the app again shows the list beside the transcript, and a click opens the record rebuilt from its journal just as it was left. The list can be searched and filtered, long names flow on hover or focus, and its right edge drags to change its width.
+Every transcription job is saved as a record in the temporary library. Closing and launching the app again shows the list beside the transcript, and a click opens the record rebuilt from its journal just as it was left. The list can be searched and filtered, long names flow on hover or focus, and its right edge drags to change its width. Each row has a menu for opening, labels, archiving and deleting, and the label list can be edited while records keep their labels.
 
 ## Sub-features
 
@@ -15,6 +15,12 @@ Every transcription job is saved as a record in the temporary library. Closing a
 - `records-new` opens the full setup screen from + or Ctrl+N and returns with ← 戻る when records exist.
 - `records-busy` shows the busy text and keeps the running record open when another row is pressed.
 - `records-missing` marks a record whose recording is gone with 録音なし and disables playback and resume.
+- `records-menu` opens the row menu from ⋯ on hover or focus, right click, Shift+F10 or the menu key: 開く, ラベル…, アーカイブ or アーカイブから戻す, 削除…; keyboard choosing works, Esc returns focus to the row, and impossible items are disabled for the running record.
+- `records-label` opens the label menu from the row's label ▼ or the strip's label when the row is hidden; choosing changes the label, ラベルを編集… opens the label dialog, and a change that hides a filtered row offers 元に戻す.
+- `records-labels` edits labels in place: rename, add, move up/down and delete. Empty and duplicate names show the error under the field and keep typing; IME Enter does not save; deleting an unused label is immediate, an in-use label asks where its records go with the count, the last label cannot be deleted, and a deleted label leaves the filter.
+- `records-archive` archives or brings back at once with 元に戻す for 8 seconds at the bottom of the list; archiving the open record keeps it open, and the running record cannot be archived.
+- `records-delete` asks with the record's name and 録音と TXT は残ります。文字起こしはこのアプリから消えます。, focuses やめる, deletes a paused record, leaves 開いている記録はありません when it was open, and leaves the recording and TXT bytes and times untouched.
+- `records-undo` undoes an archive or a label change that hid a filtered row from the line at the bottom of the list.
 
 ## How to get to it (user POV)
 
@@ -27,6 +33,8 @@ Every transcription job is saved as a record in the temporary library. Closing a
 - Press Ctrl+B or the fold button to hide or show the list.
 - Press + or Ctrl+N for a new recording; ← 戻る returns to the list.
 - Press Ctrl+O or ファイルを参照… to choose a recording.
+- Hover or focus a row and press L for its label menu, A to archive or bring back, Delete to delete; ⋯, right click, Shift+F10 or the menu key open the row menu.
+- Click the label in a row's second line (or the strip's label when the row is hidden) to choose a label or open ラベルを編集… from the label menu or the filter menu.
 
 ## Driving it with umayado.ps1
 
@@ -48,15 +56,21 @@ Preconditions:
 - **Width.** With the list shown, run `tree -Id sidebar-grip` and note the border in a shot; `drag -Run <id> -Id sidebar-grip -Dx 60 -Dy 0` widens the list by 60 logical points. Save `shot -Label after-drag-wide`; measure the border pixels or read `sidebar_width=348` in `work\settings.txt`. Also try `drag -Id sidebar-grip -Dx -200 -Dy 0` to push past 220 px and see the list fold, and `drag` the left window edge outwards (or focus `#sidebar-grip` and use `key -Text {RIGHT}` / `{LEFT}`) to unfold and step 16 px at a time. Run `quit` and `launch -Run <id>`, then save `shot -Label relaunched-width`: the list keeps the width and fold from `work\settings.txt`.
 - **Fold.** Run `click -Run <id> -Id fold-sidebar`, wait for `#sidebar -Gone` and `#fold-sidebar` in the header, save `shot -Label folded`, then click `fold-sidebar` again and wait for `#sidebar`.
 - **New recording screen.** On the list, run `click -Run <id> -Id new-recording`. `#workbench-screen` fills the window without `#sidebar`, `#workbench-back` is present, and nothing has started. Click `#workbench-back` to return to the list.
+- **Shortcuts.** Run `key -Text ctrl+k` and check `search-input` takes typed letters; with text in the field `key -Text ctrl+k` selects it so the next letter replaces it. Run `key -Text ctrl+b` twice and check the sidebar hides and returns. Run `key -Text ctrl+n` and check `#workbench-screen` opens, then `{ESC}` returns. With two records run `key -Text ctrl+tab` and check `#file-name` changes. The script sends all of these with messages to the app window only.
+- **Row menu.** On a row, `focus -Id record-<id>` then `key -Text {F10}` with shift is not needed: click `#record-more-<id>`, save `tree -Id row-menu` and `shot -Label row-menu`; press `{ESC}` and check focus is back on the row. Try `key -Text l`, `key -Text a` and `key -Text {DELETE}` on a focused row. With the running record open, check `row-menu-archive` and `row-menu-delete` are disabled.
+- **Label change and undo.** `click -Id record-label-<id>`, choose a label in `#label-menu`, save `tree -Id sidebar` and the record file. With a label filter hiding a row after the change, check `#undo-note` says ラベルを「…」にしました and `click -Id undo-action` brings the row back.
+- **Label dialog.** Open `label-menu-edit` or `record-filter-edit-labels`; save `tree -Id label-dialog` and `shot -Label label-dialog`. Rename with `set -Id label-input-<n> -Text ...` then `focus` and `key -Text {ENTER}`; check empty and duplicate names show `#label-error-<n>` and keep the text. Add with `set -Id label-add -Text ...` and `click -Id label-add-button`. Move with `label-up-<n>`/`label-down-<n>`. `click -Id label-delete-<n>` deletes an unused label at once; an in-use label opens `#label-move-panel` with この N 件を移すラベル, `label-move-target` chooses the target and `label-move-confirm` deletes; the last label's delete button is disabled. Copy `work\library\labels` into evidence.
+- **Archive, undo and bring back.** From `#row-menu-archive`, save `#undo-note` and `shot -Label archive-undo`; `click -Id undo-action` restores it. Archive again, open `#archive-toggle`, use `row-menu-archive` (now アーカイブから戻す) and undo. Check the open record stays open when archived.
+- **Delete and file safety.** Open a paused record, use `row-menu-delete`, check `#delete-dialog` names the record, shows 録音と TXT は残ります。文字起こしはこのアプリから消えます。 and focuses `#delete-cancel`. Esc leaves it; confirm with `#delete-confirm`, check `#no-record-open` reads 開いている記録はありません and its record folder is gone while its recording and any TXT keep their bytes and times. Copy the files into evidence.
+- **Labels rebuilt notice.** Damage `work\library\labels` before launch, then launch and check `#strip-notice` mentions rebuilding labels; dismiss it with `#notice-dismiss`.
 
 ## Gotchas
 
 - Row keys are `record-<32 hex>`; use `tree -Id sidebar` to read them, or `click -Name <recording name>`.
 - Search keys are `search-box`, `search-input` (`value=` in `tree`), `search-clear`; filter keys are `record-filter-trigger`, `record-filter-menu` (`#record-filter-options`), `record-filter-label-1|2|3` (未着手, 修正中, 仕上げ済み), `record-filter-state-running|paused|failed|done`, `record-filter-line` (`record-filter-names`, `record-filter-count`, `record-filter-clear`) and `record-filter-reset` in the empty result. Header name keys are `flow-view-header-title` and `file-name`; list names use `flow-view-<row key>` and `flow-content-<row key>`. The resize edge is `sidebar-grip`, exposed as `Thumb`/`一覧の幅`.
-- Use `focus -Id <field>` before `key` when the field should receive typewriter input; `set -Id <field> -Text ...` sets text through UI Automation. `key -Text ctrl+k` uses a real chord and needs an interactive desktop; when the run has no foreground window, focus `search-input` directly (Ctrl+K itself is covered by runtime tests). The real Japanese IME is not changed by the script; composition is covered by runtime tests through the IME commit/preedit path.
-- `drag` takes logical `Dx`/`Dy`; when another window covers the point the script posts the pointer messages to the app window itself. Always confirm the result from a shot or `tree` and from `work\settings.txt`.
+- Use `focus -Id <field>` before `key` when the field should receive typewriter input; `set -Id <field> -Text ...` sets text through UI Automation. `key` with `ctrl+<letter>`, `ctrl+tab` and `ctrl+shift+tab` sets the window thread's key state and posts key messages to the app window only, with no global input and no foreground change. The real Japanese IME is not changed by the script; composition is covered by runtime tests through the IME commit/preedit path.
+- `drag` takes logical `Dx`/`Dy` and posts pointer messages to the app window itself, so it works while another window covers it and never touches another window. Always confirm the result from a shot or `tree` and from `work\settings.txt`.
 - Search and filter are per-run; width and fold are saved in `work\settings.txt` as `sidebar_width=` and `sidebar_folded=`. Copy that file into `evidence` after changing them.
 - `open` clicks `new-recording` when the list is showing and no setup is open.
 - The recording is referenced, never copied. Do not edit `record` or `recognition.rsm`; every proof reads the real files and the real UI.
 - Stop playback at once if started: `click -Run <id> -Id play-button` until `▶ 再生` returns.
-- The archive line opens and closes archived records, but archiving a normal record is a later unit; do not expect a menu yet, and there is no label-editing item yet.

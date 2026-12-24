@@ -14,7 +14,7 @@ use umayado_ui_model::record::{LabelId, Labels, Record, RecordId, RecordStatus};
 
 pub(crate) enum RecordsOrigin {
     Default,
-    #[allow(dead_code)]
+    #[cfg(test)]
     At(PathBuf),
     Temporary,
 }
@@ -171,6 +171,8 @@ pub(crate) struct RecordStore {
     _temp: Option<tempfile::TempDir>,
     listing: Listing,
     unreadable_hidden: bool,
+    labels_rebuilt: bool,
+    labels_rebuilt_hidden: bool,
     open_error: Option<String>,
     open_error_hidden: bool,
     save_error: Arc<Mutex<Option<String>>>,
@@ -182,6 +184,7 @@ impl RecordStore {
         let mut temp = None;
         let library = match origin {
             RecordsOrigin::Default => default_data_root().map_err(|error| error.japanese()),
+            #[cfg(test)]
             RecordsOrigin::At(root) => Ok(root),
             RecordsOrigin::Temporary => match tempfile::tempdir() {
                 Ok(dir) => {
@@ -211,6 +214,7 @@ impl RecordStore {
                 Some(format!("記録の保存先を開けません: {error}")),
             ),
         };
+        let labels_rebuilt = listing.labels_rebuilt;
         let save_error = Arc::new(Mutex::new(None));
         let saver = library
             .as_ref()
@@ -220,6 +224,8 @@ impl RecordStore {
             _temp: temp,
             listing,
             unreadable_hidden: false,
+            labels_rebuilt,
+            labels_rebuilt_hidden: false,
             open_error,
             open_error_hidden: false,
             save_error,
@@ -267,6 +273,14 @@ impl RecordStore {
 
     pub(crate) fn unreadable_hidden(&self) -> bool {
         self.unreadable_hidden
+    }
+
+    pub(crate) fn labels_rebuilt(&self) -> bool {
+        self.labels_rebuilt && !self.labels_rebuilt_hidden
+    }
+
+    pub(crate) fn dismiss_labels_rebuilt(&mut self) {
+        self.labels_rebuilt_hidden = true;
     }
 
     pub(crate) fn default_label(&self) -> LabelId {
@@ -398,7 +412,6 @@ impl RecordStore {
         Ok((id, labels))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn rename_label(&mut self, id: &LabelId, name: &str) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {
@@ -411,7 +424,6 @@ impl RecordStore {
         Ok(labels)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn move_label(&mut self, id: &LabelId, to: usize) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {
@@ -424,7 +436,6 @@ impl RecordStore {
         Ok(labels)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn remove_label(&mut self, id: &LabelId, to: &LabelId) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {

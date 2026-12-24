@@ -41,6 +41,6 @@ Preconditions:
 
 - Model IDs come from inside the file, not its name. `Haas-616M-ja-dialogue` is refused. Use `--list-models`.
 - Drag and drop is not drivable here. Report it as not verified.
-- Ctrl+O is not drivable either, because `key` sends no modifiers.
+- `key -Text ctrl+o` uses a real chord through messages to the app window only.
 - Exact wording depends on the model. If a different ASR model is chosen, check the row count and speakers, not the sentence.
 - 完了 is what the CLI prints; the GUI strip reads 文字起こし済み. For the GUI, `wait` on 文字起こし済み only after `click`, since the finished state stays on screen until the next recording is opened. The record list is now beside the transcript; a fresh library opens the setup screen, while a library with records opens the list.

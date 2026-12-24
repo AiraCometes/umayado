@@ -52,6 +52,7 @@ pub(crate) struct FlowState {
     marks: RefCell<HashMap<String, Vec<String>>>,
     hover: Option<String>,
     focus: Option<String>,
+    pressed: Option<String>,
     run: Option<FlowRun>,
     rest: HashMap<String, f32>,
     search_delay: u8,
@@ -69,6 +70,7 @@ impl FlowState {
             marks: RefCell::new(HashMap::new()),
             hover: None,
             focus: None,
+            pressed: None,
             run: None,
             rest: HashMap::new(),
             search_delay: 0,
@@ -106,6 +108,86 @@ impl FlowState {
 
     pub(crate) fn hovered(&self, key: &str) -> bool {
         self.hover.as_deref() == Some(key)
+    }
+
+    pub(crate) fn pressed(&self, key: &str) -> bool {
+        self.pressed.as_deref() == Some(key)
+    }
+
+    pub(crate) fn set_pressed(&mut self, key: Option<&str>) -> bool {
+        let next = key.map(str::to_owned);
+        if self.pressed == next {
+            return false;
+        }
+        self.pressed = next;
+        true
+    }
+
+    pub(crate) fn clear_pressed(&mut self) -> bool {
+        self.pressed.take().is_some()
+    }
+
+    pub(crate) fn forget(&mut self, key: &str) {
+        self.lives.borrow_mut().remove(key);
+        self.geometry.remove(key);
+        self.marks.borrow_mut().remove(key);
+        self.rest.remove(key);
+        if self.hover.as_deref() == Some(key) {
+            self.hover = None;
+        }
+        if self.focus.as_deref() == Some(key) {
+            self.focus = None;
+        }
+        if self.pressed.as_deref() == Some(key) {
+            self.pressed = None;
+        }
+        if self.run.as_ref().is_some_and(|run| run.key == key) {
+            self.run = None;
+        }
+    }
+
+    pub(crate) fn forget_records(&mut self) {
+        let keys: Vec<String> = self
+            .lives
+            .borrow()
+            .keys()
+            .chain(self.geometry.keys())
+            .chain(self.marks.borrow().keys())
+            .chain(self.rest.keys())
+            .filter(|key| key.starts_with("record-"))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.forget(&key);
+        }
+        if self
+            .hover
+            .as_deref()
+            .is_some_and(|key| key.starts_with("record-"))
+        {
+            self.hover = None;
+        }
+        if self
+            .focus
+            .as_deref()
+            .is_some_and(|key| key.starts_with("record-"))
+        {
+            self.focus = None;
+        }
+        if self
+            .pressed
+            .as_deref()
+            .is_some_and(|key| key.starts_with("record-"))
+        {
+            self.pressed = None;
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.key.starts_with("record-"))
+        {
+            self.run = None;
+        }
     }
 
     pub(crate) fn hover_changed(&mut self, key: &str, hovered: bool) {
@@ -310,9 +392,43 @@ impl FlowState {
     }
 
     #[cfg(test)]
+    pub(crate) fn offset_if_present(&self, key: &str) -> Option<f32> {
+        self.lives
+            .borrow()
+            .get(key)
+            .map(|lives| -lives.offset.get()[0])
+    }
+
+    #[cfg(test)]
     pub(crate) fn fades_for(&self, key: &str) -> (f32, f32) {
         let lives = self.lives_for(key);
         (lives.left_rect.get()[2], lives.right_rect.get()[2])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracks(&self, key: &str) -> bool {
+        self.lives.borrow().contains_key(key)
+            || self.geometry.contains_key(key)
+            || self.marks.borrow().contains_key(key)
+            || self.rest.contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_wake(&self) -> Option<Duration> {
+        self.last_wake.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_count(&self) -> usize {
+        let mut keys: std::collections::BTreeSet<String> = self
+            .geometry
+            .keys()
+            .cloned()
+            .chain(self.marks.borrow().keys().cloned())
+            .chain(self.rest.keys().cloned())
+            .collect();
+        keys.extend(self.lives.borrow().keys().cloned());
+        keys.len()
     }
 
     fn schedule(&self, tx: &mut Tx, delay: Duration) {
@@ -324,6 +440,7 @@ impl FlowState {
     pub(crate) fn reset(&mut self) {
         self.hover = None;
         self.focus = None;
+        self.pressed = None;
         self.run = None;
         self.rest.clear();
         self.marks.borrow_mut().clear();
@@ -335,7 +452,6 @@ impl FlowState {
 
     pub(crate) fn capture_freeze(&mut self, key: &str, fraction: f32) {
         self.capture = Some((key.to_owned(), fraction));
-        self.hover = Some(key.to_owned());
         if let Some(hidden) = self.hidden(key) {
             self.apply_lives(key, hidden * fraction.clamp(0.0, 1.0), hidden);
         }

@@ -158,8 +158,68 @@ enum Notice {
     Record,
     Library,
     Unreadable,
+    LabelsRebuilt,
     Settings,
     Local,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MenuAnchor {
+    Key(String),
+    Point(f32, f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PopupKind {
+    Row { id: RecordId },
+    Label { id: RecordId },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PopupMenuState {
+    pub(crate) kind: PopupKind,
+    pub(crate) anchor: MenuAnchor,
+    pub(crate) opener: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LabelErrorTarget {
+    Label(LabelId),
+    Add,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LabelDialogError {
+    pub(crate) target: LabelErrorTarget,
+    pub(crate) message: String,
+}
+
+pub(crate) struct LabelDialogState {
+    pub(crate) error: Option<LabelDialogError>,
+    pub(crate) ask_delete: Option<LabelId>,
+    pub(crate) move_to: Option<LabelId>,
+    pub(crate) move_menu_open: bool,
+}
+
+pub(crate) enum DialogKind {
+    Delete { id: RecordId },
+    Labels(LabelDialogState),
+}
+
+pub(crate) struct DialogState {
+    pub(crate) kind: DialogKind,
+    pub(crate) opener: Option<String>,
+}
+
+pub(crate) enum UndoAction {
+    Archive { id: RecordId, archived: bool },
+    Label { id: RecordId, previous: LabelId },
+}
+
+pub(crate) struct UndoNote {
+    pub(crate) message: String,
+    pub(crate) action: UndoAction,
+    pub(crate) deadline: Instant,
 }
 
 #[derive(Clone)]
@@ -531,6 +591,11 @@ pub(crate) struct UiState {
     shelf_cache: RefCell<ShelfCache>,
     shelf_shown: Vec<RecordId>,
     focus_record: Option<RecordId>,
+    popup_menu: Option<PopupMenuState>,
+    dialog: Option<DialogState>,
+    label_edits: Vec<(LabelId, TextEdit)>,
+    label_add_edit: TextEdit,
+    undo_note: Option<UndoNote>,
     fixture_media: Option<tempfile::TempDir>,
     pub(crate) flow: FlowState,
     #[cfg(test)]
@@ -547,6 +612,7 @@ pub(crate) struct UiState {
     pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
     pending_focus: Option<String>,
+    pending_focus_delay: u8,
     list_focus_active: bool,
     shelf_now_override: Option<LocalTime>,
     presence: RecordingPresence,
@@ -778,6 +844,11 @@ impl UiState {
             shelf_cache: RefCell::new(ShelfCache::default()),
             shelf_shown: Vec::new(),
             focus_record: None,
+            popup_menu: None,
+            dialog: None,
+            label_edits: Vec::new(),
+            label_add_edit: TextEdit::new(""),
+            undo_note: None,
             fixture_media: None,
             flow: FlowState::new(),
             #[cfg(test)]
@@ -794,6 +865,7 @@ impl UiState {
             pending_scroll: None,
             pending_scroll_delay: 0,
             pending_focus: None,
+            pending_focus_delay: 0,
             list_focus_active: false,
             shelf_now_override: None,
             presence,
@@ -1002,6 +1074,7 @@ impl UiState {
         self.settings.sidebar.folded = folded;
         if folded {
             self.record_filter_menu_open = false;
+            self.flow.forget_records();
         }
         if !folded {
             if let Some(open) = self.open_record.clone() {
@@ -1210,6 +1283,8 @@ impl UiState {
 
     pub(crate) fn focus_search(&mut self, tx: &mut Tx) {
         self.record_filter_menu_open = false;
+        self.search_edit
+            .set_selection(0, self.search_edit.text.len());
         if self.folded {
             self.set_folded(false);
             self.save_sidebar_settings();
@@ -1217,6 +1292,7 @@ impl UiState {
         } else {
             tx.focus("search-input", true);
         }
+        tx.instant();
     }
 
     fn leave_search_field(&mut self, tx: &mut Tx) {
@@ -1292,10 +1368,37 @@ impl UiState {
         self.search_focused = focused;
     }
 
-    pub(crate) fn toggle_fold(&mut self) {
+    pub(crate) fn toggle_fold(&mut self, tx: &mut Tx) {
         let folded = !self.folded;
+        if folded && self.search_focused {
+            self.search_focused = false;
+            tx.blur();
+        }
         self.set_folded(folded);
         self.save_sidebar_settings();
+        if !folded {
+            let target = {
+                let view = self.shelf_view_cached();
+                self.open_record
+                    .clone()
+                    .filter(|id| view.shown.contains(id))
+                    .or_else(|| {
+                        self.focus_record
+                            .clone()
+                            .filter(|id| view.shown.contains(id))
+                    })
+                    .or_else(|| view.shown.first().cloned())
+            };
+            if let Some(id) = target {
+                self.focus_record = Some(id.clone());
+                self.list_focus_active = true;
+                let key = sidebar::record_widget_key(&id);
+                self.pending_focus = Some(key.clone());
+                self.pending_focus_delay = 2;
+                tx.scroll_into_view(key);
+                tx.instant();
+            }
+        }
     }
 
     pub(crate) fn open_step(&mut self, delta: i32) {
@@ -1312,10 +1415,14 @@ impl UiState {
         }
     }
 
-    pub(crate) fn new_recording(&mut self) {
+    pub(crate) fn new_recording(&mut self, tx: &mut Tx) {
         if self.session.is_busy() {
             self.open_busy = true;
             return;
+        }
+        if self.search_focused {
+            self.search_focused = false;
+            tx.blur();
         }
         let previous = self.open_record.clone();
         if let Some(id) = previous.clone() {
@@ -1333,6 +1440,7 @@ impl UiState {
         self.session.clear_setup();
         self.setup_back_record = previous;
         self.setup_open = true;
+        self.flow.forget_records();
         self.panel_input = None;
         self.output_name_error = None;
         let _ = self.sync_setup_panel();
@@ -1532,11 +1640,28 @@ impl UiState {
                 }
             }
         }
-        if let Some(key) = self.pending_focus.take() {
-            tx.focus(key, true);
+        if self.pending_focus.is_some() {
+            if self.pending_focus_delay > 0 {
+                self.pending_focus_delay -= 1;
+            } else if let Some(key) = self.pending_focus.take() {
+                tx.focus(key, true);
+            }
         }
         let flow_now = self.flow_time(now);
         self.flow.advance(flow_now, tx);
+        let undo_changed = if let Some(note) = &self.undo_note {
+            let wall_now = Instant::now();
+            let remaining = note.deadline.saturating_duration_since(wall_now);
+            if remaining.is_zero() {
+                self.undo_note = None;
+                true
+            } else {
+                tx.wake_after(remaining);
+                false
+            }
+        } else {
+            false
+        };
         let changed = self.flush_replay_if_due(now);
         let playback_changed = self.poll_playback(tx);
         self.maybe_save_progress(now);
@@ -1545,7 +1670,7 @@ impl UiState {
             self.follow_heard(tx);
             tx.wake_after(PLAYBACK_WAKE);
         }
-        typed || changed || playback_changed
+        typed || changed || playback_changed || undo_changed
     }
 
     fn poll_playback(&mut self, tx: &mut Tx) -> bool {
@@ -2272,6 +2397,13 @@ impl UiState {
                 ),
             ));
         }
+        if self.records.labels_rebuilt() {
+            return Some((
+                Notice::LabelsRebuilt,
+                "ラベルファイルが壊れていたため、ラベルを作り直しました。以前の内容は保存しています。"
+                    .to_owned(),
+            ));
+        }
         if let Some(error) = &self.record_notice {
             return Some((Notice::Record, error.clone()));
         }
@@ -2293,6 +2425,7 @@ impl UiState {
             Notice::Record => self.record_notice = None,
             Notice::Library => self.records.dismiss_error(),
             Notice::Unreadable => self.records.dismiss_unreadable(),
+            Notice::LabelsRebuilt => self.records.dismiss_labels_rebuilt(),
             Notice::Settings => self.persistent_settings_error = None,
             Notice::Local => {
                 self.transient_error = None;
@@ -2557,6 +2690,9 @@ impl UiState {
         self.focus_record = Some(id.clone());
         self.setup_open = failed_without_journal;
         self.setup_back_record = failed_without_journal.then(|| id.clone());
+        if failed_without_journal {
+            self.flow.forget_records();
+        }
         self.bump_shelf();
         let effects = self.session.handle(UiAction::OpenRecord {
             record: Box::new(record),
@@ -2571,7 +2707,7 @@ impl UiState {
         self.request_presence_one(id, &recording);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn close_record(&mut self) {
         if self.session.is_busy() {
             return;
@@ -2591,41 +2727,747 @@ impl UiState {
         self.sync_shelf_focus();
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn archive_record(&mut self, id: &RecordId) {
-        let result = self.records.update_now(id, |record| record.archived = true);
-        if let Err(error) = result {
-            self.transient_error = Some(error);
-        } else {
-            self.bump_shelf();
-            self.sync_shelf_focus();
-        }
+    pub(crate) fn held_record(&self) -> Option<RecordId> {
+        self.popup_menu.as_ref().map(|menu| match &menu.kind {
+            PopupKind::Row { id } | PopupKind::Label { id } => id.clone(),
+        })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn unarchive_record(&mut self, id: &RecordId) {
-        let result = self
+    pub(crate) fn record_archived(&self, id: &RecordId) -> bool {
+        self.records
+            .records()
+            .iter()
+            .find(|stored| &stored.id == id)
+            .is_some_and(|stored| stored.record.archived)
+    }
+
+    pub(crate) fn record_running(&self, id: &RecordId) -> bool {
+        self.shelf_running_id().as_ref() == Some(id)
+    }
+
+    fn set_undo_note(&mut self, message: &str, action: UndoAction) {
+        self.undo_note = Some(UndoNote {
+            message: message.to_owned(),
+            action,
+            deadline: Instant::now() + Duration::from_secs(8),
+        });
+    }
+
+    fn open_popup(&mut self, menu: PopupMenuState, tx: &mut Tx) {
+        self.record_filter_menu_open = false;
+        self.filter_menu_open = false;
+        self.flow.clear_pressed();
+        self.popup_menu = Some(menu);
+        tx.instant();
+    }
+
+    pub(crate) fn open_row_menu(&mut self, id: &RecordId, anchor: MenuAnchor, tx: &mut Tx) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.focus_record = Some(id.clone());
+        self.list_focus_active = true;
+        self.open_popup(
+            PopupMenuState {
+                kind: PopupKind::Row { id: id.clone() },
+                anchor,
+                opener: sidebar::record_widget_key(id),
+            },
+            tx,
+        );
+        tx.focus_when_shown("row-menu-open", true);
+    }
+
+    pub(crate) fn open_label_menu(
+        &mut self,
+        id: &RecordId,
+        anchor: MenuAnchor,
+        opener: String,
+        tx: &mut Tx,
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        self.focus_record = Some(id.clone());
+        self.list_focus_active = true;
+        self.open_popup(
+            PopupMenuState {
+                kind: PopupKind::Label { id: id.clone() },
+                anchor,
+                opener,
+            },
+            tx,
+        );
+        if let Some(current) = self
             .records
-            .update_now(id, |record| record.archived = false);
-        if let Err(error) = result {
-            self.transient_error = Some(error);
-        } else {
-            self.bump_shelf();
-            self.sync_shelf_focus();
+            .records()
+            .iter()
+            .find(|stored| &stored.id == id)
+            .map(|stored| stored.record.label)
+        {
+            tx.focus_when_shown(format!("label-menu-{}", current.value()), true);
         }
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn switch_to_label_menu(&mut self, tx: &mut Tx) {
+        let Some(menu) = self.popup_menu.take() else {
+            return;
+        };
+        let id = match menu.kind {
+            PopupKind::Row { id } | PopupKind::Label { id } => id,
+        };
+        self.popup_menu = Some(PopupMenuState {
+            kind: PopupKind::Label { id: id.clone() },
+            anchor: menu.anchor,
+            opener: sidebar::record_widget_key(&id),
+        });
+        if let Some(current) = self
+            .records
+            .records()
+            .iter()
+            .find(|stored| stored.id == id)
+            .map(|stored| stored.record.label)
+        {
+            tx.focus_when_shown(format!("label-menu-{}", current.value()), true);
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn dismiss_popup_menu(&mut self, tx: &mut Tx) {
+        let Some(menu) = self.popup_menu.take() else {
+            return;
+        };
+        self.restore_menu_focus(&menu, tx);
+        tx.instant();
+    }
+
+    fn restore_menu_focus(&mut self, menu: &PopupMenuState, tx: &mut Tx) {
+        let id = match &menu.kind {
+            PopupKind::Row { id } | PopupKind::Label { id } => id.clone(),
+        };
+        let shown = self.shelf_view_cached().shown.clone();
+        if shown.contains(&id) {
+            self.focus_record = Some(id.clone());
+            self.list_focus_active = true;
+            let key = sidebar::record_widget_key(&id);
+            tx.focus(key.clone(), true);
+            tx.scroll_into_view(key);
+            return;
+        }
+        if menu.opener == "strip-label-button" || menu.opener == "record-filter-trigger" {
+            tx.focus(menu.opener.clone(), true);
+            return;
+        }
+        self.focus_record_list(tx);
+    }
+
+    fn focus_record_list(&mut self, tx: &mut Tx) {
+        let shown = self.shelf_view_cached().shown.clone();
+        if let Some(id) = self.focus_record.clone().filter(|id| shown.contains(id)) {
+            self.list_focus_active = true;
+            let key = sidebar::record_widget_key(&id);
+            tx.focus(key.clone(), true);
+            tx.scroll_into_view(key);
+        }
+    }
+
+    pub(crate) fn menu_open_record(&mut self, id: &RecordId, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.open_record(id);
+        tx.instant();
+    }
+
+    pub(crate) fn menu_archive(&mut self, id: &RecordId, tx: &mut Tx) {
+        self.popup_menu = None;
+        if self.record_archived(id) {
+            self.unarchive_record(id);
+        } else {
+            self.archive_record(id);
+        }
+        self.focus_record_list(tx);
+        tx.instant();
+    }
+
+    pub(crate) fn menu_delete(&mut self, id: &RecordId, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.open_delete_dialog(id, sidebar::record_widget_key(id), tx);
+    }
+
+    pub(crate) fn choose_record_label(&mut self, id: &RecordId, label: LabelId, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.set_record_label(id, label);
+        self.focus_record_list(tx);
+        tx.instant();
+    }
+
+    pub(crate) fn archive_record(&mut self, id: &RecordId) {
+        if self.record_running(id) {
+            return;
+        }
+        match self.records.update_now(id, |record| record.archived = true) {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                self.set_undo_note(
+                    "アーカイブしました",
+                    UndoAction::Archive {
+                        id: id.clone(),
+                        archived: false,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn unarchive_record(&mut self, id: &RecordId) {
+        match self
+            .records
+            .update_now(id, |record| record.archived = false)
+        {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                self.set_undo_note(
+                    "アーカイブから戻しました",
+                    UndoAction::Archive {
+                        id: id.clone(),
+                        archived: true,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn apply_undo(&mut self, tx: &mut Tx) {
+        let Some(note) = self.undo_note.take() else {
+            return;
+        };
+        match note.action {
+            UndoAction::Archive { id, archived } => {
+                match self
+                    .records
+                    .update_now(&id, |record| record.archived = archived)
+                {
+                    Err(error) => self.transient_error = Some(error),
+                    Ok(_) => {
+                        self.bump_shelf();
+                        self.flow.invalidate_rest();
+                        self.sync_shelf_focus();
+                        self.focus_record_list(tx);
+                    }
+                }
+            }
+            UndoAction::Label { id, previous } => {
+                if self.records.labels().contains(&previous) {
+                    match self
+                        .records
+                        .update_now(&id, |record| record.label = previous)
+                    {
+                        Err(error) => self.transient_error = Some(error),
+                        Ok(_) => {
+                            self.bump_shelf();
+                            self.flow.invalidate_rest();
+                            self.sync_shelf_focus();
+                            self.focus_record_list(tx);
+                        }
+                    }
+                }
+            }
+        }
+        tx.instant();
+    }
+
     pub(crate) fn set_record_label(&mut self, id: &RecordId, label: LabelId) {
-        let result = self.records.update_now(id, |record| record.label = label);
-        if let Err(error) = result {
-            self.transient_error = Some(error);
-        } else {
-            self.bump_shelf();
+        let old = self
+            .records
+            .records()
+            .iter()
+            .find(|stored| &stored.id == id)
+            .map(|stored| stored.record.label);
+        if old == Some(label) {
+            return;
+        }
+        let was_visible = self.shelf_view_cached().shown.contains(id);
+        let old_exists = old.is_some_and(|old| self.records.labels().contains(&old));
+        let new_name = self.records.labels().name_of(&label).to_owned();
+        match self.records.update_now(id, |record| record.label = label) {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                let still_visible = self.shelf_view_cached().shown.contains(id);
+                if was_visible
+                    && !still_visible
+                    && let Some(previous) = old
+                    && old_exists
+                {
+                    self.set_undo_note(
+                        &format!("ラベルを「{new_name}」にしました"),
+                        UndoAction::Label {
+                            id: id.clone(),
+                            previous,
+                        },
+                    );
+                }
+            }
         }
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn open_delete_dialog(&mut self, id: &RecordId, opener: String, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.record_filter_menu_open = false;
+        self.filter_menu_open = false;
+        self.dialog = Some(DialogState {
+            kind: DialogKind::Delete { id: id.clone() },
+            opener: Some(opener),
+        });
+        tx.focus_when_shown("delete-cancel", true);
+        tx.instant();
+    }
+
+    pub(crate) fn confirm_delete(&mut self, id: &RecordId, tx: &mut Tx) {
+        self.dialog = None;
+        self.label_edits.clear();
+        self.label_add_edit.replace_text("");
+        self.delete_record(id);
+        self.focus_record_list(tx);
+        tx.instant();
+    }
+
+    pub(crate) fn dismiss_dialog(&mut self, tx: &mut Tx) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        self.label_edits.clear();
+        self.label_add_edit.replace_text("");
+        self.restore_dialog_focus(dialog.opener.as_deref(), tx);
+        tx.instant();
+    }
+
+    pub(crate) fn dismiss_dialog_or_ask(&mut self, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            if dialog.move_menu_open {
+                dialog.move_menu_open = false;
+                tx.focus_when_shown("label-move-target", true);
+                tx.instant();
+                return;
+            }
+            if let Some(id) = dialog.ask_delete.take() {
+                dialog.move_to = None;
+                tx.focus_when_shown(label_delete_key(id), true);
+                tx.instant();
+                return;
+            }
+        }
+        self.dismiss_dialog(tx);
+    }
+
+    fn restore_dialog_focus(&mut self, opener: Option<&str>, tx: &mut Tx) {
+        if let Some(opener) = opener {
+            if opener == "record-filter-trigger" || opener == "strip-label-button" {
+                tx.focus_when_shown(opener, true);
+                return;
+            }
+            if let Some(id) = opener
+                .strip_prefix("record-")
+                .and_then(|text| RecordId::parse(text).ok())
+            {
+                let shown = self.shelf_view_cached().shown.clone();
+                if shown.contains(&id) {
+                    self.focus_record = Some(id.clone());
+                    self.list_focus_active = true;
+                    let key = sidebar::record_widget_key(&id);
+                    tx.focus(key.clone(), true);
+                    tx.scroll_into_view(key);
+                    return;
+                }
+            }
+        }
+        self.focus_record_list(tx);
+    }
+
+    pub(crate) fn open_label_dialog(&mut self, opener: Option<String>, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.record_filter_menu_open = false;
+        self.filter_menu_open = false;
+        self.label_edits.clear();
+        for label in self.records.labels().entries() {
+            self.label_edits
+                .push((label.id, TextEdit::new(label.name.clone())));
+        }
+        self.label_add_edit = TextEdit::new("");
+        let first = self
+            .records
+            .labels()
+            .entries()
+            .first()
+            .map(|label| label_input_key(label.id))
+            .unwrap_or_else(|| "label-add".to_owned());
+        self.dialog = Some(DialogState {
+            kind: DialogKind::Labels(LabelDialogState {
+                error: None,
+                ask_delete: None,
+                move_to: None,
+                move_menu_open: false,
+            }),
+            opener,
+        });
+        tx.focus_when_shown(first, true);
+        tx.instant();
+    }
+
+    pub(crate) fn label_edit(&self, id: LabelId) -> Option<&TextEdit> {
+        self.label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .map(|(_, edit)| edit)
+    }
+
+    pub(crate) fn label_edit_mut(&mut self, id: LabelId) -> &mut TextEdit {
+        if let Some(index) = self.label_edits.iter().position(|(label, _)| *label == id) {
+            return &mut self.label_edits[index].1;
+        }
+        let name = self.records.labels().name_of(&id).to_owned();
+        self.label_edits.push((id, TextEdit::new(name)));
+        let index = self.label_edits.len().saturating_sub(1);
+        &mut self.label_edits[index].1
+    }
+
+    fn set_label_dialog_error(&mut self, target: LabelErrorTarget, message: String) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.error = Some(LabelDialogError { target, message });
+        }
+    }
+
+    fn clear_label_dialog_error(&mut self, target: LabelErrorTarget) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+            && dialog
+                .error
+                .as_ref()
+                .is_some_and(|error| error.target == target)
+        {
+            dialog.error = None;
+        }
+    }
+
+    pub(crate) fn commit_label_rename(&mut self, id: LabelId) {
+        if !matches!(
+            self.dialog.as_ref().map(|dialog| &dialog.kind),
+            Some(DialogKind::Labels(_))
+        ) {
+            return;
+        }
+        let Some(text) = self
+            .label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .map(|(_, edit)| edit.text.clone())
+        else {
+            return;
+        };
+        let mut labels = self.records.labels().clone();
+        let old_name = labels.name_of(&id).to_owned();
+        if let Err(error) = labels.rename(&id, &text) {
+            self.set_label_dialog_error(LabelErrorTarget::Label(id), error.japanese().to_owned());
+            return;
+        }
+        let trimmed = text.trim().to_owned();
+        if old_name == trimmed {
+            self.clear_label_dialog_error(LabelErrorTarget::Label(id));
+            if let Some((_, edit)) = self.label_edits.iter_mut().find(|(label, _)| *label == id)
+                && edit.text != trimmed
+            {
+                edit.replace_text(trimmed);
+            }
+            return;
+        }
+        match self.records.rename_label(&id, &text) {
+            Err(error) => self.set_label_dialog_error(LabelErrorTarget::Label(id), error),
+            Ok(_) => {
+                self.clear_label_dialog_error(LabelErrorTarget::Label(id));
+                if let Some((_, edit)) = self.label_edits.iter_mut().find(|(label, _)| *label == id)
+                    && edit.text != trimmed
+                {
+                    edit.replace_text(trimmed);
+                }
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+            }
+        }
+    }
+
+    pub(crate) fn commit_label_add(&mut self, tx: &mut Tx) {
+        let text = self.label_add_edit.text.clone();
+        let mut labels = self.records.labels().clone();
+        match labels.add(&text) {
+            Err(error) => {
+                self.set_label_dialog_error(LabelErrorTarget::Add, error.japanese().to_owned());
+            }
+            Ok(_) => match self.records.add_label(&text) {
+                Err(error) => self.set_label_dialog_error(LabelErrorTarget::Add, error),
+                Ok((id, _)) => {
+                    self.clear_label_dialog_error(LabelErrorTarget::Add);
+                    self.label_add_edit.replace_text("");
+                    self.label_edits
+                        .push((id, TextEdit::new(text.trim().to_owned())));
+                    self.bump_shelf();
+                    self.flow.invalidate_rest();
+                    tx.focus_when_shown("label-add", true);
+                }
+            },
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_rename_key(&mut self, id: LabelId, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let composing = self
+            .label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .is_some_and(|(_, edit)| edit.is_composing());
+        if composing {
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match &ev.key {
+            Key::Enter => {
+                self.commit_label_rename(id);
+                tx.instant();
+                true
+            }
+            Key::Escape => {
+                self.dismiss_dialog_or_ask(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn label_add_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.label_add_edit.is_composing() {
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match &ev.key {
+            Key::Enter => {
+                self.commit_label_add(tx);
+                true
+            }
+            Key::Escape => {
+                self.dismiss_dialog_or_ask(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn label_rename_blurred(&mut self, id: LabelId, tx: &mut Tx) {
+        let composing = self
+            .label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .is_some_and(|(_, edit)| edit.is_composing());
+        if !composing {
+            self.commit_label_rename(id);
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn move_label_in_dialog(&mut self, id: LabelId, delta: i32, tx: &mut Tx) {
+        let labels = self.records.labels();
+        let Some(index) = labels.entries().iter().position(|label| label.id == id) else {
+            return;
+        };
+        let Some(target) = usize::try_from(index as i32 + delta).ok() else {
+            return;
+        };
+        if target >= labels.len() {
+            return;
+        }
+        match self.records.move_label(&id, target) {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+            }
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_delete_pressed(&mut self, id: LabelId, tx: &mut Tx) {
+        let labels = self.records.labels().clone();
+        if labels.len() <= 1 {
+            return;
+        }
+        let count = self
+            .records
+            .records()
+            .iter()
+            .filter(|stored| stored.record.label == id)
+            .count();
+        let Some(to) = labels
+            .entries()
+            .iter()
+            .find(|label| label.id != id)
+            .map(|label| label.id)
+        else {
+            return;
+        };
+        if count == 0 {
+            self.finish_remove_label(id, to, tx);
+            return;
+        }
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.ask_delete = Some(id);
+            dialog.move_to = Some(to);
+            dialog.move_menu_open = false;
+        }
+        tx.focus_when_shown("label-move-target", true);
+        tx.instant();
+    }
+
+    pub(crate) fn label_delete_cancelled(&mut self, tx: &mut Tx) {
+        let mut focus = None;
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+            && let Some(id) = dialog.ask_delete.take()
+        {
+            dialog.move_to = None;
+            dialog.move_menu_open = false;
+            focus = Some(id);
+        }
+        if let Some(id) = focus {
+            tx.focus_when_shown(label_delete_key(id), true);
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_move_menu_toggled(&mut self, tx: &mut Tx) {
+        let open = if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.move_menu_open = !dialog.move_menu_open;
+            dialog.move_menu_open
+        } else {
+            false
+        };
+        if !open {
+            tx.focus_when_shown("label-move-target", true);
+        } else if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_ref()
+            && let Some(to) = dialog.move_to
+        {
+            tx.focus_when_shown(format!("label-move-choice-{}", to.value()), true);
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_move_target_chosen(&mut self, id: LabelId, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.move_to = Some(id);
+            dialog.move_menu_open = false;
+        }
+        tx.focus_when_shown("label-move-target", true);
+        tx.instant();
+    }
+
+    pub(crate) fn label_delete_confirmed(&mut self, tx: &mut Tx) {
+        let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_ref()
+        else {
+            return;
+        };
+        let (Some(id), Some(to)) = (dialog.ask_delete, dialog.move_to) else {
+            return;
+        };
+        self.finish_remove_label(id, to, tx);
+    }
+
+    fn finish_remove_label(&mut self, id: LabelId, to: LabelId, tx: &mut Tx) {
+        let mut labels = self.records.labels().clone();
+        if let Err(error) = labels.remove(&id, &to) {
+            self.set_label_dialog_error(LabelErrorTarget::Label(id), error.japanese().to_owned());
+            tx.instant();
+            return;
+        }
+        match self.records.remove_label(&id, &to) {
+            Err(error) => {
+                self.set_label_dialog_error(LabelErrorTarget::Label(id), error);
+            }
+            Ok(_) => {
+                self.shelf.filter.labels.remove(&id);
+                self.label_edits.retain(|(label, _)| *label != id);
+                if let Some(DialogState {
+                    kind: DialogKind::Labels(dialog),
+                    ..
+                }) = self.dialog.as_mut()
+                {
+                    dialog.ask_delete = None;
+                    dialog.move_to = None;
+                    dialog.move_menu_open = false;
+                    if dialog
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.target == LabelErrorTarget::Label(id))
+                    {
+                        dialog.error = None;
+                    }
+                }
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                let focus = self
+                    .records
+                    .labels()
+                    .entries()
+                    .first()
+                    .map(|label| label_input_key(label.id))
+                    .unwrap_or_else(|| "label-add".to_owned());
+                tx.focus_when_shown(focus, true);
+            }
+        }
+        tx.instant();
+    }
+
+    #[cfg(test)]
     pub(crate) fn add_label(&mut self, name: &str) -> Result<LabelId, String> {
         let result = self.records.add_label(name).map(|(id, _)| id);
         if let Err(error) = &result {
@@ -2636,7 +3478,7 @@ impl UiState {
         result
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn rename_label(&mut self, id: &LabelId, name: &str) -> Result<(), String> {
         let result = self.records.rename_label(id, name).map(|_| ());
         if let Err(error) = &result {
@@ -2647,7 +3489,7 @@ impl UiState {
         result
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn move_label(&mut self, id: &LabelId, to: usize) -> Result<(), String> {
         let result = self.records.move_label(id, to).map(|_| ());
         if let Err(error) = &result {
@@ -2658,18 +3500,19 @@ impl UiState {
         result
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn remove_label(&mut self, id: &LabelId, to: &LabelId) -> Result<(), String> {
         let result = self.records.remove_label(id, to).map(|_| ());
         if let Err(error) = &result {
             self.transient_error = Some(error.clone());
         } else {
+            self.shelf.filter.labels.remove(id);
             self.bump_shelf();
+            self.sync_shelf_focus();
         }
         result
     }
 
-    #[allow(dead_code)]
     pub(crate) fn delete_record(&mut self, id: &RecordId) {
         if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
             self.transient_error = Some("処理中の記録は削除できません。".to_owned());
@@ -2691,11 +3534,11 @@ impl UiState {
             self.settled = SamplePos::ZERO;
             self.length = None;
         }
+        self.flow.forget(&sidebar::record_widget_key(id));
         self.bump_shelf();
         self.sync_shelf_focus();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn relink_record(&mut self, id: &RecordId, path: PathBuf) {
         if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
             self.transient_error = Some("処理中の記録の録音は変更できません。".to_owned());
@@ -2811,7 +3654,6 @@ impl UiState {
         self.records.flush();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn with_shelf_data<R>(&self, f: impl FnOnce(&ShelfData<'_>) -> R) -> R {
         let entries: Vec<ShelfRecord<'_>> = self
             .records
@@ -2837,7 +3679,7 @@ impl UiState {
         f(&data)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn shelf_view(&self, shelf: &Shelf) -> ShelfView {
         self.with_shelf_data(|data| shelf.view(data))
     }
@@ -3005,6 +3847,7 @@ impl UiState {
         if screen != ActiveScreen::Workspace {
             self.filter_menu_open = false;
             self.record_filter_menu_open = false;
+            self.flow.forget_records();
         }
         self.screen = screen;
     }
@@ -3277,6 +4120,14 @@ fn record_filter_label_key(label: LabelId) -> String {
     format!("record-filter-label-{}", label.value())
 }
 
+pub(crate) fn label_input_key(id: LabelId) -> String {
+    format!("label-input-{}", id.value())
+}
+
+pub(crate) fn label_delete_key(id: LabelId) -> String {
+    format!("label-delete-{}", id.value())
+}
+
 fn record_filter_state_key(state: RecordState) -> String {
     format!(
         "record-filter-state-{}",
@@ -3436,6 +4287,14 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         root = root
             .child(sidebar::record_filter_scrim_el())
             .child(sidebar::record_filter_panel_el(s, &resolved));
+    }
+    if s.popup_menu.is_some() {
+        root = root
+            .child(sidebar::popup_scrim_el())
+            .child(sidebar::popup_panel_el(s, &resolved));
+    }
+    if s.dialog.is_some() {
+        root = root.child(sidebar::dialog_el(s, &resolved));
     }
     if let ActiveScreen::Settings(section) = s.screen {
         root = root.child(settings_screen_el(s, &resolved, section));
@@ -6094,6 +6953,36 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
 }
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.dialog.is_some() {
+        return false;
+    }
+    if s.popup_menu.is_some() {
+        if matches!(ev.key, Key::Escape) {
+            s.dismiss_popup_menu(tx);
+            return true;
+        }
+        let app_key = matches!(
+            &ev.key,
+            Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Tab
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End
+                | Key::Delete
+        ) || matches!(
+            &ev.key,
+            Key::Text(label)
+                if matches!(
+                    label.as_str(),
+                    " " | "1" | "2" | "3" | "j" | "k" | "J" | "K" | "p" | "P" | "f" | "F"
+                )
+        );
+        return app_key;
+    }
     if s.filter_list_shown() {
         if matches!(ev.key, Key::Escape) {
             s.dismiss_filter_menu(tx);
@@ -6140,7 +7029,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("k")) {
+    if ev.is_command('k') {
         s.focus_search(tx);
         return true;
     }
@@ -6148,12 +7037,12 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_step(if ev.mods.shift { -1 } else { 1 });
         return true;
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("b")) {
-        s.toggle_fold();
+    if ev.is_command('b') {
+        s.toggle_fold(tx);
         return true;
     }
-    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("n")) {
-        s.new_recording();
+    if ev.is_command('n') {
+        s.new_recording(tx);
         return true;
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
@@ -6230,6 +7119,30 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             !s.shown.is_empty()
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn command_event(letter: char) -> KeyEvent {
+    let mods = rune::Mods::CMD | rune::Mods::CTRL;
+    KeyEvent {
+        key: Key::Command(letter.to_ascii_lowercase()),
+        mods,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn control_tab_event(shift: bool) -> KeyEvent {
+    let mods = rune::Mods::CMD
+        | rune::Mods::CTRL
+        | if shift {
+            rune::Mods::SHIFT
+        } else {
+            rune::Mods::NONE
+        };
+    KeyEvent {
+        key: Key::Tab,
+        mods,
     }
 }
 
