@@ -81,9 +81,14 @@ fn saved_spec() -> JobSpec {
 }
 
 fn open_saved(status: RecordStatus) -> UiAction {
+    open_saved_with_journal(status, true)
+}
+
+fn open_saved_with_journal(status: RecordStatus, journal_exists: bool) -> UiAction {
     UiAction::OpenRecord {
         record: Box::new(saved_record(status)),
         journal: saved_journal(),
+        journal_exists,
     }
 }
 
@@ -96,7 +101,9 @@ fn saved_interrupted() -> RecordStatus {
 
 fn saved_failed() -> RecordStatus {
     RecordStatus::Failed {
-        reason: "理由".to_owned(),
+        failure: Failure::Refused("理由".to_owned()),
+        reached: SamplePos::new(32_000),
+        settled: SamplePos::new(16_000),
     }
 }
 
@@ -662,7 +669,7 @@ fn a_cancel_timeout_force_kills_once_and_its_exit_discards_the_journal() {
 }
 
 #[test]
-fn a_cancel_whose_worker_exits_without_a_journal_is_idle_at_once() {
+fn a_cancel_whose_worker_exits_without_a_journal_still_discards() {
     let mut session = running();
     session.handle(UiAction::Cancel);
     assert_eq!(
@@ -670,8 +677,10 @@ fn a_cancel_whose_worker_exits_without_a_journal_is_idle_at_once() {
             code: Some(0),
             journal_exists: false,
         }),
-        [MAY_SLEEP]
+        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
     );
+    assert_eq!(session.state(), &SessionState::Discarding(spec()));
+    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
     assert_eq!(session.state(), &SessionState::Idle);
 }
 
@@ -804,7 +813,7 @@ fn discarding_refuses_files_and_ignores_job_controls_until_done() {
 }
 
 #[test]
-fn a_failed_discard_can_be_set_up_again_and_says_the_reason() {
+fn a_failed_discard_can_be_retried_or_set_up_again_and_says_the_reason() {
     let mut session = running();
     session.handle(says(WorkerEvent::Paused));
     session.handle(exited(0));
@@ -821,9 +830,23 @@ fn a_failed_discard_can_be_set_up_again_and_says_the_reason() {
             resumable: true,
         }
     );
-    assert_eq!(session.handle(UiAction::Resume), []);
     assert_eq!(
-        session.handle(start()),
+        session.handle(UiAction::Resume),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(2)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
+        ]
+    );
+    let mut failed = running();
+    failed.handle(says(WorkerEvent::Paused));
+    failed.handle(exited(0));
+    failed.handle(UiAction::Cancel);
+    failed.handle(UiAction::JournalDiscarded(Err("消せません".to_owned())));
+    assert_eq!(failed.handle(UiAction::SetupAgain), []);
+    assert_eq!(failed.state(), &SessionState::Idle);
+    assert_eq!(
+        failed.handle(start()),
         [
             AWAKE,
             SessionEffect::SpawnWorker(JobId(2)),
@@ -881,7 +904,7 @@ fn an_opened_paused_record_resumes_with_its_own_journal() {
 }
 
 #[test]
-fn an_opened_failed_record_opens_the_setup_with_its_chosen_job() {
+fn an_opened_failed_record_keeps_the_transcript_and_offers_resume_and_setup_again() {
     let mut session = Session::new();
     assert_eq!(session.handle(open_saved(saved_failed())), []);
     assert_eq!(
@@ -890,6 +913,58 @@ fn an_opened_failed_record_opens_the_setup_with_its_chosen_job() {
             spec: saved_spec(),
             failure: Failure::Refused("理由".to_owned()),
             resumable: true,
+        }
+    );
+    assert_eq!(session.setup_input(), None);
+    assert_eq!(session.setup_output(), None);
+    assert_eq!(
+        session.handle(UiAction::Resume),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(1)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
+        ]
+    );
+    session.handle(says(WorkerEvent::Refused("また理由".to_owned())));
+    session.handle(exited(0));
+    assert_eq!(
+        session.state(),
+        &SessionState::Failed {
+            spec: saved_spec(),
+            failure: Failure::Refused("また理由".to_owned()),
+            resumable: true,
+        }
+    );
+    assert_eq!(session.handle(UiAction::SetupAgain), []);
+    assert_eq!(session.state(), &SessionState::Idle);
+    assert_eq!(session.setup_input(), Some(&path("保存.wav")));
+    assert_eq!(session.setup_output(), Some(&path("保存.txt")));
+    assert_eq!(session.models(), Some(&models()));
+    let mut expected = saved_spec();
+    expected.journal = JournalPlace::BesideOutput;
+    assert_eq!(
+        session.handle(start()),
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(2)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(expected))),
+        ]
+    );
+}
+
+#[test]
+fn an_opened_failed_record_without_a_journal_opens_the_setup_with_its_chosen_job() {
+    let mut session = Session::new();
+    assert_eq!(
+        session.handle(open_saved_with_journal(saved_failed(), false)),
+        []
+    );
+    assert_eq!(
+        session.state(),
+        &SessionState::Failed {
+            spec: saved_spec(),
+            failure: Failure::Refused("理由".to_owned()),
+            resumable: false,
         }
     );
     assert_eq!(session.setup_input(), Some(&path("保存.wav")));
@@ -905,6 +980,43 @@ fn an_opened_failed_record_opens_the_setup_with_its_chosen_job() {
             SessionEffect::SendCommand(HostCommand::Start(Box::new(expected))),
         ]
     );
+}
+
+#[test]
+fn opening_a_failed_record_keeps_whether_it_refused_or_crashed() {
+    let crashed = RecordStatus::Failed {
+        failure: Failure::Crashed { code: Some(9) },
+        reached: SamplePos::new(4),
+        settled: SamplePos::new(2),
+    };
+    let mut session = Session::new();
+    session.handle(open_saved_with_journal(crashed, true));
+    assert_eq!(
+        session.state(),
+        &SessionState::Failed {
+            spec: saved_spec(),
+            failure: Failure::Crashed { code: Some(9) },
+            resumable: true,
+        }
+    );
+}
+
+#[test]
+fn setup_again_only_leaves_a_failed_job_with_a_journal() {
+    let mut paused = Session::new();
+    paused.handle(open_saved(saved_interrupted()));
+    let before = paused.clone();
+    assert_eq!(paused.handle(UiAction::SetupAgain), []);
+    assert_eq!(paused, before);
+
+    let mut fresh = running();
+    fresh.handle(UiAction::WorkerExited {
+        code: None,
+        journal_exists: false,
+    });
+    let before = fresh.clone();
+    assert_eq!(fresh.handle(UiAction::SetupAgain), []);
+    assert_eq!(fresh, before);
 }
 
 #[test]
@@ -1121,19 +1233,28 @@ fn setup_input_is_the_chosen_file_only_when_a_job_can_be_set_up() {
     ));
     assert_eq!(
         refused.setup_input(),
-        Some(&input),
-        "refused with a journal"
+        None,
+        "refused with a journal keeps the transcript"
     );
     assert_eq!(
         refused.setup_output(),
-        Some(&default_output),
-        "refused with a journal"
+        None,
+        "refused with a journal keeps the transcript"
     );
     assert_eq!(
         refused.handle(UiAction::Resume),
-        [],
-        "the settings on screen may differ from the refused job's"
+        [
+            AWAKE,
+            SessionEffect::SpawnWorker(JobId(2)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
+        ]
     );
+    let mut refused = running.clone();
+    refused.handle(says(WorkerEvent::Refused("話者分離が違います".into())));
+    refused.handle(exited(0));
+    assert_eq!(refused.handle(UiAction::SetupAgain), []);
+    assert_eq!(refused.setup_input(), Some(&input));
+    assert_eq!(refused.setup_output(), Some(&default_output));
 
     let mut fresh = running;
     fresh.handle(UiAction::WorkerExited {
@@ -1205,7 +1326,9 @@ fn action() -> impl Strategy<Value = UiAction> {
         )))),
         Just(open_saved(saved_interrupted())),
         Just(open_saved(saved_failed())),
+        Just(open_saved_with_journal(saved_failed(), false)),
         Just(open_saved(saved_done())),
+        Just(UiAction::SetupAgain),
         Just(UiAction::Close),
         Just(UiAction::Pause),
         Just(UiAction::Resume),
