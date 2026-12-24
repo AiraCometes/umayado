@@ -631,8 +631,15 @@ fn ctrl_o_does_not_open_the_file_dialog_over_settings() {
         state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
     settle(&mut runtime, 4);
-    runtime_press(&mut runtime, Key::Text("o".into()), Mods::CTRL);
+    runtime_press(&mut runtime, Key::Command('o'), Mods::CTRL);
     assert!(!runtime.state.file_dialog_open);
+    runtime.update(|state, _| state.set_screen(ActiveScreen::Workspace));
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Command('o'), Mods::CTRL);
+    assert!(
+        runtime.state.file_dialog_open,
+        "Ctrl+O opens the dialog on the workspace"
+    );
 }
 
 #[test]
@@ -945,25 +952,8 @@ fn ctrl_k_unfolds_focuses_search_and_typing_narrows_the_list() {
     assert!(!runtime.state.folded);
     assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
     assert!(element(&runtime, "sidebar").is_some());
-    eprintln!(
-        "after focus_search: focus={:?} sf={} lfa={} pending={:?} focus_rec={:?}",
-        focused_key(&runtime),
-        runtime.state.search_focused,
-        runtime.state.list_focus_active,
-        runtime.state.pending_focus,
-        runtime.state.focus_record
-    );
 
     commit_search(&mut runtime, "対談");
-    eprintln!(
-        "after commit: focus={:?} sf={} lfa={} pending={:?} focus_rec={:?} shown={:?}",
-        focused_key(&runtime),
-        runtime.state.search_focused,
-        runtime.state.list_focus_active,
-        runtime.state.pending_focus,
-        runtime.state.focus_record,
-        runtime.state.shelf_shown
-    );
     assert_eq!(runtime.state.search_edit.text, "対談");
     assert_eq!(runtime.state.shelf.filter.search, "対談");
     let view = runtime.state.shelf_view_cached();
