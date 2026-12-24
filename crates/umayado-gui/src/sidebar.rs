@@ -529,7 +529,7 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
         .child(options)
 }
 
-fn row_surface(open: bool, t: &SemanticTokens) -> (Rgb, Rgb, Rgb) {
+pub(crate) fn row_surface(open: bool, t: &SemanticTokens) -> (Rgb, Rgb, Rgb) {
     if open {
         (
             t.bg_elevated,
@@ -542,6 +542,17 @@ fn row_surface(open: bool, t: &SemanticTokens) -> (Rgb, Rgb, Rgb) {
             t.bg_surface.mix(t.ink_primary, 5),
             t.bg_surface.mix(t.ink_primary, 9),
         )
+    }
+}
+
+pub(crate) fn row_background(state: &UiState, key: &str, open: bool, t: &SemanticTokens) -> Rgb {
+    let (fill, hover, press) = row_surface(open, t);
+    if state.flow.pressed(key) {
+        press
+    } else if state.flow.hovered(key) {
+        hover
+    } else {
+        fill
     }
 }
 
@@ -675,18 +686,24 @@ fn flow_name_el(
     if s.flow.reduced_motion() {
         viewport = viewport.help(name.to_owned());
     }
+    let unmount_key = flow_key.to_owned();
+    viewport = viewport.on_unmount(move |state: &mut UiState, _tx: &mut Tx| {
+        state.flow.forget(&unmount_key);
+    });
     viewport.child(content).child(left).child(right)
 }
 
-fn list_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row, section: ListSection) -> El {
+fn list_row_el(
+    state: &UiState,
+    resolved: &ResolvedTheme,
+    item: &Row,
+    section: ListSection,
+    narrow: bool,
+) -> El {
     let t = resolved.tokens;
     let key = record_widget_key(&item.id);
     let (fill, hover, press) = row_surface(item.open, &t);
-    let background = if state.flow.hovered(&key) {
-        hover
-    } else {
-        fill
-    };
+    let background = row_background(state, &key, item.open, &t);
     let name = flow_name_el(
         state,
         resolved,
@@ -715,7 +732,9 @@ fn list_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row, section: L
                 .shrink()
                 .truncate_fade(),
         );
-    if let Some(length) = &item.length {
+    if let Some(length) = &item.length
+        && !narrow
+    {
         second = second.child(
             text(length.clone())
                 .font(TextStyle::new(12.0, 400.0).lh(18.0))
@@ -747,6 +766,7 @@ fn list_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row, section: L
     let press_key = key.clone();
     let focus_flow = key.clone();
     let hover_flow = key.clone();
+    let more_press_key = key.clone();
     let mut element = col()
         .key(key)
         .role("option")
@@ -755,6 +775,7 @@ fn list_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row, section: L
         .focus_on_press()
         .a11y_selected(item.open)
         .cursor(Cursor::Pointer)
+        .hover_group()
         .w_full()
         .mb(2.0)
         .pt(6.0)
@@ -766,6 +787,17 @@ fn list_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row, section: L
         .hover_fill(color(hover))
         .press_fill(color(press))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_any_press(move |state: &mut UiState, button, event, tx| {
+            if button == rune::PointerButton::Primary
+                && event.x >= 0.0
+                && event.y >= 0.0
+                && event.x <= event.w
+                && event.y <= event.h
+                && state.flow.set_pressed(Some(&more_press_key))
+            {
+                tx.instant();
+            }
+        })
         .on_hover_change(move |state: &mut UiState, hovered, tx: &mut Tx| {
             state.flow_hover(&hover_flow, hovered, tx);
         })
@@ -783,6 +815,7 @@ fn list_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row, section: L
             }
         })
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.flow.clear_pressed();
             state.focus_record = Some(press_id.clone());
             state.open_record(&press_id);
             tx.focus(press_key.clone(), false);
@@ -823,6 +856,7 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let press_key = key.clone();
     let focus_flow = key.clone();
     let hover_flow = key.clone();
+    let press_observer_key = key.clone();
     let status = match &item.end {
         RowEnd::Running { percent } => format!("文字起こし中 {percent}%"),
         RowEnd::Paused => "一時停止".to_owned(),
@@ -937,11 +971,7 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .fill(color(t.border_subtle))
         .a11y_hidden()
         .child(el().w_frac(fraction).h(2.0).fill(color(track_fill)));
-    let background = if state.flow.hovered(&key) {
-        hover
-    } else {
-        fill
-    };
+    let background = row_background(state, &key, item.open, &t);
     let name = flow_name_el(
         state,
         resolved,
@@ -984,6 +1014,17 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .hover_fill(color(hover))
         .press_fill(color(press))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_any_press(move |state: &mut UiState, button, event, tx| {
+            if button == rune::PointerButton::Primary
+                && event.x >= 0.0
+                && event.y >= 0.0
+                && event.x <= event.w
+                && event.y <= event.h
+                && state.flow.set_pressed(Some(&press_observer_key))
+            {
+                tx.instant();
+            }
+        })
         .on_hover_change(move |state: &mut UiState, hovered, tx: &mut Tx| {
             state.flow_hover(&hover_flow, hovered, tx);
         })
@@ -1001,6 +1042,7 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
             }
         })
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.flow.clear_pressed();
             state.focus_record = Some(press_id.clone());
             state.open_record(&press_id);
             tx.focus(press_key.clone(), false);
@@ -1064,7 +1106,7 @@ fn list_focus_handler(
     }
 }
 
-fn main_list_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     let t = resolved.tokens;
     let view = s.shelf_view_cached();
     let count = view.main.len();
@@ -1158,7 +1200,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     let Some(row) = view.main.get(index) else {
                         return el();
                     };
-                    list_row_el(state, &resolved, row, ListSection::Main)
+                    list_row_el(state, &resolved, row, ListSection::Main, narrow)
                 },
             )
             .virtual_row_heights(|_: &UiState, _| ROW_STEP);
@@ -1232,7 +1274,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .pb(4.0);
             let view = s.shelf_view_cached();
             for row in &view.archive {
-                list = list.child(list_row_el(s, &resolved, row, ListSection::Archive));
+                list = list.child(list_row_el(s, &resolved, row, ListSection::Archive, narrow));
             }
             archive = archive.child(list);
         }
@@ -1370,7 +1412,7 @@ fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     Some(section)
 }
 
-fn archive_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+fn archive_section_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     let t = resolved.tokens;
     let view = s.shelf_view_cached();
     let count = view.archive_count;
@@ -1426,7 +1468,7 @@ fn archive_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 stick_bottom: false,
             });
         for row in &view.archive {
-            list = list.child(list_row_el(s, resolved, row, ListSection::Archive));
+            list = list.child(list_row_el(s, resolved, row, ListSection::Archive, narrow));
         }
         section = section.child(list);
     }
@@ -1436,6 +1478,7 @@ fn archive_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f32) -> El {
     let t = resolved.tokens;
     let width = width(window_width, s.settings.sidebar.width_px());
+    let narrow = width < 264.0;
     let mut low = col()
         .key("sidebar-low")
         .w_full()
@@ -1448,7 +1491,7 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
     }
     let narrowed = s.shelf_view_cached().narrowed;
     if !narrowed {
-        low = low.child(archive_section_el(s, resolved));
+        low = low.child(archive_section_el(s, resolved, narrow));
     }
     let settings = el()
         .key("settings-trigger")
@@ -1493,7 +1536,7 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
     if let Some(line) = filter_line_el(s, resolved) {
         sidebar = sidebar.child(line);
     }
-    sidebar.child(main_list_el(s, resolved)).child(low)
+    sidebar.child(main_list_el(s, resolved, narrow)).child(low)
 }
 
 fn header_button(

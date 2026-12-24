@@ -1004,6 +1004,7 @@ impl UiState {
         self.settings.sidebar.folded = folded;
         if folded {
             self.record_filter_menu_open = false;
+            self.flow.forget_records();
         }
         if !folded {
             if let Some(open) = self.open_record.clone() {
@@ -1311,7 +1312,11 @@ impl UiState {
                 self.open_record
                     .clone()
                     .filter(|id| view.shown.contains(id))
-                    .or_else(|| self.focus_record.clone().filter(|id| view.shown.contains(id)))
+                    .or_else(|| {
+                        self.focus_record
+                            .clone()
+                            .filter(|id| view.shown.contains(id))
+                    })
                     .or_else(|| view.shown.first().cloned())
             };
             if let Some(id) = target {
@@ -1365,6 +1370,7 @@ impl UiState {
         self.session.clear_setup();
         self.setup_back_record = previous;
         self.setup_open = true;
+        self.flow.forget_records();
         self.panel_input = None;
         self.output_name_error = None;
         let _ = self.sync_setup_panel();
@@ -1573,6 +1579,11 @@ impl UiState {
         }
         let flow_now = self.flow_time(now);
         self.flow.advance(flow_now, tx);
+        let pressed_changed = if !tx.pressing() {
+            self.flow.clear_pressed()
+        } else {
+            false
+        };
         let changed = self.flush_replay_if_due(now);
         let playback_changed = self.poll_playback(tx);
         self.maybe_save_progress(now);
@@ -1581,7 +1592,7 @@ impl UiState {
             self.follow_heard(tx);
             tx.wake_after(PLAYBACK_WAKE);
         }
-        typed || changed || playback_changed
+        typed || changed || playback_changed || pressed_changed
     }
 
     fn poll_playback(&mut self, tx: &mut Tx) -> bool {
@@ -2593,6 +2604,9 @@ impl UiState {
         self.focus_record = Some(id.clone());
         self.setup_open = failed_without_journal;
         self.setup_back_record = failed_without_journal.then(|| id.clone());
+        if failed_without_journal {
+            self.flow.forget_records();
+        }
         self.bump_shelf();
         let effects = self.session.handle(UiAction::OpenRecord {
             record: Box::new(record),
@@ -2727,6 +2741,7 @@ impl UiState {
             self.settled = SamplePos::ZERO;
             self.length = None;
         }
+        self.flow.forget(&sidebar::record_widget_key(id));
         self.bump_shelf();
         self.sync_shelf_focus();
     }
@@ -3041,6 +3056,7 @@ impl UiState {
         if screen != ActiveScreen::Workspace {
             self.filter_menu_open = false;
             self.record_filter_menu_open = false;
+            self.flow.forget_records();
         }
         self.screen = screen;
     }
@@ -6287,7 +6303,10 @@ pub(crate) fn control_tab_event(shift: bool) -> KeyEvent {
         } else {
             rune::Mods::NONE
         };
-    KeyEvent { key: Key::Tab, mods }
+    KeyEvent {
+        key: Key::Tab,
+        mods,
+    }
 }
 
 fn worker_program() -> PathBuf {

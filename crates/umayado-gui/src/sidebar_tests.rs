@@ -1547,6 +1547,198 @@ fn folding_happens_fifty_points_below_the_minimum() {
 }
 
 #[test]
+fn narrow_width_hides_the_length_so_the_label_and_recording_missing_remain_whole() {
+    let mut runtime = records_state();
+    let id = id_named(&runtime, "2026-12-18_電話取材_佐藤さん");
+    let key = sidebar::record_widget_key(&id);
+    let length = runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("0:24:39"));
+    assert!(length.is_some(), "length missing at the normal width");
+    let _ = key;
+    runtime.update(|state, _| state.capture_set_sidebar_width(Some(220)));
+    settle(&mut runtime, 6);
+    assert!(
+        sidebar_width(&runtime) < 264.0,
+        "sidebar was not narrow: {}",
+        sidebar_width(&runtime)
+    );
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .filter(|element| !element.exiting)
+            .all(|element| element.text.as_deref() != Some("0:24:39")),
+        "length still shown at 220 px"
+    );
+    let label = runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.text.as_deref() == Some("修正中"))
+        .expect("row label");
+    assert!(!label.text_cut, "label was cut at 220 px: {label:?}");
+    let missing = runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.text.as_deref() == Some("録音なし"))
+        .expect("recording missing sign");
+    assert!(!missing.text_cut, "録音なし was cut: {missing:?}");
+}
+
+fn start_flow(runtime: &mut Runtime<UiState>, key: &str) {
+    let row = element(runtime, key).expect("flow row");
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    settle(runtime, 3);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(800));
+    });
+    settle(runtime, 2);
+    assert!(runtime.state.flow.offset_if_present(key).unwrap_or(0.0) > 1.0);
+    assert!(runtime.wake_deadline().is_some());
+}
+
+fn assert_flow_stopped(runtime: &mut Runtime<UiState>, key: &str) {
+    settle(runtime, 6);
+    assert!(
+        !runtime.state.flow.tracks(key),
+        "flow kept state for a row that left the screen"
+    );
+    assert_eq!(runtime.state.flow.offset_if_present(key), None);
+    assert_eq!(
+        runtime.state.flow.last_wake(),
+        None,
+        "flow still asks for frames for a row that left the screen"
+    );
+}
+
+#[test]
+fn flow_stops_and_forgets_when_the_hovered_row_is_filtered_out() {
+    let mut runtime = records_state();
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    start_flow(&mut runtime, &key);
+    runtime.update(|state, _| state.capture_set_search("ないはず"));
+    assert_flow_stopped(&mut runtime, &key);
+}
+
+#[test]
+fn flow_stops_and_forgets_when_the_hovered_row_is_folded_or_deleted_or_setup_opens() {
+    for action in 0..3 {
+        let mut runtime = records_state();
+        let id = id_named(
+            &runtime,
+            "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+        );
+        let key = sidebar::record_widget_key(&id);
+        start_flow(&mut runtime, &key);
+        match action {
+            0 => runtime.update(|state, _| state.capture_set_folded(true)),
+            1 => runtime.update(|state, _| state.delete_record(&id)),
+            _ => runtime.update(|state, tx| state.new_recording(tx)),
+        }
+        if action == 1 {
+            let _ = id;
+        }
+        assert_flow_stopped(&mut runtime, &key);
+    }
+}
+
+#[test]
+fn flow_forgets_rows_that_scroll_away_and_does_not_grow_as_rows_come_and_go() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        let first = state.records.records()[0].record.clone();
+        for index in 0..30_u64 {
+            let mut record = Record::new(
+                format!("/audio/extra-{index}.wav"),
+                format!("/out/extra-{index}.txt"),
+                first.models.clone(),
+                first.model_ids.clone(),
+                first.label,
+                1 + index,
+            );
+            record.edited = 1 + index;
+            record.status = RecordStatus::Done {
+                lines: 1,
+                length: SamplePos::new(16_000),
+                skipped: None,
+            };
+            let _ = state.records.create(record);
+        }
+        state.bump_shelf();
+        state.sync_shelf_focus();
+    });
+    settle(&mut runtime, 4);
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    let row = element(&runtime, &key).expect("long row");
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    settle(&mut runtime, 3);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(800));
+    });
+    settle(&mut runtime, 2);
+    assert!(runtime.state.flow.offset_if_present(&key).unwrap_or(0.0) > 1.0);
+    runtime.update(|_, tx| tx.scroll_to_y("record-list-scroll", 100_000.0));
+    settle(&mut runtime, 6);
+    assert!(
+        element(&runtime, &key).is_none(),
+        "the row did not scroll out of the virtual list"
+    );
+    assert_flow_stopped(&mut runtime, &key);
+
+    let mut steady = records_state();
+    let before = steady.state.flow.tracked_count();
+    for _ in 0..4 {
+        steady.update(|state, _| state.capture_set_search("ないはず"));
+        settle(&mut steady, 4);
+        steady.update(|state, _| state.capture_set_search(""));
+        settle(&mut steady, 4);
+    }
+    let after = steady.state.flow.tracked_count();
+    assert!(
+        after <= before + 1,
+        "flow grew from {before} to {after} as rows came and went"
+    );
+}
+
+#[test]
+fn fade_background_matches_the_real_rest_hover_press_and_open_fill() {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.capture_load_records();
+    let theme = state.settings.view.theme.resolve(false);
+    let t = theme.tokens;
+    let key = "record-test";
+    let (fill, hover, press) = sidebar::row_surface(false, &t);
+    assert_eq!(sidebar::row_background(&state, key, false, &t), fill);
+    state.flow.hover_changed(key, true);
+    assert_eq!(sidebar::row_background(&state, key, false, &t), hover);
+    state.flow.set_pressed(Some(key));
+    assert_eq!(sidebar::row_background(&state, key, false, &t), press);
+    state.flow.set_pressed(None);
+    state.flow.hover_changed(key, false);
+    let (open_fill, open_hover, open_press) = sidebar::row_surface(true, &t);
+    assert_eq!(sidebar::row_background(&state, key, true, &t), open_fill);
+    state.flow.hover_changed(key, true);
+    assert_eq!(sidebar::row_background(&state, key, true, &t), open_hover);
+    state.flow.set_pressed(Some(key));
+    assert_eq!(sidebar::row_background(&state, key, true, &t), open_press);
+}
+
+#[test]
 fn flowing_frames_do_not_rebuild_the_view() {
     let mut runtime = records_state();
     let id = id_named(
