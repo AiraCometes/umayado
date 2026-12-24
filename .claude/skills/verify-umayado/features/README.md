@@ -1,0 +1,37 @@
+# umayado verification map
+
+The maintained source for verifying what a umayado user sees. Read this index, then follow the matching feature file.
+
+## Baseline preconditions
+
+- `umayado.ps1 prepare` has printed a run id, written `<id>` below.
+- `umayado.ps1 launch -Run <id>` has printed `ready`, and `doctor` has no `BAD` line.
+- `<media>` is `V:/tmp/umayado-verify/<id>/work/media`.
+- The models folder holds two ASR models, one VAD model and one diarization model. With two ASR models none is chosen at first, so a fresh run must pick one.
+- Never drive a window this run did not start.
+
+## Driving conventions
+
+- Start each feature from a fresh `launch` unless its preconditions say otherwise.
+- The transcript lands beside the recording and is never overwritten. To transcribe `kaigi.wav` again in the same run, change the name first: `set -Id output-name-input -Text second.txt`.
+- "Transcribe `kaigi.wav`" means steps **Open** to **Finish** in [transcribe.md](./transcribe.md).
+- The app remembers the model choice. Skip that step when `setup-start` is already enabled.
+
+## Proof and skip reporting
+
+- Save `tree -Label` and `shot -Label` before and after the action, plus the file it changed.
+- Name the feature ID and entry point beside every artifact you report.
+- Report a path you could not drive with the command tried and the reason. Do not count it as verified through another path.
+- A step that fails because the app is wrong stays a failure. Do not reword the step.
+
+## Feature entry contract
+
+Each file has an H1, one paragraph on the visible behavior, then four H2s in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with umayado.ps1`, `Gotchas`.
+
+## Features
+
+- [Transcribe a recording](./transcribe.md): open, choose models, start, read the result, the refusals, and the CLI.
+- [Pause, resume and cancel](./pause-resume.md): stop a long job, continue it after a restart, or throw it away.
+- [Filter by speaker](./speaker-filter.md): show only the chosen people's rows.
+- [Play the recording from a row](./playback.md): listen from a transcript row and stop.
+- [Settings](./settings.md): layout, theme, `j`/`k` direction, models folder, and that they are remembered.
