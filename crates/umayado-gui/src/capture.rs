@@ -871,7 +871,120 @@ fn run_capture(
     });
     settle(190);
     shot(handle, out_dir, "46-settings-controls-light-1000x700.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Workspace);
+        state.capture_load_records();
+    });
+    update_tx(handle, |_, tx| tx.blur());
+    settle(220);
+    shot_clean(handle, out_dir, "r01-list-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r02-list-dark-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r03-list-light-640x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r04-list-dark-640x700.png")?;
+
+    resize(window, 1280.0, 800.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r05-list-light-1280x800.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_folded(true);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r06-folded-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_folded(false);
+        state.capture_set_archive_open(true);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r07-archive-open-light-1000x700.png")?;
+    update(handle, |state| {
+        state.capture_set_archive_open(false);
+        state.capture_failed_named("2026-12-17_定例打ち合わせ");
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r08-failed-open-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_paused_named("2026-12-23_編集会議");
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r09-paused-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_open_named("2026-12-18_電話取材_佐藤さん");
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r12-recording-missing-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_close_open();
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r13-no-record-open-light-1000x700.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(220);
+    shot_clean(handle, out_dir, "r10-running-open-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_work_open(false);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r14-work-collapsed-light-1000x700.png")?;
+    update(handle, |state| {
+        state.capture_set_work_open(true);
+    });
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r11-running-open-dark-640x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_folded(true);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r15-folded-running-dark-640x700.png")?;
     Ok(())
+}
+
+fn shot_clean(handle: &AppHandle<UiState>, out_dir: &Path, name: &str) -> Result<(), String> {
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.focus("fold-sidebar", false);
+    });
+    settle(40);
+    shot(handle, out_dir, name)
 }
 
 fn set_taku_appearance(state: &mut UiState, mode: ThemeMode, palette: PaletteId) {

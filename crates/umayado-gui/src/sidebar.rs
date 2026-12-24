@@ -1,0 +1,1247 @@
+use rune::{
+    Cursor, El, FocusGroupMove, GridTrack, GrowthSpec, HasPopup, JustifyItems, JustifySelf,
+    ScrollSpec, Tx, col, el, row, spacer, text,
+};
+use umayado_ui_model::record::RecordId;
+use umayado_ui_model::shelf::{EmptyList, Row, RowEnd};
+use umayado_ui_model::theme::{Interaction, ResolvedTheme};
+
+use super::*;
+
+pub(crate) const SIDEBAR_WIDTH: f32 = 288.0;
+pub(crate) const SIDEBAR_NARROW: f32 = 268.0;
+pub(crate) const SIDEBAR_WIDE: f32 = 320.0;
+pub(crate) const RECORD_HEADER_HEIGHT: f32 = 47.0;
+const ROW_STEP: f32 = 52.0;
+
+pub(crate) fn width(window_width: f32) -> f32 {
+    if window_width >= 1200.0 {
+        SIDEBAR_WIDE
+    } else if window_width <= 800.0 {
+        SIDEBAR_NARROW
+    } else {
+        SIDEBAR_WIDTH
+    }
+}
+
+pub(crate) fn record_widget_key(id: &RecordId) -> String {
+    format!("record-{}", id.as_str())
+}
+
+fn icon_button(key: &str, label: &str, icon: El, t: &SemanticTokens) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w(28.0)
+        .h(28.0)
+        .center()
+        .radius(4.0)
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(icon.a11y_hidden())
+}
+
+trait SurfaceMix {
+    fn hover_surface(&self) -> Rgb;
+    fn press_surface(&self) -> Rgb;
+}
+
+impl SurfaceMix for SemanticTokens {
+    fn hover_surface(&self) -> Rgb {
+        self.bg_surface.mix(self.ink_primary, 5)
+    }
+
+    fn press_surface(&self) -> Rgb {
+        self.bg_surface.mix(self.ink_primary, 9)
+    }
+}
+
+fn fold_icon(t: &SemanticTokens) -> El {
+    el().w(16.0).h(16.0).center().child(
+        el().w(13.0)
+            .h(11.0)
+            .border(1.2, color(t.ink_secondary))
+            .radius(2.0)
+            .child(el().w(1.2).h(11.0).ml(3.6).fill(color(t.ink_secondary))),
+    )
+}
+
+fn plus_icon(t: &SemanticTokens) -> El {
+    text("+")
+        .font(TextStyle::new(17.0, 400.0).lh(16.0))
+        .color(color(t.ink_secondary))
+}
+
+fn chevron(open: bool, t: &SemanticTokens) -> El {
+    text(if open { "⌄" } else { "›" })
+        .font(TextStyle::new(13.0, 500.0).lh(16.0))
+        .color(color(t.ink_secondary))
+}
+
+fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let busy = s.session.is_busy();
+    let fold = icon_button("fold-sidebar", "一覧をたたむ", fold_icon(&t), &t)
+        .on_press(|state: &mut UiState| state.toggle_fold());
+    let mut new_button = icon_button("new-recording", "新しい録音", plus_icon(&t), &t);
+    if busy {
+        new_button = new_button
+            .aria_disabled(true)
+            .cursor(Cursor::Default)
+            .hover_fill(Color::TRANSPARENT)
+            .press_fill(Color::TRANSPARENT)
+            .opacity(0.45);
+    } else {
+        new_button = new_button.on_press(|state: &mut UiState| state.new_recording());
+    }
+    row()
+        .key("sidebar-top")
+        .w_full()
+        .h(RECORD_HEADER_HEIGHT)
+        .px(8.0)
+        .gap(2.0)
+        .items_center()
+        .child(fold)
+        .child(spacer())
+        .child(new_button)
+}
+
+fn row_surface(open: bool, t: &SemanticTokens) -> (Rgb, Rgb, Rgb) {
+    if open {
+        (
+            t.bg_elevated,
+            t.bg_elevated.mix(t.ink_primary, 5),
+            t.bg_elevated.mix(t.ink_primary, 9),
+        )
+    } else {
+        (
+            t.bg_surface,
+            t.bg_surface.mix(t.ink_primary, 5),
+            t.bg_surface.mix(t.ink_primary, 9),
+        )
+    }
+}
+
+fn end_text(row: &Row, t: &SemanticTokens) -> Option<El> {
+    match &row.end {
+        RowEnd::Time(value) => Some(
+            text(value.clone())
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_muted)),
+        ),
+        RowEnd::Failed => Some(
+            text("失敗")
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.danger)),
+        ),
+        RowEnd::Paused => Some(
+            text("一時停止")
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.warning)),
+        ),
+        RowEnd::Running { percent } => Some(
+            text(format!("文字起こし中 {percent}%"))
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.accent_primary)),
+        ),
+    }
+}
+
+fn row_label(row: &Row) -> String {
+    let mut parts = vec![row.name.clone(), row.label.clone()];
+    if let Some(length) = &row.length {
+        parts.push(length.clone());
+    }
+    if row.recording_missing {
+        parts.push("録音なし".to_owned());
+    }
+    let end = row.end.japanese();
+    if !end.is_empty() {
+        parts.push(end);
+    }
+    parts.join(" ")
+}
+
+fn list_row_el(_state: &UiState, resolved: &ResolvedTheme, item: &Row, section: ListSection) -> El {
+    let t = resolved.tokens;
+    let key = record_widget_key(&item.id);
+    let (fill, hover, press) = row_surface(item.open, &t);
+    let name = text(item.name.clone())
+        .font(TextStyle::new(13.0, 500.0).lh(19.0))
+        .color(color(t.ink_primary))
+        .w_full()
+        .min_w(0.0)
+        .truncate_fade();
+    let mut second = row()
+        .w_full()
+        .h(18.0)
+        .mt(1.0)
+        .gap(9.0)
+        .items_center()
+        .child(
+            text(item.label.clone())
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_secondary))
+                .shrink()
+                .truncate_fade(),
+        );
+    if let Some(length) = &item.length {
+        second = second.child(
+            text(length.clone())
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_muted)),
+        );
+    }
+    if item.recording_missing {
+        second = second.child(
+            text("録音なし")
+                .key("recording-missing")
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.warning)),
+        );
+    }
+    second = second.child(spacer());
+    if let Some(end) = end_text(item, &t) {
+        second = second.child(end);
+    }
+    let content = col()
+        .w_full()
+        .min_w(0.0)
+        .a11y_hidden()
+        .child(name)
+        .child(second);
+    let id = item.id.clone();
+    let focus_id = id.clone();
+    let blur_id = id.clone();
+    let press_id = id.clone();
+    let press_key = key.clone();
+    let mut element = col()
+        .key(key)
+        .role("option")
+        .label(row_label(item))
+        .focusable(true)
+        .focus_on_press()
+        .a11y_selected(item.open)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .mb(2.0)
+        .pt(6.0)
+        .pb(6.0)
+        .pl(10.0)
+        .pr(5.0)
+        .radius(4.0)
+        .fill(color(fill))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_focus_change(move |state: &mut UiState, focused, _tx: &mut Tx| {
+            if focused {
+                state.focus_record = Some(focus_id.clone());
+                state.list_focus_active = true;
+            } else if state.focus_record.as_ref() == Some(&blur_id) {
+                state.list_focus_active = false;
+            }
+        })
+        .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.focus_record = Some(press_id.clone());
+            state.open_record(&press_id);
+            tx.focus(press_key.clone(), false);
+        })
+        .on_key(move |state: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| {
+            if matches!(ev.key, Key::Enter) && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+                state.focus_record = Some(id.clone());
+                state.open_record(&id);
+                return true;
+            }
+            false
+        })
+        .child(content);
+    if section == ListSection::Work {
+        element = element.hover_group();
+    }
+    element
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListSection {
+    Main,
+    Work,
+    Archive,
+}
+
+fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
+    let t = resolved.tokens;
+    let key = record_widget_key(&item.id);
+    let (fill, hover, press) = row_surface(item.open, &t);
+    let id = item.id.clone();
+    let focus_id = id.clone();
+    let blur_id = id.clone();
+    let press_id = id.clone();
+    let press_key = key.clone();
+    let status = match &item.end {
+        RowEnd::Running { percent } => format!("文字起こし中 {percent}%"),
+        RowEnd::Paused => "一時停止".to_owned(),
+        RowEnd::Failed => "失敗".to_owned(),
+        RowEnd::Time(_) => String::new(),
+    };
+    let eta = state.progress.eta_seconds.map(fmt_eta).unwrap_or_default();
+    let running = matches!(state.session.state(), SessionState::Running(_));
+    let pausing = matches!(state.session.state(), SessionState::Pausing(_));
+    let mut acts = row().gap(2.0).items_center();
+    if running || pausing {
+        let pause = el()
+            .key("work-pause")
+            .role("button")
+            .label("一時停止")
+            .focusable(true)
+            .focus_group_item(false)
+            .cursor(if running {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .h(20.0)
+            .px(5.0)
+            .radius(3.0)
+            .center()
+            .hover_fill(color(t.bg_elevated.mix(t.ink_primary, 5)))
+            .focus_ring(2.0, -2.0, color(t.focus_ring))
+            .child(
+                text("一時停止")
+                    .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                    .color(color(if running { t.ink_primary } else { t.ink_muted })),
+            );
+        let pause = if running {
+            pause.on_press(|state: &mut UiState| state.dispatch(UiAction::Pause))
+        } else {
+            pause.aria_disabled(true)
+        };
+        acts = acts.child(pause);
+    }
+    let stop = el()
+        .key("work-stop")
+        .role("button")
+        .label("中止")
+        .focusable(true)
+        .focus_group_item(false)
+        .cursor(Cursor::Pointer)
+        .h(20.0)
+        .px(5.0)
+        .radius(3.0)
+        .center()
+        .hover_fill(color(t.bg_elevated.mix(t.ink_primary, 5)))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text("中止")
+                .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                .color(color(t.danger)),
+        )
+        .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
+    acts = acts.child(stop);
+    let end = el()
+        .w(100.0)
+        .h(18.0)
+        .grid_columns(&[GridTrack::fixed(100.0)])
+        .justify_items(JustifyItems::End)
+        .child(
+            el().grid_place(0, 1, 0, 1)
+                .justify_self(JustifySelf::End)
+                .group_opacity(1.0, 0.0)
+                .child(
+                    text(eta)
+                        .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                        .color(color(t.ink_secondary)),
+                ),
+        )
+        .child(
+            el().grid_place(0, 1, 0, 1)
+                .justify_self(JustifySelf::End)
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden()
+                .child(acts),
+        );
+    let second = row()
+        .w_full()
+        .h(18.0)
+        .mt(1.0)
+        .gap(9.0)
+        .items_center()
+        .child(
+            text(status)
+                .key("work-state")
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.accent_primary)),
+        )
+        .child(spacer())
+        .child(end);
+    let fraction = state
+        .progress
+        .fraction_permille
+        .map_or(0.0, |permille| f32::from(permille) / 1000.0)
+        .clamp(0.0, 1.0);
+    let track_fill = if pausing {
+        t.ink_muted
+    } else {
+        t.accent_primary
+    };
+    let track = el()
+        .w_full()
+        .h(2.0)
+        .mt(4.0)
+        .fill(color(t.border_subtle))
+        .child(el().w_frac(fraction).h(2.0).fill(color(track_fill)));
+    let content = col()
+        .w_full()
+        .min_w(0.0)
+        .a11y_hidden()
+        .child(
+            text(item.name.clone())
+                .font(TextStyle::new(13.0, 500.0).lh(19.0))
+                .color(color(t.ink_primary))
+                .w_full()
+                .min_w(0.0)
+                .truncate_fade(),
+        )
+        .child(second)
+        .child(track);
+    col()
+        .key(key)
+        .role("option")
+        .label(row_label(item))
+        .focusable(true)
+        .focus_on_press()
+        .a11y_selected(item.open)
+        .cursor(Cursor::Pointer)
+        .hover_group()
+        .w_full()
+        .mb(2.0)
+        .pt(6.0)
+        .pb(6.0)
+        .pl(10.0)
+        .pr(5.0)
+        .radius(4.0)
+        .fill(color(fill))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_focus_change(move |state: &mut UiState, focused, _tx: &mut Tx| {
+            if focused {
+                state.focus_record = Some(focus_id.clone());
+                state.list_focus_active = true;
+            } else if state.focus_record.as_ref() == Some(&blur_id) {
+                state.list_focus_active = false;
+            }
+        })
+        .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.focus_record = Some(press_id.clone());
+            state.open_record(&press_id);
+            tx.focus(press_key.clone(), false);
+        })
+        .on_key(move |state: &mut UiState, ev: &KeyEvent, _tx: &mut Tx| {
+            if matches!(ev.key, Key::Enter) && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) {
+                state.focus_record = Some(id.clone());
+                state.open_record(&id);
+                return true;
+            }
+            false
+        })
+        .child(content)
+}
+
+fn section_header(label: String, count: Option<usize>, open: bool, t: &SemanticTokens) -> El {
+    let mut content = row().w_full().gap(8.0).items_center().child(
+        text(label)
+            .font(TextStyle::new(12.0, 400.0).lh(16.0))
+            .color(color(t.ink_secondary)),
+    );
+    if let Some(count) = count {
+        content = content.child(spacer()).child(
+            text(count.to_string())
+                .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                .color(color(t.ink_secondary)),
+        );
+    }
+    content.child(chevron(open, t))
+}
+
+fn active_key(s: &UiState, ids: &[RecordId]) -> String {
+    if let Some(focus) = &s.focus_record
+        && ids.contains(focus)
+    {
+        return record_widget_key(focus);
+    }
+    if let Some(open) = &s.open_record
+        && ids.contains(open)
+    {
+        return record_widget_key(open);
+    }
+    ids.first().map(record_widget_key).unwrap_or_default()
+}
+
+fn list_focus_handler(
+    section: ListSection,
+) -> impl Fn(&mut UiState, FocusGroupMove, &mut Tx) + 'static {
+    move |state: &mut UiState, mv: FocusGroupMove, tx: &mut Tx| {
+        let view = state.shelf_view_cached();
+        let id = match section {
+            ListSection::Main => view.main.get(mv.index).map(|row| row.id.clone()),
+            ListSection::Work => view.work.get(mv.index).map(|row| row.id.clone()),
+            ListSection::Archive => view.archive.get(mv.index).map(|row| row.id.clone()),
+        };
+        drop(view);
+        if let Some(id) = id {
+            state.focus_record = Some(id.clone());
+            tx.scroll_into_view(record_widget_key(&id));
+        }
+    }
+}
+
+fn main_list_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let view = s.shelf_view_cached();
+    let count = view.main.len();
+    let ids: Vec<RecordId> = view.main.iter().map(|row| row.id.clone()).collect();
+    if count == 0 {
+        let message = match view.empty {
+            EmptyList::NoMatches => "当てはまる記録はありません",
+            EmptyList::NoRecords | EmptyList::None => "記録はありません",
+        };
+        return col()
+            .key("record-list")
+            .role("listbox")
+            .label("記録")
+            .focusable(true)
+            .w_full()
+            .px(8.0)
+            .pt(4.0)
+            .child(
+                text(message)
+                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                    .color(color(t.ink_secondary))
+                    .wrap(),
+            );
+    }
+    drop(view);
+    let active = active_key(s, &ids);
+    let resolved = *resolved;
+    let rows = col()
+        .key("record-list")
+        .role("listbox")
+        .label("記録")
+        .focus_group()
+        .focus_group_active(active)
+        .focus_group_wrap(false)
+        .on_focus_group_move(list_focus_handler(ListSection::Main))
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            ROW_STEP,
+            |state: &UiState, index| {
+                state.shelf_view_cached().main.get(index).map_or_else(
+                    || Cow::Borrowed("record-missing"),
+                    |row| Cow::Owned(record_widget_key(&row.id)),
+                )
+            },
+            move |state: &UiState, index| {
+                let view = state.shelf_view_cached();
+                let Some(row) = view.main.get(index) else {
+                    return el();
+                };
+                list_row_el(state, &resolved, row, ListSection::Main)
+            },
+        )
+        .virtual_row_heights(|_: &UiState, _| ROW_STEP);
+    col()
+        .key("record-list-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(90.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(rows)
+}
+
+fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
+    let t = resolved.tokens;
+    let view = s.shelf_view_cached();
+    if view.work.is_empty() {
+        return None;
+    }
+    let ids: Vec<RecordId> = view.work.iter().map(|row| row.id.clone()).collect();
+    let count = view.work.len();
+    let status_text = view
+        .work
+        .first()
+        .map(|row| row.end.japanese())
+        .unwrap_or_default();
+    drop(view);
+    let header_inner = if s.work_open {
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .a11y_hidden()
+            .child(
+                text("文字起こし")
+                    .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                    .color(color(t.ink_secondary)),
+            )
+            .child(spacer())
+            .child(
+                text(count.to_string())
+                    .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                    .color(color(t.ink_secondary)),
+            )
+            .child(chevron(true, &t))
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .a11y_hidden()
+            .child(
+                text(&status_text)
+                    .key("work-state")
+                    .font(TextStyle::new(12.0, 600.0).lh(16.0))
+                    .color(color(t.accent_primary)),
+            )
+            .child(spacer())
+            .child(chevron(false, &t))
+    };
+    let header = el()
+        .key("work-toggle")
+        .role("button")
+        .label(if s.work_open {
+            format!("文字起こし {count} 件")
+        } else {
+            format!("文字起こしを開く {}", status_text)
+        })
+        .expanded(s.work_open)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .radius(4.0)
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_press(|state: &mut UiState| {
+            state.work_open = !state.work_open;
+        })
+        .child(header_inner);
+    let mut section = col()
+        .key("work-section")
+        .w_full()
+        .shrink()
+        .child(row().w_full().px(8.0).child(header));
+    if s.work_open {
+        let active = active_key(s, &ids);
+        let view = s.shelf_view_cached();
+        let mut list = col()
+            .key("work-list")
+            .role("listbox")
+            .label("文字起こし")
+            .focus_group()
+            .focus_group_active(active)
+            .focus_group_wrap(false)
+            .on_focus_group_move(list_focus_handler(ListSection::Work))
+            .w_full()
+            .px(8.0)
+            .pb(4.0);
+        for row in &view.work {
+            list = list.child(work_row_el(s, resolved, row));
+        }
+        section = section.child(list);
+    }
+    Some(section)
+}
+
+fn archive_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let view = s.shelf_view_cached();
+    let count = view.archive_count;
+    let open = view.archive_open;
+    let ids: Vec<RecordId> = view.archive.iter().map(|row| row.id.clone()).collect();
+    drop(view);
+    let header = el()
+        .key("archive-toggle")
+        .role("button")
+        .label(format!("アーカイブ {count} 件"))
+        .expanded(open)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .radius(4.0)
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_press(|state: &mut UiState| {
+            state.shelf.archive_open = !state.shelf.archive_open;
+            state.bump_shelf();
+            state.sync_shelf_focus();
+        })
+        .child(section_header(
+            "アーカイブ".to_owned(),
+            Some(count),
+            open,
+            &t,
+        ));
+    let mut section = col()
+        .key("archive-section")
+        .w_full()
+        .shrink()
+        .child(row().w_full().px(8.0).child(header));
+    if open {
+        let view = s.shelf_view_cached();
+        let active = active_key(s, &ids);
+        let mut list = col()
+            .key("archive-list")
+            .role("listbox")
+            .label("アーカイブ")
+            .focus_group()
+            .focus_group_active(active)
+            .focus_group_wrap(false)
+            .on_focus_group_move(list_focus_handler(ListSection::Archive))
+            .w_full()
+            .px(8.0)
+            .pb(4.0)
+            .max_h(260.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        for row in &view.archive {
+            list = list.child(list_row_el(s, resolved, row, ListSection::Archive));
+        }
+        section = section.child(list);
+    }
+    section
+}
+
+pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f32) -> El {
+    let t = resolved.tokens;
+    let width = width(window_width);
+    let mut low = col()
+        .key("sidebar-low")
+        .w_full()
+        .shrink()
+        .max_h_frac(0.62)
+        .pt(4.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle));
+    if let Some(work) = work_section_el(s, resolved) {
+        low = low.child(work);
+    }
+    low = low.child(archive_section_el(s, resolved));
+    let settings = el()
+        .key("settings-trigger")
+        .role("button")
+        .label("詳細設定")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .px(10.0)
+        .radius(4.0)
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_press(|state: &mut UiState| {
+            state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
+        })
+        .child(
+            text("詳細設定")
+                .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                .color(color(t.ink_secondary)),
+        );
+    let settings_row = row()
+        .key("settings-row")
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .pb(6.0)
+        .items_center()
+        .child(settings);
+    low = low.child(settings_row);
+    col()
+        .key("sidebar")
+        .role("region")
+        .label("記録の一覧")
+        .w(width)
+        .h_full()
+        .min_h(0.0)
+        .shrink()
+        .fill(color(t.bg_surface))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(t.border_subtle))
+        .child(top_bar_el(s, resolved))
+        .child(main_list_el(s, resolved))
+        .child(low)
+}
+
+fn header_button(
+    key: &str,
+    label: &str,
+    text_value: &str,
+    font: TextStyle,
+    t: &SemanticTokens,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .px(9.0)
+        .radius(4.0)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
+        .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(text_value.to_owned())
+                .font(font)
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn header_danger_button(text_value: &str, t: &SemanticTokens) -> El {
+    el().key("cancel-button")
+        .role("button")
+        .label(text_value.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .px(9.0)
+        .radius(4.0)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
+        .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(text_value.to_owned())
+                .font(text_style(MASTER_FONT))
+                .color(color(t.danger)),
+        )
+}
+
+pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let mut bar = row()
+        .key("toolbar")
+        .w_full()
+        .h(RECORD_HEADER_HEIGHT)
+        .pl(if s.folded { 8.0 } else { 16.0 })
+        .pr(10.0)
+        .gap(2.0)
+        .items_center()
+        .fill(color(t.bg_base));
+    if s.folded {
+        bar = bar.child(
+            icon_button("fold-sidebar", "一覧を出す", fold_icon(&t), &t)
+                .on_press(|state: &mut UiState| state.toggle_fold()),
+        );
+    }
+    let open_id = s.open_record.clone();
+    if let Some(id) = &open_id
+        && let Some(record) = s.records.records().iter().find(|stored| &stored.id == id)
+    {
+        bar = bar.child(
+            text(record.record.name.clone())
+                .key("file-name")
+                .font(TextStyle::new(14.0, 600.0).lh(19.0))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .mr(10.0)
+                .truncate_fade(),
+        );
+    } else if let Some(input) = s.session.input() {
+        bar = bar.child(
+            text(display_file_name(input.as_path()))
+                .key("file-name")
+                .font(TextStyle::new(14.0, 600.0).lh(19.0))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .mr(10.0)
+                .truncate_fade(),
+        );
+    } else {
+        bar = bar.child(spacer());
+    }
+    let running_id = s.shelf_running_id();
+    if s.folded && running_id.is_some() {
+        bar = bar.child(
+            text(format!("文字起こし中 {}%", s.shelf_percent()))
+                .key("header-running")
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.accent_primary)),
+        );
+    }
+    let controls =
+        open_id.is_some() || s.session.input().is_some() || !s.projection.rows().is_empty();
+    if controls {
+        let playing = s.listening.is_playing();
+        let play_label = if playing {
+            "⏸ 止める"
+        } else {
+            "▶ 再生"
+        };
+        let play = if s.recording_missing {
+            el().key("play-button")
+                .role("button")
+                .label("再生")
+                .focusable(true)
+                .aria_disabled(true)
+                .cursor(Cursor::Default)
+                .w(PLAY_BUTTON_WIDTH)
+                .h(28.0)
+                .center()
+                .radius(4.0)
+                .child(
+                    text(play_label)
+                        .key("play-button-label")
+                        .font(text_style(MASTER_FONT))
+                        .color(color(t.ink_muted))
+                        .opacity(0.45),
+                )
+        } else {
+            el().key("play-button")
+                .role("button")
+                .label(play_label)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w(PLAY_BUTTON_WIDTH)
+                .h(28.0)
+                .center()
+                .radius(4.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
+                .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
+                .focus_ring(2.0, -2.0, color(t.focus_ring))
+                .on_press(|state: &mut UiState| state.request_playback(Intent::Toggle))
+                .child(
+                    text(play_label)
+                        .key("play-button-label")
+                        .font(text_style(MASTER_FONT))
+                        .color(color(t.ink_primary)),
+                )
+        };
+        bar = bar.child(play);
+        if let Some(reason) = playback_notice(s) {
+            bar = bar.child(
+                text(reason)
+                    .key("playback-notice")
+                    .font(text_style((12.0, 400.0)))
+                    .color(color(t.danger))
+                    .max_w(240.0)
+                    .min_w(0.0)
+                    .truncate_fade(),
+            );
+        }
+        if s.filter_control_visible() {
+            bar = bar.child(filter_trigger_el_inline(s, &t, resolved));
+        }
+        let state = s.session.state();
+        let primary = match state {
+            SessionState::Running(_) => Some(("一時停止", UiAction::Pause)),
+            SessionState::Pausing(_) => Some(("一時停止中…", UiAction::Pause)),
+            SessionState::Paused(_) => Some(("再開", UiAction::Resume)),
+            SessionState::Failed { .. } if state.resumable_job().is_some() => {
+                Some(("再開", UiAction::Resume))
+            }
+            _ => None,
+        };
+        if let Some((label, action)) = primary {
+            let enabled = !matches!(state, SessionState::Pausing(_))
+                && !(matches!(action, UiAction::Resume) && s.recording_missing);
+            let rest = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Rest);
+            let hover = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Hover);
+            let press = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Active);
+            let mut button = el()
+                .key("primary-action")
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .h(28.0)
+                .px(13.0)
+                .ml(4.0)
+                .radius(4.0)
+                .center()
+                .fill(color(rest.fill))
+                .child(
+                    text(label)
+                        .font(text_style(MASTER_FONT))
+                        .color(color(rest.ink)),
+                );
+            if enabled {
+                button = button
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(color(hover.fill))
+                    .press_fill(color(press.fill))
+                    .focus_ring(2.0, -2.0, color(t.focus_ring))
+                    .on_press(move |state: &mut UiState| state.dispatch(action.clone()));
+            } else {
+                button = button.aria_disabled(true).cursor(Cursor::Default);
+            }
+            bar = bar.child(button);
+        }
+        let active_job = state.active_job().is_some();
+        if active_job {
+            let cancel_label = if matches!(state, SessionState::Cancelling { .. }) {
+                "強制終了"
+            } else {
+                "中止"
+            };
+            let cancel = header_danger_button(cancel_label, &t)
+                .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
+            bar = bar.child(cancel);
+        }
+        if s.recording_missing {
+            let relink = header_button(
+                "relink-recording",
+                "録音を選び直す",
+                "録音を選び直す",
+                text_style(CONTROL_FONT),
+                &t,
+            )
+            .on_press(|state: &mut UiState, tx: &mut Tx| open_relink_dialog(state, tx));
+            bar = bar.child(relink);
+        }
+    }
+    bar
+}
+
+fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, _resolved: &ResolvedTheme) -> El {
+    let label = filter_label(s);
+    let full_label = filter_full_label(s);
+    let mut trigger = row()
+        .key("filter-trigger")
+        .role("combobox")
+        .label("話者で絞り込み")
+        .a11y_value(full_label.clone())
+        .expanded(s.filter_list_shown())
+        .has_popup(HasPopup::Listbox)
+        .controls("filter-list")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .px(9.0)
+        .gap(4.0)
+        .max_w(160.0)
+        .min_w(0.0)
+        .radius(4.0)
+        .items_center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
+        .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_focus_change(|state: &mut UiState, focused, tx: &mut Tx| {
+            if !focused && state.filter_list_shown() && !tx.focus_within("filter-list") {
+                state.filter_menu_open = false;
+            }
+        })
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_filter_menu(tx));
+    if !s.speaker_filter.is_all() && !s.filter_list_shown() {
+        trigger = trigger.help(full_label).description("");
+    }
+    trigger
+        .child(
+            text(label)
+                .key("filter-label")
+                .font(text_style(MASTER_FONT))
+                .color(color(t.ink_primary))
+                .shrink()
+                .truncate_fade()
+                .a11y_hidden(),
+        )
+        .child(
+            text("▼")
+                .key("filter-marker")
+                .font(TextStyle::new(7.0, 500.0).lh(16.0))
+                .color(color(t.ink_secondary))
+                .a11y_hidden(),
+        )
+}
+
+pub(crate) fn record_in_list(s: &UiState, id: &RecordId) -> bool {
+    if s.folded || s.setup_open {
+        return false;
+    }
+    let view = s.shelf_view_cached();
+    view.main.iter().any(|row| &row.id == id)
+        || (view.archive_open && view.archive.iter().any(|row| &row.id == id))
+}
+
+pub(crate) fn strip_row_el(
+    s: &UiState,
+    resolved: &ResolvedTheme,
+    id: &RecordId,
+    main_width: f32,
+) -> Option<El> {
+    let t = resolved.tokens;
+    let small = main_width < 480.0;
+    let record = s.records.records().iter().find(|stored| &stored.id == id)?;
+    let state = s.session.state();
+    let (label, label_color) = match state {
+        SessionState::Running(_) | SessionState::Pausing(_) => ("文字起こし中", t.accent_primary),
+        SessionState::Paused(_) => ("一時停止", t.warning),
+        SessionState::Failed { .. } => ("失敗", t.danger),
+        SessionState::Completed { .. } => ("文字起こし済み", t.success),
+        SessionState::Idle | SessionState::Discarding(_) | SessionState::Cancelling { .. } => {
+            ("待機中", t.ink_secondary)
+        }
+    };
+    let (decoded_text, total_text) = match state {
+        SessionState::Completed { summary, .. } => {
+            let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
+            (total.clone(), total)
+        }
+        _ => {
+            let times = progress_times(&s.progress);
+            match times.split_once(" / ") {
+                Some((decoded, total)) => (decoded.to_owned(), total.to_owned()),
+                None => (times, String::new()),
+            }
+        }
+    };
+    let times = if small || total_text.is_empty() {
+        decoded_text
+    } else {
+        format!("{decoded_text} / {total_text}")
+    };
+    let fraction = match state {
+        SessionState::Completed { .. } => 1.0,
+        _ => s
+            .progress
+            .fraction_permille
+            .map_or(0.0, |permille| f32::from(permille) / 1000.0)
+            .clamp(0.0, 1.0),
+    };
+    let bar_fill = match state {
+        SessionState::Running(_) | SessionState::Pausing(_) => t.accent_primary,
+        SessionState::Failed { .. } => t.danger,
+        SessionState::Completed { .. } => t.success,
+        _ => t.ink_muted,
+    };
+    let mut strip = row()
+        .key("strip")
+        .w_full()
+        .h(STRIP_HEIGHT_PX as f32)
+        .px(16.0)
+        .pb(3.0)
+        .gap(if small { 9.0 } else { 12.0 })
+        .items_center()
+        .fill(color(t.bg_base))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, 600.0))
+                .color(color(label_color)),
+        );
+    if !times.is_empty() {
+        strip = strip.child(
+            text(times)
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(color(t.ink_secondary)),
+        );
+    }
+    strip = strip.child(
+        el().grow(1.0)
+            .min_w(12.0)
+            .h(2.0)
+            .fill(color(t.border_subtle))
+            .child(el().w_frac(fraction).h(2.0).fill(color(bar_fill))),
+    );
+    if matches!(state, SessionState::Running(_)) {
+        if let Some(seconds) = s.progress.eta_seconds {
+            strip = strip.child(
+                text(fmt_eta(seconds))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(color(t.ink_secondary)),
+            );
+        }
+    } else if matches!(state, SessionState::Completed { .. }) {
+        // No remaining time once finished.
+    }
+    let total = s.projection.rows().len();
+    let row_count = if s.speaker_filter.is_all() {
+        format!("{total} 行")
+    } else {
+        format!("{} / {total} 行", s.shown.len())
+    };
+    strip = strip.child(
+        text(row_count)
+            .key("row-count")
+            .font(TextStyle::new(12.0, 500.0).mono())
+            .color(color(t.ink_secondary)),
+    );
+    if !record_in_list(s, id) {
+        let missing = s.missing_for(&record.id, &record.record.recording);
+        if missing {
+            strip = strip.child(
+                text("録音なし")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(color(t.warning)),
+            );
+        }
+        strip = strip.child(
+            text(s.records.labels().name_of(&record.record.label).to_owned())
+                .key("strip-label")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(color(t.ink_primary)),
+        );
+    }
+    if !small {
+        let model = s
+            .open_record
+            .as_ref()
+            .and_then(|id| {
+                s.records
+                    .records()
+                    .iter()
+                    .find(|stored| &stored.id == id)
+                    .map(|stored| short_model_id(&stored.record.model_ids.asr))
+            })
+            .or_else(|| state_spec(s.session.state()).map(|spec| short_choice(&spec.models.asr)))
+            .unwrap_or_default();
+        strip = strip.child(
+            text(model)
+                .key("job-model")
+                .font(TextStyle::new(12.0, 400.0).mono())
+                .color(color(t.ink_secondary)),
+        );
+    }
+    Some(strip)
+}
+
+fn short_model_id(id: &str) -> String {
+    let tail = id.rsplit('/').next().unwrap_or(id);
+    tail.split(['@', ':']).next().unwrap_or(tail).to_owned()
+}
+
+pub(crate) fn blank_main_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let _ = s;
+    col()
+        .key("no-record-open")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(color(t.bg_base))
+        .child(
+            row().w_full().px(16.0).pt(28.0).child(
+                text("開いている記録はありません")
+                    .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                    .color(color(t.ink_secondary)),
+            ),
+        )
+}
