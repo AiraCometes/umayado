@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use rune::text::installed_families;
 use rune::{
-    Align, AppHandle, Color, ColorSpan, Cursor, Cx, El, Family, FileDialogOptions, GridTrack,
-    HelpLook, KeepAwakeGuard, Key, KeyEvent, ScrollPos, ScrollSource, ScrollSpec, Side, TextEdit,
-    TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Align, AppHandle, Color, ColorSpan, Cursor, Cx, Drag, El, Family, FileDialogOptions, GridTrack,
+    HelpLook, KeepAwakeGuard, Key, KeyEvent, Orientation, ScrollPos, ScrollSource, ScrollSpec,
+    Side, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -36,6 +36,7 @@ use umayado_ui_model::session::{
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
+use umayado_ui_model::shelf::RecordState;
 use umayado_ui_model::shelf::{
     LocalTime, RowEnd, Running, Shelf, ShelfData, ShelfRecord, ShelfView,
 };
@@ -47,6 +48,7 @@ use umayado_ui_model::theme::{
 use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
 use crate::demo_data;
+use crate::flow::FlowState;
 use crate::records::{RecordEdit, RecordStore, RecordingPresence, RecordsOrigin, now_ms};
 use crate::settings_file;
 
@@ -119,6 +121,21 @@ impl Default for ShelfCache {
             },
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarDrag {
+    start_x: f32,
+    start_width: f32,
+    started_folded: bool,
+    was_width: Option<u16>,
+    was_folded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingScroll {
+    Top(RowKey),
+    Reveal(RowKey),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,11 +532,19 @@ pub(crate) struct UiState {
     shelf_shown: Vec<RecordId>,
     focus_record: Option<RecordId>,
     fixture_media: Option<tempfile::TempDir>,
+    pub(crate) flow: FlowState,
+    #[cfg(test)]
+    flow_now_override: Option<Instant>,
+    search_edit: TextEdit,
+    search_focused: bool,
+    record_filter_menu_open: bool,
     folded: bool,
+    grip_hovered: bool,
+    sidebar_drag: Option<SidebarDrag>,
     setup_open: bool,
     setup_back_record: Option<RecordId>,
     work_open: bool,
-    pending_scroll: Option<RowKey>,
+    pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
     pending_focus: Option<String>,
     list_focus_active: bool,
@@ -702,6 +727,7 @@ impl UiState {
             },
             None => (Settings::default(), None),
         };
+        let sidebar_folded = settings.sidebar.folded;
         let (models_folder, models_folder_is_custom) = resolve_models_folder(
             settings.models_folder.as_deref(),
             env_models.as_ref().map(|path| path.as_os_str()),
@@ -753,7 +779,15 @@ impl UiState {
             shelf_shown: Vec::new(),
             focus_record: None,
             fixture_media: None,
-            folded: false,
+            flow: FlowState::new(),
+            #[cfg(test)]
+            flow_now_override: None,
+            search_edit: TextEdit::new(""),
+            search_focused: false,
+            record_filter_menu_open: false,
+            folded: sidebar_folded,
+            grip_hovered: false,
+            sidebar_drag: None,
             setup_open: false,
             setup_back_record: None,
             work_open: true,
@@ -929,7 +963,9 @@ impl UiState {
         {
             self.focus_record =
                 umayado_ui_model::shelf::focus_after_leaving(&self.shelf_shown, &focus, &shown);
-            if let Some(next) = &self.focus_record {
+            if self.list_focus_active
+                && let Some(next) = &self.focus_record
+            {
                 self.pending_focus = Some(sidebar::record_widget_key(next));
             }
         } else if order_changed
@@ -952,14 +988,314 @@ impl UiState {
         self.shelf_shown = shown;
     }
 
-    pub(crate) fn toggle_fold(&mut self) {
-        self.folded = !self.folded;
-        if !self.folded {
+    pub(crate) fn sidebar_width(&self, window_width: f32) -> f32 {
+        sidebar::width(window_width, self.settings.sidebar.width_px())
+    }
+
+    fn save_sidebar_settings(&mut self) {
+        self.settings.sidebar.folded = self.folded;
+        self.persist_settings();
+    }
+
+    fn set_folded(&mut self, folded: bool) {
+        self.folded = folded;
+        self.settings.sidebar.folded = folded;
+        if folded {
+            self.record_filter_menu_open = false;
+        }
+        if !folded {
             if let Some(open) = self.open_record.clone() {
                 self.focus_record = Some(open);
             }
             self.sync_shelf_focus();
         }
+    }
+
+    fn set_sidebar_width(&mut self, window_width: f32, width: f32) {
+        let width = width.clamp(sidebar::SIDEBAR_MIN, sidebar::widest(window_width));
+        self.settings.sidebar.width = Some(width.round() as u16);
+        self.flow.invalidate_rest();
+    }
+
+    fn drag_sidebar(&mut self, drag: &Drag, window_width: f32) {
+        use rune::Phase;
+        let pointer_x = drag.window_point()[0];
+        match drag.phase {
+            Phase::Down => {
+                self.sidebar_drag = Some(SidebarDrag {
+                    start_x: pointer_x,
+                    start_width: if self.folded {
+                        0.0
+                    } else {
+                        self.sidebar_width(window_width)
+                    },
+                    started_folded: self.folded,
+                    was_width: self.settings.sidebar.width,
+                    was_folded: self.folded,
+                });
+            }
+            Phase::Move => {
+                let Some(drag_state) = self.sidebar_drag else {
+                    return;
+                };
+                let target = if drag_state.started_folded {
+                    pointer_x
+                } else {
+                    drag_state.start_width + (pointer_x - drag_state.start_x)
+                };
+                if target < sidebar::SIDEBAR_MIN - sidebar::SIDEBAR_FOLD_MARGIN {
+                    self.folded = true;
+                    self.settings.sidebar.width = drag_state.was_width;
+                } else {
+                    self.folded = false;
+                    self.set_sidebar_width(window_width, target);
+                }
+                self.settings.sidebar.folded = self.folded;
+            }
+            Phase::Up => {
+                let Some(drag_state) = self.sidebar_drag.take() else {
+                    return;
+                };
+                if drag.cancelled() {
+                    self.folded = drag_state.was_folded;
+                    self.settings.sidebar.width = drag_state.was_width;
+                    self.settings.sidebar.folded = self.folded;
+                } else {
+                    self.save_sidebar_settings();
+                }
+            }
+        }
+    }
+
+    fn sidebar_grip_key(&mut self, ev: &KeyEvent, window_width: f32, tx: &mut Tx) -> bool {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match ev.key {
+            Key::Left => {
+                if self.folded {
+                    return true;
+                }
+                let current = self.sidebar_width(window_width);
+                if current <= sidebar::SIDEBAR_MIN + 0.01 {
+                    self.set_folded(true);
+                    self.save_sidebar_settings();
+                } else {
+                    let width = current - sidebar::SIDEBAR_STEP;
+                    self.set_sidebar_width(window_width, width);
+                    self.save_sidebar_settings();
+                }
+                tx.instant();
+                true
+            }
+            Key::Right => {
+                if self.folded {
+                    self.set_folded(false);
+                } else {
+                    let current = self.sidebar_width(window_width);
+                    self.set_sidebar_width(window_width, current + sidebar::SIDEBAR_STEP);
+                }
+                self.save_sidebar_settings();
+                tx.instant();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn record_filter_menu_shown(&self) -> bool {
+        self.record_filter_menu_open
+            && !self.folded
+            && !self.setup_open
+            && self.screen == ActiveScreen::Workspace
+    }
+
+    fn first_record_filter_key(&self) -> String {
+        self.records
+            .labels()
+            .entries()
+            .first()
+            .map(|label| record_filter_label_key(label.id))
+            .unwrap_or_else(|| record_filter_state_key(RecordState::ALL[0]))
+    }
+
+    pub(crate) fn toggle_record_filter_menu(&mut self, tx: &mut Tx) {
+        if self.record_filter_menu_shown() {
+            self.dismiss_record_filter_menu(tx);
+            return;
+        }
+        if self.folded || self.setup_open || self.screen != ActiveScreen::Workspace {
+            return;
+        }
+        self.filter_menu_open = false;
+        self.record_filter_menu_open = true;
+        tx.focus(self.first_record_filter_key(), tx.by_keys());
+    }
+
+    pub(crate) fn dismiss_record_filter_menu(&mut self, tx: &mut Tx) {
+        if !self.record_filter_menu_open {
+            return;
+        }
+        self.record_filter_menu_open = false;
+        tx.focus("record-filter-trigger", tx.by_keys());
+    }
+
+    pub(crate) fn toggle_record_label_filter(&mut self, label: LabelId) {
+        self.shelf.filter.toggle_label(label);
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    pub(crate) fn toggle_record_state_filter(&mut self, state: RecordState) {
+        self.shelf.filter.toggle_state(state);
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    pub(crate) fn clear_record_filter(&mut self) {
+        self.shelf.filter.labels.clear();
+        self.shelf.filter.states.clear();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    fn flow_time(&self, fallback: Instant) -> Instant {
+        #[cfg(test)]
+        let result = self.flow_now_override.unwrap_or(fallback);
+        #[cfg(not(test))]
+        let result = fallback;
+        result
+    }
+
+    pub(crate) fn flow_hover(&mut self, key: &str, hovered: bool, tx: &mut Tx) {
+        self.flow.hover_changed(key, hovered);
+        let now = self.flow_time(Instant::now());
+        self.flow.advance(now, tx);
+    }
+
+    pub(crate) fn flow_focus(&mut self, key: &str, focused: bool, tx: &mut Tx) {
+        self.flow.focus_changed(key, focused);
+        let now = self.flow_time(Instant::now());
+        self.flow.advance(now, tx);
+    }
+
+    pub(crate) fn search_changed(&mut self, tx: &mut Tx) {
+        let text = self.search_edit.text.clone();
+        if self.shelf.filter.search == text {
+            return;
+        }
+        self.shelf.filter.search = text;
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+    }
+
+    fn clear_search(&mut self, tx: &mut Tx) {
+        self.search_edit.replace_text(String::new());
+        self.search_changed(tx);
+    }
+
+    fn clear_search_and_filter(&mut self, tx: &mut Tx) {
+        self.search_edit.replace_text(String::new());
+        self.shelf.filter = umayado_ui_model::shelf::Filter::new();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+    }
+
+    pub(crate) fn focus_search(&mut self, tx: &mut Tx) {
+        self.record_filter_menu_open = false;
+        if self.folded {
+            self.set_folded(false);
+            self.save_sidebar_settings();
+            tx.focus_when_shown("search-input", true);
+        } else {
+            tx.focus("search-input", true);
+        }
+    }
+
+    fn leave_search_field(&mut self, tx: &mut Tx) {
+        let target = {
+            let view = self.shelf_view_cached();
+            self.focus_record
+                .clone()
+                .filter(|id| view.shown.contains(id))
+                .or_else(|| {
+                    self.open_record
+                        .clone()
+                        .filter(|id| view.shown.contains(id))
+                })
+                .or_else(|| view.shown.first().cloned())
+        };
+        if let Some(id) = target {
+            self.focus_record = Some(id.clone());
+            self.list_focus_active = true;
+            let key = sidebar::record_widget_key(&id);
+            tx.focus(key.clone(), true);
+            tx.scroll_into_view(key);
+        } else {
+            self.search_focused = false;
+            tx.blur();
+        }
+    }
+
+    pub(crate) fn search_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.search_edit.is_composing() {
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match &ev.key {
+            Key::Escape => {
+                if self.search_edit.text.is_empty() {
+                    self.leave_search_field(tx);
+                } else {
+                    self.clear_search(tx);
+                    tx.focus("search-input", false);
+                }
+                true
+            }
+            Key::Enter => {
+                let first = {
+                    let view = self.shelf_view_cached();
+                    view.search_active
+                        .then(|| view.shown.first().cloned())
+                        .flatten()
+                };
+                if let Some(id) = first {
+                    self.open_record(&id);
+                }
+                true
+            }
+            Key::Down => {
+                let first = self.shelf_view_cached().shown.first().cloned();
+                if let Some(id) = first {
+                    self.focus_record = Some(id.clone());
+                    self.list_focus_active = true;
+                    let key = sidebar::record_widget_key(&id);
+                    tx.focus(key.clone(), true);
+                    tx.scroll_into_view(key);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn search_focus_changed(&mut self, focused: bool) {
+        self.search_focused = focused;
+    }
+
+    pub(crate) fn toggle_fold(&mut self) {
+        let folded = !self.folded;
+        self.set_folded(folded);
+        self.save_sidebar_settings();
     }
 
     pub(crate) fn open_step(&mut self, delta: i32) {
@@ -1185,17 +1521,22 @@ impl UiState {
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
         let typed = self.sync_output_name_from_edit();
         self.sync_presence();
-        if let Some(row) = self.pending_scroll {
+        if let Some(pending) = self.pending_scroll {
             if self.pending_scroll_delay > 0 {
                 self.pending_scroll_delay -= 1;
             } else {
                 self.pending_scroll = None;
-                tx.scroll_into_view(row_widget_key(row));
+                match pending {
+                    PendingScroll::Top(row) => tx.scroll_key_to(row_widget_key(row), 0.0),
+                    PendingScroll::Reveal(row) => tx.scroll_into_view(row_widget_key(row)),
+                }
             }
         }
         if let Some(key) = self.pending_focus.take() {
             tx.focus(key, true);
         }
+        let flow_now = self.flow_time(now);
+        self.flow.advance(flow_now, tx);
         let changed = self.flush_replay_if_due(now);
         let playback_changed = self.poll_playback(tx);
         self.maybe_save_progress(now);
@@ -2190,21 +2531,21 @@ impl UiState {
         self.recording_missing = self.missing_for(id, &recording);
         self.set_listening_path(Some(PathBuf::from(&recording)));
         self.projection = projection;
-        self.selected = record.last_viewed_row.filter(|row| {
+        let has_row = |row: &RowKey| {
             self.projection
                 .rows()
                 .iter()
                 .any(|candidate| candidate.id == *row)
-        });
-        self.pending_scroll = record
-            .last_top_row
-            .or(record.last_viewed_row)
-            .filter(|row| {
-                self.projection
-                    .rows()
-                    .iter()
-                    .any(|candidate| candidate.id == *row)
-            });
+        };
+        self.selected = record.last_viewed_row.filter(|row| has_row(row));
+        let top_row = record.last_top_row.filter(|row| has_row(row));
+        self.pending_scroll = match top_row {
+            Some(row) => Some(PendingScroll::Top(row)),
+            None => record
+                .last_viewed_row
+                .filter(|row| has_row(row))
+                .map(PendingScroll::Reveal),
+        };
         self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
         self.visible = 0..0;
         self.rows_version = self.rows_version.wrapping_add(1);
@@ -2663,6 +3004,7 @@ impl UiState {
     pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
         if screen != ActiveScreen::Workspace {
             self.filter_menu_open = false;
+            self.record_filter_menu_open = false;
         }
         self.screen = screen;
     }
@@ -2931,6 +3273,22 @@ fn row_widget_key(id: RowKey) -> String {
     format!("row-{}-{}", id.region, id.line)
 }
 
+fn record_filter_label_key(label: LabelId) -> String {
+    format!("record-filter-label-{}", label.value())
+}
+
+fn record_filter_state_key(state: RecordState) -> String {
+    format!(
+        "record-filter-state-{}",
+        match state {
+            RecordState::Running => "running",
+            RecordState::Paused => "paused",
+            RecordState::Failed => "failed",
+            RecordState::Done => "done",
+        }
+    )
+}
+
 fn body_family(font: &FontConfig) -> Family {
     font.body_family().map_or(Family::Sans, Family::intern)
 }
@@ -2997,6 +3355,7 @@ pub(crate) fn on_close(s: &mut UiState, _tx: &mut Tx) {
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let system_dark = cx.system_dark();
     let resolved = s.settings.view.theme.resolve(system_dark);
+    s.flow.set_reduced_motion(cx.system_reduced_motion());
     cx.help_look(help_look(&resolved));
     let t = resolved.tokens;
     let metrics = LayoutMetrics::new(s.settings.view.preset, &s.settings.view.font);
@@ -3004,7 +3363,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let main_width = if s.folded {
         window_size.0
     } else {
-        window_size.0 - sidebar::width(window_size.0)
+        window_size.0 - s.sidebar_width(window_size.0)
     };
     let body_width = body_width_px(
         s.settings.view.preset,
@@ -3037,7 +3396,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .min_w(0.0)
             .h_full()
             .min_h(0.0)
-            .child(sidebar::header_el(s, &resolved));
+            .child(sidebar::header_el(s, &resolved, main_width));
         if let Some(notice) = notice_strip_el(s, &resolved) {
             main = main.child(notice);
         } else if let Some(id) = &s.open_record {
@@ -3064,11 +3423,19 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     .a11y_hidden(),
             );
         }
+        if s.screen == ActiveScreen::Workspace {
+            root = root.child(sidebar::grip_el(s, &resolved, window_size.0));
+        }
     }
     if s.filter_list_shown() {
         root = root
             .child(filter_scrim_el())
             .child(filter_panel_el(s, &resolved));
+    }
+    if s.record_filter_menu_shown() {
+        root = root
+            .child(sidebar::record_filter_scrim_el())
+            .child(sidebar::record_filter_panel_el(s, &resolved));
     }
     if let ActiveScreen::Settings(section) = s.screen {
         root = root.child(settings_screen_el(s, &resolved, section));
@@ -5746,11 +6113,21 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if s.record_filter_menu_shown() {
+        if matches!(ev.key, Key::Escape) {
+            s.dismiss_record_filter_menu(tx);
+            return true;
+        }
+        return false;
+    }
     if matches!(ev.key, Key::Escape)
         && let Some((notice, _)) = s.notice()
     {
         s.dismiss(notice);
         return true;
+    }
+    if s.screen != ActiveScreen::Workspace {
+        return false;
     }
     if ev.is_command('o') {
         open_dialog(s, tx);
@@ -5763,8 +6140,9 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if s.screen != ActiveScreen::Workspace {
-        return false;
+    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("k")) {
+        s.focus_search(tx);
+        return true;
     }
     if ev.mods.ctrl && matches!(&ev.key, Key::Tab) {
         s.open_step(if ev.mods.shift { -1 } else { 1 });
@@ -5780,6 +6158,13 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
+    }
+    if tx.text_focused() || s.search_focused {
+        return false;
+    }
+    if matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("f")) && !s.folded {
+        s.toggle_record_filter_menu(tx);
+        return true;
     }
     match &ev.key {
         Key::PageUp | Key::PageDown | Key::Home | Key::End => {
@@ -9402,7 +9787,7 @@ mod tests {
         runtime.set_viewport((640.0, 700.0), 1.0);
         settle_frames(&mut runtime, 4);
         let idle = element(&runtime, "play-button").expect("play button");
-        assert_eq!(idle.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(idle.rect[2], sidebar::PLAY_BUTTON_WIDTH_SMALL);
         assert_eq!(idle.label.as_deref(), Some("▶ 再生"));
         let idle_label = element(&runtime, "play-button-label").expect("play label");
         assert_eq!(idle_label.text.as_deref(), Some("▶ 再生"));
@@ -9418,7 +9803,7 @@ mod tests {
 
         let play = element(&runtime, "play-button").expect("play button");
         let primary = element(&runtime, "primary-action").expect("primary action");
-        assert_eq!(play.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(play.rect[2], sidebar::PLAY_BUTTON_WIDTH_SMALL);
         assert_eq!(play.label.as_deref(), Some("⏸ 止める"));
         assert_eq!(primary.label.as_deref(), Some("一時停止"));
         assert_ne!(play.label, primary.label);
@@ -9434,7 +9819,7 @@ mod tests {
         );
 
         let keys = [
-            "file-name",
+            "flow-view-header-title",
             "play-button",
             "filter-trigger",
             "primary-action",
@@ -9475,7 +9860,7 @@ mod tests {
         let (mut runtime, _fake) = playback_fixture();
         runtime_press(&mut runtime, Key::Text("p".into()));
         settle_frames(&mut runtime, 4);
-        let keys = ["file-name", "play-button", "filter-trigger"];
+        let keys = ["flow-view-header-title", "play-button", "filter-trigger"];
         let before: Vec<[f32; 4]> = keys
             .iter()
             .map(|key| element(&runtime, key).expect("toolbar element").rect)

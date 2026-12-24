@@ -6,6 +6,7 @@ mod audio;
 mod bridge;
 mod capture;
 mod demo_data;
+mod flow;
 mod records;
 mod settings_file;
 

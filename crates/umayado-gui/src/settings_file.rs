@@ -94,6 +94,10 @@ mod tests {
             },
             jk_direction: JkDirection::default(),
             models_folder: Some("D:\\models".to_owned()),
+            sidebar: umayado_ui_model::settings::SidebarSettings {
+                width: Some(321),
+                folded: true,
+            },
         }
     }
 

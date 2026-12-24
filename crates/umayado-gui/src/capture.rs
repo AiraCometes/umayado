@@ -879,6 +879,7 @@ fn run_capture(
         state.capture_load_records();
     });
     update_tx(handle, |_, tx| tx.blur());
+    park_pointer(handle, window)?;
     settle(220);
     shot_clean(handle, out_dir, "r01-list-light-1000x700.png")?;
 
@@ -927,6 +928,9 @@ fn run_capture(
     });
     settle(170);
     shot_clean(handle, out_dir, "r08-failed-open-light-1000x700.png")?;
+    update(handle, |state| state.capture_dismiss_failure_notice());
+    settle(170);
+    shot_clean(handle, out_dir, "r16-failed-dismissed-light-1000x700.png")?;
 
     update(handle, |state| {
         state.capture_paused_named("2026-12-23_編集会議");
@@ -975,6 +979,162 @@ fn run_capture(
     });
     settle(170);
     shot_clean(handle, out_dir, "r15-folded-running-dark-640x700.png")?;
+
+    let long_name = "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む";
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_folded(false);
+        state.capture_set_work_open(true);
+        state.capture_load_records();
+    });
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.scroll_to_y("transcript", 0.0);
+    });
+    park_pointer(handle, window)?;
+    settle(220);
+
+    update(handle, |state| {
+        state.capture_set_search("2026-12-1");
+    });
+    settle(280);
+    shot_clean(handle, out_dir, "r17-search-hits-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r18-search-hits-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_search("録り直し");
+    });
+    settle(320);
+    shot_clean(handle, out_dir, "r19-search-hidden-hit-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_search("ないはず");
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r20-search-nothing-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_search("");
+        state.capture_set_filter(&[], &[]);
+        state.capture_set_filter_menu(true);
+    });
+    settle(220);
+    shot_clean(handle, out_dir, "r21-filter-menu-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r22-filter-menu-dark-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    settle(180);
+    shot_clean(handle, out_dir, "r23-filter-menu-dark-640x700.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_filter_menu(false);
+        state.capture_set_filter(&[2], &[]);
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r24-filter-on-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r25-filter-on-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_filter(&[3], &[umayado_ui_model::shelf::RecordState::Paused]);
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r26-filter-nothing-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_filter(&[], &[]);
+    });
+    settle(180);
+    let long_key = record_key(handle, long_name)?;
+    let freeze_key = long_key.clone();
+    update(handle, move |state| {
+        state.capture_freeze_flow(&freeze_key, 0.0);
+    });
+    settle(140);
+    hover_key(handle, window, &long_key)?;
+    settle(120);
+    let freeze_key = long_key.clone();
+    update(handle, move |state| {
+        state.capture_freeze_flow(&freeze_key, 0.0);
+    });
+    settle(220);
+    shot_clean(handle, out_dir, "r27-name-rest-light-1000x700.png")?;
+
+    let long_key = record_key(handle, long_name)?;
+    update(handle, move |state| {
+        state.capture_freeze_flow(&long_key, 0.5);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r28-name-half-light-1000x700.png")?;
+
+    let long_key = record_key(handle, long_name)?;
+    update(handle, move |state| {
+        state.capture_freeze_flow(&long_key, 1.0);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r29-name-end-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_clear_flow();
+    });
+    park_pointer(handle, window)?;
+    settle(180);
+
+    update(handle, |state| {
+        state.capture_load_records();
+        state.capture_set_sidebar_width(Some(220));
+    });
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.scroll_to_y("transcript", 0.0);
+    });
+    settle(260);
+    shot_clean(handle, out_dir, "r30-width-narrow-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_sidebar_width(Some(460));
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r31-width-wide-light-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        state.capture_load_records();
+        let Some(id) = state.capture_record_id(long_name) else {
+            return;
+        };
+        state.open_record(&id);
+    });
+    update_tx(handle, |_, tx| tx.scroll_to_y("transcript", 0.0));
+    settle(260);
+    update(handle, |state| {
+        state.capture_freeze_flow("header-title", 0.5);
+    });
+    settle(160);
+    hover_key(handle, window, "flow-view-header-title")?;
+    settle(180);
+    shot_clean(handle, out_dir, "r32-header-long-light-640x700.png")?;
+    update(handle, |state| state.capture_clear_flow());
+    park_pointer(handle, window)?;
     Ok(())
 }
 
@@ -1173,6 +1333,23 @@ fn load_fixture_top(handle: &AppHandle<UiState>) {
         state.load_completed_fixture();
         tx.scroll_to_y("transcript", 0.0);
     });
+}
+
+fn record_key(handle: &AppHandle<UiState>, name: &str) -> Result<String, String> {
+    let (sender, receiver) = mpsc::channel();
+    let wanted = name.to_owned();
+    handle.update(move |state, _tx| {
+        let _ = sender.send(state.capture_record_id(&wanted));
+    });
+    let id = receiver
+        .recv_timeout(Duration::from_secs(4))
+        .map_err(|error| format!("record id: {error}"))?;
+    let id = id.ok_or_else(|| format!("record not found: {name}"))?;
+    Ok(format!("record-{}", id.as_str()))
+}
+
+fn park_pointer(handle: &AppHandle<UiState>, window: &WindowHandle) -> Result<(), String> {
+    move_pointer(handle, window, (600.0, 680.0))
 }
 
 fn resize(window: &WindowHandle, width: f32, height: f32) {

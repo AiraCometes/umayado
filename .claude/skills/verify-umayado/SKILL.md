@@ -35,13 +35,17 @@ It works from the fastsh MCP `run` tool as is. The built-in Bash and PowerShell 
 | `tree [-Id <key>] [-Label <name>]` | Print the UI tree under `-Id`. `-Label` saves it as evidence |
 | `shot -Label <name>` | Save a PNG of the window. Works while other windows cover it |
 | `click -Id <key>` or `-Name <text>` | Press a button, radio, option or transcript row |
+| `focus -Id <key>` | Give keyboard focus to the element |
 | `set -Id <key> -Text <text>` | Fill a text field |
-| `key -Text <key>` | Send one key: `j`, `1`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, ... |
+| `key -Text <key>` | Send one key: `j`, `1`, `ctrl+k`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, ... |
+| `drag -Id <key> -Dx <px> -Dy <px>` | Drag from the element's centre by logical points |
 | `open -Path <file>` | Press the open button and pick the file in the Windows dialog |
 | `wait -Id <key>` or `-Text <text>` `[-Gone] [-Enabled] [-Timeout 60]` | Poll until it holds |
 | `cli -Label <name> -CliArgs "<a>,<b>"` | Run the staged CLI, save stdout, stderr, command, exit code |
 | `quit` | Close the window as a user does |
 | `cleanup` | Stop what this run started, delete its scratch, keep its evidence |
+
+`focus` drives keyboard focus through UI Automation, so keys typed with `key` go to that field even when no window can take the foreground. `drag` uses the real pointer when the app window is uncovered at the point and otherwise posts the pointer messages to the app window; `Dx` and `Dy` are logical points.
 
 A failed command prints `FAIL: ...` and exits 1. `cli` exits with the CLI's own code.
 
