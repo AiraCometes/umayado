@@ -465,10 +465,7 @@ fn run_job(
         .end(ending)
         .map_err(|error| Refusal::journal(&checkpoint, error))?;
     let recalled = journal.replayed();
-    let published = match retention {
-        Retention::Remove => journal.publish(output),
-        Retention::Keep => journal.publish_with(output, retention),
-    };
+    let published = journal.publish(output, retention);
     published.map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             Refusal::OutputExists {
@@ -654,10 +651,7 @@ fn settle(
     control: Option<&JobControl>,
     observer: Option<&dyn StreamObserver>,
 ) -> Result<StreamOutcome, Refusal> {
-    let outcome = match retention {
-        Retention::Remove => resume::settle(checkpoint, key, output, observer),
-        Retention::Keep => resume::settle_keeping(checkpoint, key, output, observer),
-    };
+    let outcome = resume::settle(checkpoint, key, output, retention, observer);
     match outcome {
         Ok(SettleOutcome::Settled(ending, count)) => Ok(StreamOutcome::Finished(Summary {
             count,

@@ -189,7 +189,7 @@ fn speaker_finished(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
         })
         .map_err(|error| format!("{error:?}"))?;
     journal
-        .publish_with(&output, Retention::Keep)
+        .publish(&output, Retention::Keep)
         .map_err(|error| format!("{error:?}"))?;
     live.projection.borrow_mut().apply(Fact::Finished);
     assert_eq!(
@@ -248,16 +248,15 @@ fn a_finished_plain_journal_rebuilds_the_live_rows_and_transcript() {
             }),
         })
         .unwrap();
-    journal.publish_with(&output, Retention::Keep).unwrap();
+    journal.publish(&output, Retention::Keep).unwrap();
     live.projection.borrow_mut().apply(Fact::Finished);
     let live_rows = live.projection.borrow().rows().to_vec();
     let live_txt = live.projection.borrow().render_final_txt().unwrap();
     assert_eq!(fs::read_to_string(&output).unwrap(), live_txt);
 
     let before = fs::read(&path).unwrap();
-    let read = read_recognition(&path).unwrap();
+    let read = read_recognition(&path, Mode::Plain).unwrap();
     assert_eq!(fs::read(&path).unwrap(), before);
-    assert_eq!(read.mode, Mode::Plain);
     assert_eq!(
         read.ending,
         Some(EndingSummary {
@@ -273,19 +272,18 @@ fn a_finished_plain_journal_rebuilds_the_live_rows_and_transcript() {
         fact,
         Fact::RegionHeard(HeardRegion { heard, .. }) if heard.is_blank()
     )));
-    let mut rebuilt = TranscriptProjection::new(read.mode);
+    let mut rebuilt = TranscriptProjection::new(Mode::Plain);
     rebuilt.ingest(read.facts.iter().cloned());
     assert_eq!(rebuilt.rows(), live_rows.as_slice());
     assert_eq!(rebuilt.render_final_txt(), Some(live_txt));
-    assert_eq!(read_recognition(&path).unwrap(), read);
+    assert_eq!(read_recognition(&path, Mode::Plain).unwrap(), read);
 }
 
 #[test]
 fn a_finished_speaker_journal_rebuilds_the_live_rows_and_transcript() {
     let dir = tempfile::tempdir().unwrap();
     let (path, output) = speaker_finished(dir.path()).unwrap();
-    let read = read_recognition(&path).unwrap();
-    assert_eq!(read.mode, Mode::Diarized);
+    let read = read_recognition(&path, Mode::Diarized).unwrap();
     assert_eq!(
         read.ending,
         Some(EndingSummary {
@@ -294,7 +292,7 @@ fn a_finished_speaker_journal_rebuilds_the_live_rows_and_transcript() {
             skipped: None,
         })
     );
-    let mut rebuilt = TranscriptProjection::new(read.mode);
+    let mut rebuilt = TranscriptProjection::new(Mode::Diarized);
     rebuilt.ingest(read.facts.iter().cloned());
     assert_eq!(
         rebuilt.render_final_txt().as_deref(),
@@ -352,11 +350,10 @@ fn a_paused_plain_journal_keeps_every_settled_row() {
     }
     drop(journal);
 
-    let read = read_recognition(&path).unwrap();
-    assert_eq!(read.mode, Mode::Plain);
+    let read = read_recognition(&path, Mode::Plain).unwrap();
     assert_eq!(read.ending, None);
     assert!(!read.facts.iter().any(|fact| matches!(fact, Fact::Finished)));
-    let mut rebuilt = TranscriptProjection::new(read.mode);
+    let mut rebuilt = TranscriptProjection::new(Mode::Plain);
     rebuilt.ingest(read.facts.iter().cloned());
     assert_eq!(rebuilt.rows(), live.projection.borrow().rows());
     assert_eq!(rebuilt.render_final_txt(), None);
@@ -408,14 +405,13 @@ fn a_paused_speaker_journal_never_settles_what_the_live_run_left_pending() {
     assert!(live_rows[1].provisional);
     assert_eq!(live_rows[1].speaker, RowSpeaker::Pending);
 
-    let read = read_recognition(&path).unwrap();
-    assert_eq!(read.mode, Mode::Diarized);
+    let read = read_recognition(&path, Mode::Diarized).unwrap();
     assert_eq!(read.ending, None);
     assert!(read.facts.iter().all(|fact| match fact {
         Fact::TurnsSettled(settled) => settled.watermark == SamplePos::ZERO,
         _ => true,
     }));
-    let mut rebuilt = TranscriptProjection::new(read.mode);
+    let mut rebuilt = TranscriptProjection::new(Mode::Diarized);
     rebuilt.ingest(read.facts.iter().cloned());
     let rows = rebuilt.rows();
     assert_eq!(rows.len(), live_rows.len());
@@ -466,14 +462,59 @@ fn a_paused_speaker_journal_with_timed_regions_stays_pending_without_turns() {
     let live_rows = live.projection.borrow().rows().to_vec();
     assert_eq!(live_rows.len(), 1);
     assert!(live_rows[0].provisional);
-    let read = read_recognition(&path).unwrap();
-    assert_eq!(read.mode, Mode::Diarized);
+    let read = read_recognition(&path, Mode::Diarized).unwrap();
     assert_eq!(read.ending, None);
-    let mut rebuilt = TranscriptProjection::new(read.mode);
+    let mut rebuilt = TranscriptProjection::new(Mode::Diarized);
     rebuilt.ingest(read.facts.iter().cloned());
     assert_eq!(rebuilt.rows().len(), 1);
     assert!(rebuilt.rows()[0].provisional);
     assert_eq!(rebuilt.rows()[0].speaker, RowSpeaker::Pending);
+}
+
+#[test]
+fn a_paused_diarized_journal_without_turns_or_timed_regions_reads_back_as_diarized() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recognition.rsm");
+    let mut journal = Journal::open(path.clone(), speaker_key()).unwrap();
+    let live = Live::new(Mode::Diarized);
+    let diarizer = FixedTurns {
+        turns: Vec::new(),
+        settled: Some(SamplePos::ZERO),
+        earliest: None,
+    };
+    {
+        let mut target = ResumeSpeakers::with_observer(
+            &mut journal,
+            diarizer,
+            |region: &Region<'_>| Ok(Recognition::from(format!("地区{}", region.ordinal))),
+            Some(&live),
+            None,
+        );
+        target.pushed(&[0.0; 100]).unwrap();
+        target
+            .region(region(0, 0, 10, 50, 100, &SPEECH).unwrap())
+            .unwrap();
+        target.finish().unwrap();
+    }
+    drop(journal);
+
+    let live_rows = live.projection.borrow().rows().to_vec();
+    assert_eq!(live_rows.len(), 1);
+    assert!(live_rows[0].provisional);
+    assert_eq!(live_rows[0].speaker, RowSpeaker::Pending);
+
+    let read = read_recognition(&path, Mode::Diarized).unwrap();
+    assert_eq!(read.ending, None);
+    assert!(
+        read.facts
+            .iter()
+            .all(|fact| matches!(fact, Fact::RegionHeard(_)))
+    );
+    let mut rebuilt = TranscriptProjection::new(Mode::Diarized);
+    rebuilt.ingest(read.facts.iter().cloned());
+    assert_eq!(rebuilt.rows(), live_rows.as_slice());
+    assert_eq!(rebuilt.rows()[0].speaker, RowSpeaker::Pending);
+    assert!(rebuilt.rows()[0].provisional);
 }
 
 fn frame_offsets(path: &Path, key: Key) -> Result<Vec<usize>, String> {
@@ -523,7 +564,7 @@ fn a_torn_tail_at_every_byte_of_the_last_frame_ends_the_reading() {
             .unwrap();
     }
     let complete = fs::read(&path).unwrap();
-    let full = read_recognition(&path).unwrap();
+    let full = read_recognition(&path, Mode::Plain).unwrap();
     assert!(full.ending.is_some());
     let expected = full.facts[..full.facts.len() - 1].to_vec();
     let offsets = frame_offsets(&path, Key::from(PLAIN)).unwrap();
@@ -531,7 +572,7 @@ fn a_torn_tail_at_every_byte_of_the_last_frame_ends_the_reading() {
     assert_eq!(offsets[offsets.len() - 1], complete.len());
     for cut in last_start..complete.len() {
         fs::write(&path, &complete[..cut]).unwrap();
-        let read = read_recognition(&path).unwrap();
+        let read = read_recognition(&path, Mode::Plain).unwrap();
         assert_eq!(read.ending, None, "cut {cut}");
         assert_eq!(read.facts, expected, "cut {cut}");
     }
@@ -553,13 +594,13 @@ fn a_torn_tail_at_every_byte_of_the_last_frame_ends_the_reading() {
         }
     }
     let complete = fs::read(&paused).unwrap();
-    let full = read_recognition(&paused).unwrap();
+    let full = read_recognition(&paused, Mode::Plain).unwrap();
     let expected = full.facts[..full.facts.len() - 1].to_vec();
     let offsets = frame_offsets(&paused, Key::from(PLAIN)).unwrap();
     let last_start = offsets[offsets.len() - 2];
     for cut in last_start..complete.len() {
         fs::write(&paused, &complete[..cut]).unwrap();
-        let read = read_recognition(&paused).unwrap();
+        let read = read_recognition(&paused, Mode::Plain).unwrap();
         assert_eq!(read.ending, None, "cut {cut}");
         assert_eq!(read.facts, expected, "cut {cut}");
     }
@@ -616,12 +657,12 @@ fn a_flipped_byte_in_every_frame_is_damaged_and_carries_the_prefix() {
     for pair in offsets.windows(2) {
         let (start, end) = (pair[0], pair[1]);
         fs::write(&path, &complete[..start]).unwrap();
-        let expected = read_recognition(&path).unwrap();
+        let expected = read_recognition(&path, Mode::Diarized).unwrap();
         for at in start..end {
             let mut damaged_bytes = complete.clone();
             corrupt_byte_nonzero(&mut damaged_bytes[at]);
             fs::write(&path, &damaged_bytes).unwrap();
-            let result = read_recognition(&path);
+            let result = read_recognition(&path, Mode::Diarized);
             assert!(
                 matches!(result, Err(ReadError::Damaged(_))),
                 "byte {at} gave {result:?}"
@@ -636,7 +677,7 @@ fn a_flipped_byte_in_every_frame_is_damaged_and_carries_the_prefix() {
     fs::write(&path, &complete).unwrap();
     assert_eq!(fs::read(&path).unwrap(), complete);
     assert_eq!(
-        read_recognition(&path)
+        read_recognition(&path, Mode::Diarized)
             .unwrap()
             .ending
             .map(|ending| ending.lines),
@@ -672,19 +713,19 @@ fn a_kept_journal_survives_publishing_and_settling_twice() {
             damage: None,
         })
         .unwrap();
-    journal.publish_with(&output, Retention::Keep).unwrap();
+    journal.publish(&output, Retention::Keep).unwrap();
 
     let journal_bytes = fs::read(&path).unwrap();
     let output_bytes = fs::read(&output).unwrap();
     assert_eq!(output_bytes, "前\n後\n".as_bytes());
-    let read = read_recognition(&path).unwrap();
-    let mut projection = TranscriptProjection::new(read.mode);
+    let read = read_recognition(&path, Mode::Plain).unwrap();
+    let mut projection = TranscriptProjection::new(Mode::Plain);
     projection.ingest(read.facts);
     assert_eq!(projection.render_final_txt().as_deref(), Some("前\n後\n"));
     assert_eq!(read.ending.map(|ending| ending.lines), Some(2));
 
     for _ in 0..2 {
-        let outcome = settle_keeping(&path, PLAIN, &output, None).unwrap();
+        let outcome = settle(&path, PLAIN, &output, Retention::Keep, None).unwrap();
         assert!(matches!(outcome, SettleOutcome::Settled(..)));
         if let SettleOutcome::Settled(ending, count) = outcome {
             assert_eq!((ending.count, count), (2, 2));
@@ -717,20 +758,20 @@ fn reading_a_locked_journal_reports_busy_or_reads_it() {
     #[cfg(windows)]
     {
         assert!(
-            matches!(read_recognition(&path), Err(ReadError::Busy)),
+            matches!(read_recognition(&path, Mode::Plain), Err(ReadError::Busy)),
             "a locked journal was not reported busy"
         );
     }
     #[cfg(not(windows))]
     {
-        let read = read_recognition(&path).unwrap();
+        let read = read_recognition(&path, Mode::Plain).unwrap();
         assert_eq!(read.ending.map(|ending| ending.lines), Some(1));
     }
     drop(journal);
-    let read = read_recognition(&path).unwrap();
+    let read = read_recognition(&path, Mode::Plain).unwrap();
     assert_eq!(read.ending.map(|ending| ending.lines), Some(1));
     let bytes = fs::read(&path).unwrap();
-    let again = read_recognition(&path).unwrap();
+    let again = read_recognition(&path, Mode::Plain).unwrap();
     assert_eq!(again, read);
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
@@ -837,12 +878,12 @@ fn measure_reading_four_thousand_speaker_regions() {
             damage: None,
         })
         .unwrap();
-    journal.publish_with(&output, Retention::Keep).unwrap();
+    journal.publish(&output, Retention::Keep).unwrap();
     let size = fs::metadata(&path).unwrap().len();
     let mut reads = Vec::new();
     for _ in 0..5 {
         let started = Instant::now();
-        let read = read_recognition(&path).unwrap();
+        let read = read_recognition(&path, Mode::Diarized).unwrap();
         let elapsed = started.elapsed();
         assert_eq!(read.ending.map(|ending| ending.lines), Some(regions));
         assert_eq!(

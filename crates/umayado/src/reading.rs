@@ -20,7 +20,6 @@ pub struct EndingSummary {
 /// What was read from a journal, in the form the screen is rebuilt from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recognised {
-    pub mode: Mode,
     pub facts: Vec<Fact>,
     pub ending: Option<EndingSummary>,
 }
@@ -74,9 +73,10 @@ impl std::error::Error for ReadError {
 }
 
 /// Reads a journal for the screen, without the models, the audio, the DLL or
-/// the key. The file is opened for reading only and its bytes are left as they
-/// are. A torn tail ends the reading; a damaged frame returns
-/// [`ReadError::Damaged`] carrying what came before it.
+/// the key. The caller states the job's mode from its models. The file is
+/// opened for reading only and its bytes are left as they are. A torn tail
+/// ends the reading; a damaged frame returns [`ReadError::Damaged`] carrying
+/// what came before it.
 ///
 /// A journal with speakers stores every settled turn, but not how far the
 /// diarization had settled when it paused. Read turns are therefore reported
@@ -89,6 +89,6 @@ impl std::error::Error for ReadError {
 /// read, [`ReadError::Header`] when the header is not a journal,
 /// [`ReadError::Damaged`] for a damaged frame, and [`ReadError::Io`] for a
 /// failed read.
-pub fn read_recognition(path: &Path) -> Result<Recognised, ReadError> {
+pub fn read_recognition(path: &Path, _mode: Mode) -> Result<Recognised, ReadError> {
     crate::resume::read_recognition_file(path)
 }
