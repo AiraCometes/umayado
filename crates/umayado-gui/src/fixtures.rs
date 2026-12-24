@@ -8,7 +8,7 @@ use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
 use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus};
 use umayado_ui_model::session::Failure;
 use umayado_ui_model::settings::RunModels;
-use umayado_ui_model::shelf::LocalTime;
+use umayado_ui_model::shelf::{LocalTime, RecordState};
 
 use super::*;
 
@@ -324,6 +324,15 @@ fn write_journal(
 
 impl UiState {
     pub(crate) fn capture_load_records(&mut self) -> Vec<RecordId> {
+        self.session = Session::new();
+        self.open_record = None;
+        self.open_busy = false;
+        self.recording_missing = false;
+        self.record_notice = None;
+        self.transient_error = None;
+        self.selected = None;
+        self.last_progress_save = None;
+        self.reset_transcript(Mode::Plain);
         let existing: Vec<RecordId> = self
             .records
             .records()
@@ -345,6 +354,13 @@ impl UiState {
         self.settings.sidebar.width = None;
         self.work_open = true;
         self.shelf.archive_open = false;
+        self.shelf.filter.labels.clear();
+        self.shelf.filter.states.clear();
+        self.shelf.filter.search.clear();
+        self.search_edit.replace_text(String::new());
+        self.search_focused = false;
+        self.record_filter_menu_open = false;
+        self.flow.reset();
         self.failure_hidden = true;
         let checking = self
             .records
@@ -615,9 +631,49 @@ impl UiState {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn capture_set_sidebar_width(&mut self, width: Option<u16>) {
         self.settings.sidebar.width = width;
+        self.flow.invalidate_rest();
+    }
+
+    pub(crate) fn capture_freeze_flow(&mut self, key: &str, fraction: f32) {
+        self.flow.capture_freeze(key, fraction);
+    }
+
+    pub(crate) fn capture_clear_flow(&mut self) {
+        self.flow.capture_clear();
+    }
+
+    pub(crate) fn capture_set_search(&mut self, text: &str) {
+        self.search_edit.replace_text(text.to_owned());
+        self.search_focused = false;
+        self.shelf.filter.search = text.to_owned();
+        self.shelf.archive_open = false;
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    pub(crate) fn capture_set_filter(&mut self, labels: &[u64], states: &[RecordState]) {
+        self.shelf.filter.labels.clear();
+        self.shelf.filter.states.clear();
+        for &label in labels {
+            self.shelf.filter.labels.insert(LabelId::new(label));
+        }
+        for &state in states {
+            self.shelf.filter.states.insert(state);
+        }
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    pub(crate) fn capture_set_filter_menu(&mut self, open: bool) {
+        self.record_filter_menu_open = open;
+    }
+
+    pub(crate) fn capture_dismiss_failure_notice(&mut self) {
+        self.dismiss(Notice::Failure);
     }
 
     pub(crate) fn capture_set_archive_open(&mut self, open: bool) {

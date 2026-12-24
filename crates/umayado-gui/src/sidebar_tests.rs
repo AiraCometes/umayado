@@ -596,6 +596,14 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     assert_eq!(primary.label.as_deref(), Some("中止しています…"));
     assert!(primary.disabled);
     assert_eq!(focused_key(&runtime).as_deref(), Some("primary-action"));
+    runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
+    assert!(matches!(
+        runtime.state.session.state(),
+        SessionState::Cancelling {
+            cancellation: umayado_ui_model::session::Cancellation::Waiting,
+            ..
+        }
+    ));
 
     runtime.update(|state, _| {
         let _ = state
@@ -915,4 +923,623 @@ fn at_six_hundred_forty_a_wide_drag_stops_at_the_window_minus_340() {
     let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
     drag_grip(&mut runtime, start, (start.0 + 200.0, start.1));
     assert_eq!(sidebar_width(&runtime), 300.0);
+}
+
+fn commit_search(runtime: &mut Runtime<UiState>, text: &str) {
+    runtime.ime(rune::Ime::Commit(text.to_owned()));
+    settle(runtime, 4);
+}
+
+fn focus_search(runtime: &mut Runtime<UiState>) {
+    runtime_press(runtime, Key::Text("k".into()), Mods::CTRL);
+    settle(runtime, 4);
+}
+
+#[test]
+fn ctrl_k_unfolds_focuses_search_and_typing_narrows_the_list() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| state.capture_set_folded(true));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "sidebar").is_none());
+    focus_search(&mut runtime);
+    assert!(!runtime.state.folded);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    assert!(element(&runtime, "sidebar").is_some());
+    eprintln!(
+        "after focus_search: focus={:?} sf={} lfa={} pending={:?} focus_rec={:?}",
+        focused_key(&runtime),
+        runtime.state.search_focused,
+        runtime.state.list_focus_active,
+        runtime.state.pending_focus,
+        runtime.state.focus_record
+    );
+
+    commit_search(&mut runtime, "対談");
+    eprintln!(
+        "after commit: focus={:?} sf={} lfa={} pending={:?} focus_rec={:?} shown={:?}",
+        focused_key(&runtime),
+        runtime.state.search_focused,
+        runtime.state.list_focus_active,
+        runtime.state.pending_focus,
+        runtime.state.focus_record,
+        runtime.state.shelf_shown
+    );
+    assert_eq!(runtime.state.search_edit.text, "対談");
+    assert_eq!(runtime.state.shelf.filter.search, "対談");
+    let view = runtime.state.shelf_view_cached();
+    assert_eq!(view.main.len(), 1);
+    assert_eq!(
+        view.main[0].name,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む"
+    );
+    assert!(!view.main[0].marks.is_empty());
+    drop(view);
+    assert!(element(&runtime, "search-clear").is_some());
+
+    runtime_press(&mut runtime, Key::Text("f".into()), Mods::default());
+    assert_eq!(runtime.state.search_edit.text, "対談f");
+    assert!(element(&runtime, "record-filter-menu").is_none());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+}
+
+#[test]
+fn search_escape_clears_then_leaves_the_field_and_enter_and_down_move_to_the_list() {
+    let mut runtime = records_state();
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "読書会");
+    assert_eq!(runtime.state.shelf_view_cached().main.len(), 1);
+    let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.open_record.as_ref(), Some(&reading));
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+
+    runtime_press(&mut runtime, Key::Down, Mods::default());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some(sidebar::record_widget_key(&reading).as_str())
+    );
+
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "対談");
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    assert_eq!(runtime.state.search_edit.text, "");
+    assert_eq!(runtime.state.shelf.filter.search, "");
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    let clear = element(&runtime, "search-clear").expect("clear hidden");
+    assert_eq!(clear.rect[2], 0.0);
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    assert_ne!(focused_key(&runtime).as_deref(), Some("search-input"));
+    assert!(!runtime.state.search_focused);
+
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "対談");
+    runtime.click("search-clear");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.search_edit.text, "");
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+}
+
+#[test]
+fn composition_keys_never_clear_open_or_leave_search() {
+    let mut runtime = records_state();
+    let before = runtime.state.open_record.clone();
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "対談");
+    runtime.ime(rune::Ime::Preedit(
+        "ろくりなおし".to_owned(),
+        Some((0, 18)),
+        Vec::new(),
+    ));
+    settle(&mut runtime, 2);
+    assert!(runtime.state.search_edit.is_composing());
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    runtime_press(&mut runtime, Key::Down, Mods::default());
+    runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
+    assert_eq!(runtime.state.search_edit.text, "対談");
+    assert_eq!(runtime.state.open_record, before);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    runtime.ime(rune::Ime::Commit("録り直し".into()));
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.search_edit.text, "対談録り直し");
+}
+
+#[test]
+fn filter_menu_toggles_labels_and_states_stays_open_and_clears_from_the_line() {
+    let mut runtime = records_state();
+    let row_before = {
+        let id = id_named(&runtime, "2026-12-08_座談会_街の本屋");
+        element(&runtime, &sidebar::record_widget_key(&id))
+            .expect("row")
+            .rect
+    };
+    runtime.click("record-filter-trigger");
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "record-filter-menu").is_some());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("record-filter-label-1")
+    );
+    let row_after = {
+        let id = id_named(&runtime, "2026-12-08_座談会_街の本屋");
+        element(&runtime, &sidebar::record_widget_key(&id))
+            .expect("row")
+            .rect
+    };
+    assert_eq!(row_before, row_after, "opening the menu pushed the rows");
+
+    runtime.click("record-filter-label-1");
+    settle(&mut runtime, 4);
+    assert!(
+        element(&runtime, "record-filter-menu").is_some(),
+        "menu closed after choosing"
+    );
+    assert!(
+        runtime
+            .state
+            .shelf
+            .filter
+            .labels
+            .contains(&umayado_ui_model::record::LabelId::new(1))
+    );
+    let line = element(&runtime, "record-filter-line").expect("filter line");
+    assert!(line.rect[1] >= sidebar::RECORD_HEADER_HEIGHT - 0.01);
+    let names = element(&runtime, "record-filter-names").expect("filter names");
+    assert_eq!(names.text.as_deref(), Some("未着手"));
+    let count = element(&runtime, "record-filter-count").expect("filter count");
+    let expected = runtime.state.shelf_view_cached().main.len().to_string();
+    assert_eq!(
+        count.text.as_deref(),
+        Some(format!("{expected} 件").as_str())
+    );
+
+    runtime_press(&mut runtime, Key::Down, Mods::default());
+    let second_focus = focused_key(&runtime).expect("moved in menu");
+    assert_ne!(second_focus, "record-filter-label-1");
+
+    runtime.click("record-filter-state-failed");
+    settle(&mut runtime, 4);
+    assert!(
+        runtime
+            .state
+            .shelf
+            .filter
+            .states
+            .contains(&umayado_ui_model::shelf::RecordState::Failed)
+    );
+    assert!(element(&runtime, "record-filter-menu").is_some());
+    let names = element(&runtime, "record-filter-names").expect("filter names");
+    assert_eq!(names.text.as_deref(), Some("未着手、失敗"));
+    assert_eq!(
+        runtime.state.shelf_view_cached().main.len(),
+        1,
+        "未着手 and 失敗 leaves only the failed record"
+    );
+
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    assert!(element(&runtime, "record-filter-menu").is_none());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("record-filter-trigger")
+    );
+    assert!(element(&runtime, "record-filter-line").is_some());
+    runtime.click("record-filter-clear");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.shelf.filter.is_filtered());
+    assert!(element(&runtime, "record-filter-line").is_none());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("record-filter-trigger")
+    );
+
+    runtime_press(&mut runtime, Key::Text("f".into()), Mods::default());
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "record-filter-menu").is_some());
+}
+
+#[test]
+fn nothing_matches_names_the_filter_with_its_way_out() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.toggle_record_label_filter(umayado_ui_model::record::LabelId::new(3));
+        state.toggle_record_state_filter(umayado_ui_model::shelf::RecordState::Paused);
+    });
+    settle(&mut runtime, 4);
+    assert!(runtime.state.shelf_view_cached().main.is_empty());
+    assert_eq!(
+        element(&runtime, "record-filter-names")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("仕上げ済み、一時停止")
+    );
+    assert_eq!(
+        element(&runtime, "record-filter-count")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("0 件")
+    );
+    assert!(element(&runtime, "record-filter-reset").is_none());
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("当てはまる記録はありません"))
+    );
+    runtime.click("record-filter-clear");
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.shelf_view_cached().main.is_empty());
+
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "ないはず");
+    runtime.update(|state, _| {
+        state.toggle_record_state_filter(umayado_ui_model::shelf::RecordState::Done);
+    });
+    settle(&mut runtime, 4);
+    assert!(runtime.state.shelf_view_cached().main.is_empty());
+    let reset = element(&runtime, "record-filter-reset").expect("reset button");
+    assert_eq!(reset.label.as_deref(), Some("検索と絞り込みを解除"));
+    runtime.click("record-filter-reset");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.search_edit.text, "");
+    assert!(!runtime.state.shelf.filter.is_narrowed());
+    assert!(!runtime.state.shelf_view_cached().main.is_empty());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+}
+
+#[test]
+fn search_lists_archive_hits_under_their_heading_and_shrinks_running_to_one_line() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "古書市");
+    let view = runtime.state.shelf_view_cached();
+    assert_eq!(view.main.len(), 0);
+    assert_eq!(view.archive_count, 1);
+    assert!(view.archive_open);
+    assert_eq!(view.archive[0].name, "2026-11-28_座談会_古書市");
+    drop(view);
+    assert!(element(&runtime, "search-archive-heading").is_some());
+    assert!(element(&runtime, "work-toggle").is_none());
+    assert!(element(&runtime, "work-collapsed").is_some());
+    assert_eq!(
+        element(&runtime, "work-collapsed-label")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("文字起こし中 41%")
+    );
+    let id = id_named(&runtime, "2026-11-28_座談会_古書市");
+    assert!(element(&runtime, &sidebar::record_widget_key(&id)).is_some());
+}
+
+#[test]
+fn hovering_a_long_name_waits_moves_fades_both_edges_and_returns_on_leave() {
+    let mut runtime = records_state();
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    let row = element(&runtime, &key).expect("row");
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    settle(&mut runtime, 3);
+    let hovered = element(&runtime, &key).expect("hovered row");
+    assert!(hovered.hover > 0.0, "row was not hovered: {hovered:?}");
+    let hidden = runtime.state.flow.offset_for(&key);
+    assert_eq!(hidden, 0.0);
+    assert_eq!(runtime.state.flow.fades_for(&key), (0.0, 36.0));
+    assert!(
+        runtime.wake_deadline().is_some(),
+        "waiting should ask for a wake"
+    );
+
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(500 + 250));
+    });
+    settle(&mut runtime, 2);
+    let offset = runtime.state.flow.offset_for(&key);
+    assert!((offset - 15.0).abs() < 2.0, "moving offset {offset}");
+    let (left, right) = runtime.state.flow.fades_for(&key);
+    assert!((left - 15.0).abs() < 2.0, "left fade {left}");
+    assert!((right - 36.0).abs() < 1.0, "right fade {right}");
+
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(500 + 2100));
+    });
+    settle(&mut runtime, 2);
+    let offset = runtime.state.flow.offset_for(&key);
+    assert!(offset > 100.0, "at the end {offset}");
+    let (left, right) = runtime.state.flow.fades_for(&key);
+    assert_eq!((left, right), (36.0, 0.0));
+
+    runtime.pointer_move(900.0, 650.0);
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.flow.offset_for(&key), 0.0);
+    assert_eq!(runtime.state.flow.fades_for(&key), (0.0, 36.0));
+}
+
+#[test]
+fn names_that_fit_never_move_and_reduced_motion_shows_the_full_tooltip() {
+    let mut runtime = records_state();
+    let fitting = id_named(&runtime, "2026-12-05_トークイベント");
+    let fitting_key = sidebar::record_widget_key(&fitting);
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    let row = element(&runtime, &fitting_key).expect("row");
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(800));
+    });
+    settle(&mut runtime, 2);
+    assert_eq!(runtime.state.flow.offset_for(&fitting_key), 0.0);
+    assert_eq!(runtime.state.flow.fades_for(&fitting_key), (0.0, 0.0));
+
+    runtime.pointer_move(900.0, 650.0);
+    settle(&mut runtime, 2);
+    runtime.set_system_reduced_motion(true);
+    settle(&mut runtime, 4);
+    assert!(runtime.state.flow.reduced_motion());
+    let long = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let long_key = sidebar::record_widget_key(&long);
+    let row = element(&runtime, &long_key).expect("row");
+    let help = element(&runtime, &long_key)
+        .and_then(|element| element.help)
+        .expect("full name tooltip");
+    assert_eq!(
+        help,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む"
+    );
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(1500));
+    });
+    settle(&mut runtime, 2);
+    assert_eq!(runtime.state.flow.offset_for(&long_key), 0.0);
+    assert_eq!(runtime.state.flow.fades_for(&long_key), (0.0, 36.0));
+}
+
+#[test]
+fn header_name_flows_when_it_does_not_fit_and_stays_still_when_it_does() {
+    let mut runtime = records_state();
+    let id = id_named(&runtime, "2026-12-23_編集会議");
+    runtime.update(|state, _| state.open_record(&id));
+    settle(&mut runtime, 4);
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    let view = element(&runtime, "flow-view-header-title").expect("header title view");
+    assert!(runtime.state.flow.fades_for("header-title").0 == 0.0);
+    assert!(runtime.state.flow.fades_for("header-title").1 == 0.0);
+    runtime.pointer_move(view.rect[0] + 40.0, view.rect[1] + 9.0);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(500 + 1500));
+    });
+    settle(&mut runtime, 3);
+    assert_eq!(
+        runtime.state.flow.offset_for("header-title"),
+        0.0,
+        "a fitting header name never moves"
+    );
+    runtime.set_viewport((640.0, 700.0), 1.0);
+    settle(&mut runtime, 6);
+    let long = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    runtime.update(|state, _| state.open_record(&long));
+    settle(&mut runtime, 6);
+    let view = element(&runtime, "flow-view-header-title").expect("header title view");
+    let content = element(&runtime, "file-name").expect("header title content");
+    assert!(
+        content.rect[2] > view.rect[2],
+        "header name should overflow at 640: {:?} {:?}",
+        content.rect,
+        view.rect
+    );
+    runtime.pointer_move(900.0, 650.0);
+    settle(&mut runtime, 2);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(2000));
+    });
+    runtime.pointer_move(view.rect[0] + 25.0, view.rect[1] + 9.0);
+    settle(&mut runtime, 2);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(2000 + 500 + 250));
+    });
+    settle(&mut runtime, 2);
+    let offset = runtime.state.flow.offset_for("header-title");
+    assert!(offset > 5.0, "header name did not start moving: {offset}");
+}
+
+#[test]
+fn a_search_hit_in_the_hidden_part_is_shifted_into_view_at_rest() {
+    let mut runtime = records_state();
+    focus_search(&mut runtime);
+    commit_search(&mut runtime, "録り直し");
+    settle(&mut runtime, 8);
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    let hidden = runtime.state.flow.offset_for(&key);
+    assert!(hidden > 20.0, "hidden hit was not shifted: {hidden}");
+    let (left, right) = runtime.state.flow.fades_for(&key);
+    assert!(left > 0.0, "hidden left text should fade");
+    assert!(right <= 36.0);
+}
+
+#[test]
+fn keyboard_focus_starts_the_long_name_flow_and_blur_stops_it() {
+    let mut runtime = records_state();
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    runtime.update(|_, tx| tx.focus(key.clone(), true));
+    settle(&mut runtime, 3);
+    runtime.update(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(500 + 250));
+    });
+    settle(&mut runtime, 2);
+    let offset = runtime.state.flow.offset_for(&key);
+    assert!((offset - 15.0).abs() < 2.0, "focus flow offset {offset}");
+    runtime.update(|_, tx| tx.blur());
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.flow.offset_for(&key), 0.0);
+    assert_eq!(runtime.state.flow.fades_for(&key), (0.0, 36.0));
+}
+
+#[test]
+fn filter_menu_options_toggle_with_enter_and_space_and_keep_focus() {
+    let mut runtime = records_state();
+    runtime.click("record-filter-trigger");
+    settle(&mut runtime, 4);
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("record-filter-label-1")
+    );
+    runtime_press(&mut runtime, Key::Enter, Mods::default());
+    assert!(
+        runtime
+            .state
+            .shelf
+            .filter
+            .labels
+            .contains(&umayado_ui_model::record::LabelId::new(1))
+    );
+    assert!(element(&runtime, "record-filter-menu").is_some());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("record-filter-label-1")
+    );
+    runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
+    assert!(
+        !runtime
+            .state
+            .shelf
+            .filter
+            .labels
+            .contains(&umayado_ui_model::record::LabelId::new(1))
+    );
+    assert!(element(&runtime, "record-filter-menu").is_some());
+    runtime_press(&mut runtime, Key::Escape, Mods::default());
+    assert!(element(&runtime, "record-filter-menu").is_none());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("record-filter-trigger")
+    );
+}
+
+#[test]
+fn a_running_record_at_640_keeps_room_for_the_header_name() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    runtime.set_viewport((640.0, 700.0), 1.0);
+    settle(&mut runtime, 40);
+    let name = element(&runtime, "flow-view-header-title").expect("header name view");
+    assert!(
+        name.rect[2] >= 105.0,
+        "header name got only {} px at 640: {:?}",
+        name.rect[2],
+        name.rect
+    );
+    let play = element(&runtime, "play-button").expect("play");
+    let filter = element(&runtime, "filter-trigger").expect("filter");
+    let primary = element(&runtime, "primary-action").expect("primary");
+    let cancel = element(&runtime, "cancel-button").expect("cancel");
+    assert!(
+        name.rect[0] + name.rect[2] <= play.rect[0] + 0.01,
+        "name={:?} play={:?} filter={:?} primary={:?} cancel={:?}",
+        name.rect,
+        play.rect,
+        filter.rect,
+        primary.rect,
+        cancel.rect
+    );
+    assert!(play.rect[0] + play.rect[2] <= filter.rect[0] + 0.01);
+    assert!(
+        filter.rect[0] + filter.rect[2] <= primary.rect[0] + 0.01,
+        "name={:?} play={:?} filter={:?} primary={:?} cancel={:?}",
+        name.rect,
+        play.rect,
+        filter.rect,
+        primary.rect,
+        cancel.rect
+    );
+    assert!(primary.rect[0] + primary.rect[2] <= cancel.rect[0] + 0.01);
+}
+
+#[test]
+fn folding_happens_fifty_points_below_the_minimum() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| state.capture_set_sidebar_width(Some(220)));
+    settle(&mut runtime, 4);
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 - 49.0, start.1));
+    assert!(!runtime.state.folded, "49 below the minimum must not fold");
+    let grip = element(&runtime, "sidebar-grip").expect("grip");
+    let start = (grip.rect[0] + grip.rect[2] * 0.5, grip.rect[1] + 100.0);
+    drag_grip(&mut runtime, start, (start.0 - 51.0, start.1));
+    assert!(runtime.state.folded, "51 below the minimum must fold");
+}
+
+#[test]
+fn flowing_frames_do_not_rebuild_the_view() {
+    let mut runtime = records_state();
+    let id = id_named(
+        &runtime,
+        "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む",
+    );
+    let key = sidebar::record_widget_key(&id);
+    let base = Instant::now();
+    runtime.update(|state, _| state.flow_now_override = Some(base));
+    let row = element(&runtime, &key).expect("row");
+    runtime.pointer_move(row.rect[0] + 60.0, row.rect[1] + 20.0);
+    runtime.update_if(|state, _| {
+        state.flow_now_override = Some(base + Duration::from_millis(500));
+        false
+    });
+    settle(&mut runtime, 2);
+    let commits = runtime.present_view_commits();
+    let mut times = Vec::new();
+    for frame in 0..60_u64 {
+        runtime.update_if(|state, _| {
+            state.flow_now_override = Some(base + Duration::from_millis(500 + 16 * (frame + 1)));
+            false
+        });
+        let started = Instant::now();
+        runtime.frame(1.0 / 60.0);
+        times.push(started.elapsed());
+    }
+    assert_eq!(
+        runtime.present_view_commits(),
+        commits,
+        "flowing must not re-run the view"
+    );
+    times.sort();
+    let median = times[times.len() / 2];
+    eprintln!(
+        "flow frame median={median:?} max={:?}",
+        times.last().expect("max")
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            median < Duration::from_millis(8),
+            "flow frame median took {median:?}"
+        );
+    }
 }

@@ -36,6 +36,7 @@ use umayado_ui_model::session::{
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
+use umayado_ui_model::shelf::RecordState;
 use umayado_ui_model::shelf::{
     LocalTime, RowEnd, Running, Shelf, ShelfData, ShelfRecord, ShelfView,
 };
@@ -47,6 +48,7 @@ use umayado_ui_model::theme::{
 use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
 use crate::demo_data;
+use crate::flow::FlowState;
 use crate::records::{RecordEdit, RecordStore, RecordingPresence, RecordsOrigin, now_ms};
 use crate::settings_file;
 
@@ -530,6 +532,12 @@ pub(crate) struct UiState {
     shelf_shown: Vec<RecordId>,
     focus_record: Option<RecordId>,
     fixture_media: Option<tempfile::TempDir>,
+    pub(crate) flow: FlowState,
+    #[cfg(test)]
+    flow_now_override: Option<Instant>,
+    search_edit: TextEdit,
+    search_focused: bool,
+    record_filter_menu_open: bool,
     folded: bool,
     grip_hovered: bool,
     sidebar_drag: Option<SidebarDrag>,
@@ -771,6 +779,12 @@ impl UiState {
             shelf_shown: Vec::new(),
             focus_record: None,
             fixture_media: None,
+            flow: FlowState::new(),
+            #[cfg(test)]
+            flow_now_override: None,
+            search_edit: TextEdit::new(""),
+            search_focused: false,
+            record_filter_menu_open: false,
             folded: sidebar_folded,
             grip_hovered: false,
             sidebar_drag: None,
@@ -949,7 +963,9 @@ impl UiState {
         {
             self.focus_record =
                 umayado_ui_model::shelf::focus_after_leaving(&self.shelf_shown, &focus, &shown);
-            if let Some(next) = &self.focus_record {
+            if self.list_focus_active
+                && let Some(next) = &self.focus_record
+            {
                 self.pending_focus = Some(sidebar::record_widget_key(next));
             }
         } else if order_changed
@@ -984,6 +1000,9 @@ impl UiState {
     fn set_folded(&mut self, folded: bool) {
         self.folded = folded;
         self.settings.sidebar.folded = folded;
+        if folded {
+            self.record_filter_menu_open = false;
+        }
         if !folded {
             if let Some(open) = self.open_record.clone() {
                 self.focus_record = Some(open);
@@ -995,6 +1014,7 @@ impl UiState {
     fn set_sidebar_width(&mut self, window_width: f32, width: f32) {
         let width = width.clamp(sidebar::SIDEBAR_MIN, sidebar::widest(window_width));
         self.settings.sidebar.width = Some(width.round() as u16);
+        self.flow.invalidate_rest();
     }
 
     fn drag_sidebar(&mut self, drag: &Drag, window_width: f32) {
@@ -1081,6 +1101,195 @@ impl UiState {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn record_filter_menu_shown(&self) -> bool {
+        self.record_filter_menu_open
+            && !self.folded
+            && !self.setup_open
+            && self.screen == ActiveScreen::Workspace
+    }
+
+    fn first_record_filter_key(&self) -> String {
+        self.records
+            .labels()
+            .entries()
+            .first()
+            .map(|label| record_filter_label_key(label.id))
+            .unwrap_or_else(|| record_filter_state_key(RecordState::ALL[0]))
+    }
+
+    pub(crate) fn toggle_record_filter_menu(&mut self, tx: &mut Tx) {
+        if self.record_filter_menu_shown() {
+            self.dismiss_record_filter_menu(tx);
+            return;
+        }
+        if self.folded || self.setup_open || self.screen != ActiveScreen::Workspace {
+            return;
+        }
+        self.filter_menu_open = false;
+        self.record_filter_menu_open = true;
+        tx.focus(self.first_record_filter_key(), tx.by_keys());
+    }
+
+    pub(crate) fn dismiss_record_filter_menu(&mut self, tx: &mut Tx) {
+        if !self.record_filter_menu_open {
+            return;
+        }
+        self.record_filter_menu_open = false;
+        tx.focus("record-filter-trigger", tx.by_keys());
+    }
+
+    pub(crate) fn toggle_record_label_filter(&mut self, label: LabelId) {
+        self.shelf.filter.toggle_label(label);
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    pub(crate) fn toggle_record_state_filter(&mut self, state: RecordState) {
+        self.shelf.filter.toggle_state(state);
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    pub(crate) fn clear_record_filter(&mut self) {
+        self.shelf.filter.labels.clear();
+        self.shelf.filter.states.clear();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+    }
+
+    fn flow_time(&self, fallback: Instant) -> Instant {
+        #[cfg(test)]
+        let result = self.flow_now_override.unwrap_or(fallback);
+        #[cfg(not(test))]
+        let result = fallback;
+        result
+    }
+
+    pub(crate) fn flow_hover(&mut self, key: &str, hovered: bool, tx: &mut Tx) {
+        self.flow.hover_changed(key, hovered);
+        let now = self.flow_time(Instant::now());
+        self.flow.advance(now, tx);
+    }
+
+    pub(crate) fn flow_focus(&mut self, key: &str, focused: bool, tx: &mut Tx) {
+        self.flow.focus_changed(key, focused);
+        let now = self.flow_time(Instant::now());
+        self.flow.advance(now, tx);
+    }
+
+    pub(crate) fn search_changed(&mut self, tx: &mut Tx) {
+        let text = self.search_edit.text.clone();
+        if self.shelf.filter.search == text {
+            return;
+        }
+        self.shelf.filter.search = text;
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+    }
+
+    fn clear_search(&mut self, tx: &mut Tx) {
+        self.search_edit.replace_text(String::new());
+        self.search_changed(tx);
+    }
+
+    fn clear_search_and_filter(&mut self, tx: &mut Tx) {
+        self.search_edit.replace_text(String::new());
+        self.shelf.filter = umayado_ui_model::shelf::Filter::new();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+    }
+
+    pub(crate) fn focus_search(&mut self, tx: &mut Tx) {
+        self.record_filter_menu_open = false;
+        if self.folded {
+            self.set_folded(false);
+            self.save_sidebar_settings();
+            tx.focus_when_shown("search-input", true);
+        } else {
+            tx.focus("search-input", true);
+        }
+    }
+
+    fn leave_search_field(&mut self, tx: &mut Tx) {
+        let target = {
+            let view = self.shelf_view_cached();
+            self.focus_record
+                .clone()
+                .filter(|id| view.shown.contains(id))
+                .or_else(|| {
+                    self.open_record
+                        .clone()
+                        .filter(|id| view.shown.contains(id))
+                })
+                .or_else(|| view.shown.first().cloned())
+        };
+        if let Some(id) = target {
+            self.focus_record = Some(id.clone());
+            self.list_focus_active = true;
+            let key = sidebar::record_widget_key(&id);
+            tx.focus(key.clone(), true);
+            tx.scroll_into_view(key);
+        } else {
+            self.search_focused = false;
+            tx.blur();
+        }
+    }
+
+    pub(crate) fn search_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.search_edit.is_composing() {
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match &ev.key {
+            Key::Escape => {
+                if self.search_edit.text.is_empty() {
+                    self.leave_search_field(tx);
+                } else {
+                    self.clear_search(tx);
+                    tx.focus("search-input", false);
+                }
+                true
+            }
+            Key::Enter => {
+                let first = {
+                    let view = self.shelf_view_cached();
+                    view.search_active
+                        .then(|| view.shown.first().cloned())
+                        .flatten()
+                };
+                if let Some(id) = first {
+                    self.open_record(&id);
+                }
+                true
+            }
+            Key::Down => {
+                let first = self.shelf_view_cached().shown.first().cloned();
+                if let Some(id) = first {
+                    self.focus_record = Some(id.clone());
+                    self.list_focus_active = true;
+                    let key = sidebar::record_widget_key(&id);
+                    tx.focus(key.clone(), true);
+                    tx.scroll_into_view(key);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn search_focus_changed(&mut self, focused: bool) {
+        self.search_focused = focused;
     }
 
     pub(crate) fn toggle_fold(&mut self) {
@@ -1326,6 +1535,8 @@ impl UiState {
         if let Some(key) = self.pending_focus.take() {
             tx.focus(key, true);
         }
+        let flow_now = self.flow_time(now);
+        self.flow.advance(flow_now, tx);
         let changed = self.flush_replay_if_due(now);
         let playback_changed = self.poll_playback(tx);
         self.maybe_save_progress(now);
@@ -2793,6 +3004,7 @@ impl UiState {
     pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
         if screen != ActiveScreen::Workspace {
             self.filter_menu_open = false;
+            self.record_filter_menu_open = false;
         }
         self.screen = screen;
     }
@@ -3061,6 +3273,22 @@ fn row_widget_key(id: RowKey) -> String {
     format!("row-{}-{}", id.region, id.line)
 }
 
+fn record_filter_label_key(label: LabelId) -> String {
+    format!("record-filter-label-{}", label.value())
+}
+
+fn record_filter_state_key(state: RecordState) -> String {
+    format!(
+        "record-filter-state-{}",
+        match state {
+            RecordState::Running => "running",
+            RecordState::Paused => "paused",
+            RecordState::Failed => "failed",
+            RecordState::Done => "done",
+        }
+    )
+}
+
 fn body_family(font: &FontConfig) -> Family {
     font.body_family().map_or(Family::Sans, Family::intern)
 }
@@ -3127,6 +3355,7 @@ pub(crate) fn on_close(s: &mut UiState, _tx: &mut Tx) {
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let system_dark = cx.system_dark();
     let resolved = s.settings.view.theme.resolve(system_dark);
+    s.flow.set_reduced_motion(cx.system_reduced_motion());
     cx.help_look(help_look(&resolved));
     let t = resolved.tokens;
     let metrics = LayoutMetrics::new(s.settings.view.preset, &s.settings.view.font);
@@ -3202,6 +3431,11 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         root = root
             .child(filter_scrim_el())
             .child(filter_panel_el(s, &resolved));
+    }
+    if s.record_filter_menu_shown() {
+        root = root
+            .child(sidebar::record_filter_scrim_el())
+            .child(sidebar::record_filter_panel_el(s, &resolved));
     }
     if let ActiveScreen::Settings(section) = s.screen {
         root = root.child(settings_screen_el(s, &resolved, section));
@@ -5879,6 +6113,13 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if s.record_filter_menu_shown() {
+        if matches!(ev.key, Key::Escape) {
+            s.dismiss_record_filter_menu(tx);
+            return true;
+        }
+        return false;
+    }
     if matches!(ev.key, Key::Escape)
         && let Some((notice, _)) = s.notice()
     {
@@ -5899,6 +6140,10 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if ev.mods.ctrl && matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("k")) {
+        s.focus_search(tx);
+        return true;
+    }
     if ev.mods.ctrl && matches!(&ev.key, Key::Tab) {
         s.open_step(if ev.mods.shift { -1 } else { 1 });
         return true;
@@ -5913,6 +6158,13 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
+    }
+    if tx.text_focused() || s.search_focused {
+        return false;
+    }
+    if matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("f")) && !s.folded {
+        s.toggle_record_filter_menu(tx);
+        return true;
     }
     match &ev.key {
         Key::PageUp | Key::PageDown | Key::Home | Key::End => {
@@ -9567,7 +9819,7 @@ mod tests {
         );
 
         let keys = [
-            "file-name",
+            "flow-view-header-title",
             "play-button",
             "filter-trigger",
             "primary-action",
@@ -9608,7 +9860,7 @@ mod tests {
         let (mut runtime, _fake) = playback_fixture();
         runtime_press(&mut runtime, Key::Text("p".into()));
         settle_frames(&mut runtime, 4);
-        let keys = ["file-name", "play-button", "filter-trigger"];
+        let keys = ["flow-view-header-title", "play-button", "filter-trigger"];
         let before: Vec<[f32; 4]> = keys
             .iter()
             .map(|key| element(&runtime, key).expect("toolbar element").rect)
