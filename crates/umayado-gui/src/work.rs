@@ -90,60 +90,9 @@ impl UiState {
             .map(|stored| &stored.session)
     }
 
-    pub(crate) fn forget_kept_place(&mut self) {
-        if let Some(id) = self.open_session_id().cloned() {
-            self.replay_place.remove(&id);
-        }
+    pub(crate) fn cancel_pending_scroll(&mut self) {
         self.pending_scroll = None;
         self.pending_scroll_delay = 0;
-    }
-
-    pub(crate) fn remember_running_place(&mut self, id: &SessionId) {
-        if !self.session_running(id) {
-            return;
-        }
-        let old = self.replay_place.get(id).copied();
-        let selected = self
-            .selected
-            .or_else(|| old.and_then(|place| place.selected));
-        let scroll = self
-            .current_scroll_place()
-            .or_else(|| old.and_then(|place| place.scroll));
-        if selected.is_some() || scroll.is_some() {
-            self.replay_place
-                .insert(id.clone(), ReadingPlace { selected, scroll });
-        }
-    }
-
-    /// Applies each part of the kept place once, when its row has arrived.
-    pub(crate) fn restore_running_place_ready(&mut self, id: &SessionId) {
-        if self.open_session_id() != Some(id) || self.read_rows_shown(id) {
-            return;
-        }
-        let Some(mut place) = self.replay_place.remove(id) else {
-            return;
-        };
-        let (selected, scroll) = {
-            let rows = self.transcript().rows();
-            let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
-            (
-                place.selected.take_if(|row| has_row(row)),
-                place.scroll.take_if(|scroll| match scroll {
-                    PendingScroll::Top(row) | PendingScroll::Reveal(row) => has_row(row),
-                }),
-            )
-        };
-        if place.selected.is_some() || place.scroll.is_some() {
-            self.replay_place.insert(id.clone(), place);
-        }
-        if self.selected.is_none() && selected.is_some() {
-            self.selected = selected;
-            self.refresh_shown();
-        }
-        if self.pending_scroll.is_none() && scroll.is_some() {
-            self.pending_scroll = scroll;
-            self.pending_scroll_delay = 1;
-        }
     }
 
     pub(crate) fn session_state(&self, id: &SessionId) -> SessionState {
@@ -324,28 +273,14 @@ impl UiState {
             }
         };
         let spec = job_spec(&saved, journal, workers);
-        let mode = if spec.models.diarization.is_some() {
-            Mode::Diarized
-        } else {
-            Mode::Plain
-        };
         let now_ms = self.clock_ms();
-        let view_matches = self.open_session_id() == Some(&session);
-        let mut live = Live::start(&saved, now_ms);
-        if view_matches && self.transcript().rows().is_empty() {
-            self.live.insert(session.clone(), live);
-            self.read = TranscriptProjection::new(mode);
-            self.rows_version = self.rows_version.wrapping_add(1);
-            self.selected = None;
-            self.visible = 0..0;
-            self.filter_menu_open = false;
-            self.refresh_shown();
+        let rows = if self.open_session_id() == Some(&session) {
+            self.transcript().clone()
         } else {
-            if view_matches {
-                live.expect_replay();
-            }
-            self.live.insert(session.clone(), live);
-        }
+            self.load_transcript(&session, &saved).projection
+        };
+        let live = Live::start(&saved, rows, now_ms);
+        self.live.insert(session.clone(), live);
         let sink = self.worker_sink();
         self.host.spawn(job, spec, sink);
         self.bump_shelf();
@@ -360,7 +295,6 @@ impl UiState {
             match self.sessions.delete(session) {
                 Ok(()) => {
                     self.live.remove(session);
-                    self.replay_place.remove(session);
                     if view_matches {
                         self.view = if self.sessions.sessions().is_empty() {
                             InView::Setup {
@@ -434,82 +368,43 @@ impl UiState {
 
     fn hand_off_live(&mut self, session_id: &SessionId, outcome: &Outcome) {
         let Some(live) = self.live.remove(session_id) else {
-            self.replay_place.remove(session_id);
             return;
         };
         let kept = !matches!(outcome, Outcome::Discarded);
         if self.open_session_id() != Some(session_id) || !kept {
-            self.replay_place.remove(session_id);
             return;
         }
-        let live_rows: HashSet<RowKey> =
-            live.transcript().rows().iter().map(|row| row.id).collect();
-        let rows_before = live.transcript().clone();
-        let place = self.replay_place.remove(session_id);
-        match live.into_transcript() {
-            Some(projection) => {
-                self.read = projection;
-                if let Some(place) = place {
-                    let rows = self.read.rows();
-                    let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
-                    let selected = self
-                        .selected
-                        .filter(|row| has_row(row))
-                        .or_else(|| place.selected.filter(|row| has_row(row)));
-                    self.selected = selected;
-                    self.pending_scroll = None;
-                    self.pending_scroll_delay = 0;
-                    self.rows_version = self.rows_version.wrapping_add(1);
-                    self.visible = 0..0;
-                    self.refresh_shown();
-                } else {
-                    self.rows_version = self.rows_version.wrapping_add(1);
-                    self.refresh_shown();
-                }
-            }
-            None => {
-                self.read = rows_before;
-                if let Some(place) = place {
-                    self.replay_place.insert(session_id.clone(), place);
-                }
-                self.restore_after_worker_exit_for(session_id, &live_rows);
-            }
-        }
-    }
-
-    fn restore_after_worker_exit_for(
-        &mut self,
-        session_id: &SessionId,
-        live_rows: &HashSet<RowKey>,
-    ) {
-        if self.open_session_id() != Some(session_id) {
-            self.replay_place.remove(session_id);
-            return;
-        }
-        let kept = self.replay_place.remove(session_id);
-        let session = self.saved_session(session_id).cloned();
-        let saved_place = session.as_ref().and_then(ReadingPlace::from_saved);
-        let place = ReadingPlace {
-            selected: kept
-                .and_then(|place| place.selected)
-                .or_else(|| saved_place.and_then(|place| place.selected)),
-            scroll: kept
-                .and_then(|place| place.scroll)
-                .or_else(|| self.current_scroll_place())
-                .or_else(|| saved_place.and_then(|place| place.scroll)),
-        };
-        let Some(session) = session else {
-            return;
-        };
-        let loaded = self.load_transcript(session_id, &session);
-        let rows_missing = loaded
-            .projection
+        let shown = live.transcript().clone();
+        let heard: HashSet<RowKey> = live
+            .heard_transcript()
             .rows()
             .iter()
-            .any(|row| !live_rows.contains(&row.id));
+            .map(|row| row.id)
+            .collect();
+        match live.into_transcript() {
+            Some(projection) => self.read = projection,
+            None => {
+                self.read = shown;
+                self.restore_place_after_replay_stop(session_id, &heard);
+            }
+        }
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.refresh_shown();
+    }
+
+    fn restore_place_after_replay_stop(&mut self, session_id: &SessionId, heard: &HashSet<RowKey>) {
+        let saved_selected = self
+            .saved_session(session_id)
+            .and_then(|session| session.last_viewed_row);
+        let saved_scroll = self.saved_session(session_id).and_then(|session| {
+            session
+                .last_top_row
+                .map(PendingScroll::Top)
+                .or_else(|| saved_selected.map(PendingScroll::Reveal))
+        });
+        let rows_missing = self.read.rows().iter().any(|row| !heard.contains(&row.id));
         let has_row = |row: &RowKey| {
-            loaded
-                .projection
+            self.read
                 .rows()
                 .iter()
                 .any(|candidate| candidate.id == *row)
@@ -517,27 +412,24 @@ impl UiState {
         let selected = self
             .selected
             .filter(|row| has_row(row))
-            .or_else(|| place.selected.filter(|row| has_row(row)));
+            .or_else(|| saved_selected.filter(|row| has_row(row)));
         let scroll = if rows_missing {
-            place.scroll.and_then(|scroll| {
-                let (PendingScroll::Top(row) | PendingScroll::Reveal(row)) = scroll;
-                if has_row(&row) {
-                    Some(scroll)
-                } else {
-                    selected.map(PendingScroll::Reveal)
-                }
-            })
+            self.current_scroll_place()
+                .or(saved_scroll)
+                .and_then(|scroll| {
+                    let (PendingScroll::Top(row) | PendingScroll::Reveal(row)) = scroll;
+                    if has_row(&row) {
+                        Some(scroll)
+                    } else {
+                        selected.map(PendingScroll::Reveal)
+                    }
+                })
         } else {
             None
         };
-        self.read = loaded.projection;
-        self.session_notice = loaded.notice;
-        self.rows_version = self.rows_version.wrapping_add(1);
-        self.visible = 0..0;
         self.selected = selected;
         self.pending_scroll = scroll;
         self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
-        self.refresh_shown();
     }
 
     fn flush_live_replay_for(&mut self, session_id: &SessionId, finish: bool) {

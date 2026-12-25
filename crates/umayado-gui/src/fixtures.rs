@@ -348,7 +348,6 @@ impl UiState {
         self.queue_stopped_notice = false;
         self.selected = None;
         self.live.clear();
-        self.replay_place.clear();
         self.reset_transcript(Mode::Plain);
         let existing: Vec<SessionId> = self
             .sessions
@@ -764,7 +763,6 @@ impl UiState {
         let limit = Limit::new(u8::try_from(running.len().max(1)).unwrap_or(1)).unwrap_or_default();
         self.jobs = Jobs::reopened(limit, Vec::new());
         self.live.clear();
-        self.replay_place.clear();
         for (index, (name, reached_s)) in running.iter().enumerate() {
             let Some(id) = self.capture_session_id(name) else {
                 continue;
@@ -830,7 +828,6 @@ impl UiState {
         let waiting: Vec<SessionId> = front.into_iter().chain(back).collect();
         self.jobs = Jobs::reopened(self.settings.job.at_once, waiting);
         self.live.clear();
-        self.replay_place.clear();
         self.work_open = true;
         self.bump_shelf();
         self.sync_shelf_focus();
@@ -892,7 +889,6 @@ impl UiState {
         }
         self.view = InView::Nothing;
         self.live.clear();
-        self.replay_place.clear();
         self.recording_missing = false;
         self.session_notice = None;
         self.selected = None;

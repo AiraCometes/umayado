@@ -147,7 +147,7 @@ fn a_live_starts_from_the_saved_positions_and_hands_its_rows_out() {
         settled: SamplePos::new(8_000),
     });
     saved.length = Some(SamplePos::new(32_000));
-    let mut live = Live::start(&saved, 1_000);
+    let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 1_000);
     assert_eq!(live.reached(), SamplePos::new(16_000));
     assert_eq!(live.settled(), SamplePos::new(8_000));
     assert_eq!(live.length(), Some(SamplePos::new(32_000)));
@@ -180,11 +180,16 @@ fn a_live_stopped_during_replay_has_no_transcript_to_hand_out() {
         reached: SamplePos::new(16_000),
         settled: SamplePos::ZERO,
     });
-    let mut live = Live::start(&saved, 0);
+    let saved_rows = || {
+        let mut projection = TranscriptProjection::new(Mode::Plain);
+        projection.ingest(heard(0).into_fact());
+        projection
+    };
+    let mut live = Live::start(&saved, saved_rows(), 0);
     live.hear(vec![WorkerEvent::Paused], 1);
     assert!(live.into_transcript().is_none());
 
-    let mut live = Live::start(&saved, 0);
+    let mut live = Live::start(&saved, saved_rows(), 0);
     live.hear(
         vec![
             progress(true),
@@ -206,7 +211,7 @@ fn progress_saves_when_ten_seconds_have_passed_since_the_last_mark() {
         reached: SamplePos::ZERO,
         settled: SamplePos::ZERO,
     });
-    let mut live = Live::start(&saved, 0);
+    let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
     assert!(!live.flush_if_due(9_999).save);
     assert!(live.flush_if_due(10_000).save);
     live.mark_saved(10_000);
@@ -220,7 +225,7 @@ fn status_after_maps_every_outcome() {
         reached: SamplePos::new(16_000),
         settled: SamplePos::new(8_000),
     });
-    let live = Live::start(&saved, 0);
+    let live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
     let summary = Summary {
         lines: 2,
         length: SamplePos::new(32_000),
@@ -276,7 +281,7 @@ fn any_split_of_the_same_events_gives_the_same_rows() {
         reached: SamplePos::ZERO,
         settled: SamplePos::ZERO,
     });
-    let mut one = Live::start(&saved, 0);
+    let mut one = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
     one.hear(events.clone(), 1);
     let expected: Vec<String> = one
         .transcript()
@@ -285,7 +290,7 @@ fn any_split_of_the_same_events_gives_the_same_rows() {
         .map(|row| row.text.clone())
         .collect();
     for split in 1..events.len() {
-        let mut live = Live::start(&saved, 0);
+        let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
         live.hear(events[..split].to_vec(), 1);
         live.hear(events[split..].to_vec(), 1);
         let rows: Vec<String> = live
@@ -308,7 +313,7 @@ proptest! {
             reached: SamplePos::ZERO,
             settled: SamplePos::ZERO,
         });
-        let mut one = Live::start(&saved, 0);
+        let mut one = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
         one.hear(events.clone(), 1);
         let expected: Vec<String> = one
             .transcript()
@@ -317,7 +322,7 @@ proptest! {
             .map(|row| row.text.clone())
             .collect();
         let cut = cut.min(events.len());
-        let mut split = Live::start(&saved, 0);
+        let mut split = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
         split.hear(events[..cut].to_vec(), 1);
         split.hear(events[cut..].to_vec(), 1);
         let rows: Vec<String> = split

@@ -145,23 +145,6 @@ enum PendingScroll {
     Reveal(RowKey),
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ReadingPlace {
-    selected: Option<RowKey>,
-    scroll: Option<PendingScroll>,
-}
-
-impl ReadingPlace {
-    fn from_saved(session: &Session) -> Option<Self> {
-        let selected = session.last_viewed_row;
-        let scroll = match session.last_top_row {
-            Some(row) => Some(PendingScroll::Top(row)),
-            None => selected.map(PendingScroll::Reveal),
-        };
-        (selected.is_some() || scroll.is_some()).then_some(Self { selected, scroll })
-    }
-}
-
 struct LoadedTranscript {
     projection: TranscriptProjection,
     notice: Option<String>,
@@ -546,7 +529,6 @@ pub(crate) struct UiState {
     folded: bool,
     grip_hovered: bool,
     sidebar_drag: Option<SidebarDrag>,
-    replay_place: HashMap<SessionId, ReadingPlace>,
     work_open: bool,
     pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
@@ -795,7 +777,6 @@ impl UiState {
             folded: sidebar_folded,
             grip_hovered: false,
             sidebar_drag: None,
-            replay_place: HashMap::new(),
             work_open: true,
             pending_scroll: None,
             pending_scroll_delay: 0,
@@ -875,14 +856,9 @@ impl UiState {
             .unwrap_or_else(|| umayado::app::local_time(now_ms()))
     }
 
-    fn read_rows_shown(&self, id: &SessionId) -> bool {
-        self.live.get(id).is_some_and(Live::replaying) && !self.read.rows().is_empty()
-    }
-
     pub(crate) fn transcript(&self) -> &TranscriptProjection {
         if let Some(id) = self.open_session_id()
             && let Some(live) = self.live.get(id)
-            && !self.read_rows_shown(id)
         {
             return live.transcript();
         }
@@ -1801,13 +1777,13 @@ impl UiState {
         self.run_audio_commands(commands);
         if self.listening.is_playing() {
             self.following.start();
-            self.forget_kept_place();
+            self.cancel_pending_scroll();
         }
     }
 
     fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
         self.selected = Some(id);
-        self.forget_kept_place();
+        self.cancel_pending_scroll();
         if self.recording_missing {
             return;
         }
@@ -1827,7 +1803,7 @@ impl UiState {
         };
         let start = row.span.start();
         self.pressed = Some(id);
-        self.forget_kept_place();
+        self.cancel_pending_scroll();
         self.request_playback(Intent::PlayFrom(start));
         true
     }
@@ -1844,7 +1820,6 @@ impl UiState {
 
     fn leave_open_session(&mut self, next_audio: Option<PathBuf>) {
         if let Some(previous) = self.open_session_id().cloned() {
-            self.remember_running_place(&previous);
             self.save_last_viewed_row(Some(&previous));
         }
         self.set_listening_path(next_audio);
@@ -1880,7 +1855,6 @@ impl UiState {
             return;
         }
         self.refresh_shown();
-        self.restore_running_place_ready(session_id);
         if change.relayout {
             self.rows_version = self.rows_version.wrapping_add(1);
         }
@@ -2255,11 +2229,6 @@ impl UiState {
             )
         };
         let recording = session.recording.clone();
-        let mode = if session.models.diarization.is_some() {
-            Mode::Diarized
-        } else {
-            Mode::Plain
-        };
         if self.open_session_id() != Some(id) {
             self.leave_open_session(Some(PathBuf::from(&recording)));
         } else {
@@ -2278,24 +2247,9 @@ impl UiState {
         self.failure_hidden = false;
         self.focus_session = Some(id.clone());
         self.session_notice = None;
-        if !running {
-            self.replay_place.remove(id);
-        }
-        if running {
+        let setup_view = if running {
             self.view = InView::Session(id.clone());
-            let place = self
-                .replay_place
-                .get(id)
-                .copied()
-                .or_else(|| ReadingPlace::from_saved(&session));
-            if let Some(place) = place {
-                self.replay_place.insert(id.clone(), place);
-            }
-            self.read = TranscriptProjection::new(mode);
-            self.selected = None;
-            self.refresh_shown();
-            self.restore_running_place_ready(id);
-            self.sync_setup_panel(false);
+            false
         } else {
             let (Some(loaded), Some((journal, failed_without_journal))) = (loaded, journal) else {
                 return;
@@ -2313,36 +2267,42 @@ impl UiState {
                     back: Some(id.clone()),
                 };
                 self.flow.forget_sessions();
-                self.selected = None;
-                self.refresh_shown();
-                self.sync_setup_panel(true);
             } else {
                 self.view = InView::Session(id.clone());
-                let has_row = |row: &RowKey| {
-                    self.read
-                        .rows()
-                        .iter()
-                        .any(|candidate| candidate.id == *row)
-                };
-                self.selected = session.last_viewed_row.filter(|row| has_row(row));
-                let top_row = session.last_top_row.filter(|row| has_row(row));
-                self.pending_scroll = match top_row {
-                    Some(row) => Some(PendingScroll::Top(row)),
-                    None => session
-                        .last_viewed_row
-                        .filter(|row| has_row(row))
-                        .map(PendingScroll::Reveal),
-                };
-                self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
-                self.refresh_shown();
                 self.session_notice = loaded.notice;
-                self.sync_setup_panel(false);
             }
+            setup_view
+        };
+        if setup_view {
+            self.selected = None;
+            self.refresh_shown();
+            self.sync_setup_panel(true);
+        } else {
+            self.restore_reading_place(&session);
+            self.refresh_shown();
+            self.sync_setup_panel(false);
         }
         self.bump_shelf();
         self.set_screen(ActiveScreen::Workspace);
         self.sync_shelf_focus();
         self.request_presence_one(id, &recording);
+    }
+
+    fn restore_reading_place(&mut self, session: &Session) {
+        let (selected, scroll) = {
+            let rows = self.transcript().rows();
+            let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
+            let selected = session.last_viewed_row.filter(|row| has_row(row));
+            let scroll = session
+                .last_top_row
+                .filter(|row| has_row(row))
+                .map(PendingScroll::Top)
+                .or_else(|| selected.map(PendingScroll::Reveal));
+            (selected, scroll)
+        };
+        self.selected = selected;
+        self.pending_scroll = scroll;
+        self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
     }
 
     fn load_transcript(&self, id: &SessionId, session: &Session) -> LoadedTranscript {
@@ -2453,18 +2413,12 @@ impl UiState {
         let Some(id) = id else {
             return;
         };
-        let fallback = self.replay_place.get(id).copied();
-        let selected = self
-            .selected
-            .or_else(|| fallback.and_then(|place| place.selected));
+        let selected = self.selected;
         let selected_visible = selected.is_some_and(|selected| self.row_is_visible(selected));
         let top = if self.visible.is_empty() {
             match self.pending_scroll {
                 Some(PendingScroll::Top(row)) => Some(row),
-                _ => fallback.and_then(|place| match place.scroll {
-                    Some(PendingScroll::Top(row)) => Some(row),
-                    _ => None,
-                }),
+                _ => None,
             }
         } else if selected_visible {
             None
@@ -2492,6 +2446,9 @@ impl UiState {
     fn current_scroll_place(&self) -> Option<PendingScroll> {
         if let Some(pending) = self.pending_scroll {
             return Some(pending);
+        }
+        if self.visible.is_empty() {
+            return None;
         }
         self.topmost_visible_row().map(PendingScroll::Top)
     }
@@ -2688,7 +2645,7 @@ impl UiState {
         };
         let id = rows[self.shown[next]].id;
         self.selected = Some(id);
-        self.forget_kept_place();
+        self.cancel_pending_scroll();
         tx.scroll_into_view(row_widget_key(id));
     }
 
@@ -3733,7 +3690,7 @@ fn transcript_el(
                 && (cfg!(not(target_os = "macos")) || !wheel.precise);
             if wheel.dy != 0.0 && !sideways {
                 state.following.stop();
-                state.forget_kept_place();
+                state.cancel_pending_scroll();
             }
             tx.live_only();
             false
@@ -3741,7 +3698,7 @@ fn transcript_el(
         .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, tx: &mut Tx| {
             if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
                 state.following.stop();
-                state.forget_kept_place();
+                state.cancel_pending_scroll();
             }
             tx.live_only();
         })
@@ -7685,16 +7642,19 @@ mod tests {
         let shown_before = runtime.state.shown.clone();
         let rows_before = runtime.state.transcript().rows().len();
 
-        runtime.update(|state, _| {
+        let job = running_job_id(&runtime.state).expect("resumed job");
+        runtime.update(move |state, _| {
+            for event in demo_data::fixture_events() {
+                state.worker_event(job, event);
+            }
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
-            state.read.apply(Fact::RegionHeard(
-                umayado_ui_model::projection::HeardRegion {
+            state.worker_event(
+                job,
+                WorkerEvent::RegionHeard(HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("再開".to_owned()),
-                },
-            ));
-            state.refresh_shown();
-            state.rows_version = state.rows_version.wrapping_add(1);
+                }),
+            );
         });
         settle_frames(&mut runtime, 4);
         assert_eq!(runtime.state.transcript().rows().len(), rows_before + 1);

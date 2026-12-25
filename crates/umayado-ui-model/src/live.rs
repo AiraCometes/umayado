@@ -98,6 +98,7 @@ impl ReplayBatch {
 /// The rows, progress and saves of one running session.
 pub struct Live {
     transcript: TranscriptProjection,
+    saved: Option<TranscriptProjection>,
     replay: ReplayBatch,
     eta: EtaEstimator,
     progress: ProgressSnapshot,
@@ -105,9 +106,6 @@ pub struct Live {
     settled: SamplePos,
     length: Option<SamplePos>,
     saved_at_ms: u64,
-    replay_expected: bool,
-    replay_complete: bool,
-    stopped_during_replay: bool,
 }
 
 pub fn progress_of(saved: &Session) -> ProgressSnapshot {
@@ -134,7 +132,7 @@ fn saved_positions(saved: &Session) -> (SamplePos, Option<SamplePos>) {
 
 impl Live {
     #[must_use]
-    pub fn start(saved: &Session, now_ms: u64) -> Self {
+    pub fn start(saved: &Session, saved_rows: TranscriptProjection, now_ms: u64) -> Self {
         let mode = if saved.models.diarization.is_some() {
             Mode::Diarized
         } else {
@@ -158,10 +156,9 @@ impl Live {
                 replayed: false,
             },
         );
-        let replay_expected = !matches!(saved.status, SessionStatus::Done { .. })
-            && (reached > SamplePos::ZERO || settled > SamplePos::ZERO || length.is_some());
         Self {
             transcript: TranscriptProjection::new(mode),
+            saved: (!saved_rows.rows().is_empty()).then_some(saved_rows),
             replay: ReplayBatch::default(),
             eta,
             progress,
@@ -169,24 +166,20 @@ impl Live {
             settled,
             length,
             saved_at_ms: now_ms,
-            replay_expected,
-            replay_complete: false,
-            stopped_during_replay: false,
         }
     }
 
-    /// A session that was open before a resume expects the journal to replay.
-    pub fn expect_replay(&mut self) {
-        self.replay_expected = true;
-    }
-
-    #[must_use]
-    pub fn replaying(&self) -> bool {
-        self.replay.replaying || (self.replay_expected && !self.replay_complete)
+    fn replaying(&self) -> bool {
+        self.saved.is_some() || self.replay.replaying
     }
 
     #[must_use]
     pub fn transcript(&self) -> &TranscriptProjection {
+        self.saved.as_ref().unwrap_or(&self.transcript)
+    }
+
+    #[must_use]
+    pub fn heard_transcript(&self) -> &TranscriptProjection {
         &self.transcript
     }
 
@@ -227,6 +220,7 @@ impl Live {
         let was_replaying = self.replaying();
         let mut facts = Vec::new();
         let mut relayout = false;
+        let mut replay_ended = false;
         for event in events {
             match &event {
                 WorkerEvent::Progress(progress) => {
@@ -235,22 +229,12 @@ impl Live {
                         self.length = Some(total);
                     }
                     self.progress = self.eta.update(now_ms, *progress);
-                    if progress.replayed {
-                        self.replay_expected = true;
-                    } else {
-                        self.replay_complete = true;
+                    if !progress.replayed {
+                        replay_ended = true;
                     }
                 }
-                WorkerEvent::Finished(_) => {
-                    self.replay_complete = true;
-                }
-                WorkerEvent::Paused | WorkerEvent::Cancelled | WorkerEvent::Refused(_) => {
-                    if self.replaying() {
-                        self.stopped_during_replay = true;
-                    }
-                }
-                WorkerEvent::Ready | WorkerEvent::RegionHeard(_) | WorkerEvent::TurnsSettled(_) => {
-                }
+                WorkerEvent::Finished(_) => replay_ended = true,
+                _ => {}
             }
             for ready in self.replay.accept(event, now_ms) {
                 if let Some(fact) = ready.into_fact() {
@@ -258,6 +242,9 @@ impl Live {
                     facts.push(fact);
                 }
             }
+        }
+        if replay_ended {
+            self.saved = None;
         }
         let handoff = was_replaying && !self.replaying();
         let rows = !facts.is_empty() || handoff;
@@ -337,7 +324,7 @@ impl Live {
 
     #[must_use]
     pub fn into_transcript(self) -> Option<TranscriptProjection> {
-        if self.stopped_during_replay || self.replaying() {
+        if self.replaying() {
             None
         } else {
             Some(self.transcript)
