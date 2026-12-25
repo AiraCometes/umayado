@@ -2949,7 +2949,7 @@ impl UiState {
                 session: &stored.session,
                 edited_local: umayado::app::local_time(stored.session.edited),
                 recording_missing: self.missing_for(&stored.id, &stored.session.recording),
-                unseen: false,
+                unseen: stored.session.unseen,
             })
             .collect();
         let percent = self.shelf_percent();
