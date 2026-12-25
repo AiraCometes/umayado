@@ -573,7 +573,16 @@ impl UiState {
     ) {
         self.open_session(id);
         let _ = self.run.handle(UiAction::Resume);
-        let _ = self.run.handle(UiAction::WorkerEvent(WorkerEvent::Ready));
+        let job = self
+            .run
+            .state()
+            .active_job()
+            .map(|job| job.id())
+            .unwrap_or(JobId(0));
+        let _ = self.run.handle(UiAction::WorkerEvent {
+            job,
+            event: WorkerEvent::Ready,
+        });
         let saved = self
             .sessions
             .sessions()

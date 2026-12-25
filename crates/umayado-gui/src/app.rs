@@ -28,7 +28,7 @@ use umayado_ui_model::projection::{
     DisplayRow, Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
 use umayado_ui_model::protocol::{
-    JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
+    HostCommand, JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
 };
 use umayado_ui_model::run::{
     Banner, Ending, Failure, JobId, Run, RunEffect, RunState, Stage, UiAction,
@@ -47,7 +47,7 @@ use umayado_ui_model::theme::{
 };
 
 use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
-use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
+use crate::bridge::{DemoWorkerHost, FromWorker, ProcessWorkerHost, Stop, WorkerHost, WorkerSink};
 use crate::demo_data;
 use crate::flow::FlowState;
 use crate::sessions::{RecordingPresence, SessionEdit, SessionStore, SessionsOrigin, now_ms};
@@ -1539,10 +1539,22 @@ impl UiState {
         self.rescan_models();
     }
 
-    fn action_sink(&self) -> ActionSink {
+    fn worker_sink(&self) -> WorkerSink {
         let handle = self.handle.clone();
         let queued = Arc::clone(&self.queued_actions);
-        Arc::new(move |action| {
+        Arc::new(move |job, message| {
+            let action = match message {
+                FromWorker::Event(event) => UiAction::WorkerEvent { job, event },
+                FromWorker::Exited {
+                    code,
+                    journal_exists,
+                } => UiAction::WorkerExited {
+                    job,
+                    code,
+                    journal_exists,
+                },
+                FromWorker::CancelTimedOut => UiAction::CancelTimedOut(job),
+            };
             if let Ok(mut actions) = queued.lock() {
                 actions.push(action);
             }
@@ -1559,7 +1571,7 @@ impl UiState {
 
     pub(crate) fn dispatch(&mut self, action: UiAction) {
         match action {
-            UiAction::WorkerEvent(event) => self.dispatch_worker_events(vec![event]),
+            UiAction::WorkerEvent { job, event } => self.dispatch_worker_events(job, vec![event]),
             action => self.dispatch_other(action),
         }
     }
@@ -1574,7 +1586,9 @@ impl UiState {
         };
         for group in group_actions(actions) {
             match group {
-                ActionGroup::WorkerEvents(events) => self.dispatch_worker_events(events),
+                ActionGroup::WorkerEvents { job, events } => {
+                    self.dispatch_worker_events(job, events)
+                }
                 ActionGroup::Other(action) => self.dispatch_other(action),
             }
         }
@@ -1874,13 +1888,10 @@ impl UiState {
         self.apply_live_change(&session_id, change);
     }
 
-    fn dispatch_worker_events(&mut self, events: Vec<WorkerEvent>) {
-        if events.is_empty() {
+    fn dispatch_worker_events(&mut self, job: JobId, events: Vec<WorkerEvent>) {
+        if events.is_empty() || self.active_job() != Some(job) {
             return;
         }
-        let Some(job) = self.active_job() else {
-            return;
-        };
         let Some(session_id) = self.job_session(job) else {
             return;
         };
@@ -1895,7 +1906,7 @@ impl UiState {
         let mut stage_changed = false;
         for event in events {
             let stage_before = self.run.state().active_job().map(|job| job.stage);
-            let effects = self.run.handle(UiAction::WorkerEvent(event));
+            let effects = self.run.handle(UiAction::WorkerEvent { job, event });
             self.apply_effects(effects);
             let stage_after = self.run.state().active_job().map(|job| job.stage);
             if stage_before != stage_after {
@@ -1961,6 +1972,16 @@ impl UiState {
     }
 
     fn dispatch_other(&mut self, action: UiAction) {
+        if let UiAction::WorkerExited { job, .. } = &action
+            && self.active_job() != Some(*job)
+        {
+            return;
+        }
+        if let UiAction::CancelTimedOut(job) = &action
+            && self.active_job() != Some(*job)
+        {
+            return;
+        }
         if matches!(&action, UiAction::Resume) && self.recording_missing {
             self.transient_error = Some("録音が見つかりません（移動か削除）。".to_owned());
             return;
@@ -2058,6 +2079,7 @@ impl UiState {
         let is_cancel_action = matches!(&action, UiAction::Cancel);
         let before_state = self.run.state().clone();
         let before_job = before_state.active_job().map(|job| job.id());
+        let before_session = before_job.and_then(|job| self.job_session(job));
         let was_active = before_state.active_job().is_some();
         let was_idle = matches!(before_state, RunState::Idle);
         let before_view = self.view_session().cloned();
@@ -2098,7 +2120,8 @@ impl UiState {
             || (was_active
                 && matches!(state, RunState::Failed { .. })
                 && state.resumable_job().is_none());
-        if discarded {
+        if discarded && (before_session.is_none() || before_session.as_ref() == self.view_session())
+        {
             self.reset_transcript(Mode::Plain);
         }
         let now = Instant::now();
@@ -2138,6 +2161,7 @@ impl UiState {
         if was_active
             && matches!(&state, RunState::Failed { .. })
             && state.resumable_job().is_none()
+            && (before_session.is_none() || before_session.as_ref() == self.view_session())
             && let RunState::Failed { spec, .. } = &state
         {
             let draft = Draft::from_job(spec, before_view.clone());
@@ -2162,6 +2186,10 @@ impl UiState {
                 self.hand_off_live(job, &state);
             }
             self.restore_after_worker_exit();
+            if let Some(job) = before_job {
+                self.host.forget(job);
+                self.job_sessions.remove(&job);
+            }
         }
         if !self.run.is_busy() {
             self.open_busy = false;
@@ -2396,25 +2424,18 @@ impl UiState {
                     }
                 }
                 RunEffect::SpawnWorker(job_id) => {
-                    let (mode, journal) = match self.run.state().active_job() {
-                        Some(job) => (
-                            if job.spec.models.diarization.is_some() {
-                                Mode::Diarized
-                            } else {
-                                Mode::Plain
-                            },
-                            match &job.spec.journal {
-                                JournalPlace::Kept(path) => path.as_path().to_path_buf(),
-                                JournalPlace::BesideOutput => {
-                                    umayado::app::state_path(job.spec.output.as_path())
-                                }
-                            },
-                        ),
-                        None => (Mode::Plain, PathBuf::new()),
+                    let Some(spec) = self.run.state().active_job().map(|job| job.spec.clone())
+                    else {
+                        continue;
+                    };
+                    let mode = if spec.models.diarization.is_some() {
+                        Mode::Diarized
+                    } else {
+                        Mode::Plain
                     };
                     let now_ms = self.clock_ms();
                     self.replay_place = None;
-                    if let Some(id) = self.open_session_id().cloned()
+                    if let Some(id) = self.view_session().cloned()
                         && !self.transcript().rows().is_empty()
                     {
                         let place = ReadingPlace {
@@ -2423,7 +2444,7 @@ impl UiState {
                         };
                         self.replay_place = Some((id, place));
                     }
-                    if let Some(id) = self.open_session_id().cloned() {
+                    if let Some(id) = self.view_session().cloned() {
                         self.job_sessions.insert(job_id, id.clone());
                         let saved = self
                             .sessions
@@ -2444,16 +2465,32 @@ impl UiState {
                         }
                     }
                     self.restart_transcript(mode);
-                    let sink = self.action_sink();
-                    self.host.spawn(job_id, journal, sink);
+                    let sink = self.worker_sink();
+                    self.host.spawn(job_id, spec, sink);
                 }
-                RunEffect::SendCommand(command) => self.host.send(command),
-                RunEffect::ForceKillWorker => self.host.force_kill(),
-                RunEffect::DiscardJournal(_spec) => {
-                    let result = if self.open_session_id().is_some() {
-                        self.discard_current_session()
-                    } else {
-                        Ok(())
+                RunEffect::SendCommand(command) => {
+                    let stop = match command {
+                        HostCommand::Pause => Some(Stop::Pause),
+                        HostCommand::Cancel => Some(Stop::Cancel),
+                        HostCommand::Start(_) => None,
+                    };
+                    if let (Some(job), Some(stop)) = (self.active_job(), stop) {
+                        self.host.send(job, stop);
+                    }
+                }
+                RunEffect::ForceKillWorker => {
+                    if let Some(job) = self.active_job() {
+                        self.host.kill(job);
+                    }
+                }
+                RunEffect::DiscardJournal { job, spec: _ } => {
+                    let session_id = match job {
+                        Some(job) => self.job_session(job),
+                        None => self.view_session().cloned(),
+                    };
+                    let result = match session_id {
+                        Some(id) => self.discard_session(&id),
+                        None => Ok(()),
                     };
                     let effects = self.run.handle(UiAction::JournalDiscarded(result));
                     self.apply_effects(effects);
@@ -2462,24 +2499,23 @@ impl UiState {
         }
     }
 
-    fn discard_current_session(&mut self) -> Result<(), String> {
-        let Some(id) = self.open_session_id().cloned() else {
-            return Ok(());
-        };
-        let result = self.sessions.delete(&id);
+    fn discard_session(&mut self, id: &SessionId) -> Result<(), String> {
+        let result = self.sessions.delete(id);
         if result.is_ok() {
-            self.view = if self.sessions.sessions().is_empty() {
-                InView::Setup {
-                    draft: Draft::new(),
-                    back: None,
-                }
-            } else {
-                InView::Nothing
-            };
-            self.live.remove(&id);
-            self.recording_missing = false;
-            self.session_notice = None;
-            self.selected = None;
+            self.live.remove(id);
+            if self.view_session() == Some(id) {
+                self.view = if self.sessions.sessions().is_empty() {
+                    InView::Setup {
+                        draft: Draft::new(),
+                        back: None,
+                    }
+                } else {
+                    InView::Nothing
+                };
+                self.recording_missing = false;
+                self.session_notice = None;
+                self.selected = None;
+            }
             self.drop_stale_undo_note();
             self.bump_shelf();
             self.sync_shelf_focus();
@@ -3045,10 +3081,7 @@ impl UiState {
             _ => None,
         };
         if let Some(ending) = cancelling {
-            let session_id = self
-                .active_job()
-                .and_then(|job| self.job_session(job))
-                .or_else(|| self.open_session_id().cloned());
+            let session_id = self.active_job().and_then(|job| self.job_session(job));
             if let Some(id) = session_id {
                 if let Some(Ending::Finished(summary)) = ending {
                     self.sessions.enqueue(
@@ -3372,14 +3405,20 @@ impl UiState {
         let _ = run.handle(UiAction::Start(Box::new(Self::fixture_spec(
             input, selection,
         ))));
+        let job = run
+            .state()
+            .active_job()
+            .map(|job| job.id())
+            .unwrap_or(JobId(0));
         let mut projection = TranscriptProjection::new(Mode::Diarized);
         for event in demo_data::fixture_events() {
             if let Some(fact) = event.clone().into_fact() {
                 projection.apply(fact);
             }
-            let _ = run.handle(UiAction::WorkerEvent(event));
+            let _ = run.handle(UiAction::WorkerEvent { job, event });
         }
         let _ = run.handle(UiAction::WorkerExited {
+            job,
             code: Some(0),
             journal_exists: true,
         });
@@ -3402,10 +3441,17 @@ impl UiState {
         let spec = Self::fixture_spec(input, selection);
         let mut run = Run::new();
         let _ = run.handle(UiAction::Start(Box::new(spec.clone())));
-        let _ = run.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
-            "音声ファイルを開けませんでした（デモ）。".to_owned(),
-        )));
+        let job = run
+            .state()
+            .active_job()
+            .map(|job| job.id())
+            .unwrap_or(JobId(0));
+        let _ = run.handle(UiAction::WorkerEvent {
+            job,
+            event: WorkerEvent::Refused("音声ファイルを開けませんでした（デモ）。".to_owned()),
+        });
         let _ = run.handle(UiAction::WorkerExited {
+            job,
             code: Some(0),
             journal_exists: false,
         });
@@ -3523,25 +3569,43 @@ impl UiState {
 }
 
 enum ActionGroup {
-    WorkerEvents(Vec<WorkerEvent>),
+    WorkerEvents {
+        job: JobId,
+        events: Vec<WorkerEvent>,
+    },
     Other(UiAction),
 }
 
 fn group_actions(actions: impl IntoIterator<Item = UiAction>) -> Vec<ActionGroup> {
     let mut groups = Vec::new();
     let mut events = Vec::new();
+    let mut event_job = None;
     for action in actions {
-        if let UiAction::WorkerEvent(event) = action {
+        if let UiAction::WorkerEvent { job, event } = action {
+            if event_job.is_some_and(|current| current != job) {
+                groups.push(ActionGroup::WorkerEvents {
+                    job: event_job.unwrap_or(job),
+                    events: std::mem::take(&mut events),
+                });
+            }
+            event_job = Some(job);
             events.push(event);
         } else {
             if !events.is_empty() {
-                groups.push(ActionGroup::WorkerEvents(std::mem::take(&mut events)));
+                groups.push(ActionGroup::WorkerEvents {
+                    job: event_job.unwrap_or(JobId(0)),
+                    events: std::mem::take(&mut events),
+                });
             }
+            event_job = None;
             groups.push(ActionGroup::Other(action));
         }
     }
     if !events.is_empty() {
-        groups.push(ActionGroup::WorkerEvents(events));
+        groups.push(ActionGroup::WorkerEvents {
+            job: event_job.unwrap_or(JobId(0)),
+            events,
+        });
     }
     groups
 }
@@ -7033,14 +7097,16 @@ mod tests {
         fn spawn(
             &mut self,
             _job_id: umayado_ui_model::run::JobId,
-            _output: PathBuf,
-            _actions: ActionSink,
+            _spec: JobSpec,
+            _sink: WorkerSink,
         ) {
         }
 
-        fn send(&mut self, _command: umayado_ui_model::protocol::HostCommand) {}
+        fn send(&mut self, _job: umayado_ui_model::run::JobId, _stop: Stop) {}
 
-        fn force_kill(&mut self) {}
+        fn kill(&mut self, _job: umayado_ui_model::run::JobId) {}
+
+        fn forget(&mut self, _job: umayado_ui_model::run::JobId) {}
     }
 
     fn pause_fixture_recording(state: &mut UiState) {
@@ -7052,8 +7118,12 @@ mod tests {
         let _ = run.handle(UiAction::Start(Box::new(UiState::fixture_spec(
             input, selection,
         ))));
-        let _ = run.handle(UiAction::WorkerEvent(WorkerEvent::Paused));
+        let _ = run.handle(UiAction::WorkerEvent {
+            job: JobId(1),
+            event: WorkerEvent::Paused,
+        });
         let _ = run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: true,
         });
@@ -8101,13 +8171,20 @@ mod tests {
 
         runtime.update(|state, _| {
             state.start_job();
+            let job = state
+                .run
+                .state()
+                .active_job()
+                .map(|job| job.id())
+                .unwrap_or(JobId(1));
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
-            state.dispatch(UiAction::WorkerEvent(WorkerEvent::RegionHeard(
-                umayado_ui_model::projection::HeardRegion {
+            state.dispatch(UiAction::WorkerEvent {
+                job,
+                event: WorkerEvent::RegionHeard(umayado_ui_model::projection::HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("未判定".to_owned()),
-                },
-            )));
+                }),
+            });
         });
         settle_frames(&mut runtime, 4);
         assert_eq!(runtime.state.shown, vec![0]);
@@ -8233,10 +8310,14 @@ mod tests {
 
         runtime.update(|state, _| state.dispatch(UiAction::Cancel));
         runtime.update(|state, _| {
-            state.dispatch(UiAction::WorkerExited {
-                code: Some(0),
-                journal_exists: true,
-            });
+            let job = state.run.state().active_job().map(|job| job.id());
+            if let Some(job) = job {
+                state.dispatch(UiAction::WorkerExited {
+                    job,
+                    code: Some(0),
+                    journal_exists: true,
+                });
+            }
         });
         assert_eq!(runtime.state.run.state(), &RunState::Idle);
         settle_frames(&mut runtime, 4);
@@ -8332,10 +8413,14 @@ mod tests {
         assert!(element(&runtime, "filter-list").is_some());
 
         runtime.update(|state, _| {
-            state.dispatch(UiAction::WorkerExited {
-                code: Some(1),
-                journal_exists: false,
-            });
+            let job = state.run.state().active_job().map(|job| job.id());
+            if let Some(job) = job {
+                state.dispatch(UiAction::WorkerExited {
+                    job,
+                    code: Some(1),
+                    journal_exists: false,
+                });
+            }
         });
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.shows_workbench());
@@ -8953,22 +9038,38 @@ mod tests {
     #[test]
     fn consecutive_worker_events_share_one_projection_batch() {
         let actions = [
-            UiAction::WorkerEvent(WorkerEvent::Ready),
-            UiAction::WorkerEvent(WorkerEvent::Progress(umayado_ui_model::eta::Progress {
-                decoded: SamplePos::new(16_000),
-                total: None,
-                replayed: false,
-            })),
+            UiAction::WorkerEvent {
+                job: JobId(1),
+                event: WorkerEvent::Ready,
+            },
+            UiAction::WorkerEvent {
+                job: JobId(1),
+                event: WorkerEvent::Progress(umayado_ui_model::eta::Progress {
+                    decoded: SamplePos::new(16_000),
+                    total: None,
+                    replayed: false,
+                }),
+            },
             UiAction::Pause,
-            UiAction::WorkerEvent(WorkerEvent::Refused("理由".to_owned())),
-            UiAction::WorkerEvent(WorkerEvent::Paused),
+            UiAction::WorkerEvent {
+                job: JobId(1),
+                event: WorkerEvent::Refused("理由".to_owned()),
+            },
+            UiAction::WorkerEvent {
+                job: JobId(1),
+                event: WorkerEvent::Paused,
+            },
             UiAction::DismissBanner,
         ];
         let groups = group_actions(actions);
         assert_eq!(groups.len(), 4);
-        assert!(matches!(&groups[0], ActionGroup::WorkerEvents(events) if events.len() == 2));
+        assert!(
+            matches!(&groups[0], ActionGroup::WorkerEvents { events, .. } if events.len() == 2)
+        );
         assert!(matches!(&groups[1], ActionGroup::Other(UiAction::Pause)));
-        assert!(matches!(&groups[2], ActionGroup::WorkerEvents(events) if events.len() == 2));
+        assert!(
+            matches!(&groups[2], ActionGroup::WorkerEvents { events, .. } if events.len() == 2)
+        );
         assert!(matches!(
             &groups[3],
             ActionGroup::Other(UiAction::DismissBanner)
@@ -9750,13 +9851,20 @@ mod tests {
         assert!(!runtime.state.listening.is_playing());
 
         runtime.update(|state, _| {
+            let job = state
+                .run
+                .state()
+                .active_job()
+                .map(|job| job.id())
+                .unwrap_or(JobId(1));
             let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
-            state.dispatch(UiAction::WorkerEvent(WorkerEvent::RegionHeard(
-                HeardRegion {
+            state.dispatch(UiAction::WorkerEvent {
+                job,
+                event: WorkerEvent::RegionHeard(HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("新しい行".to_owned()),
-                },
-            )));
+                }),
+            });
         });
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| state.receive_offset(old_id, ClockOffset(5_000)));
@@ -9833,7 +9941,10 @@ mod tests {
         );
         runtime.update(|state, _| {
             state.transient_error = Some("消えるエラー".to_owned());
-            state.dispatch(UiAction::WorkerEvent(WorkerEvent::Ready));
+            state.dispatch(UiAction::WorkerEvent {
+                job: JobId(1),
+                event: WorkerEvent::Ready,
+            });
         });
         settle_frames(&mut runtime, 4);
         assert!(element(&runtime, "playback-notice").is_some());
@@ -10781,20 +10892,28 @@ mod tests {
         });
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| {
+            let job = state
+                .run
+                .state()
+                .active_job()
+                .map(|job| job.id())
+                .unwrap_or(JobId(1));
             let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
-            state.dispatch(UiAction::WorkerEvent(WorkerEvent::RegionHeard(
-                HeardRegion {
+            state.dispatch(UiAction::WorkerEvent {
+                job,
+                event: WorkerEvent::RegionHeard(HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("新しい行".to_owned()),
-                },
-            )));
-            state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(
-                umayado_ui_model::protocol::Summary {
+                }),
+            });
+            state.dispatch(UiAction::WorkerEvent {
+                job,
+                event: WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
                     lines: 1,
                     length: SamplePos::new(32_000),
                     skipped: None,
-                },
-            )));
+                }),
+            });
         });
         settle_frames(&mut runtime, 30);
         let runs = body_runs(&mut runtime);

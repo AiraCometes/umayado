@@ -115,13 +115,17 @@ fn saved_done() -> SessionStatus {
 
 fn exited(code: i32) -> UiAction {
     UiAction::WorkerExited {
+        job: JobId(1),
         code: Some(code),
         journal_exists: true,
     }
 }
 
 fn says(event: WorkerEvent) -> UiAction {
-    UiAction::WorkerEvent(event)
+    UiAction::WorkerEvent {
+        job: JobId(1),
+        event,
+    }
 }
 
 fn after(actions: impl IntoIterator<Item = UiAction>) -> Run {
@@ -154,11 +158,7 @@ fn starting_spawns_a_worker_and_hands_it_the_job() {
     let mut run = Run::new();
     assert_eq!(
         run.handle(start()),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
     let stage = |run: &Run| run.state().active_job().map(|job| job.stage);
     assert_eq!(stage(&run), Some(Stage::LoadingModels));
@@ -172,11 +172,7 @@ fn starting_uses_the_journal_place_it_is_given() {
     let mut run = Run::new();
     assert_eq!(
         run.handle(UiAction::Start(Box::new(kept_spec()))),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(kept_spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
     assert_eq!(
         run.state().active_job().map(|job| &job.spec),
@@ -203,11 +199,7 @@ fn a_paused_job_goes_on_with_the_same_job() {
 
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
 }
 
@@ -234,7 +226,13 @@ fn a_killed_cancel_with_a_journal_discards_it_before_returning_idle() {
     run.handle(UiAction::Cancel);
     assert_eq!(
         run.handle(exited(0)),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -245,12 +243,13 @@ fn a_killed_cancel_with_a_journal_discards_it_before_returning_idle() {
 fn a_crash_before_the_journal_cannot_be_resumed() {
     let mut run = running();
     run.handle(UiAction::WorkerExited {
+        job: JobId(1),
         code: None,
         journal_exists: false,
     });
     assert_eq!(run.state().resumable_job(), None);
     assert_eq!(run.handle(UiAction::Resume), []);
-    assert_eq!(run.handle(start()).len(), 3);
+    assert_eq!(run.handle(start()).len(), 2);
 }
 
 #[test]
@@ -291,7 +290,13 @@ fn a_cancel_is_asked_for_once_and_then_forced_once() {
         assert_eq!(run.handle(UiAction::Cancel), []);
         assert_eq!(
             run.handle(exited(code)),
-            [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+            [
+                MAY_SLEEP,
+                RunEffect::DiscardJournal {
+                    job: Some(JobId(1)),
+                    spec: Box::new(spec())
+                }
+            ]
         );
         assert_eq!(run.state(), &RunState::Discarding(spec()));
         assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -316,7 +321,13 @@ fn a_cancel_timeout_force_kills_once_and_its_exit_discards_the_journal() {
         assert_eq!(run.handle(UiAction::Cancel), []);
         assert_eq!(
             run.handle(exited(code)),
-            [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+            [
+                MAY_SLEEP,
+                RunEffect::DiscardJournal {
+                    job: Some(JobId(1)),
+                    spec: Box::new(spec())
+                }
+            ]
         );
         assert_eq!(run.state(), &RunState::Discarding(spec()));
         assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -330,10 +341,17 @@ fn a_cancel_whose_worker_exits_without_a_journal_still_discards() {
     run.handle(UiAction::Cancel);
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: false,
         }),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -372,11 +390,7 @@ fn a_stale_cancel_timeout_from_an_older_job_does_not_kill_the_new_one() {
     assert_eq!(run.state(), &RunState::Paused(spec()));
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
     let second = run.state().active_job().map(|job| job.id()).unwrap();
     assert_ne!(first, second);
@@ -424,7 +438,13 @@ fn a_cancel_wins_over_a_pause_already_under_way() {
     run.handle(says(WorkerEvent::Paused));
     assert_eq!(
         run.handle(exited(0)),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -438,7 +458,10 @@ fn a_paused_job_can_be_given_up_without_a_worker() {
     run.handle(exited(0));
     assert_eq!(
         run.handle(UiAction::Cancel),
-        [RunEffect::DiscardJournal(spec())]
+        [RunEffect::DiscardJournal {
+            job: None,
+            spec: Box::new(spec()),
+        }]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -489,11 +512,7 @@ fn a_failed_discard_can_be_retried_or_set_up_again_and_says_the_reason() {
     );
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
     let mut failed = running();
     failed.handle(says(WorkerEvent::Paused));
@@ -504,11 +523,7 @@ fn a_failed_discard_can_be_retried_or_set_up_again_and_says_the_reason() {
     assert_eq!(failed.state(), &RunState::Idle);
     assert_eq!(
         failed.handle(start()),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
 }
 
@@ -549,11 +564,7 @@ fn an_opened_paused_session_resumes_with_its_own_journal() {
     assert_eq!(run.state().resumable_job(), Some(&saved_spec()));
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
 }
 
@@ -571,11 +582,7 @@ fn an_opened_failed_session_keeps_the_transcript_and_offers_resume_and_setup_aga
     );
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
     run.handle(says(WorkerEvent::Refused("また理由".to_owned())));
     run.handle(exited(0));
@@ -593,11 +600,7 @@ fn an_opened_failed_session_keeps_the_transcript_and_offers_resume_and_setup_aga
     expected.journal = JournalPlace::BesideOutput;
     assert_eq!(
         run.handle(UiAction::Start(Box::new(expected.clone()))),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
 }
 
@@ -621,11 +624,7 @@ fn an_opened_failed_session_without_a_journal_opens_the_setup_with_its_chosen_jo
     expected.journal = JournalPlace::BesideOutput;
     assert_eq!(
         run.handle(UiAction::Start(Box::new(expected.clone()))),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
 }
 
@@ -658,6 +657,7 @@ fn setup_again_only_leaves_a_failed_job_with_a_journal() {
 
     let mut fresh = running();
     fresh.handle(UiAction::WorkerExited {
+        job: JobId(1),
         code: None,
         journal_exists: false,
     });
@@ -758,13 +758,16 @@ fn only_cancel_discards_a_journal_from_an_open_saved_session() {
             !copy
                 .handle(action)
                 .iter()
-                .any(|effect| matches!(effect, RunEffect::DiscardJournal(_)))
+                .any(|effect| matches!(effect, RunEffect::DiscardJournal { .. }))
         );
     }
     let mut cancelled = run.clone();
     assert_eq!(
         cancelled.handle(UiAction::Cancel),
-        [RunEffect::DiscardJournal(saved_spec())]
+        [RunEffect::DiscardJournal {
+            job: None,
+            spec: Box::new(saved_spec())
+        }]
     );
     assert_eq!(cancelled.state(), &RunState::Discarding(saved_spec()));
 }
@@ -775,6 +778,7 @@ fn unexpected_cancelled_event_while_running_respects_journal_presence() {
     run.handle(says(WorkerEvent::Cancelled));
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: false,
         }),
@@ -786,10 +790,17 @@ fn unexpected_cancelled_event_while_running_respects_journal_presence() {
     run.handle(says(WorkerEvent::Cancelled));
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: true,
         }),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
 }
@@ -834,6 +845,7 @@ fn action() -> impl Strategy<Value = UiAction> {
         Just(says(WorkerEvent::Refused(String::new()))),
         (any::<Option<i32>>(), any::<bool>()).prop_map(|(code, journal_exists)| {
             UiAction::WorkerExited {
+                job: JobId(1),
                 code,
                 journal_exists,
             }
@@ -849,29 +861,40 @@ proptest! {
         actions in proptest::collection::vec(action(), 0..if cfg!(miri) { 8 } else { 60 }),
     ) {
         let mut run = Run::new();
-        let (mut alive, mut awake, mut cancel_seen) = (false, false, false);
+        let (mut alive, mut awake, mut cancel_seen) = (None, false, false);
         for action in actions {
             if matches!(
                 &action,
-                UiAction::Cancel | UiAction::WorkerEvent(WorkerEvent::Cancelled)
+                UiAction::Cancel
+                    | UiAction::WorkerEvent {
+                        event: WorkerEvent::Cancelled,
+                        ..
+                    }
             ) {
                 cancel_seen = true;
             }
-            if matches!(&action, UiAction::WorkerExited { .. }) {
-                alive = false;
+            let mut exited_job = None;
+            if let UiAction::WorkerExited { job, .. } = &action
+                && alive == Some(*job)
+            {
+                alive = None;
+                exited_job = Some(*job);
             }
             for effect in run.handle(action) {
                 match effect {
-                    RunEffect::SpawnWorker(_) => {
-                        prop_assert!(!alive, "a second worker");
-                        alive = true;
+                    RunEffect::SpawnWorker(job) => {
+                        prop_assert!(alive.is_none(), "a second worker");
+                        alive = Some(job);
                     }
                     RunEffect::SendCommand(_) | RunEffect::ForceKillWorker => {
-                        prop_assert!(alive, "nobody to tell");
+                        prop_assert!(alive.is_some(), "nobody to tell");
                     }
-                    RunEffect::DiscardJournal(_) => {
+                    RunEffect::DiscardJournal { job, .. } => {
                         prop_assert!(cancel_seen, "a journal was discarded without a cancel");
-                        prop_assert!(!alive, "nobody to discard for");
+                        prop_assert!(
+                            job.is_none() || job == exited_job,
+                            "a journal was discarded for another job"
+                        );
                     }
                     RunEffect::SetSleepInhibit(inhibit) => {
                         prop_assert_ne!(inhibit, awake);
@@ -879,8 +902,8 @@ proptest! {
                     }
                 }
             }
-            prop_assert_eq!(run.state().active_job().is_some(), alive);
-            prop_assert_eq!(awake, alive);
+            prop_assert_eq!(run.state().active_job().map(|job| job.id()), alive);
+            prop_assert_eq!(awake, alive.is_some());
         }
     }
 
@@ -894,6 +917,7 @@ fn a_cancel_refused_without_a_journal_is_not_resumable() {
     run.handle(says(WorkerEvent::Refused("理由".to_owned())));
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: false,
         }),

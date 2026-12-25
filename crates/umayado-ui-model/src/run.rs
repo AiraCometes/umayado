@@ -38,10 +38,14 @@ pub enum UiAction {
     /// The host's deadline for a cooperative cancel passed. Kills the worker
     /// if it is still the job that was stopping.
     CancelTimedOut(JobId),
-    WorkerEvent(WorkerEvent),
+    WorkerEvent {
+        job: JobId,
+        event: WorkerEvent,
+    },
     /// The worker is gone, or could not be started. The supervisor sends this
     /// after the last event it could read from the pipe.
     WorkerExited {
+        job: JobId,
         code: Option<i32>,
         journal_exists: bool,
     },
@@ -55,7 +59,10 @@ pub enum RunEffect {
     SpawnWorker(JobId),
     SendCommand(HostCommand),
     ForceKillWorker,
-    DiscardJournal(JobSpec),
+    DiscardJournal {
+        job: Option<JobId>,
+        spec: Box<JobSpec>,
+    },
     SetSleepInhibit(bool),
 }
 
@@ -189,7 +196,9 @@ impl RunState {
             Self::Cancelling { job, .. } => (job, true),
             other => return (other, Vec::new()),
         };
-        let ActiveJob { spec, ending, .. } = job;
+        let ActiveJob {
+            id, spec, ending, ..
+        } = job;
         if cancelled {
             return match ending {
                 Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
@@ -202,7 +211,10 @@ impl RunState {
                     Vec::new(),
                 ),
                 _ => {
-                    let discard = RunEffect::DiscardJournal(spec.clone());
+                    let discard = RunEffect::DiscardJournal {
+                        job: Some(id),
+                        spec: Box::new(spec.clone()),
+                    };
                     (Self::Discarding(spec), vec![discard])
                 }
             };
@@ -211,7 +223,10 @@ impl RunState {
             Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
             Some(Ending::Cancelled) if !journal_exists => (Self::Idle, Vec::new()),
             Some(Ending::Cancelled) => {
-                let discard = RunEffect::DiscardJournal(spec.clone());
+                let discard = RunEffect::DiscardJournal {
+                    job: Some(id),
+                    spec: Box::new(spec.clone()),
+                };
                 (Self::Discarding(spec), vec![discard])
             }
             Some(Ending::Paused) => (Self::Paused(spec), Vec::new()),
@@ -312,16 +327,22 @@ impl Run {
             },
             UiAction::Cancel => (self.cancel(), false),
             UiAction::CancelTimedOut(id) => (self.cancel_timed_out(id), false),
-            UiAction::WorkerEvent(event) => {
-                if let Some(job) = self.state.active_job_mut() {
-                    hear(job, event);
+            UiAction::WorkerEvent { job, event } => {
+                if let Some(active) = self.state.active_job_mut()
+                    && active.id == job
+                {
+                    hear(active, event);
                 }
                 (Vec::new(), false)
             }
             UiAction::WorkerExited {
+                job,
                 code,
                 journal_exists,
             } => {
+                if self.state.active_job().map(|active| active.id) != Some(job) {
+                    return (Vec::new(), false);
+                }
                 let was_active = self.state.active_job().is_some();
                 let (state, effects) = mem::take(&mut self.state).after_exit(code, journal_exists);
                 self.state = state;
@@ -439,14 +460,11 @@ impl Run {
         let id = JobId(self.next_job_id);
         self.state = RunState::Running(ActiveJob {
             id,
-            spec: spec.clone(),
+            spec,
             stage: Stage::LoadingModels,
             ending: None,
         });
-        vec![
-            RunEffect::SpawnWorker(id),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec))),
-        ]
+        vec![RunEffect::SpawnWorker(id)]
     }
 
     fn cancel(&mut self) -> Vec<RunEffect> {
@@ -461,7 +479,10 @@ impl Run {
             RunState::Cancelling { job, cancellation } => self.kill(job, cancellation),
             RunState::Paused(spec) => {
                 self.state = RunState::Discarding(spec.clone());
-                vec![RunEffect::DiscardJournal(spec)]
+                vec![RunEffect::DiscardJournal {
+                    job: None,
+                    spec: Box::new(spec),
+                }]
             }
             other => self.stay(other),
         }
