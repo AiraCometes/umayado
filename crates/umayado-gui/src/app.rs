@@ -2258,12 +2258,6 @@ impl UiState {
         }
         if running {
             self.view = InView::Session(id.clone());
-            let rows = self
-                .live
-                .get(id)
-                .map(|live| live.transcript().rows().to_vec())
-                .unwrap_or_default();
-            let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
             let place = self
                 .replay_place
                 .get(id)
@@ -2273,23 +2267,9 @@ impl UiState {
                 self.replay_place.insert(id.clone(), place);
             }
             self.read = TranscriptProjection::new(mode);
-            let selected = place.and_then(|place| place.selected);
-            self.selected = selected.filter(|row| has_row(row));
-            let scroll = place.and_then(|place| place.scroll);
-            self.pending_scroll = match scroll {
-                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
-                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
-                    Some(PendingScroll::Reveal(row))
-                }
-                Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => None,
-                None => self.pending_scroll.or_else(|| {
-                    selected
-                        .filter(|row| has_row(row))
-                        .map(PendingScroll::Reveal)
-                }),
-            };
-            self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
+            self.selected = None;
             self.refresh_shown();
+            self.restore_running_place_ready(id);
             self.sync_setup_panel(false);
         } else if waiting {
             self.view = InView::Session(id.clone());

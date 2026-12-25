@@ -3923,3 +3923,50 @@ fn pausing_changing_the_number_and_resuming_keeps_the_saved_threads() {
         std::num::NonZeroU32::new(2).unwrap()
     );
 }
+
+#[test]
+fn new_rows_of_a_resumed_session_do_not_pull_the_reader_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let id = library
+        .create(stored_session(
+            SessionStatus::Interrupted {
+                reached: SamplePos::new(32_000),
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        ))
+        .unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.write(&library.journal_path(&id));
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    let first = state.transcript().rows()[0].id;
+    state.selected = Some(first);
+    state.pending_scroll = Some(PendingScroll::Top(first));
+    state.resume_session(&id);
+    let job = job_of_session(&state, &id).unwrap();
+    let hear = |state: &mut UiState, start: u64, text: &str| {
+        state.worker_event(
+            job,
+            WorkerEvent::RegionHeard(HeardRegion {
+                span: span(start, start + 16_000),
+                heard: umayado_core::speakers::Recognition::from(text.to_owned()),
+            }),
+        );
+    };
+    hear(&mut state, 0, "前");
+    hear(&mut state, 16_000, "後");
+    // The view has scrolled there, and the reader moves on.
+    state.pending_scroll = None;
+    state.selected = None;
+    hear(&mut state, 32_000, "新しい行");
+    assert_eq!(state.pending_scroll, None, "the view is pulled back");
+    assert_eq!(state.selected, None, "the old row is chosen again");
+}

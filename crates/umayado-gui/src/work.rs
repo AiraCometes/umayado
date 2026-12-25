@@ -69,26 +69,27 @@ impl UiState {
         }
     }
 
+    /// Applies each part of the kept place once, when its row has arrived.
     pub(crate) fn restore_running_place_ready(&mut self, id: &SessionId) {
         if self.open_session_id() != Some(id) {
             return;
         }
-        let Some(place) = self.replay_place.get(id).copied() else {
+        let Some(mut place) = self.replay_place.remove(id) else {
             return;
         };
         let (selected, scroll) = {
             let rows = self.transcript().rows();
             let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
-            let selected = self.selected.or_else(|| place.selected.filter(&has_row));
-            let scroll = self.pending_scroll.or_else(|| match place.scroll {
-                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
-                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
-                    Some(PendingScroll::Reveal(row))
-                }
-                _ => None,
-            });
-            (selected, scroll)
+            (
+                place.selected.take_if(|row| has_row(row)),
+                place.scroll.take_if(|scroll| match scroll {
+                    PendingScroll::Top(row) | PendingScroll::Reveal(row) => has_row(row),
+                }),
+            )
         };
+        if place.selected.is_some() || place.scroll.is_some() {
+            self.replay_place.insert(id.clone(), place);
+        }
         if self.selected.is_none() && selected.is_some() {
             self.selected = selected;
             self.refresh_shown();
@@ -438,15 +439,13 @@ impl UiState {
             self.replay_place.remove(session_id);
             return;
         }
-        let place = self
-            .replay_place
-            .remove(session_id)
-            .unwrap_or(ReadingPlace {
-                selected: self.selected,
-                scroll: self
-                    .pending_scroll
-                    .or_else(|| self.topmost_visible_row().map(PendingScroll::Top)),
-            });
+        let kept = self.replay_place.remove(session_id);
+        let place = ReadingPlace {
+            selected: kept.and_then(|place| place.selected),
+            scroll: kept
+                .and_then(|place| place.scroll)
+                .or_else(|| self.current_scroll_place()),
+        };
         let Some(session) = self.saved_session(session_id).cloned() else {
             return;
         };
