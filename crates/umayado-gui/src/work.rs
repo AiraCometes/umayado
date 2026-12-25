@@ -28,18 +28,43 @@ impl UiState {
             })
             .unwrap_or_default();
         let compare_key = |path: &Path| path.to_string_lossy().replace('\\', "/").to_lowercase();
+        let resolved_folder: std::cell::OnceCell<Option<PathBuf>> = std::cell::OnceCell::new();
         free_output_name(wanted, |candidate| {
             let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
                 return true;
             };
-            if files.contains(&name.to_lowercase()) {
+            let name_key = name.to_lowercase();
+            if files.contains(&name_key) {
                 return true;
             }
-            let key = compare_key(candidate);
             self.sessions.sessions().iter().any(|stored| {
-                Some(&stored.id) != redo
-                    && !matches!(stored.session.status, SessionStatus::Done { .. })
-                    && compare_key(Path::new(&stored.session.output)) == key
+                if Some(&stored.id) == redo
+                    || matches!(stored.session.status, SessionStatus::Done { .. })
+                {
+                    return false;
+                }
+                let stored_path = Path::new(&stored.session.output);
+                let Some(stored_name) = stored_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_lowercase)
+                else {
+                    return compare_key(candidate) == compare_key(stored_path);
+                };
+                if stored_name != name_key {
+                    return false;
+                }
+                if let Some(candidate_folder) = resolved_folder
+                    .get_or_init(|| std::fs::canonicalize(&folder).ok())
+                    .as_ref()
+                    && let Some(stored_folder) = stored_path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .and_then(|parent| std::fs::canonicalize(parent).ok())
+                {
+                    return *candidate_folder == stored_folder;
+                }
+                compare_key(candidate) == compare_key(stored_path)
             })
         })
     }

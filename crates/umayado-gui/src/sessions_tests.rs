@@ -4686,6 +4686,58 @@ fn leaving_and_returning_during_replay_keeps_the_visible_rows_still() {
 }
 
 #[test]
+fn setup_again_reserves_the_same_txt_through_an_aliased_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = paused_with_two_rows(&root, temp.path(), "会議", 10);
+    open_library(&root)
+        .update(&id, |session| {
+            session.status = SessionStatus::Failed {
+                failure: Failure::Refused("理由".to_owned()),
+                reached: SamplePos::new(32_000),
+                settled: SamplePos::ZERO,
+            };
+        })
+        .unwrap();
+    let nested = temp.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    let alias = nested.join("..");
+    assert_eq!(
+        fs::canonicalize(&alias).unwrap(),
+        fs::canonicalize(temp.path()).unwrap()
+    );
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.set_at_once(Limit::new(2).unwrap());
+    state.open_session(&id);
+    state.setup_again();
+    assert_eq!(setup_output_name(&state), "会議 (2).txt");
+    state.change_output_folder(alias);
+    state.output_name_edit.replace_text("会議.txt".to_owned());
+    state.start_from_panel(&mut Tx::default());
+    assert_ne!(state.open_session_id(), Some(&id));
+    state.resume_session(&id);
+
+    let paths: Vec<PathBuf> = shared
+        .lock()
+        .unwrap()
+        .specs
+        .iter()
+        .map(|spec| {
+            let path = spec.output.as_path();
+            fs::canonicalize(path.parent().unwrap())
+                .unwrap()
+                .join(path.file_name().unwrap())
+        })
+        .collect();
+    assert_eq!(paths.len(), 2);
+    let names: Vec<String> = paths.iter().map(|path| display_file_name(path)).collect();
+    assert_eq!(names, ["会議 (2).txt", "会議.txt"]);
+    assert_ne!(paths[0], paths[1]);
+}
+
+#[test]
 fn playing_a_row_cancels_a_scheduled_scroll_restore() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
