@@ -3146,12 +3146,7 @@ impl UiState {
         else {
             return;
         };
-        let mut labels = self.records.labels().clone();
-        let old_name = labels.name_of(&id).to_owned();
-        if let Err(error) = labels.rename(&id, &text) {
-            self.set_label_dialog_error(LabelErrorTarget::Label(id), error.japanese().to_owned());
-            return;
-        }
+        let old_name = self.records.labels().name_of(&id).to_owned();
         let trimmed = text.trim().to_owned();
         if old_name == trimmed {
             self.clear_label_dialog_error(LabelErrorTarget::Label(id));
@@ -3180,23 +3175,17 @@ impl UiState {
 
     pub(crate) fn commit_label_add(&mut self, tx: &mut Tx) {
         let text = self.label_add_edit.text.clone();
-        let mut labels = self.records.labels().clone();
-        match labels.add(&text) {
-            Err(error) => {
-                self.set_label_dialog_error(LabelErrorTarget::Add, error.japanese().to_owned());
+        match self.records.add_label(&text) {
+            Err(error) => self.set_label_dialog_error(LabelErrorTarget::Add, error),
+            Ok((id, _)) => {
+                self.clear_label_dialog_error(LabelErrorTarget::Add);
+                self.label_add_edit.replace_text("");
+                self.label_edits
+                    .push((id, TextEdit::new(text.trim().to_owned())));
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                tx.focus_when_shown("label-add", true);
             }
-            Ok(_) => match self.records.add_label(&text) {
-                Err(error) => self.set_label_dialog_error(LabelErrorTarget::Add, error),
-                Ok((id, _)) => {
-                    self.clear_label_dialog_error(LabelErrorTarget::Add);
-                    self.label_add_edit.replace_text("");
-                    self.label_edits
-                        .push((id, TextEdit::new(text.trim().to_owned())));
-                    self.bump_shelf();
-                    self.flow.invalidate_rest();
-                    tx.focus_when_shown("label-add", true);
-                }
-            },
         }
         tx.instant();
     }
@@ -3370,12 +3359,6 @@ impl UiState {
     }
 
     fn finish_remove_label(&mut self, id: LabelId, to: LabelId, tx: &mut Tx) {
-        let mut labels = self.records.labels().clone();
-        if let Err(error) = labels.remove(&id, &to) {
-            self.set_label_dialog_error(LabelErrorTarget::Label(id), error.japanese().to_owned());
-            tx.instant();
-            return;
-        }
         match self.records.remove_label(&id, &to) {
             Err(error) => {
                 self.set_label_dialog_error(LabelErrorTarget::Label(id), error);
