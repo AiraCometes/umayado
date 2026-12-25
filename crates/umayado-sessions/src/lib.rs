@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use umayado_ui_model::projection::{Mode, TranscriptProjection};
 use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError, SessionStatus,
+    decode_queue, encode_queue,
 };
 
 // Saved format: the shipped app reads and writes these names unchanged.
@@ -18,6 +19,8 @@ const RECORD_LOCK: &str = "record.lock";
 const LABELS_FILE: &str = "labels";
 const LABELS_LOCK: &str = "labels.lock";
 const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
+const QUEUE_FILE: &str = "queue";
+const QUEUE_DAMAGED_PREFIX: &str = "queue.damaged-";
 const TOMBSTONE_PREFIX: &str = ".deleting-";
 const CANCEL_FILE: &str = "cancel";
 const RECORDS_ENV: &str = "UMAYADO_RECORDS";
@@ -125,6 +128,13 @@ pub struct StoredSession {
 pub struct UnreadableFolder {
     pub folder: String,
     pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueRead {
+    Order(Vec<SessionId>),
+    Missing,
+    Unreadable,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -240,6 +250,58 @@ impl Library {
 
     fn labels_path(&self) -> PathBuf {
         self.root.join(LABELS_FILE)
+    }
+
+    fn queue_path(&self) -> PathBuf {
+        self.root.join(QUEUE_FILE)
+    }
+
+    fn keep_damaged_queue(&self, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
+        let mut serial = 1_u64;
+        loop {
+            let path = self.root.join(format!("{QUEUE_DAMAGED_PREFIX}{serial}"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    return Ok(path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    serial = serial.checked_add(1).ok_or_else(|| {
+                        LibraryError::Io(io::Error::other("no free name for damaged queue"))
+                    })?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn queue(&self) -> QueueRead {
+        let path = self.queue_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return QueueRead::Missing,
+            Err(_) => return QueueRead::Unreadable,
+        };
+        let decoded = std::str::from_utf8(&bytes)
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue);
+        match decoded {
+            Ok(order) => QueueRead::Order(order),
+            Err(_) => {
+                if self.keep_damaged_queue(&bytes).is_ok() {
+                    let _ = fs::remove_file(&path);
+                    let _ = sync_directory(&self.root);
+                }
+                QueueRead::Unreadable
+            }
+        }
+    }
+
+    pub fn save_queue(&self, order: &[SessionId]) -> Result<(), LibraryError> {
+        write_atomic(&self.queue_path(), encode_queue(order).as_bytes())?;
+        Ok(())
     }
 
     fn read_labels_raw(&self) -> Result<LabelsRead, LibraryError> {

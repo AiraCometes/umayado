@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use umayado_core::SamplePos;
@@ -419,6 +420,8 @@ pub struct Session {
     pub length: Option<SamplePos>,
     pub label: LabelId,
     pub archived: bool,
+    pub threads: Option<NonZeroU32>,
+    pub unseen: bool,
     pub last_viewed_row: Option<RowKey>,
     pub last_top_row: Option<RowKey>,
     pub status: SessionStatus,
@@ -447,6 +450,8 @@ impl Session {
             length: None,
             label,
             archived: false,
+            threads: None,
+            unseen: false,
             last_viewed_row: None,
             last_top_row: None,
             status: SessionStatus::Interrupted {
@@ -487,6 +492,10 @@ impl Session {
         push_line(&mut body, "length", &length);
         push_line(&mut body, "label", &self.label.value().to_string());
         push_line(&mut body, "archived", bool_word(self.archived));
+        if let Some(threads) = self.threads {
+            push_line(&mut body, "threads", &threads.get().to_string());
+        }
+        push_line(&mut body, "unseen", bool_word(self.unseen));
         let (row_present, region, line) = match self.last_viewed_row {
             Some(row) => ("true", row.region.to_string(), row.line.to_string()),
             None => ("false", String::new(), String::new()),
@@ -606,6 +615,20 @@ impl Session {
         };
         let label = LabelId::new(take_number(&mut fields, "label")?);
         let archived = take_bool(&mut fields, "archived")?;
+        let threads = match fields.remove("threads") {
+            None => None,
+            Some(text) => Some(
+                parse_u64(text)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .and_then(NonZeroU32::new)
+                    .ok_or(SessionError::Damaged)?,
+            ),
+        };
+        let unseen = match fields.remove("unseen") {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(SessionError::Damaged),
+        };
         let row_present = take_bool(&mut fields, "last_row.present")?;
         let region_text = take(&mut fields, "last_row.region")?;
         let line_text = take(&mut fields, "last_row.line")?;
@@ -707,11 +730,55 @@ impl Session {
             length,
             label,
             archived,
+            threads,
+            unseen,
             last_viewed_row,
             last_top_row,
             status,
         })
     }
+}
+
+/// The waiting order, saved as a whole file in the same form as `labels`.
+#[must_use]
+pub fn encode_queue(order: &[SessionId]) -> String {
+    let mut body = String::new();
+    push_line(&mut body, "version", "1");
+    push_line(&mut body, "count", &order.len().to_string());
+    for (index, id) in order.iter().enumerate() {
+        push_line(&mut body, &format!("id.{index}"), id.as_str());
+    }
+    sign(body)
+}
+
+/// Reads the waiting order written by [`encode_queue`].
+///
+/// # Errors
+///
+/// Returns [`SessionError::Damaged`] for damaged text or repeated ids, and
+/// [`SessionError::UnsupportedVersion`] for another format version.
+pub fn decode_queue(text: &str) -> Result<Vec<SessionId>, SessionError> {
+    let (body, _) = split_signed(text).map_err(|()| SessionError::Damaged)?;
+    let mut fields = parse_fields(body).map_err(|()| SessionError::Damaged)?;
+    match take(&mut fields, "version")? {
+        "1" => {}
+        _ => return Err(SessionError::UnsupportedVersion),
+    }
+    let count = parse_usize(take(&mut fields, "count")?).ok_or(SessionError::Damaged)?;
+    let mut seen = BTreeSet::new();
+    let mut order = Vec::new();
+    for index in 0..count {
+        let text = take(&mut fields, &format!("id.{index}"))?;
+        let id = SessionId::parse(text).map_err(|_| SessionError::Damaged)?;
+        if !seen.insert(id.clone()) {
+            return Err(SessionError::Damaged);
+        }
+        order.push(id);
+    }
+    if fields.keys().any(|key| key.starts_with("id.")) {
+        return Err(SessionError::Damaged);
+    }
+    Ok(order)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

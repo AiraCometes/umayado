@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod eta;
+pub mod jobs;
 pub mod layout;
 pub mod listen;
 pub mod projection;

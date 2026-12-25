@@ -8,6 +8,7 @@ examine_globs = [
   "crates/umayado-core/src/speakers.rs",
   "crates/umayado/src/resume.rs",
   "crates/umayado-ui-model/src/eta.rs",
+  "crates/umayado-ui-model/src/jobs.rs",
   "crates/umayado-ui-model/src/layout.rs",
   "crates/umayado-ui-model/src/listen.rs",
   "crates/umayado-ui-model/src/projection.rs",

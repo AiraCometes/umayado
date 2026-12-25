@@ -5,6 +5,7 @@
 //! payload that is not exactly one message is refused.
 
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use umayado_core::speakers::{Recognition, Token, Turn};
@@ -87,6 +88,7 @@ pub struct JobSpec {
     pub input: JobPath,
     pub output: JobPath,
     pub models: ModelSelection,
+    pub threads: NonZeroU32,
     pub journal: JournalPlace,
 }
 
@@ -277,6 +279,8 @@ impl<M: Message> FrameDecoder<M> {
 }
 
 mod wire {
+    use std::num::NonZeroU32;
+
     use super::{
         HeardRegion, HostCommand, Invalid, JobPath, JobSpec, JournalPlace, ModelChoice,
         ModelSelection, Progress, Recognition, SamplePos, SettledTurns, SkippedAudio, Span,
@@ -330,9 +334,19 @@ mod wire {
             }
         )*};
     }
+    impl Wire for NonZeroU32 {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.get().write(out)
+        }
+
+        fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
+            NonZeroU32::new(u32::read(bytes)?).ok_or(Invalid::Value)
+        }
+    }
+
     fields! {
         ModelSelection { asr, vad, diarization }
-        JobSpec { input, output, models, journal }
+        JobSpec { input, output, models, threads, journal }
         Progress { decoded, total, replayed }
         HeardRegion { span, heard }
         SettledTurns { turns, watermark }

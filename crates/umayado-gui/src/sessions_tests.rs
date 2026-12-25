@@ -433,6 +433,7 @@ fn cancel_deletes_the_session_folder_even_with_models_and_recording_gone() {
         vad: Some("vad".to_owned()),
         diarize: false,
         diarizer: None,
+        at_once: umayado_ui_model::settings::Limit::default(),
     };
     state.models_scan = Ok(ModelOptions {
         asr: vec![ModelOption {
@@ -583,6 +584,7 @@ fn open_done_session_shows_finished_rows_and_progress() {
                 input: JobPath::try_from(audio.clone()).unwrap(),
                 output: JobPath::try_from(temp.path().join("out.txt")).unwrap(),
                 models: plain_models().0,
+                threads: umayado::app::worker_threads(),
                 journal: JournalPlace::Kept(JobPath::try_from(library.journal_path(&id)).unwrap()),
             },
             summary: Summary {

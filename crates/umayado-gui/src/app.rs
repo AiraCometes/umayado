@@ -728,6 +728,7 @@ fn demo_job(options: &ModelOptions) -> JobSettings {
         vad: options.vad.first().map(|option| option.id.clone()),
         diarize: true,
         diarizer: options.diarization.first().map(|option| option.id.clone()),
+        at_once: umayado_ui_model::settings::Limit::default(),
     }
 }
 
@@ -785,7 +786,7 @@ impl UiState {
         let mut state = Self {
             handle,
             host,
-            run: Run::new(),
+            run: Run::new().with_threads(umayado::app::worker_threads()),
             projection: TranscriptProjection::new(Mode::Diarized),
             speaker_filter: SpeakerFilter::default(),
             filter_menu_open: false,

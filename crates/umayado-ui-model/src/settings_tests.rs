@@ -55,6 +55,7 @@ fn settings() -> impl Strategy<Value = Settings> {
         proptest::option::of(clean_text()),
         any::<bool>(),
         proptest::option::of(clean_text()),
+        (1_u8..=8).prop_map(|value| Limit::new(value).unwrap_or_default()),
         proptest::sample::select(ViewPreset::ALL.to_vec()),
         proptest::sample::select([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].to_vec()),
         proptest::sample::select(PaletteId::ALL.to_vec()),
@@ -69,6 +70,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                 vad,
                 diarize,
                 diarizer,
+                at_once,
                 preset,
                 mode,
                 palette,
@@ -83,6 +85,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                         vad,
                         diarize,
                         diarizer,
+                        at_once,
                     },
                     view: ViewSettings {
                         preset,
@@ -104,6 +107,7 @@ fn defaults_are_taku_system_standard_and_diarize_on() {
     assert_eq!(settings.job.vad, None);
     assert!(settings.job.diarize);
     assert_eq!(settings.job.diarizer, None);
+    assert_eq!(settings.job.at_once.get(), 1);
     assert_eq!(settings.view.preset, ViewPreset::Taku);
     assert_eq!(settings.view.theme.mode, ThemeMode::System);
     assert_eq!(settings.view.theme.palette, PaletteId::Standard);
@@ -202,9 +206,37 @@ fn an_unknown_key_an_unknown_word_and_bad_values_give_defaults() {
 
     let bad = Settings::decode(
         "preset=標準\nmode=bright\npalette=unknown\njk_direction=sideways\ndiarize=yes\n\
-         font_size=11\nline_height=201\nasr=\nvad=\ndiarizer=\nfont_family=\n",
+         at_once=0\nfont_size=11\nline_height=201\nasr=\nvad=\ndiarizer=\nfont_family=\n",
     );
     assert_eq!(bad, Settings::default());
+    for text in [
+        "",
+        "at_once=\n",
+        "at_once=0\n",
+        "at_once=9\n",
+        "at_once=256\n",
+        "at_once=2.0\n",
+        "at_once=+2\n",
+        "at_once=02\n",
+        "at_once= 2\n",
+        "at_once=二\n",
+    ] {
+        assert_eq!(Settings::decode(text).job.at_once.get(), 1, "{text:?}");
+    }
+    for value in 1..=8_u8 {
+        let text = format!("at_once={value}\n");
+        let decoded = Settings::decode(&text);
+        assert_eq!(decoded.job.at_once.get(), usize::from(value), "{text:?}");
+        let settings = Settings {
+            job: JobSettings {
+                at_once: Limit::new(value).expect("limit"),
+                ..JobSettings::default()
+            },
+            ..Settings::default()
+        };
+        assert!(settings.encode().contains(&text));
+        assert_eq!(Settings::decode(&settings.encode()), settings);
+    }
     assert_eq!(
         Settings::decode("preset=taidan\n").jk_direction,
         JkDirection::JUpKDown
@@ -269,6 +301,7 @@ fn empty_values_are_not_written_and_read_as_missing() {
             vad: None,
             diarize: true,
             diarizer: Some(String::new()),
+            at_once: Limit::default(),
         },
         view: ViewSettings::default(),
         jk_direction: JkDirection::default(),
@@ -331,6 +364,7 @@ fn values_with_a_line_break_are_not_written() {
             vad: Some("vad".to_owned()),
             diarize: false,
             diarizer: Some("carriage\rreturn".to_owned()),
+            at_once: Limit::default(),
         },
         view: ViewSettings {
             preset: ViewPreset::Taidan,
@@ -366,6 +400,7 @@ fn a_diarizer_survives_an_off_and_on_round_trip() {
         vad: Some("vad".to_owned()),
         diarize: false,
         diarizer: Some("speaker-model".to_owned()),
+        at_once: Limit::default(),
     };
     let settings = Settings {
         job: job.clone(),
@@ -394,6 +429,7 @@ fn a_remembered_model_stays_when_it_is_installed() {
         vad: Some("v".to_owned()),
         diarize: true,
         diarizer: Some("d2".to_owned()),
+        at_once: Limit::default(),
     };
     let installed = installed(&["a", "b", "c"], &["v", "w"], &["d1", "d2"]);
     assert_eq!(job.settled(Slot::Asr, &installed), Some("b"));
@@ -419,6 +455,7 @@ fn without_a_remembered_model_only_a_single_installed_one_is_taken() {
         vad: Some("gone".to_owned()),
         diarize: true,
         diarizer: Some("gone".to_owned()),
+        at_once: Limit::default(),
     };
     assert_eq!(stale.settle(&many), ModelPlan::Missing(Slot::Asr));
     assert_eq!(stale.settle(&many_vad), ModelPlan::Missing(Slot::Vad));
@@ -500,8 +537,25 @@ proptest! {
     }
 
     #[test]
+    fn any_text_reads_as_a_limit_and_only_plain_digits_change_it(text in any::<String>()) {
+        let limit = Limit::parse(&text);
+        prop_assert!((1..=8).contains(&limit.get()));
+        let plain = text.len() == 1 && text.as_bytes()[0].is_ascii_digit();
+        if !plain || text == "0" || text == "9" {
+            prop_assert_eq!(limit.get(), 1, "{:?}", text);
+        } else {
+            prop_assert_eq!(limit.get(), usize::from(text.as_bytes()[0] - b'0'));
+        }
+        prop_assert_eq!(limit.step(1).get(), (limit.get() + 1).min(8));
+        prop_assert_eq!(limit.step(-1).get(), limit.get().saturating_sub(1).max(1));
+        prop_assert_eq!(limit.step(i8::MAX).get(), 8);
+        prop_assert_eq!(limit.step(i8::MIN).get(), 1);
+    }
+
+    #[test]
     fn garbage_reads_as_usable_settings(text in proptest::collection::vec(any::<char>(), 0..80).prop_map(|chars| chars.into_iter().collect::<String>())) {
         let decoded = Settings::decode(&text);
+        prop_assert!((1..=8).contains(&decoded.job.at_once.get()));
         prop_assert!(decoded.view.font.size_px() >= FontConfig::MIN_SIZE_PX);
         prop_assert!(decoded.view.font.size_px() <= FontConfig::MAX_SIZE_PX);
         prop_assert!(decoded.view.font.line_height_percent() >= FontConfig::MIN_LINE_HEIGHT_PERCENT);

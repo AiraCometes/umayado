@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -98,6 +99,7 @@ pub fn transcribe_with(
             dll,
             control: None,
             observer: None,
+            threads: Engine::worker_threads(),
         },
         progress,
     )? {
@@ -197,6 +199,41 @@ pub fn transcribe_streaming(
     control: &JobControl,
     events: &mut dyn FnMut(WorkerEvent),
 ) -> Result<StreamOutcome, Refusal> {
+    transcribe_streaming_job(
+        StreamingJob {
+            input,
+            models,
+            output,
+            journal,
+            threads: Engine::worker_threads(),
+        },
+        dll,
+        control,
+        events,
+    )
+}
+
+pub(crate) struct StreamingJob<'a> {
+    pub input: &'a Path,
+    pub models: Models,
+    pub output: &'a Path,
+    pub journal: &'a JournalPlace,
+    pub threads: i32,
+}
+
+pub(crate) fn transcribe_streaming_job(
+    job: StreamingJob<'_>,
+    dll: &Path,
+    control: &JobControl,
+    events: &mut dyn FnMut(WorkerEvent),
+) -> Result<StreamOutcome, Refusal> {
+    let StreamingJob {
+        input,
+        models,
+        output,
+        journal,
+        threads,
+    } = job;
     let reporter = Reporter {
         events: RefCell::new(events),
         replayed: Cell::new(false),
@@ -218,6 +255,7 @@ pub fn transcribe_streaming(
             dll,
             control: Some(control),
             observer: Some(&reporter),
+            threads,
         },
         &mut progress,
     )
@@ -264,6 +302,14 @@ impl StreamObserver for Reporter<'_> {
         self.control
             .is_some_and(|control| control.requested().is_some())
     }
+}
+
+#[must_use]
+pub fn worker_threads() -> NonZeroU32 {
+    u32::try_from(Engine::worker_threads())
+        .ok()
+        .and_then(NonZeroU32::new)
+        .unwrap_or(NonZeroU32::MIN)
 }
 
 #[must_use]
@@ -415,6 +461,7 @@ struct JobRun<'a> {
     dll: &'a Path,
     control: Option<&'a JobControl>,
     observer: Option<&'a dyn StreamObserver>,
+    threads: i32,
 }
 
 fn run_job(
@@ -429,6 +476,7 @@ fn run_job(
         dll,
         control,
         observer,
+        threads,
     } = job;
     let checkpoint = checkpoint_path(output, place);
     let retention = retention(place);
@@ -446,7 +494,6 @@ fn run_job(
         return Err(Refusal::PartExists { path: legacy });
     }
 
-    let threads = Engine::worker_threads();
     let executable = std::env::current_exe().map_err(|error| Refusal::output(output, error))?;
     let pinned = pin_models(models)?;
     let key = compute_key(input, &pinned, output, dll, &executable, threads)?;
@@ -1108,6 +1155,23 @@ mod state_tests {
             diarization: None,
         };
         (input, output, dll, models)
+    }
+
+    #[test]
+    fn a_journal_made_with_one_thread_count_is_refused_with_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let pinned = pin_models(models).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let two = compute_key(&input, &pinned, &output, &dll, &exe, 2).unwrap();
+        let four = compute_key(&input, &pinned, &output, &dll, &exe, 4).unwrap();
+        assert_ne!(two, four);
+        let state = state_path(&output);
+        drop(Journal::open(state.clone(), two).unwrap());
+        assert!(matches!(
+            Journal::open(state, four),
+            Err(StateError::Unusable(_))
+        ));
     }
 
     #[test]

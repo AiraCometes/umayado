@@ -46,7 +46,7 @@ pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use umayado_ui_model::layout::{FontConfig, ViewPreset};
-    use umayado_ui_model::settings::{JkDirection, JobSettings, Settings, ViewSettings};
+    use umayado_ui_model::settings::{JkDirection, JobSettings, Limit, Settings, ViewSettings};
     use umayado_ui_model::theme::{PaletteId, ThemeMode, ThemeSelection};
 
     use super::*;
@@ -83,6 +83,7 @@ mod tests {
                 vad: Some("demo/silero-vad@v6.2:F32".to_owned()),
                 diarize: false,
                 diarizer: Some("demo/pyannote@v1:Q8_0".to_owned()),
+                at_once: Limit::new(2).unwrap(),
             },
             view: ViewSettings {
                 preset: ViewPreset::Taidan,

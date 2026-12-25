@@ -1,9 +1,12 @@
+use std::num::NonZeroU32;
+
 use proptest::prelude::*;
 use umayado_core::SamplePos;
 
 use super::{
     Label, LabelError, LabelId, Labels, ModelChoice, ModelSelection, RowKey, RunModels, Session,
-    SessionError, SessionId, SessionStatus, SkippedAudio, escape, name_from_recording, unescape,
+    SessionError, SessionId, SessionStatus, SkippedAudio, decode_queue, encode_queue, escape,
+    name_from_recording, unescape,
 };
 use crate::protocol::JobPath;
 use crate::run::Failure;
@@ -106,7 +109,11 @@ fn session() -> impl Strategy<Value = Session> {
         any::<u64>(),
         prop::option::of(any::<u64>()),
         any::<u64>(),
-        any::<bool>(),
+        (
+            any::<bool>(),
+            prop::option::of(any::<u32>().prop_map(|value| value.saturating_add(1))),
+            any::<bool>(),
+        ),
         (
             prop::option::of((any::<usize>(), any::<usize>())),
             prop::option::of((any::<usize>(), any::<usize>())),
@@ -124,7 +131,7 @@ fn session() -> impl Strategy<Value = Session> {
                 edited,
                 length,
                 label,
-                archived,
+                (archived, threads, unseen),
                 (row, top),
                 status,
             )| Session {
@@ -138,11 +145,29 @@ fn session() -> impl Strategy<Value = Session> {
                 length: length.map(SamplePos::new),
                 label: LabelId::new(label),
                 archived,
+                threads: threads.and_then(NonZeroU32::new),
+                unseen,
                 last_viewed_row: row.map(|(region, line)| RowKey { region, line }),
                 last_top_row: top.map(|(region, line)| RowKey { region, line }),
                 status,
             },
         )
+}
+
+fn queue_order() -> impl Strategy<Value = Vec<SessionId>> {
+    proptest::collection::vec(any::<u64>(), 0..if cfg!(miri) { 3 } else { 8 }).prop_map(|values| {
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                SessionId::parse(&format!(
+                    "{:032x}",
+                    (u128::try_from(index).unwrap_or(0) << 64) | u128::from(value)
+                ))
+                .unwrap()
+            })
+            .collect()
+    })
 }
 
 fn labels() -> impl Strategy<Value = Labels> {
@@ -212,6 +237,8 @@ fn session_round_trips_through_text() {
         length: Some(SamplePos::new(48_000)),
         label: LabelId::new(2),
         archived: true,
+        threads: Some(NonZeroU32::new(3).unwrap()),
+        unseen: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
         last_top_row: Some(RowKey { region: 2, line: 1 }),
         status: SessionStatus::Done {
@@ -244,6 +271,124 @@ proptest! {
     #[test]
     fn any_string_escapes_and_unescapes(value in text()) {
         prop_assert_eq!(unescape(&escape(&value)), Ok(value));
+    }
+
+    #[test]
+    fn any_queue_reads_back_as_written(order in queue_order()) {
+        prop_assert_eq!(decode_queue(&encode_queue(&order)), Ok(order));
+    }
+}
+
+#[test]
+fn session_threads_and_unseen_read_back_and_bad_values_are_refused() {
+    let mut session = session_for_interrupted();
+    session.threads = Some(NonZeroU32::new(6).unwrap());
+    session.unseen = true;
+    let encoded = session.encode();
+    assert!(encoded.contains("threads=6\n"));
+    assert!(encoded.contains("unseen=true\n"));
+    assert_eq!(Session::decode(&encoded), Ok(session.clone()));
+
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    for (from, to) in [
+        ("threads=6", "threads=0"),
+        ("threads=6", "threads=x"),
+        ("threads=6", "threads=4294967296"),
+        ("threads=6", "threads=-1"),
+        ("unseen=true", "unseen=yes"),
+        ("unseen=true", "unseen="),
+    ] {
+        let changed = super::sign(body.replace(from, to));
+        assert_eq!(Session::decode(&changed), Err(SessionError::Damaged));
+    }
+}
+
+#[test]
+fn a_shipped_reader_still_reads_a_session_with_the_new_keys() {
+    let mut session = session_for_interrupted();
+    session.threads = Some(NonZeroU32::new(4).unwrap());
+    session.unseen = true;
+    let encoded = session.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    let old_body: String = body
+        .lines()
+        .filter(|line| !line.starts_with("threads=") && !line.starts_with("unseen="))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    for line in old_body.lines() {
+        assert!(encoded.contains(line), "{line}");
+    }
+    let mut expected = session.clone();
+    expected.threads = None;
+    expected.unseen = false;
+    assert_eq!(Session::decode(&super::sign(old_body)), Ok(expected));
+}
+
+#[test]
+fn the_queue_has_the_labels_format_and_refuses_damage() {
+    let order = vec![
+        SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        SessionId::parse("fedcba9876543210fedcba9876543210").unwrap(),
+    ];
+    let encoded = encode_queue(&order);
+    let (body, _) = super::split_signed(&encoded).expect("signed queue");
+    let fields: std::collections::BTreeMap<&str, &str> = body
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    assert_eq!(fields.get("version"), Some(&"1"));
+    assert_eq!(fields.get("count"), Some(&"2"));
+    assert_eq!(
+        fields.get("id.0"),
+        Some(&"0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(
+        fields.get("id.1"),
+        Some(&"fedcba9876543210fedcba9876543210")
+    );
+    assert_eq!(decode_queue(&encoded), Ok(order.clone()));
+    assert_eq!(decode_queue(&encode_queue(&[])), Ok(Vec::new()));
+    let repeated = encode_queue(&[
+        SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+    ]);
+    assert_eq!(decode_queue(&repeated), Err(SessionError::Damaged));
+    let (body, _) = super::split_signed(&encoded).expect("signed queue");
+    let newer = super::sign(body.replace("version=1", "version=2"));
+    assert_eq!(decode_queue(&newer), Err(SessionError::UnsupportedVersion));
+    for (from, to) in [
+        ("count=2", "count=3"),
+        ("count=2", "count=x"),
+        ("count=2", "count=0"),
+        ("id.0=0123456789abcdef0123456789abcdef", "id.0=not-an-id"),
+        (
+            "id.0=0123456789abcdef0123456789abcdef",
+            "id.0=FEDCBA9876543210FEDCBA9876543210",
+        ),
+    ] {
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body, "{from}");
+        assert!(
+            decode_queue(&super::sign(changed)).is_err(),
+            "{from} -> {to}"
+        );
+    }
+    let bytes = encoded.as_bytes();
+    for cut in 0..bytes.len() {
+        if let Ok(decoded) = std::str::from_utf8(&bytes[..cut])
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue)
+        {
+            assert_eq!(decoded, order, "cut at {cut}");
+        }
+    }
+    for index in 0..bytes.len() {
+        let mut altered = bytes.to_vec();
+        altered[index] ^= 0xff;
+        let decoded = std::str::from_utf8(&altered)
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue);
+        assert!(decoded.is_err(), "altering byte {index} decoded");
     }
 }
 
@@ -478,6 +623,8 @@ fn new_session_derives_its_name_and_defaults() {
     );
     assert_eq!(session.length, None);
     assert!(!session.archived);
+    assert_eq!(session.threads, None);
+    assert!(!session.unseen);
     assert_eq!(session.last_viewed_row, None);
     assert_eq!(session.last_top_row, None);
     assert_eq!(Session::decode(&session.encode()), Ok(session));
@@ -859,6 +1006,8 @@ fn cut_or_altered_session_bytes_never_give_a_wrong_session() {
         length: Some(SamplePos::new(3)),
         label: LabelId::new(2),
         archived: true,
+        threads: Some(NonZeroU32::new(2).unwrap()),
+        unseen: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
         last_top_row: Some(RowKey { region: 4, line: 2 }),
         status: SessionStatus::Done {
@@ -917,6 +1066,8 @@ fn cut_or_altered_session_text_never_gives_a_wrong_session() {
         length: None,
         label: LabelId::new(1),
         archived: false,
+        threads: Some(NonZeroU32::new(5).unwrap()),
+        unseen: false,
         last_viewed_row: None,
         last_top_row: None,
         status: SessionStatus::Failed {
