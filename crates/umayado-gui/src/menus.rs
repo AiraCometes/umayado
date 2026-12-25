@@ -550,7 +550,7 @@ impl UiState {
     pub(crate) fn session_filter_menu_shown(&self) -> bool {
         self.session_filter_menu_open
             && !self.folded
-            && !self.setup_open
+            && !self.shows_workbench()
             && self.screen == ActiveScreen::Workspace
     }
 
@@ -568,7 +568,7 @@ impl UiState {
             self.dismiss_session_filter_menu(tx);
             return;
         }
-        if self.folded || self.setup_open || self.screen != ActiveScreen::Workspace {
+        if self.folded || self.shows_workbench() || self.screen != ActiveScreen::Workspace {
             return;
         }
         self.filter_menu_open = false;

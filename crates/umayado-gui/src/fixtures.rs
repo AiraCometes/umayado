@@ -3,7 +3,6 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use umayado_core::{RATE, SamplePos};
-use umayado_ui_model::eta::ProgressSnapshot;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
 use umayado_ui_model::run::Failure;
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus};
@@ -327,13 +326,14 @@ impl UiState {
         self.capture_close_overlays();
         self.undo_note = None;
         self.run = Run::new();
-        self.open_session = None;
+        self.view = InView::Nothing;
         self.open_busy = false;
         self.recording_missing = false;
         self.session_notice = None;
         self.transient_error = None;
         self.selected = None;
-        self.last_progress_save = None;
+        self.live.clear();
+        self.job_sessions.clear();
         self.reset_transcript(Mode::Plain);
         let existing: Vec<SessionId> = self
             .sessions
@@ -350,7 +350,6 @@ impl UiState {
         let media_root = media.path().to_path_buf();
         self.fixture_media = Some(media);
         self.shelf_now_override = Some(at(2026, 12, 24, 15, 10));
-        self.setup_open = false;
         self.folded = false;
         self.settings.sidebar.folded = false;
         self.settings.sidebar.width = None;
@@ -574,22 +573,30 @@ impl UiState {
     ) {
         self.open_session(id);
         let _ = self.run.handle(UiAction::Resume);
-        let _ = self.run.handle(UiAction::WorkerEvent(WorkerEvent::Ready));
-        let length = self
+        let job = self
+            .run
+            .state()
+            .active_job()
+            .map(|job| job.id())
+            .unwrap_or(JobId(0));
+        let _ = self.run.handle(UiAction::WorkerEvent {
+            job,
+            event: WorkerEvent::Ready,
+        });
+        let saved = self
             .sessions
             .sessions()
             .iter()
             .find(|stored| &stored.id == id)
-            .and_then(|stored| stored.session.length);
-        let reached = SamplePos::new(reached_s * u64::from(RATE));
-        self.reached = reached;
-        self.length = length;
-        self.progress = ProgressSnapshot {
-            fraction_permille: Some(percent.saturating_mul(10)),
-            decoded: reached,
-            total: length,
-            eta_seconds: Some(eta_s),
-        };
+            .map(|stored| stored.session.clone());
+        if saved.is_some()
+            && let Some(job) = self.run.state().active_job().map(|job| job.id())
+        {
+            self.job_sessions.insert(job, id.clone());
+        }
+        let _ = (reached_s, percent, eta_s);
+        self.live.remove(id);
+        self.refresh_shown();
         self.failure_hidden = true;
         self.bump_shelf();
         self.sync_shelf_focus();
@@ -608,16 +615,17 @@ impl UiState {
     }
 
     pub(crate) fn capture_close_open(&mut self) {
-        if let Some(id) = self.open_session.clone() {
+        if let Some(id) = self.open_session_id().cloned() {
             self.save_last_viewed_row(Some(&id));
         }
         let _ = self.run.handle(UiAction::Close);
-        self.open_session = None;
+        self.view = InView::Nothing;
+        self.live.clear();
+        self.job_sessions.clear();
         self.recording_missing = false;
         self.session_notice = None;
         self.selected = None;
         self.reset_transcript(Mode::Plain);
-        self.setup_open = false;
         self.failure_hidden = true;
         self.bump_shelf();
         self.sync_shelf_focus();

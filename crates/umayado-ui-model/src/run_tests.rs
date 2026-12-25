@@ -2,7 +2,9 @@ use proptest::prelude::*;
 use umayado_core::SamplePos;
 
 use super::*;
-use crate::protocol::ModelChoice;
+use crate::protocol::{
+    JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, Summary, WorkerEvent,
+};
 use crate::session::{LabelId, SessionStatus};
 use crate::settings::RunModels;
 
@@ -34,12 +36,8 @@ const SUMMARY: Summary = Summary {
     skipped: None,
 };
 
-fn drop_files(names: &[&str]) -> UiAction {
-    UiAction::DropFiles(names.iter().map(PathBuf::from).collect())
-}
-
 fn start() -> UiAction {
-    UiAction::Start(JournalPlace::BesideOutput)
+    UiAction::Start(Box::new(spec()))
 }
 
 fn kept_spec() -> JobSpec {
@@ -120,25 +118,17 @@ fn saved_done() -> SessionStatus {
 
 fn exited(code: i32) -> UiAction {
     UiAction::WorkerExited {
+        job: JobId(1),
         code: Some(code),
         journal_exists: true,
     }
 }
 
 fn says(event: WorkerEvent) -> UiAction {
-    UiAction::WorkerEvent(event)
-}
-
-#[cfg(windows)]
-fn non_unicode_path() -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    std::ffi::OsString::from_wide(&[0xd800, 0x2e]).into()
-}
-
-#[cfg(unix)]
-fn non_unicode_path() -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    std::ffi::OsString::from_vec(vec![0xff]).into()
+    UiAction::WorkerEvent {
+        job: JobId(1),
+        event,
+    }
 }
 
 fn after(actions: impl IntoIterator<Item = UiAction>) -> Run {
@@ -150,11 +140,7 @@ fn after(actions: impl IntoIterator<Item = UiAction>) -> Run {
 }
 
 fn running() -> Run {
-    after([
-        drop_files(&["会議.wav"]),
-        UiAction::SelectModels(models()),
-        start(),
-    ])
+    after([start()])
 }
 
 fn active() -> [Run; 3] {
@@ -172,14 +158,10 @@ const MAY_SLEEP: RunEffect = RunEffect::SetSleepInhibit(false);
 
 #[test]
 fn starting_spawns_a_worker_and_hands_it_the_job() {
-    let mut run = after([drop_files(&["会議.wav"]), UiAction::SelectModels(models())]);
+    let mut run = Run::new();
     assert_eq!(
         run.handle(start()),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
     let stage = |run: &Run| run.state().active_job().map(|job| job.stage);
     assert_eq!(stage(&run), Some(Stage::LoadingModels));
@@ -189,30 +171,11 @@ fn starting_spawns_a_worker_and_hands_it_the_job() {
 }
 
 #[test]
-fn starting_without_a_recording_or_models_says_which_is_missing() {
-    let mut run = Run::new();
-    assert_eq!(run.handle(start()), []);
-    assert_eq!(run.banner(), Some(Banner::NoInput));
-    run.handle(UiAction::PickFile("会議.wav".into()));
-    assert_eq!(run.banner(), None);
-    assert_eq!(run.handle(start()), []);
-    assert_eq!(run.banner(), Some(Banner::NoModels));
-    run.handle(UiAction::SelectModels(models()));
-    assert_eq!(run.banner(), None);
-    assert_eq!(run.state(), &RunState::Idle);
-}
-
-#[test]
 fn starting_uses_the_journal_place_it_is_given() {
-    let mut run = after([drop_files(&["会議.wav"]), UiAction::SelectModels(models())]);
-    let place = JournalPlace::Kept(path("records/meeting/recognition.rsm"));
+    let mut run = Run::new();
     assert_eq!(
-        run.handle(UiAction::Start(place)),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(kept_spec()))),
-        ]
+        run.handle(UiAction::Start(Box::new(kept_spec()))),
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
     assert_eq!(
         run.state().active_job().map(|job| &job.spec),
@@ -221,301 +184,7 @@ fn starting_uses_the_journal_place_it_is_given() {
 }
 
 #[test]
-fn output_names_are_trimmed_and_joined_under_the_folder() {
-    let dir = Path::new("保存先");
-    assert_eq!(
-        compose_output_path(dir, "会議.txt"),
-        Ok(dir.join("会議.txt"))
-    );
-    assert_eq!(
-        compose_output_path(dir, "  会議.txt"),
-        Ok(dir.join("会議.txt"))
-    );
-    assert_eq!(
-        compose_output_path(dir, "\u{3000}会議.txt"),
-        Ok(dir.join("会議.txt"))
-    );
-    assert_eq!(
-        compose_output_path(dir, "a b(1).txt"),
-        Ok(dir.join("a b(1).txt"))
-    );
-    assert_eq!(compose_output_path(dir, ".hidden"), Ok(dir.join(".hidden")));
-    for name in [
-        "console.txt",
-        "com0.txt",
-        "com10.txt",
-        "lpt0.txt",
-        "lpt10.txt",
-        "aux_notes.txt",
-        "prn2.txt",
-        "COM¹0.txt",
-    ] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Ok(dir.join(name)),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_empty_or_reserved_words_are_refused() {
-    let dir = Path::new("出力");
-    for name in ["", "   "] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::Empty),
-            "{name:?}"
-        );
-    }
-    for name in [".", "..", " . ", " .. "] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::ReservedName),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_reserved_windows_device_names_are_refused() {
-    let dir = Path::new("出力");
-    let mut reserved: Vec<String> = [
-        "CON",
-        "con",
-        "Con.txt",
-        "PRN",
-        "prn.log",
-        "AUX",
-        "aux.txt",
-        "NUL",
-        "nul.txt",
-        "CoM¹.log",
-        "com²",
-        "COM³.txt",
-        "lpt³",
-        "LPT¹.txt",
-        "LPT²",
-        "CON .txt",
-        "nul .log",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    for digit in 1..=9 {
-        reserved.push(format!("COM{digit}"));
-        reserved.push(format!("com{digit}.txt"));
-        reserved.push(format!("LPT{digit}"));
-        reserved.push(format!("lpt{digit}.log"));
-    }
-    for name in &reserved {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::ReservedName),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_path_separators_or_windows_forbidden_characters_are_refused() {
-    let dir = Path::new("出力");
-    for name in [
-        "a/b.txt",
-        "a\\b.txt",
-        "/",
-        "\\",
-        "a\0b",
-        "a<b",
-        "a>b",
-        "a:b",
-        "a\"b",
-        "a|b",
-        "a?b",
-        "a*b",
-        "a\tb.txt",
-        "\tfoo.txt",
-        "a\nb.txt",
-        "a\rb.txt",
-        "\u{001F}",
-        "a\u{001F}b",
-    ] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::ForbiddenChar),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_a_trailing_dot_or_space_are_refused() {
-    let dir = Path::new("出力");
-    for name in [
-        "foo.",
-        "foo. ",
-        "foo .",
-        "...",
-        "foo ",
-        " foo ",
-        "foo.\u{3000}",
-        "\u{3000}foo ",
-    ] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::TrailingDot),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_name_errors_explain_themselves_in_japanese() {
-    assert_eq!(
-        OutputNameError::Empty.japanese(),
-        "出力ファイル名を入力してください。"
-    );
-    assert_eq!(
-        OutputNameError::ReservedName.japanese(),
-        "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
-    );
-    assert_eq!(
-        OutputNameError::ForbiddenChar.japanese(),
-        "ファイル名に扱えない文字が含まれています。"
-    );
-    assert_eq!(
-        OutputNameError::TrailingDot.japanese(),
-        "ファイル名の末尾に . や空白は置けません。"
-    );
-}
-
-#[test]
-fn a_new_input_resets_the_output_to_its_default() {
-    let mut run = Run::new();
-    assert_eq!(run.output(), None);
-    assert_eq!(run.setup_output(), None);
-    assert_eq!(run.handle(drop_files(&["会議.wav"])), []);
-    assert_eq!(run.output(), Some(&path("会議.txt")));
-    assert_eq!(run.setup_output(), Some(&path("会議.txt")));
-    assert_eq!(run.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(run.output(), Some(&path("別名.txt")));
-    assert_eq!(run.input(), Some(&path("会議.wav")));
-    assert_eq!(run.setup_output(), Some(&path("別名.txt")));
-    assert_eq!(run.handle(UiAction::PickFile("次.m4a".into())), []);
-    assert_eq!(run.input(), Some(&path("次.m4a")));
-    assert_eq!(run.output(), Some(&path("次.txt")));
-    assert_eq!(run.setup_output(), Some(&path("次.txt")));
-}
-
-#[test]
-fn setting_the_output_without_an_input_changes_nothing() {
-    let mut run = Run::new();
-    assert_eq!(run.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(run.output(), None);
-    assert_eq!(run.banner(), None);
-}
-
-#[test]
-fn setting_the_output_changes_where_the_job_writes() {
-    let mut run = after([
-        drop_files(&["会議.wav"]),
-        UiAction::SetOutput("メモ.txt".into()),
-        UiAction::SelectModels(models()),
-    ]);
-    let mut expected = spec();
-    expected.output = path("メモ.txt");
-    assert_eq!(
-        run.handle(start()),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
-    );
-}
-
-#[test]
-fn setting_the_output_while_a_job_is_active_or_discarding_is_refused() {
-    let mut discarding = running();
-    discarding.handle(says(WorkerEvent::Paused));
-    discarding.handle(exited(0));
-    discarding.handle(UiAction::Cancel);
-    assert_eq!(discarding.state(), &RunState::Discarding(spec()));
-    for mut run in active().into_iter().chain(std::iter::once(discarding)) {
-        let before = run.output().cloned();
-        assert_eq!(run.handle(UiAction::SetOutput("別名.txt".into())), []);
-        assert_eq!(run.banner(), Some(Banner::Busy));
-        assert_eq!(run.output(), before.as_ref());
-    }
-}
-
-#[test]
-fn setting_the_output_clears_output_notices_and_leaves_other_notices() {
-    let mut run = after([drop_files(&["会議.wav"])]);
-    run.handle(drop_files(&["a.wav", "b.wav"]));
-    assert_eq!(run.banner(), Some(Banner::ManyFiles));
-    assert_eq!(run.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(run.banner(), Some(Banner::ManyFiles));
-    assert_eq!(run.output(), Some(&path("別名.txt")));
-
-    let mut no_input = Run::new();
-    no_input.chosen = Some(ChosenPaths {
-        input: path("会議.wav"),
-        output: path("会議.txt"),
-    });
-    no_input.banner = Some(Banner::NoInput);
-    assert_eq!(no_input.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(no_input.banner(), None);
-}
-
-#[cfg(any(windows, unix))]
-#[test]
-fn setting_the_output_to_a_non_unicode_path_is_refused_until_a_valid_one_is_set() {
-    let mut run = after([drop_files(&["会議.wav"])]);
-    assert_eq!(run.handle(UiAction::SetOutput(non_unicode_path())), []);
-    assert_eq!(run.banner(), Some(Banner::PathNotUnicode));
-    assert_eq!(run.output(), Some(&path("会議.txt")));
-    assert_eq!(run.input(), Some(&path("会議.wav")));
-    assert_eq!(run.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(run.banner(), None);
-    assert_eq!(run.output(), Some(&path("別名.txt")));
-}
-
-#[test]
-fn files_dropped_on_an_active_job_are_refused_and_change_nothing_else() {
-    for before in active() {
-        for names in [&["次.wav"][..], &["次.wav", "その次.wav"]] {
-            let mut run = before.clone();
-            assert_eq!(run.handle(drop_files(names)), []);
-            assert_eq!(run.banner(), Some(Banner::Busy));
-            run.handle(UiAction::DismissBanner);
-            assert_eq!(run, before);
-        }
-    }
-}
-
-#[test]
-fn many_files_at_once_are_refused_and_the_choice_stays() {
-    let mut run = after([drop_files(&["会議.wav"])]);
-    run.handle(drop_files(&["a.wav", "b.wav"]));
-    assert_eq!(run.banner(), Some(Banner::ManyFiles));
-    assert_eq!(run.input(), Some(&path("会議.wav")));
-    let before = run.clone();
-    run.handle(drop_files(&[]));
-    assert_eq!(run, before);
-}
-
-#[cfg(any(windows, unix))]
-#[test]
-fn a_name_that_unicode_cannot_spell_is_refused() {
-    let run = after([UiAction::PickFile(non_unicode_path())]);
-    assert_eq!(run.banner(), Some(Banner::PathNotUnicode));
-    assert_eq!(run.input(), None);
-    assert_eq!(run.output(), None);
-}
-
-#[test]
-fn a_paused_job_goes_on_with_the_same_files_and_models() {
+fn a_paused_job_goes_on_with_the_same_job() {
     let mut run = running();
     assert_eq!(
         run.handle(UiAction::Pause),
@@ -531,28 +200,10 @@ fn a_paused_job_goes_on_with_the_same_files_and_models() {
     assert_eq!(run.handle(exited(0)), [MAY_SLEEP]);
     assert_eq!(run.state(), &RunState::Paused(spec()));
 
-    let mut other = models();
-    other.diarization = Some(ModelChoice::File(path("diar.gguf")));
-    run.handle(UiAction::SelectModels(other.clone()));
-    assert_eq!(run.models(), Some(&other));
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
-}
-
-#[test]
-fn another_recording_takes_the_place_of_a_paused_one() {
-    let mut run = running();
-    run.handle(says(WorkerEvent::Paused));
-    run.handle(exited(0));
-    assert_eq!(run.handle(drop_files(&["次.wav"])), []);
-    assert_eq!(run.state(), &RunState::Idle);
-    assert_eq!(run.input(), Some(&path("次.wav")));
 }
 
 #[test]
@@ -578,7 +229,13 @@ fn a_killed_cancel_with_a_journal_discards_it_before_returning_idle() {
     run.handle(UiAction::Cancel);
     assert_eq!(
         run.handle(exited(0)),
-        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -589,12 +246,13 @@ fn a_killed_cancel_with_a_journal_discards_it_before_returning_idle() {
 fn a_crash_before_the_journal_cannot_be_resumed() {
     let mut run = running();
     run.handle(UiAction::WorkerExited {
+        job: JobId(1),
         code: None,
         journal_exists: false,
     });
     assert_eq!(run.state().resumable_job(), None);
     assert_eq!(run.handle(UiAction::Resume), []);
-    assert_eq!(run.handle(start()).len(), 3);
+    assert_eq!(run.handle(start()).len(), 2);
 }
 
 #[test]
@@ -635,7 +293,13 @@ fn a_cancel_is_asked_for_once_and_then_forced_once() {
         assert_eq!(run.handle(UiAction::Cancel), []);
         assert_eq!(
             run.handle(exited(code)),
-            [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
+            [
+                MAY_SLEEP,
+                RunEffect::DiscardJournal {
+                    job: Some(JobId(1)),
+                    spec: Box::new(spec())
+                }
+            ]
         );
         assert_eq!(run.state(), &RunState::Discarding(spec()));
         assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -660,7 +324,13 @@ fn a_cancel_timeout_force_kills_once_and_its_exit_discards_the_journal() {
         assert_eq!(run.handle(UiAction::Cancel), []);
         assert_eq!(
             run.handle(exited(code)),
-            [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
+            [
+                MAY_SLEEP,
+                RunEffect::DiscardJournal {
+                    job: Some(JobId(1)),
+                    spec: Box::new(spec())
+                }
+            ]
         );
         assert_eq!(run.state(), &RunState::Discarding(spec()));
         assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -674,10 +344,17 @@ fn a_cancel_whose_worker_exits_without_a_journal_still_discards() {
     run.handle(UiAction::Cancel);
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: false,
         }),
-        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -716,11 +393,7 @@ fn a_stale_cancel_timeout_from_an_older_job_does_not_kill_the_new_one() {
     assert_eq!(run.state(), &RunState::Paused(spec()));
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
     let second = run.state().active_job().map(|job| job.id()).unwrap();
     assert_ne!(first, second);
@@ -752,7 +425,7 @@ fn a_stale_cancel_timeout_from_an_older_job_does_not_kill_the_new_one() {
 #[test]
 fn a_busy_banner_clears_when_the_worker_exits() {
     for mut run in active() {
-        run.handle(drop_files(&["次.wav"]));
+        run.refuse_busy();
         assert_eq!(run.banner(), Some(Banner::Busy));
         run.handle(exited(0));
         assert_eq!(run.banner(), None);
@@ -768,7 +441,13 @@ fn a_cancel_wins_over_a_pause_already_under_way() {
     run.handle(says(WorkerEvent::Paused));
     assert_eq!(
         run.handle(exited(0)),
-        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -782,7 +461,10 @@ fn a_paused_job_can_be_given_up_without_a_worker() {
     run.handle(exited(0));
     assert_eq!(
         run.handle(UiAction::Cancel),
-        [RunEffect::DiscardJournal(Box::new(spec()))]
+        [RunEffect::DiscardJournal {
+            job: None,
+            spec: Box::new(spec()),
+        }]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -801,10 +483,11 @@ fn discarding_refuses_files_and_ignores_job_controls_until_done() {
     assert_eq!(run.handle(UiAction::Pause), []);
     assert_eq!(run.handle(UiAction::Cancel), []);
     assert_eq!(run.handle(UiAction::CancelTimedOut(JobId(1))), []);
-    assert_eq!(run.handle(drop_files(&["次.wav"])), []);
+    run.refuse_busy();
     assert_eq!(run.banner(), Some(Banner::Busy));
     run.handle(UiAction::DismissBanner);
-    assert_eq!(run.handle(UiAction::PickFile("次.wav".into())), []);
+    assert_eq!(run.banner(), None);
+    run.refuse_busy();
     assert_eq!(run.banner(), Some(Banner::Busy));
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -832,11 +515,7 @@ fn a_failed_discard_can_be_retried_or_set_up_again_and_says_the_reason() {
     );
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
     let mut failed = running();
     failed.handle(says(WorkerEvent::Paused));
@@ -847,11 +526,7 @@ fn a_failed_discard_can_be_retried_or_set_up_again_and_says_the_reason() {
     assert_eq!(failed.state(), &RunState::Idle);
     assert_eq!(
         failed.handle(start()),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
 }
 
@@ -881,9 +556,6 @@ fn opening_a_saved_session_restores_its_state_without_a_worker() {
         assert_eq!(effects, []);
         assert!(accepted);
         assert_eq!(run.state(), &expected);
-        assert_eq!(run.input(), Some(&path("保存.wav")));
-        assert_eq!(run.output(), Some(&path("保存.txt")));
-        assert_eq!(run.models(), Some(&models()));
     }
 }
 
@@ -895,11 +567,7 @@ fn an_opened_paused_session_resumes_with_its_own_journal() {
     assert_eq!(run.state().resumable_job(), Some(&saved_spec()));
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
 }
 
@@ -915,15 +583,9 @@ fn an_opened_failed_session_keeps_the_transcript_and_offers_resume_and_setup_aga
             resumable: true,
         }
     );
-    assert_eq!(run.setup_input(), None);
-    assert_eq!(run.setup_output(), None);
     assert_eq!(
         run.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
-        ]
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
     run.handle(says(WorkerEvent::Refused("また理由".to_owned())));
     run.handle(exited(0));
@@ -937,18 +599,11 @@ fn an_opened_failed_session_keeps_the_transcript_and_offers_resume_and_setup_aga
     );
     assert_eq!(run.handle(UiAction::SetupAgain), []);
     assert_eq!(run.state(), &RunState::Idle);
-    assert_eq!(run.setup_input(), Some(&path("保存.wav")));
-    assert_eq!(run.setup_output(), Some(&path("保存.txt")));
-    assert_eq!(run.models(), Some(&models()));
     let mut expected = saved_spec();
     expected.journal = JournalPlace::BesideOutput;
     assert_eq!(
-        run.handle(start()),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
+        run.handle(UiAction::Start(Box::new(expected.clone()))),
+        [AWAKE, RunEffect::SpawnWorker(JobId(2)),]
     );
 }
 
@@ -967,18 +622,12 @@ fn an_opened_failed_session_without_a_journal_opens_the_setup_with_its_chosen_jo
             resumable: false,
         }
     );
-    assert_eq!(run.setup_input(), Some(&path("保存.wav")));
-    assert_eq!(run.setup_output(), Some(&path("保存.txt")));
     assert_eq!(run.handle(UiAction::Resume), []);
     let mut expected = saved_spec();
     expected.journal = JournalPlace::BesideOutput;
     assert_eq!(
-        run.handle(start()),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(1)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
+        run.handle(UiAction::Start(Box::new(expected.clone()))),
+        [AWAKE, RunEffect::SpawnWorker(JobId(1)),]
     );
 }
 
@@ -1011,6 +660,7 @@ fn setup_again_only_leaves_a_failed_job_with_a_journal() {
 
     let mut fresh = running();
     fresh.handle(UiAction::WorkerExited {
+        job: JobId(1),
         code: None,
         journal_exists: false,
     });
@@ -1063,9 +713,6 @@ fn closing_the_open_job_returns_idle_without_touching_its_journal() {
         run.handle(open_saved(status));
         assert_eq!(run.handle(UiAction::Close), []);
         assert_eq!(run.state(), &RunState::Idle);
-        assert_eq!(run.input(), None);
-        assert_eq!(run.output(), None);
-        assert_eq!(run.setup_input(), None);
     }
     for mut run in active() {
         let before = run.clone();
@@ -1079,7 +726,7 @@ fn closing_the_open_job_returns_idle_without_touching_its_journal() {
     let before = discarding.clone();
     assert_eq!(discarding.handle(UiAction::Close), []);
     assert_eq!(discarding, before);
-    let mut idle = after([drop_files(&["会議.wav"])]);
+    let mut idle = Run::new();
     let before = idle.clone();
     assert_eq!(idle.handle(UiAction::Close), []);
     assert_eq!(idle, before);
@@ -1114,13 +761,16 @@ fn only_cancel_discards_a_journal_from_an_open_saved_session() {
             !copy
                 .handle(action)
                 .iter()
-                .any(|effect| matches!(effect, RunEffect::DiscardJournal(_)))
+                .any(|effect| matches!(effect, RunEffect::DiscardJournal { .. }))
         );
     }
     let mut cancelled = run.clone();
     assert_eq!(
         cancelled.handle(UiAction::Cancel),
-        [RunEffect::DiscardJournal(Box::new(saved_spec()))]
+        [RunEffect::DiscardJournal {
+            job: None,
+            spec: Box::new(saved_spec())
+        }]
     );
     assert_eq!(cancelled.state(), &RunState::Discarding(saved_spec()));
 }
@@ -1131,6 +781,7 @@ fn unexpected_cancelled_event_while_running_respects_journal_presence() {
     run.handle(says(WorkerEvent::Cancelled));
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: false,
         }),
@@ -1142,10 +793,17 @@ fn unexpected_cancelled_event_while_running_respects_journal_presence() {
     run.handle(says(WorkerEvent::Cancelled));
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: true,
         }),
-        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
+        [
+            MAY_SLEEP,
+            RunEffect::DiscardJournal {
+                job: Some(JobId(1)),
+                spec: Box::new(spec())
+            }
+        ]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
 }
@@ -1158,172 +816,17 @@ fn spurious_worker_exit_while_discarding_keeps_busy_banner() {
     run.handle(UiAction::Cancel);
     assert_eq!(run.state(), &RunState::Discarding(spec()));
 
-    run.handle(drop_files(&["別.wav"]));
+    run.refuse_busy();
     assert_eq!(run.banner(), Some(Banner::Busy));
 
     assert!(run.handle(exited(0)).is_empty());
     assert_eq!(run.banner(), Some(Banner::Busy));
 }
 
-#[test]
-fn setup_input_is_the_chosen_file_only_when_a_job_can_be_set_up() {
-    let input = path("会議.wav");
-    let default_output = path("会議.txt");
-    let mut idle = Run::new();
-    assert_eq!(idle.setup_input(), None, "idle without a file");
-    assert_eq!(idle.setup_output(), None, "idle without a file");
-    idle.handle(UiAction::PickFile(input.as_path().to_path_buf()));
-    assert_eq!(idle.setup_input(), Some(&input));
-    assert_eq!(idle.setup_output(), Some(&default_output));
-
-    let running = running();
-    assert_eq!(running.setup_input(), None, "running");
-    assert_eq!(running.setup_output(), None, "running");
-
-    let mut pausing = running.clone();
-    pausing.handle(UiAction::Pause);
-    assert_eq!(pausing.setup_input(), None, "pausing");
-    assert_eq!(pausing.setup_output(), None, "pausing");
-
-    let mut cancelling = running.clone();
-    cancelling.handle(UiAction::Cancel);
-    assert_eq!(cancelling.setup_input(), None, "cancelling");
-    assert_eq!(cancelling.setup_output(), None, "cancelling");
-
-    let mut paused = running.clone();
-    paused.handle(says(WorkerEvent::Paused));
-    paused.handle(exited(0));
-    assert_eq!(paused.state(), &RunState::Paused(spec()));
-    assert_eq!(paused.setup_input(), None, "paused");
-    assert_eq!(paused.setup_output(), None, "paused");
-
-    let mut discarding = paused.clone();
-    discarding.handle(UiAction::Cancel);
-    assert_eq!(discarding.state(), &RunState::Discarding(spec()));
-    assert_eq!(discarding.setup_input(), None, "discarding");
-    assert_eq!(discarding.setup_output(), None, "discarding");
-
-    let mut completed = running.clone();
-    completed.handle(says(WorkerEvent::Finished(SUMMARY)));
-    completed.handle(exited(0));
-    assert_eq!(completed.setup_input(), None, "completed");
-    assert_eq!(completed.setup_output(), None, "completed");
-
-    let mut resumable = running.clone();
-    resumable.handle(exited(0));
-    assert!(matches!(
-        resumable.state(),
-        RunState::Failed {
-            resumable: true,
-            ..
-        }
-    ));
-    assert_eq!(resumable.setup_input(), None, "crashed but resumable");
-    assert_eq!(resumable.setup_output(), None, "crashed but resumable");
-
-    let mut refused = running.clone();
-    refused.handle(says(WorkerEvent::Refused("話者分離が違います".into())));
-    refused.handle(exited(0));
-    assert!(matches!(
-        refused.state(),
-        RunState::Failed {
-            resumable: true,
-            ..
-        }
-    ));
-    assert_eq!(
-        refused.setup_input(),
-        None,
-        "refused with a journal keeps the transcript"
-    );
-    assert_eq!(
-        refused.setup_output(),
-        None,
-        "refused with a journal keeps the transcript"
-    );
-    assert_eq!(
-        refused.handle(UiAction::Resume),
-        [
-            AWAKE,
-            RunEffect::SpawnWorker(JobId(2)),
-            RunEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
-    );
-    let mut refused = running.clone();
-    refused.handle(says(WorkerEvent::Refused("話者分離が違います".into())));
-    refused.handle(exited(0));
-    assert_eq!(refused.handle(UiAction::SetupAgain), []);
-    assert_eq!(refused.setup_input(), Some(&input));
-    assert_eq!(refused.setup_output(), Some(&default_output));
-
-    let mut fresh = running;
-    fresh.handle(UiAction::WorkerExited {
-        code: None,
-        journal_exists: false,
-    });
-    assert!(matches!(
-        fresh.state(),
-        RunState::Failed {
-            resumable: false,
-            ..
-        }
-    ));
-    assert_eq!(fresh.setup_input(), Some(&input), "failed with no journal");
-    assert_eq!(
-        fresh.setup_output(),
-        Some(&default_output),
-        "failed with no journal"
-    );
-}
-
-#[test]
-fn output_names_longer_than_250_utf16_units_are_refused() {
-    let dir = Path::new("保存先");
-    let at_limit = format!("{}.txt", "a".repeat(246));
-    assert_eq!(at_limit.encode_utf16().count(), 250);
-    assert_eq!(compose_output_path(dir, &at_limit), Ok(dir.join(&at_limit)));
-
-    let over_limit = format!("{}.txt", "a".repeat(247));
-    assert_eq!(over_limit.encode_utf16().count(), 251);
-    assert_eq!(
-        compose_output_path(dir, &over_limit),
-        Err(OutputNameError::TooLong)
-    );
-
-    let win_sidecar_overflow = format!("{}.txt", "a".repeat(248));
-    assert_eq!(win_sidecar_overflow.encode_utf16().count(), 252);
-    assert_eq!(
-        compose_output_path(dir, &win_sidecar_overflow),
-        Err(OutputNameError::TooLong)
-    );
-    assert!(!OutputNameError::TooLong.japanese().is_empty());
-
-    let surrogate_at_limit = format!("{}.txt", "\u{1F600}".repeat(123));
-    assert_eq!(surrogate_at_limit.encode_utf16().count(), 250);
-    assert_eq!(
-        compose_output_path(dir, &surrogate_at_limit),
-        Ok(dir.join(&surrogate_at_limit))
-    );
-    let surrogate_over = format!("{}a.txt", "\u{1F600}".repeat(123));
-    assert_eq!(surrogate_over.encode_utf16().count(), 251);
-    assert_eq!(
-        compose_output_path(dir, &surrogate_over),
-        Err(OutputNameError::TooLong)
-    );
-}
-
 fn action() -> impl Strategy<Value = UiAction> {
     prop_oneof![
-        Just(drop_files(&["会議.wav"])),
-        Just(drop_files(&["a.wav", "b.wav"])),
-        Just(UiAction::PickFile("次.wav".into())),
-        Just(UiAction::SetOutput("別名.txt".into())),
-        Just(UiAction::SetOutput(PathBuf::new())),
-        Just(UiAction::SelectModels(models())),
         Just(start()),
-        Just(UiAction::Start(JournalPlace::Kept(path(
-            "records/job/recognition.rsm",
-        )))),
+        Just(UiAction::Start(Box::new(kept_spec()))),
         Just(open_saved(saved_interrupted())),
         Just(open_saved(saved_failed())),
         Just(open_saved_with_journal(saved_failed(), false)),
@@ -1345,6 +848,7 @@ fn action() -> impl Strategy<Value = UiAction> {
         Just(says(WorkerEvent::Refused(String::new()))),
         (any::<Option<i32>>(), any::<bool>()).prop_map(|(code, journal_exists)| {
             UiAction::WorkerExited {
+                job: JobId(1),
                 code,
                 journal_exists,
             }
@@ -1359,33 +863,41 @@ proptest! {
     fn one_worker_lives_at_a_time_and_the_machine_stays_awake_for_it(
         actions in proptest::collection::vec(action(), 0..if cfg!(miri) { 8 } else { 60 }),
     ) {
-        let mut run = after([
-            drop_files(&["会議.wav"]),
-            UiAction::SelectModels(models()),
-        ]);
-        let (mut alive, mut awake, mut cancel_seen) = (false, false, false);
+        let mut run = Run::new();
+        let (mut alive, mut awake, mut cancel_seen) = (None, false, false);
         for action in actions {
             if matches!(
                 &action,
-                UiAction::Cancel | UiAction::WorkerEvent(WorkerEvent::Cancelled)
+                UiAction::Cancel
+                    | UiAction::WorkerEvent {
+                        event: WorkerEvent::Cancelled,
+                        ..
+                    }
             ) {
                 cancel_seen = true;
             }
-            if matches!(&action, UiAction::WorkerExited { .. }) {
-                alive = false;
+            let mut exited_job = None;
+            if let UiAction::WorkerExited { job, .. } = &action
+                && alive == Some(*job)
+            {
+                alive = None;
+                exited_job = Some(*job);
             }
             for effect in run.handle(action) {
                 match effect {
-                    RunEffect::SpawnWorker(_) => {
-                        prop_assert!(!alive, "a second worker");
-                        alive = true;
+                    RunEffect::SpawnWorker(job) => {
+                        prop_assert!(alive.is_none(), "a second worker");
+                        alive = Some(job);
                     }
                     RunEffect::SendCommand(_) | RunEffect::ForceKillWorker => {
-                        prop_assert!(alive, "nobody to tell");
+                        prop_assert!(alive.is_some(), "nobody to tell");
                     }
-                    RunEffect::DiscardJournal(_) => {
+                    RunEffect::DiscardJournal { job, .. } => {
                         prop_assert!(cancel_seen, "a journal was discarded without a cancel");
-                        prop_assert!(!alive, "nobody to discard for");
+                        prop_assert!(
+                            job.is_none() || job == exited_job,
+                            "a journal was discarded for another job"
+                        );
                     }
                     RunEffect::SetSleepInhibit(inhibit) => {
                         prop_assert_ne!(inhibit, awake);
@@ -1393,65 +905,12 @@ proptest! {
                     }
                 }
             }
-            prop_assert_eq!(run.state().active_job().is_some(), alive);
-            prop_assert_eq!(awake, alive);
-            prop_assert_eq!(run.input().is_some(), run.output().is_some());
-            prop_assert_eq!(
-                run.setup_input().is_some(),
-                run.setup_output().is_some()
-            );
+            prop_assert_eq!(run.state().active_job().map(|job| job.id()), alive);
+            prop_assert_eq!(awake, alive.is_some());
         }
     }
 
-    #[test]
-    fn any_output_name_is_either_refused_or_a_plain_child_name(
-        name in proptest::collection::vec(any::<char>(), 0..24)
-            .prop_map(|chars| chars.into_iter().collect::<String>()),
-    ) {
-        let dir = Path::new("保存先");
-        match compose_output_path(dir, &name) {
-            Ok(path) => {
-                let trimmed = name.trim();
-                prop_assert_eq!(path.parent(), Some(dir));
-                prop_assert_eq!(path.file_name().and_then(|name| name.to_str()), Some(trimmed));
-                prop_assert!(!trimmed.is_empty());
-                prop_assert!(trimmed.encode_utf16().count() <= 250);
-                prop_assert!(trimmed != "." && trimmed != "..");
-                prop_assert!(!trimmed.ends_with('.'));
-                let has_control = name.chars().any(|ch| ch <= '\u{001F}');
-                prop_assert!(!has_control);
-                let has_trailing_space = name.trim_end() != name;
-                prop_assert!(!has_trailing_space);
-                prop_assert!(!is_reserved_device_name(trimmed));
-                prop_assert!(
-                    !trimmed.chars().any(|ch| matches!(
-                        ch,
-                        '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
-                    ))
-                );
-            }
-            Err(error) => prop_assert!(!error.japanese().is_empty()),
-        }
-    }
 
-    #[test]
-    fn plain_names_join_under_the_chosen_folder(
-        stem in proptest::collection::vec(proptest::char::range('a', 'z'), 1..12)
-            .prop_map(|chars| chars.into_iter().collect::<String>())
-            .prop_filter(
-                "unreserved device name",
-                |stem| !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul"),
-            ),
-        ext in proptest::collection::vec(proptest::char::range('a', 'z'), 1..5),
-    ) {
-        let ext: String = ext.into_iter().collect();
-        let name = format!(" {stem}.{ext}");
-        let dir = Path::new("保存先");
-        prop_assert_eq!(
-            compose_output_path(dir, &name),
-            Ok(dir.join(format!("{stem}.{ext}")))
-        );
-    }
 }
 
 #[test]
@@ -1461,6 +920,7 @@ fn a_cancel_refused_without_a_journal_is_not_resumable() {
     run.handle(says(WorkerEvent::Refused("理由".to_owned())));
     assert_eq!(
         run.handle(UiAction::WorkerExited {
+            job: JobId(1),
             code: Some(0),
             journal_exists: false,
         }),

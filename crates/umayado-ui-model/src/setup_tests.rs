@@ -1,0 +1,461 @@
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+
+use proptest::prelude::*;
+
+use super::*;
+use crate::protocol::{ModelChoice, ModelSelection};
+use crate::session::{LabelId, Session, SessionStatus};
+use crate::settings::RunModels;
+
+fn path(name: &str) -> JobPath {
+    JobPath::from(name.to_owned())
+}
+
+fn models() -> ModelSelection {
+    ModelSelection {
+        asr: ModelChoice::File(path("asr.gguf")),
+        vad: ModelChoice::File(path("vad.gguf")),
+        diarization: None,
+    }
+}
+
+fn spec() -> JobSpec {
+    JobSpec {
+        input: path("会議.wav"),
+        output: path("会議.txt"),
+        models: models(),
+        threads: NonZeroU32::MIN,
+        journal: crate::protocol::JournalPlace::BesideOutput,
+    }
+}
+
+#[cfg(windows)]
+fn non_unicode_path() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    std::ffi::OsString::from_wide(&[0xd800, 0x2e]).into()
+}
+
+#[cfg(unix)]
+fn non_unicode_path() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(vec![0xff]).into()
+}
+
+#[test]
+fn output_names_are_trimmed_and_joined_under_the_folder() {
+    let dir = Path::new("保存先");
+    assert_eq!(
+        compose_output_path(dir, "会議.txt"),
+        Ok(dir.join("会議.txt"))
+    );
+    assert_eq!(
+        compose_output_path(dir, "  会議.txt"),
+        Ok(dir.join("会議.txt"))
+    );
+    assert_eq!(
+        compose_output_path(dir, "\u{3000}会議.txt"),
+        Ok(dir.join("会議.txt"))
+    );
+    assert_eq!(
+        compose_output_path(dir, "a b(1).txt"),
+        Ok(dir.join("a b(1).txt"))
+    );
+    assert_eq!(compose_output_path(dir, ".hidden"), Ok(dir.join(".hidden")));
+    for name in [
+        "console.txt",
+        "com0.txt",
+        "com10.txt",
+        "lpt0.txt",
+        "lpt10.txt",
+        "aux_notes.txt",
+        "prn2.txt",
+        "COM¹0.txt",
+    ] {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Ok(dir.join(name)),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn output_names_with_empty_or_reserved_words_are_refused() {
+    let dir = Path::new("出力");
+    for name in ["", "   "] {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Err(OutputNameError::Empty),
+            "{name:?}"
+        );
+    }
+    for name in [".", "..", " . ", " .. "] {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Err(OutputNameError::ReservedName),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn output_names_with_reserved_windows_device_names_are_refused() {
+    let dir = Path::new("出力");
+    let mut reserved: Vec<String> = [
+        "CON",
+        "con",
+        "Con.txt",
+        "PRN",
+        "prn.log",
+        "AUX",
+        "aux.txt",
+        "NUL",
+        "nul.txt",
+        "CoM¹.log",
+        "com²",
+        "COM³.txt",
+        "lpt³",
+        "LPT¹.txt",
+        "LPT²",
+        "CON .txt",
+        "nul .log",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    for digit in 1..=9 {
+        reserved.push(format!("COM{digit}"));
+        reserved.push(format!("com{digit}.txt"));
+        reserved.push(format!("LPT{digit}"));
+        reserved.push(format!("lpt{digit}.log"));
+    }
+    for name in &reserved {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Err(OutputNameError::ReservedName),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn output_names_with_path_separators_or_windows_forbidden_characters_are_refused() {
+    let dir = Path::new("出力");
+    for name in [
+        "a/b.txt",
+        "a\\b.txt",
+        "/",
+        "\\",
+        "a\0b",
+        "a<b",
+        "a>b",
+        "a:b",
+        "a\"b",
+        "a|b",
+        "a?b",
+        "a*b",
+        "a\tb.txt",
+        "\tfoo.txt",
+        "a\nb.txt",
+        "a\rb.txt",
+        "\u{001F}",
+        "a\u{001F}b",
+    ] {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Err(OutputNameError::ForbiddenChar),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn output_names_with_a_trailing_dot_or_space_are_refused() {
+    let dir = Path::new("出力");
+    for name in [
+        "foo.",
+        "foo. ",
+        "foo .",
+        "...",
+        "foo ",
+        " foo ",
+        "foo.\u{3000}",
+        "\u{3000}foo ",
+    ] {
+        assert_eq!(
+            compose_output_path(dir, name),
+            Err(OutputNameError::TrailingDot),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn output_name_errors_explain_themselves_in_japanese() {
+    assert_eq!(
+        OutputNameError::Empty.japanese(),
+        "出力ファイル名を入力してください。"
+    );
+    assert_eq!(
+        OutputNameError::ReservedName.japanese(),
+        "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
+    );
+    assert_eq!(
+        OutputNameError::ForbiddenChar.japanese(),
+        "ファイル名に扱えない文字が含まれています。"
+    );
+    assert_eq!(
+        OutputNameError::TrailingDot.japanese(),
+        "ファイル名の末尾に . や空白は置けません。"
+    );
+}
+
+#[test]
+fn output_names_longer_than_250_utf16_units_are_refused() {
+    let dir = Path::new("保存先");
+    let at_limit = format!("{}.txt", "a".repeat(246));
+    assert_eq!(at_limit.encode_utf16().count(), 250);
+    assert_eq!(compose_output_path(dir, &at_limit), Ok(dir.join(&at_limit)));
+
+    let over_limit = format!("{}.txt", "a".repeat(247));
+    assert_eq!(over_limit.encode_utf16().count(), 251);
+    assert_eq!(
+        compose_output_path(dir, &over_limit),
+        Err(OutputNameError::TooLong)
+    );
+
+    let win_sidecar_overflow = format!("{}.txt", "a".repeat(248));
+    assert_eq!(win_sidecar_overflow.encode_utf16().count(), 252);
+    assert_eq!(
+        compose_output_path(dir, &win_sidecar_overflow),
+        Err(OutputNameError::TooLong)
+    );
+    assert!(!OutputNameError::TooLong.japanese().is_empty());
+
+    let surrogate_at_limit = format!("{}.txt", "\u{1F600}".repeat(123));
+    assert_eq!(surrogate_at_limit.encode_utf16().count(), 250);
+    assert_eq!(
+        compose_output_path(dir, &surrogate_at_limit),
+        Ok(dir.join(&surrogate_at_limit))
+    );
+    let surrogate_over = format!("{}a.txt", "\u{1F600}".repeat(123));
+    assert_eq!(surrogate_over.encode_utf16().count(), 251);
+    assert_eq!(
+        compose_output_path(dir, &surrogate_over),
+        Err(OutputNameError::TooLong)
+    );
+}
+
+#[test]
+fn a_new_input_resets_the_output_to_its_default() {
+    let mut draft = Draft::new();
+    assert_eq!(draft.output(), None);
+    assert!(draft.drop_files(vec![PathBuf::from("会議.wav")]));
+    assert_eq!(draft.output(), Some(&path("会議.txt")));
+    draft.set_output(PathBuf::from("別名.txt"));
+    assert_eq!(draft.output(), Some(&path("別名.txt")));
+    assert_eq!(draft.input(), Some(&path("会議.wav")));
+    assert!(draft.choose(PathBuf::from("次.m4a")));
+    assert_eq!(draft.input(), Some(&path("次.m4a")));
+    assert_eq!(draft.output(), Some(&path("次.txt")));
+}
+
+#[test]
+fn setting_the_output_without_an_input_changes_nothing() {
+    let mut draft = Draft::new();
+    draft.set_output(PathBuf::from("別名.txt"));
+    assert_eq!(draft.output(), None);
+    assert_eq!(draft.problem(), None);
+}
+
+#[test]
+fn setting_the_output_clears_output_notices_and_leaves_other_notices() {
+    let mut draft = Draft::new();
+    draft.drop_files(vec![PathBuf::from("会議.wav")]);
+    draft.drop_files(vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")]);
+    assert_eq!(draft.problem(), Some(Problem::ManyFiles));
+    draft.set_output(PathBuf::from("別名.txt"));
+    assert_eq!(draft.problem(), Some(Problem::ManyFiles));
+    assert_eq!(draft.output(), Some(&path("別名.txt")));
+
+    let mut no_input = Draft {
+        chosen: Some(ChosenPaths {
+            input: path("会議.wav"),
+            output: path("会議.txt"),
+        }),
+        redo: None,
+        problem: Some(Problem::NoInput),
+    };
+    no_input.set_output(PathBuf::from("別名.txt"));
+    assert_eq!(no_input.problem(), None);
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn setting_the_output_to_a_non_unicode_path_is_refused_until_a_valid_one_is_set() {
+    let mut draft = Draft::new();
+    draft.drop_files(vec![PathBuf::from("会議.wav")]);
+    draft.set_output(non_unicode_path());
+    assert_eq!(draft.problem(), Some(Problem::PathNotUnicode));
+    assert_eq!(draft.output(), Some(&path("会議.txt")));
+    assert_eq!(draft.input(), Some(&path("会議.wav")));
+    draft.set_output(PathBuf::from("別名.txt"));
+    assert_eq!(draft.problem(), None);
+    assert_eq!(draft.output(), Some(&path("別名.txt")));
+}
+
+#[test]
+fn many_files_at_once_are_refused_and_the_choice_stays() {
+    let mut draft = Draft::new();
+    draft.drop_files(vec![PathBuf::from("会議.wav")]);
+    draft.drop_files(vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")]);
+    assert_eq!(draft.problem(), Some(Problem::ManyFiles));
+    assert_eq!(draft.input(), Some(&path("会議.wav")));
+    let before = draft.clone();
+    assert!(!draft.drop_files(Vec::new()));
+    assert_eq!(draft, before);
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn a_name_that_unicode_cannot_spell_is_refused() {
+    let mut draft = Draft::new();
+    assert!(!draft.choose(non_unicode_path()));
+    assert_eq!(draft.problem(), Some(Problem::PathNotUnicode));
+    assert_eq!(draft.input(), None);
+    assert_eq!(draft.output(), None);
+}
+
+#[test]
+fn a_draft_copies_a_failed_job_and_keeps_its_redo_session() {
+    let redo = SessionId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let draft = Draft::from_job(&spec(), Some(redo.clone()));
+    assert_eq!(draft.input(), Some(&path("会議.wav")));
+    assert_eq!(draft.output(), Some(&path("会議.txt")));
+    assert_eq!(draft.redo(), Some(&redo));
+    assert_eq!(draft.problem(), None);
+}
+
+#[test]
+fn problems_explain_themselves_in_japanese() {
+    for problem in [
+        Problem::ManyFiles,
+        Problem::PathNotUnicode,
+        Problem::NoInput,
+        Problem::NoModels,
+    ] {
+        assert!(!problem.japanese().is_empty());
+    }
+}
+
+#[test]
+fn a_job_spec_comes_from_the_saved_session_and_its_journal() {
+    let session = Session::new(
+        "保存.wav",
+        "保存.txt",
+        models(),
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(1),
+        0,
+    );
+    assert_eq!(
+        session.status,
+        SessionStatus::Interrupted {
+            reached: umayado_core::SamplePos::ZERO,
+            settled: umayado_core::SamplePos::ZERO,
+        }
+    );
+    let journal = path("records/saved/recognition.rsm");
+    let four = NonZeroU32::new(4).unwrap();
+    assert_eq!(
+        job_spec(&session, journal.clone(), four),
+        JobSpec {
+            input: path("保存.wav"),
+            output: path("保存.txt"),
+            models: models(),
+            threads: four,
+            journal: JournalPlace::Kept(journal),
+        }
+    );
+}
+
+proptest! {
+    #![proptest_config(crate::test_config())]
+
+    #[test]
+    fn any_output_name_is_either_refused_or_a_plain_child_name(
+        name in proptest::collection::vec(any::<char>(), 0..24)
+            .prop_map(|chars| chars.into_iter().collect::<String>()),
+    ) {
+        let dir = Path::new("保存先");
+        match compose_output_path(dir, &name) {
+            Ok(path) => {
+                let trimmed = name.trim();
+                prop_assert_eq!(path.parent(), Some(dir));
+                prop_assert_eq!(path.file_name().and_then(|name| name.to_str()), Some(trimmed));
+                prop_assert!(!trimmed.is_empty());
+                prop_assert!(trimmed.encode_utf16().count() <= 250);
+                prop_assert!(trimmed != "." && trimmed != "..");
+                prop_assert!(!trimmed.ends_with('.'));
+                let has_control = name.chars().any(|ch| ch <= '\u{001F}');
+                prop_assert!(!has_control);
+                let has_trailing_space = name.trim_end() != name;
+                prop_assert!(!has_trailing_space);
+                prop_assert!(!is_reserved_device_name(trimmed));
+                prop_assert!(
+                    !trimmed.chars().any(|ch| matches!(
+                        ch,
+                        '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+                    ))
+                );
+            }
+            Err(error) => prop_assert!(!error.japanese().is_empty()),
+        }
+    }
+
+    #[test]
+    fn plain_names_join_under_the_chosen_folder(
+        stem in proptest::collection::vec(proptest::char::range('a', 'z'), 1..12)
+            .prop_map(|chars| chars.into_iter().collect::<String>())
+            .prop_filter(
+                "unreserved device name",
+                |stem| !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul"),
+            ),
+        ext in proptest::collection::vec(proptest::char::range('a', 'z'), 1..5),
+    ) {
+        let ext: String = ext.into_iter().collect();
+        let name = format!(" {stem}.{ext}");
+        let dir = Path::new("保存先");
+        prop_assert_eq!(
+            compose_output_path(dir, &name),
+            Ok(dir.join(format!("{stem}.{ext}")))
+        );
+    }
+}
+
+#[test]
+fn a_session_keeps_the_thread_count_it_was_saved_with() {
+    let mut session = Session::new(
+        "会議.wav".to_owned(),
+        "会議.txt".to_owned(),
+        spec().models,
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(1),
+        0,
+    );
+    let two = NonZeroU32::new(2).unwrap();
+    let four = NonZeroU32::new(4).unwrap();
+    let journal = JobPath::from("recognition.rsm".to_owned());
+    assert_eq!(job_spec(&session, journal.clone(), four).threads, four);
+    session.threads = Some(two);
+    assert_eq!(job_spec(&session, journal, four).threads, two);
+}

@@ -842,7 +842,11 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         RowEnd::Done => "文字起こし済み".to_owned(),
         RowEnd::Time(_) => String::new(),
     };
-    let eta = state.progress.eta_seconds.map(fmt_eta).unwrap_or_default();
+    let eta = state
+        .running_progress()
+        .eta_seconds
+        .map(fmt_eta)
+        .unwrap_or_default();
     let running = matches!(state.run.state(), RunState::Running(_));
     let pausing = matches!(state.run.state(), RunState::Pausing(_));
     let mut acts = row().gap(2.0).items_center();
@@ -922,7 +926,7 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .child(spacer())
         .child(end);
     let fraction = state
-        .progress
+        .running_progress()
         .fraction_permille
         .map_or(0.0, |permille| f32::from(permille) / 1000.0)
         .clamp(0.0, 1.0);
@@ -1048,7 +1052,7 @@ fn active_key(s: &UiState, ids: &[SessionId]) -> String {
     {
         return session_widget_key(focus);
     }
-    if let Some(open) = &s.open_session
+    if let Some(open) = s.open_session_id()
         && ids.contains(open)
     {
         return session_widget_key(open);
@@ -1582,7 +1586,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx)),
         );
     }
-    let open_id = s.open_session.clone();
+    let open_id = s.open_session_id().cloned();
     if let Some(id) = &open_id
         && let Some(session) = s.sessions.sessions().iter().find(|stored| &stored.id == id)
     {
@@ -1603,7 +1607,10 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             .min_w(0.0)
             .mr(if small { 6.0 } else { 10.0 }),
         );
-    } else if let Some(input) = s.run.input() {
+    } else if let Some(input) = s
+        .setup_input()
+        .or_else(|| state_spec(s.run.state()).map(|spec| &spec.input))
+    {
         bar = bar.child(
             flow_name_el(
                 s,
@@ -1624,7 +1631,10 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     } else {
         bar = bar.child(spacer());
     }
-    let controls = open_id.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty();
+    let controls = open_id.is_some()
+        || s.setup_input().is_some()
+        || !s.transcript().rows().is_empty()
+        || state_spec(s.run.state()).is_some();
     if controls {
         let playing = s.listening.is_playing();
         let play_label = if playing {
@@ -1839,7 +1849,7 @@ fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, small: bool) -> El 
 }
 
 pub(crate) fn session_in_list(s: &UiState, id: &SessionId) -> bool {
-    if s.folded || s.setup_open {
+    if s.folded || s.shows_workbench() {
         return false;
     }
     let view = s.shelf_view_cached();
@@ -1877,13 +1887,14 @@ pub(crate) fn strip_row_el(
         RunState::Cancelling { .. } => ("中止しています…", t.warning),
         RunState::Idle => ("待機中", t.ink_secondary),
     };
+    let view_progress = s.view_progress();
     let (decoded_text, total_text) = match state {
         RunState::Completed { summary, .. } => {
             let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
             (total.clone(), total)
         }
         _ => {
-            let times = progress_times(&s.progress);
+            let times = progress_times(&view_progress);
             match times.split_once(" / ") {
                 Some((decoded, total)) => (decoded.to_owned(), total.to_owned()),
                 None => (times, String::new()),
@@ -1897,8 +1908,7 @@ pub(crate) fn strip_row_el(
     };
     let fraction = match state {
         RunState::Completed { .. } => 1.0,
-        _ => s
-            .progress
+        _ => view_progress
             .fraction_permille
             .map_or(0.0, |permille| f32::from(permille) / 1000.0)
             .clamp(0.0, 1.0),
@@ -1941,7 +1951,7 @@ pub(crate) fn strip_row_el(
             .child(el().w_frac(fraction).h(2.0).fill(color(bar_fill))),
     );
     if matches!(state, RunState::Running(_))
-        && let Some(seconds) = s.progress.eta_seconds
+        && let Some(seconds) = view_progress.eta_seconds
     {
         strip = strip.child(
             text(fmt_eta(seconds))
@@ -1949,7 +1959,7 @@ pub(crate) fn strip_row_el(
                 .color(color(t.ink_secondary)),
         );
     }
-    let total = s.projection.rows().len();
+    let total = s.transcript().rows().len();
     let row_count = if s.speaker_filter.is_all() {
         format!("{total} 行")
     } else {
@@ -1990,7 +2000,7 @@ pub(crate) fn strip_row_el(
                 .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
                 .focus_ring(2.0, -2.0, color(t.focus_ring))
                 .on_press(|state: &mut UiState, tx: &mut Tx| {
-                    let Some(id) = state.open_session.clone() else {
+                    let Some(id) = state.open_session_id().cloned() else {
                         return;
                     };
                     state.list_focus_active = false;
@@ -2021,8 +2031,7 @@ pub(crate) fn strip_row_el(
     }
     if !small {
         let model = s
-            .open_session
-            .as_ref()
+            .open_session_id()
             .and_then(|id| {
                 s.sessions
                     .sessions()
