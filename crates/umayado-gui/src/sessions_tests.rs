@@ -3611,7 +3611,7 @@ fn typing_a_taken_name_does_not_renumber_under_the_cursor() {
 }
 
 #[test]
-fn setting_again_and_redo_do_not_count_their_own_session_as_holder() {
+fn setting_again_numbers_a_new_session_and_redo_keeps_its_own_name() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
@@ -3637,7 +3637,7 @@ fn setting_again_and_redo_do_not_count_their_own_session_as_holder() {
     assert!(!state.shows_workbench());
     state.setup_again();
     assert!(state.shows_workbench());
-    assert_eq!(setup_output_name(&state), "会議.txt");
+    assert_eq!(setup_output_name(&state), "会議 (2).txt");
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
@@ -4089,4 +4089,50 @@ fn a_waiting_session_in_view_keeps_its_chosen_row_when_its_turn_comes() {
     replay_two_rows(&mut state, job_b);
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.selected, Some(SECOND_ROW));
+}
+
+#[test]
+fn a_failed_session_with_a_journal_still_holds_its_txt_name_for_a_new_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut failed = stored_session(
+        SessionStatus::Failed {
+            failure: Failure::Refused("理由".to_owned()),
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    failed.output = temp.path().join("会議.txt").to_string_lossy().into_owned();
+    let id = library.create(failed).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "途中");
+    fixture.write(&library.journal_path(&id));
+
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_session(&id);
+    state.setup_again();
+    assert_eq!(state.output_name_edit.text, "会議 (2).txt");
+    assert_eq!(setup_output_name(&state), "会議 (2).txt");
+    state.start_job();
+    let new = state.open_session_id().cloned().unwrap();
+    assert_ne!(new, id);
+
+    state.set_at_once(Limit::new(2).unwrap());
+    state.resume_session(&id);
+    assert_eq!(state.jobs.running().len(), 2);
+    let outputs: Vec<String> = shared
+        .lock()
+        .unwrap()
+        .specs
+        .iter()
+        .map(|spec| display_file_name(spec.output.as_path()))
+        .collect();
+    assert_eq!(outputs, ["会議 (2).txt", "会議.txt"]);
 }

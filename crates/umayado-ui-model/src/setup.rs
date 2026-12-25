@@ -175,7 +175,6 @@ struct ChosenPaths {
 pub struct Draft {
     chosen: Option<ChosenPaths>,
     redo: Option<SessionId>,
-    excluded: Option<SessionId>,
     problem: Option<Problem>,
 }
 
@@ -193,7 +192,6 @@ impl Draft {
                 output: spec.output.clone(),
             }),
             redo,
-            excluded: None,
             problem: None,
         }
     }
@@ -261,15 +259,6 @@ impl Draft {
 
     pub fn set_redo(&mut self, redo: Option<SessionId>) {
         self.redo = redo;
-    }
-
-    pub fn set_excluded(&mut self, excluded: Option<SessionId>) {
-        self.excluded = excluded;
-    }
-
-    #[must_use]
-    pub fn excluded_holder(&self) -> Option<&SessionId> {
-        self.excluded.as_ref().or(self.redo.as_ref())
     }
 
     pub fn dismiss(&mut self) {

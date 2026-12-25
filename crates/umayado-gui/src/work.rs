@@ -705,11 +705,9 @@ impl UiState {
             Some(id.clone())
         };
         self.save_last_viewed_row(Some(&id));
-        let mut draft = Draft::from_job(&spec, redo);
-        draft.set_excluded(Some(id.clone()));
+        let mut draft = Draft::from_job(&spec, redo.clone());
         if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
-            let excluded = draft.excluded_holder().cloned();
-            let free = self.free_output_for(&output, excluded.as_ref());
+            let free = self.free_output_for(&output, redo.as_ref());
             if free != output {
                 draft.set_output(free);
             }
@@ -802,12 +800,8 @@ impl UiState {
         };
         let recording = input.as_path().to_string_lossy().into_owned();
         let redo = self.view.draft().and_then(|draft| draft.redo().cloned());
-        let reuse = redo.clone().filter(|id| self.is_reusable_failed(id));
-        let excluded = self
-            .view
-            .draft()
-            .and_then(|draft| draft.excluded_holder().cloned());
-        let output = self.free_output_for(output.as_path(), excluded.as_ref());
+        let reuse = redo.filter(|id| self.is_reusable_failed(id));
+        let output = self.free_output_for(output.as_path(), reuse.as_ref());
         if self
             .setup_output()
             .is_some_and(|shown| shown.as_path() != output.as_path())

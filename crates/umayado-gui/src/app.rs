@@ -1568,10 +1568,9 @@ impl UiState {
             {
                 self.save_last_viewed_row(Some(id));
             }
-            draft.set_redo(redo);
+            draft.set_redo(redo.clone());
             if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
-                let excluded = draft.excluded_holder().cloned();
-                let free = self.free_output_for(&output, excluded.as_ref());
+                let free = self.free_output_for(&output, redo.as_ref());
                 if free != output {
                     draft.set_output(free);
                 }
@@ -2282,8 +2281,7 @@ impl UiState {
                     Some(id.clone()),
                 );
                 if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
-                    let excluded = draft.excluded_holder().cloned();
-                    let free = self.free_output_for(&output, excluded.as_ref());
+                    let free = self.free_output_for(&output, Some(id));
                     if free != output {
                         draft.set_output(free);
                     }

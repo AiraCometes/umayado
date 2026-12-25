@@ -286,7 +286,6 @@ fn setting_the_output_clears_output_notices_and_leaves_other_notices() {
             output: path("会議.txt"),
         }),
         redo: None,
-        excluded: None,
         problem: Some(Problem::NoInput),
     };
     no_input.set_output(PathBuf::from("別名.txt"));
