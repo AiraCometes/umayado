@@ -519,8 +519,7 @@ fn open_paused_record_matches_live_rows_progress_and_last_row() {
     let last_row = RowKey { region: 0, line: 0 };
     let before = load_record(&root, &id);
     state.selected = Some(last_row);
-    state.close_record();
-    state.flush_records();
+    state.on_window_close();
     let closed = load_record(&root, &id);
     assert_eq!(closed.last_viewed_row, Some(last_row));
     assert_eq!(closed.edited, before.edited);
@@ -930,8 +929,7 @@ fn record_operations_refresh_the_shelf_data() {
         .unwrap();
     let mut state = state_at(&root);
     state.wait_for_presence();
-    let shelf = Shelf::new();
-    let view = state.shelf_view(&shelf);
+    let view = state.shelf_view_cached();
     assert_eq!(view.main.len(), 2);
     assert!(
         view.main
@@ -939,32 +937,73 @@ fn record_operations_refresh_the_shelf_data() {
             .any(|row| row.id == second && row.recording_missing)
     );
     assert_eq!(view.empty, EmptyList::None);
+    drop(view);
 
     state.archive_record(&first);
-    let view = state.shelf_view(&shelf);
+    let view = state.shelf_view_cached();
     assert!(view.main.iter().all(|row| row.id != first));
     assert_eq!(view.archive_count, 1);
+    drop(view);
     state.unarchive_record(&first);
     assert!(
         state
-            .shelf_view(&shelf)
+            .shelf_view_cached()
             .main
             .iter()
             .any(|row| row.id == first)
     );
 
-    let label = state.add_label("確認中").unwrap();
-    state.rename_label(&label, "校正中").unwrap();
-    state.move_label(&label, 0).unwrap();
-    state.set_record_label(&first, label);
-    state.remove_label(&label, &LabelId::new(1)).unwrap();
+    let mut runtime = rune::Runtime::new(
+        state,
+        super::view,
+        (1000.0, 700.0),
+        rune::Env::new(true, 1.0),
+    );
+    runtime.update(|state, tx| {
+        state.open_label_dialog(None, tx);
+        state.label_add_edit.replace_text("確認中");
+        state.commit_label_add(tx);
+    });
+    let label = runtime
+        .state
+        .records
+        .labels()
+        .entries()
+        .iter()
+        .find(|label| label.name == "確認中")
+        .expect("added label")
+        .id;
+    runtime.update(|state, _| {
+        state.label_edit_mut(label).replace_text("校正中");
+        state.commit_label_rename(label);
+    });
+    assert_eq!(runtime.state.records.labels().name_of(&label), "校正中");
+    runtime.update(|state, tx| {
+        for _ in 0..3 {
+            state.move_label_in_dialog(label, -1, tx);
+        }
+    });
+    assert_eq!(runtime.state.records.labels().entries()[0].id, label);
+    runtime.update(|state, _| state.set_record_label(&first, label));
+    assert_eq!(load_record(&root, &first).label, label);
+    runtime.update(|state, tx| {
+        state.label_delete_pressed(label, tx);
+        state.label_delete_confirmed(tx);
+    });
     let record = load_record(&root, &first);
     assert_eq!(record.label, LabelId::new(1));
-    assert_eq!(state.records.labels().first().name.as_str(), "未着手");
+    assert_eq!(
+        runtime.state.records.labels().first().name.as_str(),
+        "未着手"
+    );
 
-    state.delete_record(&second);
+    runtime.state.delete_record(&second);
     assert_eq!(open_library(&root).list().unwrap().records.len(), 1);
-    assert!(state.with_shelf_data(|data| data.records.iter().any(|entry| entry.id == &first)));
+    assert!(
+        runtime
+            .state
+            .with_shelf_data(|data| data.records.iter().any(|entry| entry.id == &first))
+    );
 }
 
 fn settle(runtime: &mut rune::Runtime<UiState>, frames: usize) {

@@ -2683,26 +2683,6 @@ impl UiState {
         self.request_presence_one(id, &recording);
     }
 
-    #[cfg(test)]
-    pub(crate) fn close_record(&mut self) {
-        if self.session.is_busy() {
-            return;
-        }
-        if let Some(id) = self.open_record.clone() {
-            self.save_last_viewed_row(Some(&id));
-        }
-        self.dispatch(UiAction::Close);
-        self.open_record = None;
-        self.recording_missing = false;
-        self.record_notice = None;
-        self.selected = None;
-        self.reached = SamplePos::ZERO;
-        self.settled = SamplePos::ZERO;
-        self.length = None;
-        self.bump_shelf();
-        self.sync_shelf_focus();
-    }
-
     pub(crate) fn held_record(&self) -> Option<RecordId> {
         self.popup_menu.as_ref().map(|menu| match &menu.kind {
             PopupKind::Row { id } | PopupKind::Label { id } => id.clone(),
@@ -3396,52 +3376,6 @@ impl UiState {
         tx.instant();
     }
 
-    #[cfg(test)]
-    pub(crate) fn add_label(&mut self, name: &str) -> Result<LabelId, String> {
-        let result = self.records.add_label(name).map(|(id, _)| id);
-        if let Err(error) = &result {
-            self.transient_error = Some(error.clone());
-        } else {
-            self.bump_shelf();
-        }
-        result
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rename_label(&mut self, id: &LabelId, name: &str) -> Result<(), String> {
-        let result = self.records.rename_label(id, name).map(|_| ());
-        if let Err(error) = &result {
-            self.transient_error = Some(error.clone());
-        } else {
-            self.bump_shelf();
-        }
-        result
-    }
-
-    #[cfg(test)]
-    pub(crate) fn move_label(&mut self, id: &LabelId, to: usize) -> Result<(), String> {
-        let result = self.records.move_label(id, to).map(|_| ());
-        if let Err(error) = &result {
-            self.transient_error = Some(error.clone());
-        } else {
-            self.bump_shelf();
-        }
-        result
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remove_label(&mut self, id: &LabelId, to: &LabelId) -> Result<(), String> {
-        let result = self.records.remove_label(id, to).map(|_| ());
-        if let Err(error) = &result {
-            self.transient_error = Some(error.clone());
-        } else {
-            self.shelf.filter.labels.remove(id);
-            self.bump_shelf();
-            self.sync_shelf_focus();
-        }
-        result
-    }
-
     pub(crate) fn delete_record(&mut self, id: &RecordId) {
         if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
             self.transient_error = Some("処理中の記録は削除できません。".to_owned());
@@ -3613,11 +3547,6 @@ impl UiState {
             now,
         };
         f(&data)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shelf_view(&self, shelf: &Shelf) -> ShelfView {
-        self.with_shelf_data(|data| shelf.view(data))
     }
 
     fn change_view(&mut self, change: impl FnOnce(&mut ViewSettings)) {

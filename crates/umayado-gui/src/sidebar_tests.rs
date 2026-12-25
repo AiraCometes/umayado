@@ -479,7 +479,8 @@ fn closing_saves_the_top_row_when_away_from_selection_and_reopening_restores_bot
         state.selected = Some(selected_row);
         state.flush_records();
     });
-    runtime.update(|state, _| state.close_record());
+    runtime.update(|state, tx| state.new_recording(tx));
+    settle(&mut runtime, 4);
     runtime.update(|state, _| state.flush_records());
     let saved = runtime.state.records.load(&id).expect("saved record");
     assert_eq!(saved.last_viewed_row, Some(selected_row));
@@ -728,7 +729,8 @@ fn closing_saves_the_selected_row_alone_when_it_is_on_screen() {
     settle(&mut runtime, 6);
     let row = runtime.state.projection.rows()[0].id;
     runtime.update(|state, _| state.selected = Some(row));
-    runtime.update(|state, _| state.close_record());
+    runtime.update(|state, tx| state.new_recording(tx));
+    settle(&mut runtime, 4);
     runtime.update(|state, _| state.flush_records());
     let saved = runtime.state.records.load(&id).expect("saved record");
     assert_eq!(saved.last_viewed_row, Some(row));
