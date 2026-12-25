@@ -1067,7 +1067,7 @@ fn run_capture(
     settle(180);
     let hover_name = long_name.to_owned();
     update(handle, move |state| {
-        let _ = state.capture_set_hover(&hover_name, true);
+        state.capture_set_hover(&hover_name, true);
     });
     settle(160);
     shot(handle, out_dir, "r27-name-rest-light-1000x700.png")?;
@@ -1080,7 +1080,7 @@ fn run_capture(
 
     let press_name = long_name.to_owned();
     update(handle, move |state| {
-        let _ = state.capture_set_pressed(&press_name);
+        state.capture_set_pressed(&press_name);
     });
     settle(180);
     shot(handle, out_dir, "r33-name-pressed-light-1000x700.png")?;
@@ -1088,7 +1088,7 @@ fn run_capture(
 
     let hover_name = long_name.to_owned();
     update(handle, move |state| {
-        let _ = state.capture_set_hover(&hover_name, false);
+        state.capture_set_hover(&hover_name, false);
         state.capture_clear_flow();
     });
     park_pointer(handle, window)?;
@@ -1202,13 +1202,13 @@ fn overlay_shot(
     });
     update_tx(handle, move |state, tx| match kind {
         OverlayShot::RowMenu => {
-            let _ = state.capture_open_row_menu("2026-12-11_書店員アンケート聞き取り", tx);
+            state.capture_open_row_menu("2026-12-11_書店員アンケート聞き取り", tx);
         }
         OverlayShot::Delete => {
-            let _ = state.capture_open_delete_dialog("2026-12-08_座談会_街の本屋", tx);
+            state.capture_open_delete_dialog("2026-12-08_座談会_街の本屋", tx);
         }
         OverlayShot::LabelMenu => {
-            let _ = state.capture_open_label_menu("2026-12-19_読書会_第14回", tx);
+            state.capture_open_label_menu("2026-12-19_読書会_第14回", tx);
         }
         OverlayShot::Labels => {
             state.capture_open_labels_dialog(Some("修正中"), tx);

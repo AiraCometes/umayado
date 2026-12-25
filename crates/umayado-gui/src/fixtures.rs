@@ -646,38 +646,36 @@ impl UiState {
         self.flow.capture_clear();
     }
 
-    pub(crate) fn capture_set_hover(&mut self, name: &str, hovered: bool) -> bool {
+    pub(crate) fn capture_set_hover(&mut self, name: &str, hovered: bool) {
         let Some(id) = self.capture_record_id(name) else {
-            return false;
+            return;
         };
         let key = format!("record-{}", id.as_str());
         self.flow.hover_changed(&key, hovered);
-        true
     }
 
-    pub(crate) fn capture_set_pressed(&mut self, name: &str) -> bool {
+    pub(crate) fn capture_set_pressed(&mut self, name: &str) {
         let Some(id) = self.capture_record_id(name) else {
-            return false;
+            return;
         };
         let key = format!("record-{}", id.as_str());
-        self.flow.set_pressed(Some(&key))
+        self.flow.set_pressed(Some(&key));
     }
 
     pub(crate) fn capture_clear_pressed(&mut self) {
         self.flow.clear_pressed();
     }
 
-    pub(crate) fn capture_open_row_menu(&mut self, name: &str, tx: &mut Tx) -> bool {
+    pub(crate) fn capture_open_row_menu(&mut self, name: &str, tx: &mut Tx) {
         let Some(id) = self.capture_record_id(name) else {
-            return false;
+            return;
         };
         self.open_row_menu(&id, MenuAnchor::Key(super::sidebar::row_more_key(&id)), tx);
-        true
     }
 
-    pub(crate) fn capture_open_label_menu(&mut self, name: &str, tx: &mut Tx) -> bool {
+    pub(crate) fn capture_open_label_menu(&mut self, name: &str, tx: &mut Tx) {
         let Some(id) = self.capture_record_id(name) else {
-            return false;
+            return;
         };
         self.open_label_menu(
             &id,
@@ -685,15 +683,13 @@ impl UiState {
             super::sidebar::record_widget_key(&id),
             tx,
         );
-        true
     }
 
-    pub(crate) fn capture_open_delete_dialog(&mut self, name: &str, tx: &mut Tx) -> bool {
+    pub(crate) fn capture_open_delete_dialog(&mut self, name: &str, tx: &mut Tx) {
         let Some(id) = self.capture_record_id(name) else {
-            return false;
+            return;
         };
         self.open_delete_dialog(&id, super::sidebar::record_widget_key(&id), tx);
-        true
     }
 
     pub(crate) fn capture_open_labels_dialog(&mut self, ask: Option<&str>, tx: &mut Tx) {
@@ -715,9 +711,9 @@ impl UiState {
                     kind: DialogKind::Labels(dialog),
                     ..
                 }) = self.dialog.as_mut()
+                    && let Some(to) = to
                 {
-                    dialog.ask_delete = Some(id);
-                    dialog.move_to = to;
+                    dialog.request_delete(id, to);
                 }
                 tx.focus_when_shown("label-move-target", true);
             }

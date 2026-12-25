@@ -354,7 +354,6 @@ fn estimate_lines(text: &str, size_px: f32, width_px: f32) -> usize {
 fn body_width_px(
     preset: ViewPreset,
     metrics: &LayoutMetrics,
-    window_width: f32,
     main_width: f32,
     list_shown: bool,
 ) -> u32 {
@@ -362,7 +361,6 @@ fn body_width_px(
     if list_shown && width < 560.0 {
         return (width - 42.0).max(80.0).round() as u32;
     }
-    let _ = window_width;
     let body = match preset {
         ViewPreset::Taku if list_shown && width < 960.0 => width - 284.0,
         ViewPreset::Taku => width - 384.0,
@@ -1349,7 +1347,7 @@ impl UiState {
         self.flow.forget_records();
         self.panel_input = None;
         self.output_name_error = None;
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
         self.bump_shelf();
         self.sync_shelf_focus();
     }
@@ -1363,7 +1361,7 @@ impl UiState {
         self.output_name_error = None;
         let back = self.setup_back_record.take();
         self.session.clear_setup();
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
         if let Some(id) = back
             && self.records.records().iter().any(|stored| stored.id == id)
         {
@@ -1380,7 +1378,7 @@ impl UiState {
             .session
             .handle(UiAction::PickFile(demo_data::demo_input_path()));
         self.panel_input = None;
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
     }
 
     fn install_demo_models(&mut self, catalog: demo_data::DemoCatalog) {
@@ -1391,10 +1389,10 @@ impl UiState {
         self.demo_models = true;
     }
 
-    fn sync_setup_panel(&mut self) -> bool {
+    fn sync_setup_panel(&mut self) {
         let shown = self.session.setup_input().cloned();
         if shown == self.panel_input {
-            return false;
+            return;
         }
         self.panel_input = shown;
         self.output_name_error = None;
@@ -1421,7 +1419,6 @@ impl UiState {
                 Err(error) => self.output_name_error = Some(error.japanese()),
             }
         }
-        true
     }
 
     fn set_output_name(&mut self, name: String) {
@@ -2021,7 +2018,7 @@ impl UiState {
         if !self.session.is_busy() {
             self.open_busy = false;
         }
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
     }
 
     fn leave_record_for_new_input(&mut self) {
@@ -2595,7 +2592,7 @@ impl UiState {
         });
         self.apply_effects(effects);
         self.record_notice = damage;
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
         self.set_screen(ActiveScreen::Workspace);
         self.sync_shelf_focus();
         self.request_presence_one(id, &recording);
@@ -2645,7 +2642,7 @@ impl UiState {
             journal_exists,
         });
         self.apply_effects(effects);
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
     }
 
     pub(crate) fn relink_open_record(&mut self, path: PathBuf) {
@@ -3077,7 +3074,7 @@ impl UiState {
         self.reset_fixture_state();
         self.setup_open = true;
         self.panel_input = None;
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
     }
 
     fn reset_fixture_state(&mut self) {
@@ -3094,7 +3091,7 @@ impl UiState {
         self.transient_error = None;
         self.panel_input = None;
         self.restart_listening();
-        let _ = self.sync_setup_panel();
+        self.sync_setup_panel();
     }
 
     pub(crate) fn capture_play_row(&mut self, shown_index: usize) {
@@ -3249,13 +3246,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     } else {
         window_size.0 - s.sidebar_width(window_size.0)
     };
-    let body_width = body_width_px(
-        s.settings.view.preset,
-        &metrics,
-        window_size.0,
-        main_width,
-        !s.folded,
-    );
+    let body_width = body_width_px(s.settings.view.preset, &metrics, main_width, !s.folded);
     s.heights.borrow_mut().prepare(
         s.projection.rows(),
         &s.shown,
@@ -3295,7 +3286,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             let central = transcript_el(s, &resolved, &metrics, main_width, !s.folded);
             main = main.child(central);
         } else {
-            main = main.child(sidebar::blank_main_el(s, &resolved));
+            main = main.child(sidebar::blank_main_el(&resolved));
         }
         root = root.child(body.child(main));
         if s.drag_hover && s.screen == ActiveScreen::Workspace {

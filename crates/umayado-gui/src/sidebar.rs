@@ -1679,7 +1679,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             );
         }
         if s.filter_control_visible() {
-            bar = bar.child(filter_trigger_el_inline(s, &t, resolved, small));
+            bar = bar.child(filter_trigger_el_inline(s, &t, small));
         }
         let state = s.session.state();
         let primary = match state {
@@ -1774,12 +1774,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     bar
 }
 
-fn filter_trigger_el_inline(
-    s: &UiState,
-    t: &SemanticTokens,
-    _resolved: &ResolvedTheme,
-    small: bool,
-) -> El {
+fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, small: bool) -> El {
     let label = filter_label(s);
     let full_label = filter_full_label(s);
     let mut trigger = row()
@@ -1930,16 +1925,14 @@ pub(crate) fn strip_row_el(
             .fill(color(t.border_subtle))
             .child(el().w_frac(fraction).h(2.0).fill(color(bar_fill))),
     );
-    if matches!(state, SessionState::Running(_)) {
-        if let Some(seconds) = s.progress.eta_seconds {
-            strip = strip.child(
-                text(fmt_eta(seconds))
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(color(t.ink_secondary)),
-            );
-        }
-    } else if matches!(state, SessionState::Completed { .. }) {
-        // No remaining time once finished.
+    if matches!(state, SessionState::Running(_))
+        && let Some(seconds) = s.progress.eta_seconds
+    {
+        strip = strip.child(
+            text(fmt_eta(seconds))
+                .font(TextStyle::new(12.0, 400.0))
+                .color(color(t.ink_secondary)),
+        );
     }
     let total = s.projection.rows().len();
     let row_count = if s.speaker_filter.is_all() {
@@ -2034,9 +2027,8 @@ fn short_model_id(id: &str) -> String {
     tail.split(['@', ':']).next().unwrap_or(tail).to_owned()
 }
 
-pub(crate) fn blank_main_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+pub(crate) fn blank_main_el(resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let _ = s;
     col()
         .key("no-record-open")
         .w_full()

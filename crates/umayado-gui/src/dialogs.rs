@@ -21,11 +21,11 @@ pub(crate) struct DialogState {
     pub(crate) opener: Option<String>,
 }
 
-pub(crate) fn label_input_key(id: LabelId) -> String {
+fn label_input_key(id: LabelId) -> String {
     format!("label-input-{}", id.value())
 }
 
-pub(crate) fn label_delete_key(id: LabelId) -> String {
+fn label_delete_key(id: LabelId) -> String {
     format!("label-delete-{}", id.value())
 }
 
@@ -840,11 +840,8 @@ impl UiState {
             .filter(|stored| stored.record.label == id)
             .count();
         match plan_label_delete(self.records.labels(), id, count > 0) {
-            LabelDeletePlan::Unavailable => return,
-            LabelDeletePlan::DeleteNow(to) => {
-                self.finish_remove_label(id, to, tx);
-                return;
-            }
+            LabelDeletePlan::Unavailable => {}
+            LabelDeletePlan::DeleteNow(to) => self.finish_remove_label(id, to, tx),
             LabelDeletePlan::Ask { from, to } => {
                 if let Some(DialogState {
                     kind: DialogKind::Labels(dialog),

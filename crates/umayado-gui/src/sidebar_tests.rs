@@ -1552,14 +1552,11 @@ fn folding_happens_fifty_points_below_the_minimum() {
 #[test]
 fn narrow_width_hides_the_length_so_the_label_and_recording_missing_remain_whole() {
     let mut runtime = records_state();
-    let id = id_named(&runtime, "2026-12-18_電話取材_佐藤さん");
-    let key = sidebar::record_widget_key(&id);
     let length = runtime
         .elements()
         .into_iter()
         .find(|element| element.text.as_deref() == Some("0:24:39"));
     assert!(length.is_some(), "length missing at the normal width");
-    let _ = key;
     runtime.update(|state, _| state.capture_set_sidebar_width(Some(220)));
     settle(&mut runtime, 6);
     assert!(
@@ -1644,9 +1641,6 @@ fn flow_stops_and_forgets_when_the_hovered_row_is_folded_or_deleted_or_setup_ope
             0 => runtime.update(|state, _| state.capture_set_folded(true)),
             1 => runtime.update(|state, _| state.delete_record(&id)),
             _ => runtime.update(|state, tx| state.new_recording(tx)),
-        }
-        if action == 1 {
-            let _ = id;
         }
         assert_flow_stopped(&mut runtime, &key);
     }
@@ -2493,7 +2487,6 @@ fn label_dialog_last_label_cannot_be_deleted() {
     settle(&mut runtime, 4);
     assert!(element(&runtime, "label-delete-1").is_some());
     for id in [4_u64, 3, 2] {
-        let label = LabelId::new(id);
         if id == 4 {
             runtime.click(&format!("label-delete-{id}"));
             settle(&mut runtime, 4);
@@ -2507,7 +2500,6 @@ fn label_dialog_last_label_cannot_be_deleted() {
                 settle(&mut runtime, 4);
             }
         }
-        let _ = label;
     }
     assert_eq!(runtime.state.records.labels().len(), 1);
     let last = runtime.state.records.labels().entries()[0].id;
