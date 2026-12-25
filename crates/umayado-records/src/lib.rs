@@ -824,19 +824,9 @@ fn journal_busy(path: &Path) -> Result<bool, LibraryError> {
 }
 
 fn is_lock_contention(error: &io::Error) -> bool {
-    if error.kind() == io::ErrorKind::WouldBlock
+    error.kind() == io::ErrorKind::WouldBlock
         || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-    {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        matches!(error.raw_os_error(), Some(32 | 33))
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
