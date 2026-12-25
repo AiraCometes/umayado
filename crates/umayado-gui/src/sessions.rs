@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,7 +76,7 @@ struct SaveJob {
 
 enum SaveCommand {
     Update(SaveJob),
-    Barrier(Sender<()>),
+    Barrier(Sender<Result<(), String>>),
 }
 
 struct Saver {
@@ -333,17 +333,20 @@ impl SessionStore {
         }
     }
 
-    pub(crate) fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) -> Result<(), String> {
         let Some(saver) = &self.saver else {
-            return;
+            return Ok(());
         };
         let Some(sender) = &saver.sender else {
-            return;
+            return Err("保存を開始できませんでした。".to_owned());
         };
         let (reply, receiver) = mpsc::channel();
-        if sender.send(SaveCommand::Barrier(reply)).is_ok() {
-            let _ = receiver.recv();
-        }
+        sender
+            .send(SaveCommand::Barrier(reply))
+            .map_err(|_| "保存を開始できませんでした。".to_owned())?;
+        receiver
+            .recv()
+            .map_err(|_| "保存の完了を待てませんでした。".to_owned())?
     }
 
     pub(crate) fn finish(&mut self) {
@@ -396,7 +399,7 @@ impl SessionStore {
     }
 
     pub(crate) fn load(&mut self, id: &SessionId) -> Result<Session, String> {
-        self.flush();
+        let _ = self.flush();
         let Some(library) = &self.library else {
             return Err(self
                 .open_error
@@ -411,7 +414,7 @@ impl SessionStore {
         id: &SessionId,
         change: impl FnOnce(&mut Session),
     ) -> Result<Session, String> {
-        self.flush();
+        let _ = self.flush();
         let Some(library) = &self.library else {
             return Err(self
                 .open_error
@@ -428,7 +431,7 @@ impl SessionStore {
     }
 
     pub(crate) fn delete(&mut self, id: &SessionId) -> Result<(), String> {
-        self.flush();
+        let _ = self.flush();
         let Some(library) = &self.library else {
             return Ok(());
         };
@@ -438,7 +441,7 @@ impl SessionStore {
     }
 
     pub(crate) fn add_label(&mut self, name: &str) -> Result<(LabelId, Labels), String> {
-        self.flush();
+        let _ = self.flush();
         let Some(library) = &self.library else {
             return Err("セッションの保存先を開けません。".to_owned());
         };
@@ -448,7 +451,7 @@ impl SessionStore {
     }
 
     pub(crate) fn rename_label(&mut self, id: &LabelId, name: &str) -> Result<Labels, String> {
-        self.flush();
+        let _ = self.flush();
         let Some(library) = &self.library else {
             return Err("セッションの保存先を開けません。".to_owned());
         };
@@ -460,7 +463,7 @@ impl SessionStore {
     }
 
     pub(crate) fn move_label(&mut self, id: &LabelId, to: usize) -> Result<Labels, String> {
-        self.flush();
+        let _ = self.flush();
         let Some(library) = &self.library else {
             return Err("セッションの保存先を開けません。".to_owned());
         };
@@ -472,7 +475,7 @@ impl SessionStore {
     }
 
     pub(crate) fn remove_label(&mut self, id: &LabelId, to: &LabelId) -> Result<Labels, String> {
-        self.flush();
+        let _ = self.flush();
         let Some(library) = &self.library else {
             return Err("セッションの保存先を開けません。".to_owned());
         };
@@ -501,18 +504,26 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
     let spawned = thread::Builder::new()
         .name("umayado-session-save".to_owned())
         .spawn(move || {
+            let mut pending: VecDeque<SaveJob> = VecDeque::new();
             while let Ok(command) = receiver.recv() {
                 match command {
                     SaveCommand::Update(job) => {
-                        let edit = job.edit;
-                        if let Err(error) = library.update(&job.id, |session| edit.apply(session))
-                            && let Ok(mut slot) = errors.lock()
-                        {
-                            *slot = Some(error.japanese());
+                        pending.push_back(job);
+                        let error = drain_saves(&library, &mut pending);
+                        if let Ok(mut slot) = errors.lock() {
+                            *slot = error;
                         }
                     }
                     SaveCommand::Barrier(reply) => {
-                        let _ = reply.send(());
+                        let error = drain_saves(&library, &mut pending);
+                        if let Ok(mut slot) = errors.lock() {
+                            *slot = error.clone();
+                        }
+                        let result = match error {
+                            Some(error) => Err(error),
+                            None => Ok(()),
+                        };
+                        let _ = reply.send(result);
                     }
                 }
             }
@@ -529,6 +540,24 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
     }
 }
 
+fn drain_saves(library: &Library, pending: &mut VecDeque<SaveJob>) -> Option<String> {
+    let mut failure = None;
+    while let Some(job) = pending.front() {
+        let result = library.update(&job.id, |session| job.edit.clone().apply(session));
+        match result {
+            Ok(_) => {
+                pending.pop_front();
+                failure = None;
+            }
+            Err(error) => {
+                failure = Some(error.japanese());
+                break;
+            }
+        }
+    }
+    failure
+}
+
 pub(crate) fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
@@ -543,4 +572,72 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use umayado_core::SamplePos;
+    use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
+    use umayado_ui_model::settings::RunModels;
+
+    fn session() -> Session {
+        let choice = ModelChoice::File(JobPath::from("model.gguf".to_owned()));
+        Session::new(
+            "C:/audio/meeting.wav".to_owned(),
+            "C:/audio/meeting.txt".to_owned(),
+            ModelSelection {
+                asr: choice.clone(),
+                vad: choice,
+                diarization: None,
+            },
+            RunModels {
+                asr: "asr".to_owned(),
+                vad: "vad".to_owned(),
+                diarization: None,
+            },
+            LabelId::new(1),
+            1,
+        )
+    }
+
+    #[test]
+    fn a_failed_save_is_kept_and_tried_before_the_next_and_flush_reports_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let mut store = SessionStore::open(SessionsOrigin::At(root.clone()));
+        let id = store.create(session()).unwrap();
+        let record = root.join("records").join(id.as_str()).join("record");
+        let backup = record.with_extension("bak");
+        fs::rename(&record, &backup).unwrap();
+        store.enqueue(
+            id.clone(),
+            SessionEdit::LastView {
+                selected: Some(RowKey { region: 3, line: 1 }),
+                top: None,
+            },
+        );
+        assert!(store.flush().is_err(), "a missing record reported success");
+
+        fs::rename(&backup, &record).unwrap();
+        store.enqueue(
+            id.clone(),
+            SessionEdit::Progress {
+                reached: SamplePos::new(2_000),
+                settled: SamplePos::ZERO,
+                length: Some(SamplePos::new(4_000)),
+            },
+        );
+        store.flush().unwrap();
+        let saved = store.load(&id).unwrap();
+        assert_eq!(saved.last_viewed_row, Some(RowKey { region: 3, line: 1 }));
+        assert_eq!(
+            saved.status,
+            SessionStatus::Interrupted {
+                reached: SamplePos::new(2_000),
+                settled: SamplePos::ZERO,
+            }
+        );
+        assert!(store.error().is_none());
+    }
 }

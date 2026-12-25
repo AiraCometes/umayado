@@ -3121,7 +3121,7 @@ impl UiState {
 
     #[cfg(test)]
     pub(crate) fn flush_sessions(&mut self) {
-        self.sessions.flush();
+        let _ = self.sessions.flush();
     }
 
     pub(crate) fn with_shelf_data<R>(&self, f: impl FnOnce(&ShelfData<'_>) -> R) -> R {
