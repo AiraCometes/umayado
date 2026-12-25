@@ -99,7 +99,7 @@ umayado.ps1 open  -Run <id> -Path V:/tmp/umayado-verify/<id>/work/media/kaigi.wa
 umayado.ps1 click -Run <id> -Id asr-option-0
 umayado.ps1 wait  -Run <id> -Id setup-start -Enabled
 umayado.ps1 click -Run <id> -Id setup-start
-umayado.ps1 wait  -Run <id> -Text 完了 -Timeout 120
+umayado.ps1 wait  -Run <id> -Text 文字起こし済み -Timeout 120
 ```
 
 - Prefer `-Id`. `-Name` takes the first focusable element containing the text.
