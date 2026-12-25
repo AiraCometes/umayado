@@ -361,6 +361,7 @@ fn stop_outcome(control: Option<&JobControl>) -> Option<StreamOutcome> {
 
 fn stop_before_ready(
     control: Option<&JobControl>,
+    place: &JournalPlace,
     checkpoint: &Path,
     key: Key,
 ) -> Result<Option<StreamOutcome>, Refusal> {
@@ -369,7 +370,7 @@ fn stop_before_ready(
             Ok(()) | Err(StateError::Busy) | Err(StateError::Unusable(_)) => {
                 Ok(Some(StreamOutcome::Cancelled))
             }
-            Err(StateError::Io(error)) => Err(Refusal::journal(checkpoint, error)),
+            Err(StateError::Io(error)) => Err(Refusal::journal(place, checkpoint, error)),
         },
         outcome => Ok(outcome),
     }
@@ -377,6 +378,7 @@ fn stop_before_ready(
 
 fn stopped_outcome(
     control: Option<&JobControl>,
+    place: &JournalPlace,
     journal: Journal,
 ) -> Result<StreamOutcome, Refusal> {
     match control.and_then(JobControl::requested) {
@@ -384,7 +386,7 @@ fn stopped_outcome(
             let path = journal.path().to_path_buf();
             journal
                 .discard()
-                .map_err(|error| Refusal::journal(&path, error))?;
+                .map_err(|error| Refusal::journal(place, &path, error))?;
             Ok(StreamOutcome::Cancelled)
         }
         Some(StopKind::Pause) | None => Ok(StreamOutcome::Paused),
@@ -455,9 +457,17 @@ fn run_job(
     } = pinned;
 
     if output_taken {
-        return settle(&checkpoint, key, output, retention, control, observer);
+        return settle(
+            place,
+            &checkpoint,
+            key,
+            output,
+            retention,
+            control,
+            observer,
+        );
     }
-    if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
+    if let Some(outcome) = stop_before_ready(control, place, &checkpoint, key)? {
         return Ok(outcome);
     }
 
@@ -473,12 +483,12 @@ fn run_job(
         .as_ref()
         .map(|model| load(model, Task::Diarization))
         .transpose()?;
-    if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
+    if let Some(outcome) = stop_before_ready(control, place, &checkpoint, key)? {
         return Ok(outcome);
     }
 
     let mut journal = Journal::open(checkpoint.clone(), key)
-        .map_err(|error| Refusal::state(&checkpoint, error))?;
+        .map_err(|error| Refusal::state(place, &checkpoint, error))?;
     check_output(output)?;
     if let Some(observer) = observer {
         observer.set_replaying(journal.is_replaying());
@@ -487,7 +497,7 @@ fn run_job(
         if matches!(outcome, StreamOutcome::Cancelled) {
             journal
                 .discard()
-                .map_err(|error| Refusal::journal(&checkpoint, error))?;
+                .map_err(|error| Refusal::journal(place, &checkpoint, error))?;
         }
         return Ok(outcome);
     }
@@ -519,13 +529,13 @@ fn run_job(
     };
     let run = match run {
         Ok(run) => run,
-        Err(PipelineError::Cancelled) => return stopped_outcome(control, journal),
-        Err(error) => return Err(pipeline_refusal(journal, input, output, error)),
+        Err(PipelineError::Cancelled) => return stopped_outcome(control, place, journal),
+        Err(error) => return Err(pipeline_refusal(journal, input, output, place, error)),
     };
     let count = if diarization.is_some() {
         journal
             .final_line_count()
-            .map_err(|error| Refusal::journal(&checkpoint, error))?
+            .map_err(|error| Refusal::journal(place, &checkpoint, error))?
     } else {
         run.count
     };
@@ -537,7 +547,7 @@ fn run_job(
     };
     journal
         .end(ending)
-        .map_err(|error| Refusal::journal(&checkpoint, error))?;
+        .map_err(|error| Refusal::journal(place, &checkpoint, error))?;
     let recalled = journal.replayed();
     let published = journal.publish(output, retention);
     published.map_err(|error| {
@@ -546,7 +556,7 @@ fn run_job(
                 path: output.to_path_buf(),
             }
         } else {
-            Refusal::journal(&checkpoint, error)
+            Refusal::journal(place, &checkpoint, error)
         }
     })?;
     Ok(StreamOutcome::Finished(Summary {
@@ -650,11 +660,12 @@ pub(crate) fn finish_pipeline(
     journal: Journal,
     input: &Path,
     output: &Path,
+    place: &JournalPlace,
     run: Result<pipeline::Transcript, PipelineError>,
 ) -> Result<(pipeline::Transcript, Journal), Refusal> {
     match run {
         Ok(run) => Ok((run, journal)),
-        Err(error) => Err(pipeline_refusal(journal, input, output, error)),
+        Err(error) => Err(pipeline_refusal(journal, input, output, place, error)),
     }
 }
 
@@ -662,27 +673,20 @@ fn pipeline_refusal(
     journal: Journal,
     input: &Path,
     output: &Path,
+    place: &JournalPlace,
     error: PipelineError,
 ) -> Refusal {
-    let state_path = journal.path().to_path_buf();
     if matches!(
         error,
         PipelineError::EmptyAudio { .. } | PipelineError::NoSpeech { .. }
     ) {
         let _ = journal.discard();
     }
-    if let PipelineError::Output(detail) = &error {
-        if let Some(reason) = resume::state_reason(detail) {
-            return Refusal::StateUnusable {
-                path: state_path,
-                reason: reason.to_owned(),
-            };
-        }
-    }
-    Refusal::pipeline(input, output, error)
+    Refusal::pipeline(input, output, place, error)
 }
 
 fn settle(
+    place: &JournalPlace,
     checkpoint: &Path,
     key: impl Into<Key>,
     output: &Path,
@@ -700,21 +704,25 @@ fn settle(
             max_window_samples: ending.max_window_samples,
             recalled: 0,
         })),
-        Ok(SettleOutcome::NotReady) | Err(StateError::Unusable(_)) => Err(Refusal::OutputExists {
+        Ok(SettleOutcome::NotReady) => Err(Refusal::OutputExists {
             path: output.to_path_buf(),
         }),
+        Err(StateError::Unusable(reason)) => match place {
+            JournalPlace::BesideOutput => Err(Refusal::OutputExists {
+                path: output.to_path_buf(),
+            }),
+            JournalPlace::Kept(_) => Err(Refusal::unusable(place, checkpoint, reason)),
+        },
         Ok(SettleOutcome::Stopped(journal)) => {
             if control.and_then(JobControl::requested) == Some(StopKind::Cancel) {
                 journal
                     .discard()
-                    .map_err(|error| Refusal::journal(checkpoint, error))?;
+                    .map_err(|error| Refusal::journal(place, checkpoint, error))?;
                 return Ok(StreamOutcome::Cancelled);
             }
             Ok(StreamOutcome::Paused)
         }
-        Err(StateError::Busy) => Err(Refusal::StateBusy {
-            path: checkpoint.to_path_buf(),
-        }),
+        Err(StateError::Busy) => Err(Refusal::busy(place, checkpoint)),
         Err(StateError::Io(error)) => Err(Refusal::output(output, error)),
     }
 }
@@ -875,6 +883,8 @@ mod tests {
 
 #[cfg(all(test, not(miri)))]
 mod state_tests {
+    use umayado_ui_model::protocol::JobPath;
+
     use super::*;
 
     const ID: [u8; 32] = [7; 32];
@@ -898,7 +908,16 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"").unwrap();
 
-        let outcome = settle(&state, ID, &output, Retention::Remove, None, None).unwrap();
+        let outcome = settle(
+            &JournalPlace::BesideOutput,
+            &state,
+            ID,
+            &output,
+            Retention::Remove,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(matches!(outcome, StreamOutcome::Finished(_)));
         let StreamOutcome::Finished(summary) = outcome else {
             return;
@@ -916,8 +935,16 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"edited\n").unwrap();
 
-        let refusal = settle(&state, ID, &output, Retention::Remove, None, None)
-            .expect_err("mismatched output settled");
+        let refusal = settle(
+            &JournalPlace::BesideOutput,
+            &state,
+            ID,
+            &output,
+            Retention::Remove,
+            None,
+            None,
+        )
+        .expect_err("mismatched output settled");
         assert!(
             matches!(refusal, Refusal::OutputExists { .. }),
             "{refusal:?}"
@@ -925,6 +952,128 @@ mod state_tests {
         assert_eq!(refusal.exit_code(), 2);
         assert_eq!(fs::read(&output).unwrap(), b"edited\n");
         assert!(state.exists());
+    }
+
+    fn kept_place(dir: &Path) -> Option<(JournalPlace, PathBuf)> {
+        let kept = dir.join("records/1/recognition.rsm");
+        fs::create_dir_all(kept.parent()?).ok()?;
+        let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).ok()?);
+        Some((place, kept))
+    }
+
+    fn refused_kept_job(
+        input: &Path,
+        models: Models,
+        output: &Path,
+        place: &JournalPlace,
+        dll: &Path,
+    ) -> Result<StreamOutcome, Refusal> {
+        transcribe_streaming(
+            input,
+            models,
+            output,
+            place,
+            dll,
+            &JobControl::new(),
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn a_kept_record_with_changed_conditions_explains_that_the_text_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        drop(Journal::open(kept.clone(), Key::from([9; 32])).unwrap());
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(
+            text,
+            "続きからは再開できません。\nアプリが更新されたか、録音やモデルのファイルが変わっています。ここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
+        );
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert!(kept.exists());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "前\n");
+    }
+
+    #[test]
+    fn a_kept_record_with_damaged_progress_gives_the_reason_and_keeps_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        fs::write(&kept, b"not a journal").unwrap();
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(
+            text,
+            "続きからは再開できません。\n保存された進捗を使えません。理由: 再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）\nここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
+        );
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert_eq!(fs::read(&kept).unwrap(), b"not a journal");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "前\n");
+    }
+
+    #[test]
+    fn a_kept_record_whose_replay_differs_gives_the_reason_and_keeps_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        drop(Journal::open(kept.clone(), key).unwrap());
+        let mut bytes = fs::read(&kept).unwrap();
+        bytes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fs::write(&kept, bytes).unwrap();
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(
+            text,
+            "続きからは再開できません。\n保存された進捗を使えません。理由: 復旧ファイルのレコード長が不正です\nここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
+        );
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn a_kept_record_held_by_another_run_says_to_try_again_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        let _held = Journal::open(kept.clone(), key).unwrap();
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(
+            text,
+            "続きからは再開できません。\nこの記録は別の umayado が処理中です。それが終わってから、もう一度お試しください。"
+        );
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert!(kept.exists());
     }
 
     fn write_wav(path: &Path) -> io::Result<()> {
@@ -1334,10 +1483,15 @@ mod state_tests {
         assert_ne!(changed_key, key);
         let reason = match Journal::open(journal_path, changed_key) {
             Err(StateError::Unusable(reason)) => reason,
-            _ => String::new(),
+            _ => resume::UnusableReason::Unusable(String::new()),
         };
         assert!(
-            reason.contains("前回の実行と入力ファイル") && reason.contains("違います"),
+            matches!(reason, resume::UnusableReason::OtherConditions),
+            "a different recording was not refused as changed conditions: {reason:?}"
+        );
+        assert!(
+            reason.to_string().contains("前回の実行と入力ファイル")
+                && reason.to_string().contains("違います"),
             "a different recording was not refused clearly: {reason:?}"
         );
     }

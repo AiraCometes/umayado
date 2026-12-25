@@ -118,10 +118,29 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnusableReason {
+    /// The journal was made by a run with different input, models, or conditions.
+    OtherConditions,
+    /// The journal is damaged or disagrees with the audio being replayed.
+    Unusable(String),
+}
+
+impl fmt::Display for UnusableReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OtherConditions => {
+                formatter.write_str("前回の実行と入力ファイル・モデル・実行条件のどれかが違います")
+            }
+            Self::Unusable(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum StateError {
     Busy,
-    Unusable(String),
+    Unusable(UnusableReason),
     Io(io::Error),
 }
 
@@ -132,30 +151,34 @@ impl From<io::Error> for StateError {
 }
 
 #[derive(Debug)]
-struct StateFault(String);
+struct StateFault(UnusableReason);
 
 impl fmt::Display for StateFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        self.0.fmt(formatter)
     }
 }
 
 impl std::error::Error for StateFault {}
 
 pub(crate) fn mismatch(reason: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, StateFault(reason.to_owned()))
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        StateFault(UnusableReason::Unusable(reason.to_owned())),
+    )
 }
 
-pub(crate) fn state_reason(error: &io::Error) -> Option<&str> {
+pub(crate) fn state_reason(error: &io::Error) -> Option<&UnusableReason> {
     error
         .get_ref()
         .and_then(|error| error.downcast_ref::<StateFault>())
-        .map(|fault| fault.0.as_str())
+        .map(|fault| &fault.0)
 }
 
 fn state_read(error: io::Error) -> StateError {
     if error.kind() == io::ErrorKind::InvalidData {
-        StateError::Unusable(error.to_string())
+        let reason = state_reason(&error).cloned();
+        StateError::Unusable(reason.unwrap_or_else(|| UnusableReason::Unusable(error.to_string())))
     } else {
         StateError::Io(error)
     }
@@ -218,8 +241,8 @@ fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
     }
     create_journal(path, identity)?;
     if !is_regular(path)? {
-        return Err(StateError::Unusable(String::from(
-            "復旧ファイルが通常のファイルではありません",
+        return Err(StateError::Unusable(UnusableReason::Unusable(
+            String::from("復旧ファイルが通常のファイルではありません"),
         )));
     }
     open_journal_file(path).map_err(StateError::Io)
@@ -266,22 +289,24 @@ fn read_header(file: &mut File, identity: Hash) -> Result<[u8; 16], StateError> 
     let mut prior = [0; HEADER_LEN as usize];
     file.read_exact(&mut prior)
         .map_err(|error| match error.kind() {
-            io::ErrorKind::UnexpectedEof => StateError::Unusable(String::from(
-                "再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）",
-            )),
+            io::ErrorKind::UnexpectedEof => {
+                StateError::Unusable(UnusableReason::Unusable(String::from(
+                    "再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）",
+                )))
+            }
             _ => StateError::Io(error),
         })?;
     if &prior[..8] != MAGIC || Sha256::digest(&prior[..56]).as_slice() != &prior[56..] {
-        return Err(StateError::Unusable(String::from(
-            "復旧ファイルの形式が壊れているか、このプログラムの再開用ファイルではありません",
+        return Err(StateError::Unusable(UnusableReason::Unusable(
+            String::from(
+                "復旧ファイルの形式が壊れているか、このプログラムの再開用ファイルではありません",
+            ),
         )));
     }
     let nonce = std::array::from_fn(|i| prior[40 + i]);
     let stored: Hash = std::array::from_fn(|i| prior[8 + i]);
     if stored != identity {
-        return Err(StateError::Unusable(String::from(
-            "前回の実行と入力ファイル・モデル・実行条件のどれかが違います",
-        )));
+        return Err(StateError::Unusable(UnusableReason::OtherConditions));
     }
     Ok(nonce)
 }
@@ -563,8 +588,8 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => {
-                return Err(StateError::Unusable(String::from(
-                    "復旧ファイルが通常のファイルではありません",
+                return Err(StateError::Unusable(UnusableReason::Unusable(
+                    String::from("復旧ファイルが通常のファイルではありません"),
                 )));
             }
             Err(error) => return Err(StateError::Io(error)),

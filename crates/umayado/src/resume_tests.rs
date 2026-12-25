@@ -470,7 +470,13 @@ fn an_all_blank_run_is_no_speech_and_leaves_nothing_to_resume() {
         .map(|record| record.text().to_owned())
         .collect();
     assert_eq!(stored, [WHITESPACE_TEXT; REGIONS]);
-    let Err(refusal) = crate::app::finish_pipeline(journal, &input, &output, run) else {
+    let Err(refusal) = crate::app::finish_pipeline(
+        journal,
+        &input,
+        &output,
+        &umayado_ui_model::protocol::JournalPlace::BesideOutput,
+        run,
+    ) else {
         panic!("an all-blank run published a transcript");
     };
     assert!(
@@ -502,6 +508,7 @@ fn a_processing_error_after_a_saved_utterance_keeps_the_journal_reusable() {
         journal,
         &input,
         &output,
+        &umayado_ui_model::protocol::JournalPlace::BesideOutput,
         Err(PipelineError::RegionUnfinished { limit: 960_000 }),
     ) else {
         panic!("a processing error published a transcript");
