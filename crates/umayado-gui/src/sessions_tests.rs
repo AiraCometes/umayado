@@ -4686,6 +4686,67 @@ fn leaving_and_returning_during_replay_keeps_the_visible_rows_still() {
 }
 
 #[test]
+fn playing_a_row_cancels_a_scheduled_scroll_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.enable_fake_audio();
+    state.open_session(&a);
+    state.pending_scroll = Some(PendingScroll::Top(SECOND_ROW));
+    state.open_session(&b);
+    state.resume_session(&a);
+    let job = job_of_session(&state, &a).unwrap();
+    state.open_session(&a);
+    replay_two_rows(&mut state, job);
+    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(SECOND_ROW)));
+    let first = state.transcript().rows()[0].clone();
+    state.play_from_row(first.id, first.span.start());
+    assert_eq!(state.selected, Some(first.id));
+    assert_eq!(state.pending_scroll, None);
+}
+
+#[test]
+fn choosing_a_row_cancels_a_scheduled_scroll_restore_and_still_scrolls_to_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = paused_with_many_rows(&root, temp.path(), "B", 20, MANY_ROWS);
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    runtime.poll = Some(poll);
+    settle(&mut runtime, 6);
+    runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+    settle(&mut runtime, 6);
+    let visible = runtime.state.visible.clone();
+    let from = visible.end - 2;
+    runtime.update(move |state, _| {
+        state.selected = Some(RowKey {
+            region: from,
+            line: 0,
+        });
+        state.pending_scroll = Some(PendingScroll::Top(RowKey { region: 0, line: 0 }));
+    });
+    runtime.update(|state, tx| state.move_selection(1, tx));
+    settle(&mut runtime, 6);
+    assert_eq!(runtime.state.pending_scroll, None);
+    let selected = runtime.state.selected.unwrap();
+    let rows = runtime.state.transcript().rows();
+    let shown_index = runtime
+        .state
+        .shown
+        .iter()
+        .position(|&row_index| rows[row_index].id == selected)
+        .unwrap();
+    assert!(
+        runtime.state.visible.contains(&shown_index),
+        "the chosen row was not scrolled into view: selected={selected:?} shown={shown_index} visible={:?}",
+        runtime.state.visible
+    );
+}
+
+#[test]
 fn text_stays_on_screen_while_a_session_starts_again() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
@@ -4734,10 +4795,10 @@ fn every_ending_during_replay_keeps_the_rows_chosen_row_scroll_filter_and_playba
         state.enable_fake_audio();
         state.open_session(&id);
         state.selected = Some(SECOND_ROW);
-        state.pending_scroll = Some(PendingScroll::Top(RowKey { region: 0, line: 0 }));
         state.toggle_speaker(0);
         state.request_playback(Intent::Toggle);
         assert!(state.listening.is_playing(), "{label}");
+        state.pending_scroll = Some(PendingScroll::Top(RowKey { region: 0, line: 0 }));
         state.resume_session(&id);
         let job = job_of_session(&state, &id).unwrap();
         assert_eq!(texts(&state), ["前", "後"], "{label}");

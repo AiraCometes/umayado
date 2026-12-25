@@ -56,6 +56,8 @@ impl UiState {
         if let Some(id) = self.open_session_id().cloned() {
             self.replay_place.remove(&id);
         }
+        self.pending_scroll = None;
+        self.pending_scroll_delay = 0;
     }
 
     pub(crate) fn remember_running_place(&mut self, id: &SessionId) {
