@@ -785,9 +785,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "umayado-records"
+version = "0.1.0"
+dependencies = [
+ "fs2",
+ "tempfile",
+ "umayado",
+ "umayado-core",
+ "umayado-ui-model",
+]
+
+[[package]]
 name = "umayado-ui-model"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "proptest",
  "umayado-core",
 ]

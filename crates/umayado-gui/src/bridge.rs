@@ -1,5 +1,5 @@
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,19 +11,17 @@ use umayado::supervisor::WorkerSupervisor;
 use umayado_core::SamplePos;
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::SettledTurns;
-use umayado_ui_model::protocol::{HostCommand, JobSpec, Summary, WorkerEvent};
+use umayado_ui_model::protocol::{HostCommand, JobSpec, JournalPlace, Summary, WorkerEvent};
 use umayado_ui_model::session::{JobId, UiAction};
 
-use crate::app::has_regular_state_file;
 use crate::demo_data;
 
 pub(crate) type ActionSink = Arc<dyn Fn(UiAction) + Send + Sync>;
 
 pub(crate) trait WorkerHost {
-    fn spawn(&mut self, job_id: JobId, output: PathBuf, actions: ActionSink);
+    fn spawn(&mut self, job_id: JobId, journal: PathBuf, actions: ActionSink);
     fn send(&mut self, command: HostCommand);
     fn force_kill(&mut self);
-    fn discard_journal(&mut self, spec: JobSpec);
 }
 
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,7 +30,7 @@ pub(crate) struct ProcessWorkerHost {
     program: PathBuf,
     actions: Option<ActionSink>,
     supervisor: Option<WorkerSupervisor>,
-    output: Arc<Mutex<Option<PathBuf>>>,
+    journal: Arc<Mutex<Option<PathBuf>>>,
     exited: Arc<AtomicBool>,
     job_id: JobId,
 }
@@ -43,7 +41,7 @@ impl ProcessWorkerHost {
             program: program.into(),
             actions: None,
             supervisor: None,
-            output: Arc::new(Mutex::new(None)),
+            journal: Arc::new(Mutex::new(None)),
             exited: Arc::new(AtomicBool::new(false)),
             job_id: JobId(0),
         }
@@ -70,19 +68,19 @@ impl ProcessWorkerHost {
     }
 }
 
-fn speech_dll(worker_exe: &Path) -> PathBuf {
-    worker_exe
-        .parent()
-        .map(|folder| folder.join("speech.dll"))
-        .unwrap_or_else(|| PathBuf::from("speech.dll"))
+fn journal_path(spec: &JobSpec) -> PathBuf {
+    match &spec.journal {
+        JournalPlace::BesideOutput => umayado::app::state_path(spec.output.as_path()),
+        JournalPlace::Kept(path) => path.as_path().to_path_buf(),
+    }
 }
 
-fn journal_exists(output: &Mutex<Option<PathBuf>>) -> bool {
-    output
+fn journal_exists(journal: &Mutex<Option<PathBuf>>) -> bool {
+    journal
         .lock()
         .ok()
         .and_then(|path| path.clone())
-        .is_some_and(|path| has_regular_state_file(&path))
+        .is_some_and(|path| crate::records::is_regular_file(&path))
 }
 
 fn report_spawn_failure(actions: &ActionSink, error: &io::Error, journal_exists: bool) {
@@ -96,13 +94,13 @@ fn report_spawn_failure(actions: &ActionSink, error: &io::Error, journal_exists:
 }
 
 impl WorkerHost for ProcessWorkerHost {
-    fn spawn(&mut self, job_id: JobId, output: PathBuf, actions: ActionSink) {
+    fn spawn(&mut self, job_id: JobId, journal: PathBuf, actions: ActionSink) {
         self.supervisor = None;
         self.actions = Some(Arc::clone(&actions));
         self.job_id = job_id;
 
-        let output = Arc::new(Mutex::new(Some(output)));
-        self.output = Arc::clone(&output);
+        let journal = Arc::new(Mutex::new(Some(journal)));
+        self.journal = Arc::clone(&journal);
         let exited = Arc::new(AtomicBool::new(false));
         self.exited = Arc::clone(&exited);
 
@@ -115,14 +113,14 @@ impl WorkerHost for ProcessWorkerHost {
             }
             exit_actions(UiAction::WorkerExited {
                 code,
-                journal_exists: journal_exists(&output),
+                journal_exists: journal_exists(&journal),
             });
         };
         match WorkerSupervisor::spawn(&self.program, on_event, on_exit) {
             Ok(supervisor) => self.supervisor = Some(supervisor),
             Err(error) => {
                 self.exited.store(true, Ordering::Release);
-                let journal_exists = journal_exists(&self.output);
+                let journal_exists = journal_exists(&self.journal);
                 report_spawn_failure(&actions, &error, journal_exists);
             }
         }
@@ -130,9 +128,9 @@ impl WorkerHost for ProcessWorkerHost {
 
     fn send(&mut self, command: HostCommand) {
         if let HostCommand::Start(spec) = &command
-            && let Ok(mut output) = self.output.lock()
+            && let Ok(mut journal) = self.journal.lock()
         {
-            *output = Some(spec.output.as_path().to_path_buf());
+            *journal = Some(journal_path(spec));
         }
         let sent = match self.supervisor.as_ref() {
             Some(supervisor) => supervisor.send(&command),
@@ -152,27 +150,6 @@ impl WorkerHost for ProcessWorkerHost {
     fn force_kill(&mut self) {
         if let Some(supervisor) = self.supervisor.as_ref() {
             let _ = supervisor.force_kill();
-        }
-    }
-
-    fn discard_journal(&mut self, spec: JobSpec) {
-        let Some(actions) = self.actions.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let program = self.program.clone();
-        let fallback = Arc::clone(&actions);
-        let spawned = thread::Builder::new()
-            .name("umayado-discard-journal".to_owned())
-            .spawn(move || {
-                let dll = speech_dll(&program);
-                let result = umayado::app::discard_job_checkpoint(&spec, &program, &dll)
-                    .map_err(|error| error.to_string());
-                actions(UiAction::JournalDiscarded(result));
-            });
-        if spawned.is_err() {
-            fallback(UiAction::JournalDiscarded(Err(String::from(
-                "再開用ファイルを破棄するスレッドを起動できませんでした。",
-            ))));
         }
     }
 }
@@ -230,7 +207,7 @@ impl DemoWorkerHost {
 }
 
 impl WorkerHost for DemoWorkerHost {
-    fn spawn(&mut self, _job_id: JobId, _output: PathBuf, actions: ActionSink) {
+    fn spawn(&mut self, _job_id: JobId, _journal: PathBuf, actions: ActionSink) {
         self.kill = Arc::new(AtomicBool::new(false));
         self.actions = Some(actions);
         self.sender = None;
@@ -268,12 +245,6 @@ impl WorkerHost for DemoWorkerHost {
 
     fn force_kill(&mut self) {
         self.kill.store(true, Ordering::Release);
-    }
-
-    fn discard_journal(&mut self, _spec: JobSpec) {
-        if let Some(actions) = &self.actions {
-            actions(UiAction::JournalDiscarded(Ok(())));
-        }
     }
 }
 
@@ -496,7 +467,7 @@ fn run_demo_worker(
 mod tests {
     use std::sync::mpsc;
 
-    use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
+    use umayado_ui_model::protocol::{JobPath, JournalPlace, ModelChoice, ModelSelection};
     use umayado_ui_model::session::{Failure, Session, SessionEffect, SessionState};
 
     use super::*;
@@ -511,19 +482,18 @@ mod tests {
     }
 
     #[test]
-    fn journal_exists_checks_the_state_file_beside_the_output() {
+    fn journal_exists_checks_a_regular_file_at_the_journal_slot() {
         let dir = std::env::temp_dir().join(format!("umayado-gui-journal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let output = dir.join("audio.txt");
-        let state = umayado::app::state_path(&output);
-        let _ = std::fs::remove_file(&state);
-        let slot = Mutex::new(Some(output));
+        let journal = dir.join("recognition.rsm");
+        let _ = std::fs::remove_file(&journal);
+        let slot = Mutex::new(Some(journal.clone()));
         assert!(!journal_exists(&slot));
-        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&journal).unwrap();
         assert!(!journal_exists(&slot));
-        std::fs::remove_dir(&state).unwrap();
-        std::fs::write(&state, b"state").unwrap();
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, b"state").unwrap();
         assert!(journal_exists(&slot));
         assert!(!journal_exists(&Mutex::new(None)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -591,7 +561,7 @@ mod tests {
     #[test]
     fn a_send_failure_on_a_started_worker_does_not_emit_its_own_exit() {
         use umayado_ui_model::protocol::{
-            JobPath, JobSpec, MAX_FRAME_BYTES, ModelChoice, ModelSelection,
+            JobPath, JobSpec, JournalPlace, MAX_FRAME_BYTES, ModelChoice, ModelSelection,
         };
 
         let (sender, receiver) = mpsc::channel();
@@ -612,8 +582,9 @@ mod tests {
                 vad: model.clone(),
                 diarization: Some(model),
             },
+            journal: JournalPlace::Kept(JobPath::from("output.txt.rsm".to_owned())),
         };
-        host.send(HostCommand::Start(spec));
+        host.send(HostCommand::Start(Box::new(spec)));
         assert!(
             host.supervisor.is_none(),
             "send failure left the supervisor active"
@@ -659,19 +630,18 @@ mod tests {
     }
 
     #[test]
-    fn a_spawn_failure_checks_the_output_known_at_spawn() {
+    fn a_spawn_failure_checks_the_journal_known_at_spawn() {
         let dir =
-            std::env::temp_dir().join(format!("umayado-gui-spawn-output-{}", std::process::id()));
+            std::env::temp_dir().join(format!("umayado-gui-spawn-journal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let output = dir.join("audio.txt");
-        let state = umayado::app::state_path(&output);
-        std::fs::write(&state, b"state").unwrap();
+        let journal = dir.join("recognition.rsm");
+        std::fs::write(&journal, b"state").unwrap();
         let (sender, receiver) = mpsc::channel();
         let sink: ActionSink = Arc::new(move |action| {
             let _ = sender.send(action);
         });
         let mut host = ProcessWorkerHost::new(missing_program());
-        host.spawn(JobId(1), output, sink);
+        host.spawn(JobId(1), journal, sink);
         let _ = receiver.recv_timeout(Duration::from_secs(5));
         let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
         assert_eq!(
@@ -684,35 +654,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn discard_journal_reports_its_result_through_the_action_sink() {
-        let (sender, receiver) = mpsc::channel();
-        let sink: ActionSink = Arc::new(move |action| {
-            let _ = sender.send(action);
-        });
-        let mut host = ProcessWorkerHost::new(missing_program());
-        host.spawn(JobId(1), PathBuf::from("output.txt"), sink);
-        while receiver.try_recv().is_ok() {}
-        let model = ModelChoice::File(JobPath::from("missing-model.gguf".to_owned()));
-        let spec = JobSpec {
-            input: JobPath::from("missing-input.wav".to_owned()),
-            output: JobPath::from("missing-output.txt".to_owned()),
-            models: ModelSelection {
-                asr: model.clone(),
-                vad: model,
-                diarization: None,
-            },
-        };
-        host.discard_journal(spec);
-        let action = receiver.recv_timeout(Duration::from_secs(5)).ok();
-        assert!(
-            matches!(action, Some(UiAction::JournalDiscarded(Err(_)))),
-            "expected a discard error, got {action:?}"
-        );
-    }
-
     struct ScriptedHost {
-        actions: Option<ActionSink>,
         discard_result: Result<(), String>,
         discarded: Vec<JobSpec>,
     }
@@ -720,7 +662,6 @@ mod tests {
     impl ScriptedHost {
         fn new(discard_result: Result<(), String>) -> Self {
             Self {
-                actions: None,
                 discard_result,
                 discarded: Vec::new(),
             }
@@ -728,19 +669,10 @@ mod tests {
     }
 
     impl WorkerHost for ScriptedHost {
-        fn spawn(&mut self, _job_id: JobId, _output: PathBuf, actions: ActionSink) {
-            self.actions = Some(actions);
-        }
+        fn spawn(&mut self, _job_id: JobId, _journal: PathBuf, _actions: ActionSink) {}
 
         fn send(&mut self, _command: HostCommand) {}
         fn force_kill(&mut self) {}
-
-        fn discard_journal(&mut self, spec: JobSpec) {
-            self.discarded.push(spec);
-            if let Some(actions) = &self.actions {
-                actions(UiAction::JournalDiscarded(self.discard_result.clone()));
-            }
-        }
     }
 
     fn drain_queue(
@@ -774,16 +706,24 @@ mod tests {
         for effect in effects {
             match effect {
                 SessionEffect::SpawnWorker(job_id) => {
-                    let output = session
+                    let journal = session
                         .state()
                         .active_job()
-                        .map(|job| job.spec.output.as_path().to_path_buf())
-                        .unwrap_or_else(|| PathBuf::from("output.txt"));
-                    host.spawn(job_id, output, Arc::clone(sink));
+                        .map(|job| match &job.spec.journal {
+                            JournalPlace::Kept(path) => path.as_path().to_path_buf(),
+                            JournalPlace::BesideOutput => {
+                                umayado::app::state_path(job.spec.output.as_path())
+                            }
+                        })
+                        .unwrap_or_else(|| PathBuf::from("output.txt.rsm"));
+                    host.spawn(job_id, journal, Arc::clone(sink));
                 }
                 SessionEffect::SendCommand(command) => host.send(command),
                 SessionEffect::ForceKillWorker => host.force_kill(),
-                SessionEffect::DiscardJournal(spec) => host.discard_journal(spec),
+                SessionEffect::DiscardJournal(spec) => {
+                    host.discarded.push(spec);
+                    sink(UiAction::JournalDiscarded(host.discard_result.clone()));
+                }
                 SessionEffect::SetSleepInhibit(_) => {}
             }
             drain_queue(session, host, sink, queue);
@@ -834,7 +774,13 @@ mod tests {
                 diarization: None,
             }),
         );
-        apply_action(&mut session, host, &sink, &queue, UiAction::Start);
+        apply_action(
+            &mut session,
+            host,
+            &sink,
+            &queue,
+            UiAction::Start(JournalPlace::Kept(path("会議.txt.rsm"))),
+        );
         (session, sink, queue)
     }
 
@@ -953,11 +899,18 @@ mod tests {
                         vad: ModelChoice::File(JobPath::from("model.gguf".to_owned())),
                         diarization: None,
                     },
+                    journal: JournalPlace::Kept(JobPath::from("会議.txt.rsm".to_owned())),
                 },
                 failure: Failure::Refused("消せません".to_owned()),
                 resumable: true,
             }
         );
+        assert!(
+            matches!(session.state(), SessionState::Failed { .. }),
+            "discard failure kept a failed record"
+        );
+        assert_eq!(session.setup_input(), None);
+        apply_action(&mut session, &mut host, &sink, &queue, UiAction::SetupAgain);
         assert!(session.setup_input().is_some());
     }
 

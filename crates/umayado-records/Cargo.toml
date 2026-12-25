@@ -1,0 +1,18 @@
+[package]
+name = "umayado-records"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fs2.workspace = true
+umayado = { path = "../umayado" }
+umayado-ui-model.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+umayado-core.workspace = true

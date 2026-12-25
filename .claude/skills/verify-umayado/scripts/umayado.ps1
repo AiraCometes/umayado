@@ -8,8 +8,11 @@ Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
   umayado.ps1 tree    -Run <id> [-Id <key>] [-Label <name>]    print the UI tree under -Id; -Label also saves it
   umayado.ps1 shot    -Run <id> -Label <name>      save a PNG of the window
   umayado.ps1 click   -Run <id> -Id <key> | -Name <text>
+  umayado.ps1 rightclick -Run <id> -Id <key>     right-click from the element's centre
+  umayado.ps1 focus   -Run <id> -Id <key>          give keyboard focus to the element
   umayado.ps1 set     -Run <id> -Id <key> -Text <text>
-  umayado.ps1 key     -Run <id> -Text <keys>       e.g. j, k, p, 1, 2, 3, {SPACE}, {ENTER}, {ESC}, {UP}, {DOWN}
+  umayado.ps1 key     -Run <id> -Text <keys>       e.g. j, k, p, 1, 2, 3, ctrl+k, shift+{F10}, {DELETE}, {SPACE}, {ENTER}, {ESC}, {UP}, {DOWN}
+  umayado.ps1 drag    -Run <id> -Id <key> -Dx <px> -Dy <px>   drag from the element's centre
   umayado.ps1 open    -Run <id> -Path <file> [-Id workbench-open]
   umayado.ps1 wait    -Run <id> -Id <key> | -Text <substring> [-Gone] [-Enabled] [-Timeout 60]
   umayado.ps1 cli     -Run <id> -Label <name> -CliArgs "<arg>,<arg>,..."   (no commas inside an argument)
@@ -19,7 +22,7 @@ Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('prepare', 'launch', 'doctor', 'tree', 'shot', 'click', 'set', 'key', 'open', 'wait', 'cli', 'quit', 'cleanup')]
+    [ValidateSet('prepare', 'launch', 'doctor', 'tree', 'shot', 'click', 'rightclick', 'set', 'key', 'focus', 'drag', 'open', 'wait', 'cli', 'quit', 'cleanup')]
     [string]$Command,
     [string]$Run,
     [string]$Id,
@@ -29,6 +32,8 @@ param(
     [string]$Label,
     [string[]]$CliArgs = @(),
     [int]$Timeout = 60,
+    [int]$Dx = 0,
+    [int]$Dy = 0,
     [switch]$Gone,
     [switch]$Enabled
 )
@@ -96,6 +101,14 @@ function Initialize-Ui {
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, string l);
 [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint c, uint t);
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+[DllImport("user32.dll", SetLastError = true)] public static extern bool GetKeyboardState([Out] byte[] state);
+[DllImport("user32.dll", SetLastError = true)] public static extern bool SetKeyboardState([In] byte[] state);
+[StructLayout(LayoutKind.Sequential)] public struct Point { public int X; public int Y; }
+[DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref Point p);
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
@@ -151,6 +164,7 @@ function Get-TreeLines([string]$From) {
         $p = $null
         if ($e.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p) -and $p.Current.IsSelected) { $flags += ' selected' }
         if ($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $flags += " value='$($p.Current.Value)'" }
+        if ($c.HasKeyboardFocus) { $flags += ' focused' }
         if ($c.Name -in '○', '●' -or -not ($c.Name -or $c.AutomationId)) { continue } # radio marks say no more than 'selected'
         "{0,-12} #{1} '{2}'{3}" -f $c.ControlType.ProgrammaticName.Replace('ControlType.', ''), $c.AutomationId, $c.Name, $flags
     }
@@ -245,6 +259,7 @@ switch ($Command) {
         Initialize-Ui
         $env:UMAYADO_SETTINGS = "$Work\settings.txt"
         $env:UMAYADO_MODELS = $State.models
+        $env:UMAYADO_RECORDS = "$Work\library"
         Remove-Item Env:UMAYADO_WORKER_EXE -ErrorAction SilentlyContinue
         # Through WMI, because an agent's shell may kill its own children when the command returns.
         $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
@@ -258,7 +273,7 @@ switch ($Command) {
         $State.pid = $p.Id
         $State.started = $p.StartTime.ToFileTimeUtc()
         Save-State
-        if (-not (Wait-Until { Find-Element 'workbench-open' } $Timeout)) { Stop-Verify 'the start screen did not appear' }
+        if (-not (Wait-Until { (Find-Element 'workbench-open') -or (Find-Element 'sidebar') } $Timeout)) { Stop-Verify 'the start screen did not appear' }
         Write-ActionLog "launch pid=$($p.Id)"
         "ready pid=$($p.Id)"
     }
@@ -317,6 +332,73 @@ switch ($Command) {
         Write-ActionLog "click $what"
         "clicked $what"
     }
+    'rightclick' {
+        Initialize-Ui
+        if (-not $Id) { Stop-Verify 'rightclick needs -Id' }
+        $e = Find-Soon $Id
+        if (-not $e) { Stop-Verify "no element #$Id" }
+        $r = $e.Current.BoundingRectangle
+        $x = [int]($r.X + $r.Width / 2)
+        $y = [int]($r.Y + $r.Height / 2)
+        $p = Get-Gui
+        $h = $p.MainWindowHandle
+        $pt = New-Object Verify.Win32+Point
+        $pt.X = $x; $pt.Y = $y
+        [void][Verify.Win32]::ScreenToClient($h, [ref]$pt)
+        $mk = { param([int]$mx, [int]$my) [IntPtr](($my -shl 16) -bor ($mx -band 0xFFFF)) }
+        [void][Verify.Win32]::PostMessageW($h, 0x0200, [IntPtr]0, (& $mk $pt.X $pt.Y))
+        Start-Sleep -Milliseconds 40
+        [void][Verify.Win32]::PostMessageW($h, 0x0204, [IntPtr]2, (& $mk $pt.X $pt.Y))
+        Start-Sleep -Milliseconds 60
+        [void][Verify.Win32]::PostMessageW($h, 0x0205, [IntPtr]0, (& $mk $pt.X $pt.Y))
+        Start-Sleep -Milliseconds 120
+        Write-ActionLog "rightclick #$Id at client ($($pt.X),$($pt.Y))"
+        "right-clicked #$Id"
+    }
+    'focus' {
+        Initialize-Ui
+        $e = Find-Soon $Id
+        if (-not $e) { Stop-Verify "no element #$Id" }
+        $e.SetFocus()
+        Write-ActionLog "focus #$Id"
+        "focused #$Id"
+    }
+    'drag' {
+        Initialize-Ui
+        $e = Find-Soon $Id
+        if (-not $e) { Stop-Verify "no element #$Id" }
+        $r = $e.Current.BoundingRectangle
+        $x = [int]($r.X + $r.Width / 2)
+        $y = [int]($r.Y + $r.Height / 2)
+        $p = Get-Gui
+        $h = $p.MainWindowHandle
+        $scale = [Verify.Win32]::GetDpiForWindow($h) / 96.0
+        if ($scale -lt 1.0) { $scale = 1.0 }
+        $pt = New-Object Verify.Win32+Point
+        $pt.X = $x; $pt.Y = $y
+        [void][Verify.Win32]::ScreenToClient($h, [ref]$pt)
+        $cx = $pt.X
+        $cy = $pt.Y
+        $mk = { param([int]$mx, [int]$my) [IntPtr](($my -shl 16) -bor ($mx -band 0xFFFF)) }
+        [void][Verify.Win32]::PostMessageW($h, 0x0200, [IntPtr]0, (& $mk $cx $cy))
+        Start-Sleep -Milliseconds 40
+        [void][Verify.Win32]::PostMessageW($h, 0x0201, [IntPtr]1, (& $mk $cx $cy))
+        Start-Sleep -Milliseconds 60
+        $steps = 12
+        for ($i = 1; $i -le $steps; $i++) {
+            $mx = $cx + [int]($Dx * $scale * $i / $steps)
+            $my = $cy + [int]($Dy * $scale * $i / $steps)
+            [void][Verify.Win32]::PostMessageW($h, 0x0200, [IntPtr]1, (& $mk $mx $my))
+            Start-Sleep -Milliseconds 25
+        }
+        Start-Sleep -Milliseconds 80
+        $mx = $cx + [int]($Dx * $scale)
+        $my = $cy + [int]($Dy * $scale)
+        [void][Verify.Win32]::PostMessageW($h, 0x0202, [IntPtr]0, (& $mk $mx $my))
+        Start-Sleep -Milliseconds 120
+        Write-ActionLog "drag #$Id by ($Dx,$Dy) from client ($cx,$cy)"
+        "dragged #$Id by ($Dx,$Dy)"
+    }
     'set' {
         Initialize-Ui
         $e = Find-Soon $Id
@@ -331,15 +413,89 @@ switch ($Command) {
         Initialize-Ui
         [void](Get-Window)
         $h = (Get-Gui).MainWindowHandle
-        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23 }
-        $vk = if ($named.ContainsKey($Text)) { $named[$Text] }
-        elseif ($Text -match '^[a-z0-9]$') { [int][char]$Text.ToUpperInvariant() }
-        else { Stop-Verify "unknown key $Text" }
-        $scan = [Verify.Win32]::MapVirtualKeyW($vk, 0)
-        $extended = $vk -in 0x21, 0x22, 0x23, 0x24, 0x26, 0x28 ? 0x01000000 : 0
-        $down = [long](1 -bor ($scan -shl 16) -bor $extended)
-        [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]$vk, [IntPtr]$down)
-        [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]$vk, [IntPtr]($down -bor 0xC0000000L))
+        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F10}' = 0x79; 'tab' = 0x09 }
+        $send = {
+            param([int]$code, [long]$extra = 0)
+            $scan = [Verify.Win32]::MapVirtualKeyW($code, 0)
+            $down = [long](1 -bor ($scan -shl 16) -bor $extra)
+            [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]$code, [IntPtr]$down)
+            [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]$code, [IntPtr]($down -bor 0xC0000000L))
+        }
+        $ctrlChord = $Text -match '^ctrl\+(?:(shift)\+)?(.+)$'
+        $shifted = $false
+        $ctrlDown = $false
+        $keyText = $Text
+        if ($ctrlChord) {
+            $ctrlDown = $true
+            $shifted = [bool]$Matches[1]
+            $keyText = $Matches[2]
+        } elseif ($Text -match '^shift\+(.+)$') {
+            $shifted = $true
+            $keyText = $Matches[1]
+        }
+        if ($ctrlChord -or $shifted) {
+            if ($named.ContainsKey($keyText)) { $vk = $named[$keyText] }
+            elseif ($keyText -match '^[a-z0-9]$') { $vk = [int][char]$keyText.ToUpperInvariant() }
+            else { Stop-Verify "unknown key $Text" }
+            $targetPid = [uint32]0
+            $guiThread = [Verify.Win32]::GetWindowThreadProcessId($h, [ref]$targetPid)
+            $me = [Verify.Win32]::GetCurrentThreadId()
+            if (-not [Verify.Win32]::AttachThreadInput($me, $guiThread, $true)) {
+                Stop-Verify "could not attach to the app's input queue for $Text; this script never uses global input"
+            }
+            try {
+                $saved = New-Object byte[] 256
+                [void][Verify.Win32]::GetKeyboardState($saved)
+                $state = [byte[]]$saved.Clone()
+                if ($ctrlDown) { $state[0x11] = 0x80; $state[0xA2] = 0x80 }
+                if ($shifted) { $state[0x10] = 0x80; $state[0xA0] = 0x80 }
+                if (-not [Verify.Win32]::SetKeyboardState($state)) { Stop-Verify "could not set keyboard state for $Text" }
+                $scanCtrl = [Verify.Win32]::MapVirtualKeyW(0x11, 0)
+                $scanShift = [Verify.Win32]::MapVirtualKeyW(0x10, 0)
+                $scanKey = [Verify.Win32]::MapVirtualKeyW($vk, 0)
+                $down = { param([long]$scan) [long](1 -bor ($scan -shl 16)) }
+                $up = { param([long]$scan) [long](1 -bor ($scan -shl 16) -bor 0xC0000000L) }
+                if ($shifted) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x10, [IntPtr](& $down $scanShift))
+                    Start-Sleep -Milliseconds 30
+                }
+                if ($ctrlDown) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x11, [IntPtr](& $down $scanCtrl))
+                    Start-Sleep -Milliseconds 30
+                }
+                $state[$vk] = 0x80
+                [void][Verify.Win32]::SetKeyboardState($state)
+                [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]$vk, [IntPtr](& $down $scanKey))
+                Start-Sleep -Milliseconds 60
+                $state[$vk] = 0x00
+                [void][Verify.Win32]::SetKeyboardState($state)
+                [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]$vk, [IntPtr](& $up $scanKey))
+                Start-Sleep -Milliseconds 30
+                if ($ctrlDown) {
+                    $state[0x11] = 0x00; $state[0xA2] = 0x00
+                }
+                if ($shifted) {
+                    $state[0x10] = 0x00; $state[0xA0] = 0x00
+                }
+                [void][Verify.Win32]::SetKeyboardState($state)
+                if ($ctrlDown) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]0x11, [IntPtr](& $up $scanCtrl))
+                }
+                if ($shifted) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]0x10, [IntPtr](& $up $scanShift))
+                }
+                Start-Sleep -Milliseconds 40
+                [void][Verify.Win32]::SetKeyboardState($saved)
+            } finally {
+                [void][Verify.Win32]::AttachThreadInput($me, $guiThread, $false)
+            }
+        } else {
+            if ($named.ContainsKey($keyText)) { $vk = $named[$keyText] }
+            elseif ($keyText -match '^[a-z0-9]$') { $vk = [int][char]$keyText.ToUpperInvariant() }
+            else { Stop-Verify "unknown key $Text" }
+            $extended = $vk -in 0x21, 0x22, 0x23, 0x24, 0x26, 0x28, 0x2E ? 0x01000000 : 0
+            & $send $vk $extended
+        }
         Write-ActionLog "key $Text"
         "sent $Text"
     }
@@ -348,7 +504,11 @@ switch ($Command) {
         if (-not (Test-Path -LiteralPath $Path)) { Stop-Verify "no such file: $Path" }
         $full = (Resolve-Path -LiteralPath $Path).Path
         $button = $Id
-        if (-not $button) { # the start screen and the transcript screen each have their own
+        if (-not $button) {
+            if (-not (Find-Element 'workbench-open') -and (Find-Element 'new-recording')) {
+                Invoke-Element (Find-Soon 'new-recording') '#new-recording'
+                Write-ActionLog 'click #new-recording'
+            }
             [void](Wait-Until { $script:button = @('workbench-open', 'open-button') | Where-Object { Find-Element $_ } | Select-Object -First 1; [bool]$script:button } 5)
             $button = $script:button
             if (-not $button) { Stop-Verify 'no open button on this screen; leave settings first' }

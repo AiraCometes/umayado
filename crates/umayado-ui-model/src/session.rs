@@ -7,7 +7,10 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use crate::protocol::{HostCommand, JobPath, JobSpec, ModelSelection, Summary, WorkerEvent};
+use crate::protocol::{
+    HostCommand, JobPath, JobSpec, JournalPlace, ModelSelection, Summary, WorkerEvent,
+};
+use crate::record::{Record, RecordStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
@@ -95,7 +98,18 @@ pub enum UiAction {
     PickFile(PathBuf),
     SetOutput(PathBuf),
     SelectModels(ModelSelection),
-    Start,
+    Start(JournalPlace),
+    /// Opens a saved job without starting a worker.
+    OpenRecord {
+        record: Box<Record>,
+        journal: JobPath,
+        journal_exists: bool,
+    },
+    /// Leaves a failed job on the transcript screen for the setup screen,
+    /// keeping its recording and settings as the starting point.
+    SetupAgain,
+    /// Closes the open job and returns to idle without touching any file.
+    Close,
     Pause,
     Resume,
     /// A second one, while the worker is still stopping, kills it.
@@ -127,6 +141,7 @@ pub enum SessionEffect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Banner {
     Busy,
+    OpenBusy,
     ManyFiles,
     PathNotUnicode,
     NoInput,
@@ -140,6 +155,7 @@ impl Banner {
             Self::Busy => {
                 "処理中のためファイルを読み込めません。実行中の文字起こし処理は継続しています。"
             }
+            Self::OpenBusy => "文字起こしが終わるか一時停止すると、別の記録を開けます。",
             Self::ManyFiles => "ファイルは 1 つずつ指定してください。",
             Self::PathNotUnicode => {
                 "ファイル名が扱えない文字を含んでいます。名前を変えてからもう一度指定してください。"
@@ -241,17 +257,16 @@ impl SessionState {
         }
     }
 
-    /// The job that can go on with the settings it had. A refused one cannot,
-    /// even with a journal: a journal made with other models is one reason to
-    /// refuse, so its settings have to be open to change.
+    /// The job that can go on with the settings it had. A failed job can go on
+    /// whenever its journal is still there, whatever made it fail.
     #[must_use]
     pub fn resumable_job(&self) -> Option<&JobSpec> {
         match self {
             Self::Paused(spec)
             | Self::Failed {
                 spec,
-                failure: Failure::Crashed { .. },
                 resumable: true,
+                ..
             } => Some(spec),
             _ => None,
         }
@@ -267,12 +282,11 @@ impl SessionState {
         if cancelled {
             return match ending {
                 Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
-                _ if !journal_exists => (Self::Idle, Vec::new()),
                 Some(Ending::Refused(reason)) => (
                     Self::Failed {
                         spec,
                         failure: Failure::Refused(reason),
-                        resumable: true,
+                        resumable: journal_exists,
                     },
                     Vec::new(),
                 ),
@@ -382,8 +396,9 @@ impl Session {
         self.handle_with_acceptance(action).0
     }
 
-    /// Like [`Self::handle`], and also says whether a `PickFile` or `DropFiles`
-    /// action replaced the chosen recording. Other actions report `false`.
+    /// Like [`Self::handle`], and also says whether a `PickFile`, `DropFiles`
+    /// or `OpenRecord` action replaced the chosen recording. Other actions
+    /// report `false`.
     pub fn handle_with_acceptance(&mut self, action: UiAction) -> (Vec<SessionEffect>, bool) {
         let was_active = self.state.active_job().is_some();
         let (mut effects, accepted) = self.step(action);
@@ -409,7 +424,14 @@ impl Session {
                 self.banner = self.banner.filter(|banner| *banner != Banner::NoModels);
                 (Vec::new(), false)
             }
-            UiAction::Start => (self.start(), false),
+            UiAction::Start(journal) => (self.start(journal), false),
+            UiAction::OpenRecord {
+                record,
+                journal,
+                journal_exists,
+            } => self.open_record(record, journal, journal_exists),
+            UiAction::SetupAgain => (self.setup_again(), false),
+            UiAction::Close => (self.close(), false),
             UiAction::Resume => match self.state.resumable_job().cloned() {
                 Some(spec) => (self.run(spec), false),
                 None => (Vec::new(), false),
@@ -436,14 +458,14 @@ impl Session {
                 let was_active = self.state.active_job().is_some();
                 let (state, effects) = mem::take(&mut self.state).after_exit(code, journal_exists);
                 self.state = state;
-                if was_active && self.banner == Some(Banner::Busy) {
+                if was_active && matches!(self.banner, Some(Banner::Busy | Banner::OpenBusy)) {
                     self.banner = None;
                 }
                 (effects, false)
             }
             UiAction::JournalDiscarded(result) => match mem::take(&mut self.state) {
                 SessionState::Discarding(spec) => {
-                    if self.banner == Some(Banner::Busy) {
+                    if matches!(self.banner, Some(Banner::Busy | Banner::OpenBusy)) {
                         self.banner = None;
                     }
                     match result {
@@ -519,7 +541,7 @@ impl Session {
         }
     }
 
-    fn start(&mut self) -> Vec<SessionEffect> {
+    fn start(&mut self, journal: JournalPlace) -> Vec<SessionEffect> {
         if self.is_busy() {
             return Vec::new();
         }
@@ -533,7 +555,98 @@ impl Session {
             input: chosen.input,
             output: chosen.output,
             models,
+            journal,
         })
+    }
+
+    fn open_record(
+        &mut self,
+        record: Box<Record>,
+        journal: JobPath,
+        journal_exists: bool,
+    ) -> (Vec<SessionEffect>, bool) {
+        if self.is_busy() {
+            return (self.refuse(Banner::OpenBusy), false);
+        }
+        let Record {
+            recording,
+            output,
+            models,
+            status,
+            ..
+        } = *record;
+        let spec = JobSpec {
+            input: JobPath::from(recording),
+            output: JobPath::from(output),
+            models: models.clone(),
+            journal: JournalPlace::Kept(journal),
+        };
+        self.chosen = Some(ChosenPaths {
+            input: spec.input.clone(),
+            output: spec.output.clone(),
+        });
+        self.models = Some(models);
+        self.banner = None;
+        self.state = match status {
+            RecordStatus::Interrupted { .. } => SessionState::Paused(spec),
+            RecordStatus::Failed { failure, .. } => SessionState::Failed {
+                spec,
+                failure,
+                resumable: journal_exists,
+            },
+            RecordStatus::Done {
+                lines,
+                length,
+                skipped,
+            } => SessionState::Completed {
+                spec,
+                summary: Summary {
+                    lines,
+                    length,
+                    skipped,
+                },
+            },
+        };
+        (Vec::new(), true)
+    }
+
+    fn setup_again(&mut self) -> Vec<SessionEffect> {
+        match mem::take(&mut self.state) {
+            SessionState::Failed {
+                spec,
+                resumable: true,
+                ..
+            } => {
+                self.chosen = Some(ChosenPaths {
+                    input: spec.input,
+                    output: spec.output,
+                });
+                self.models = Some(spec.models);
+                self.banner = None;
+                self.state = SessionState::Idle;
+                Vec::new()
+            }
+            other => self.stay(other),
+        }
+    }
+
+    pub fn clear_setup(&mut self) {
+        if matches!(self.state, SessionState::Idle) {
+            self.chosen = None;
+            self.banner = None;
+        }
+    }
+
+    fn close(&mut self) -> Vec<SessionEffect> {
+        if matches!(
+            &self.state,
+            SessionState::Paused(_) | SessionState::Completed { .. } | SessionState::Failed { .. }
+        ) {
+            self.state = SessionState::Idle;
+            self.chosen = None;
+            self.banner = None;
+        }
+        Vec::new()
     }
 
     fn run(&mut self, spec: JobSpec) -> Vec<SessionEffect> {
@@ -548,7 +661,7 @@ impl Session {
         });
         vec![
             SessionEffect::SpawnWorker(id),
-            SessionEffect::SendCommand(HostCommand::Start(spec)),
+            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec))),
         ]
     }
 

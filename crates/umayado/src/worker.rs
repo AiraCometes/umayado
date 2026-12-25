@@ -63,7 +63,7 @@ where
                     let completion = JobCompletion {
                         sender: Some(sender),
                     };
-                    let result = run(spec, &control, &writer, &dll);
+                    let result = run(*spec, &control, &writer, &dll);
                     completion.finish(result);
                 }));
             }
@@ -199,6 +199,7 @@ fn run_job<W: Write>(
         spec.input.as_path(),
         models,
         spec.output.as_path(),
+        &spec.journal,
         dll,
         control,
         &mut |event| {
@@ -248,7 +249,7 @@ fn too_long(_: TooLong) -> io::Error {
 #[cfg(test)]
 mod tests {
     use umayado_ui_model::protocol::{
-        DecodeError, JobPath, ModelChoice, ModelSelection, decode_frame,
+        DecodeError, JobPath, JournalPlace, ModelChoice, ModelSelection, decode_frame,
     };
 
     use super::*;
@@ -305,6 +306,7 @@ mod tests {
                 vad: model,
                 diarization: None,
             },
+            journal: JournalPlace::BesideOutput,
         }
     }
 
@@ -312,9 +314,9 @@ mod tests {
     #[cfg(not(miri))]
     fn a_missing_input_is_refused_in_well_framed_events() {
         let writer = SharedWriter::default();
-        let commands = input_with(&[HostCommand::Start(missing_job(
+        let commands = input_with(&[HostCommand::Start(Box::new(missing_job(
             "no-such-recording-anywhere.wav",
-        ))]);
+        )))]);
         serve(commands, writer.clone()).expect("worker refusal is a clean exit");
         let decoded = events(&writer);
         assert_eq!(decoded.len(), 1, "{decoded:?}");
@@ -341,7 +343,11 @@ mod tests {
             vad: model,
             diarization: None,
         };
-        serve(input_with(&[HostCommand::Start(spec)]), writer.clone()).expect("clean refusal");
+        serve(
+            input_with(&[HostCommand::Start(Box::new(spec))]),
+            writer.clone(),
+        )
+        .expect("clean refusal");
         let decoded = events(&writer);
         assert_eq!(decoded.len(), 1, "{decoded:?}");
         assert!(
@@ -380,7 +386,7 @@ mod tests {
     fn a_panicking_job_does_not_hang_the_worker_loop() {
         let writer = SharedWriter::default();
         let (done_tx, done_rx) = mpsc::channel();
-        let commands = input_with(&[HostCommand::Start(missing_job("anything.wav"))]);
+        let commands = input_with(&[HostCommand::Start(Box::new(missing_job("anything.wav")))]);
         let serve_writer = writer.clone();
         let spawned = thread::spawn(move || {
             let result = serve_with(
@@ -428,8 +434,8 @@ mod tests {
     #[test]
     fn a_corrupt_command_stream_pauses_the_job_instead_of_cancelling() {
         let writer = SharedWriter::default();
-        let mut bytes =
-            encode_frame(&HostCommand::Start(missing_job("anything.wav"))).expect("encode start");
+        let mut bytes = encode_frame(&HostCommand::Start(Box::new(missing_job("anything.wav"))))
+            .expect("encode start");
         bytes.push(0xff);
         let (seen_tx, seen_rx) = mpsc::channel();
         let result = serve_with(

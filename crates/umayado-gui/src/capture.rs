@@ -871,7 +871,361 @@ fn run_capture(
     });
     settle(190);
     shot(handle, out_dir, "46-settings-controls-light-1000x700.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Workspace);
+        state.capture_load_records();
+    });
+    update_tx(handle, |_, tx| tx.blur());
+    park_pointer(handle, window)?;
+    settle(220);
+    shot_clean(handle, out_dir, "r01-list-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r02-list-dark-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r03-list-light-640x700.png")?;
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r04-list-dark-640x700.png")?;
+
+    resize(window, 1280.0, 800.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r05-list-light-1280x800.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_folded(true);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r06-folded-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_folded(false);
+        state.capture_set_archive_open(true);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r07-archive-open-light-1000x700.png")?;
+    update(handle, |state| {
+        state.capture_set_archive_open(false);
+        state.capture_failed_named("2026-12-17_定例打ち合わせ");
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r08-failed-open-light-1000x700.png")?;
+    update(handle, |state| state.capture_dismiss_failure_notice());
+    settle(170);
+    shot_clean(handle, out_dir, "r16-failed-dismissed-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_paused_named("2026-12-23_編集会議");
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r09-paused-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_open_named("2026-12-18_電話取材_佐藤さん");
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r12-recording-missing-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_close_open();
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r13-no-record-open-light-1000x700.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(220);
+    shot_clean(handle, out_dir, "r10-running-open-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_work_open(false);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r14-work-collapsed-light-1000x700.png")?;
+    update(handle, |state| {
+        state.capture_set_work_open(true);
+    });
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard)
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r11-running-open-dark-640x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_folded(true);
+    });
+    settle(170);
+    shot_clean(handle, out_dir, "r15-folded-running-dark-640x700.png")?;
+
+    let long_name = "2026-12-15_対談_装丁の話_ロングバージョン_録り直し分を含む";
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_folded(false);
+        state.capture_set_work_open(true);
+        state.capture_load_records();
+    });
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.scroll_to_y("transcript", 0.0);
+    });
+    park_pointer(handle, window)?;
+    settle(220);
+
+    update(handle, |state| {
+        state.capture_set_search("2026-12-1");
+    });
+    settle(280);
+    shot_clean(handle, out_dir, "r17-search-hits-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r18-search-hits-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_search("録り直し");
+    });
+    settle(320);
+    shot_clean(handle, out_dir, "r19-search-hidden-hit-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_search("ないはず");
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r20-search-nothing-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_search("");
+        state.capture_set_filter(&[], &[]);
+        state.capture_set_filter_menu(true);
+    });
+    settle(220);
+    shot_clean(handle, out_dir, "r21-filter-menu-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r22-filter-menu-dark-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    settle(180);
+    shot_clean(handle, out_dir, "r23-filter-menu-dark-640x700.png")?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_filter_menu(false);
+        state.capture_set_filter(&[2], &[]);
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r24-filter-on-light-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+    });
+    settle(180);
+    shot_clean(handle, out_dir, "r25-filter-on-dark-1000x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.capture_set_filter(&[3], &[umayado_ui_model::shelf::RecordState::Paused]);
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r26-filter-nothing-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_filter(&[], &[]);
+        state.capture_clear_flow();
+    });
+    settle(180);
+    let hover_name = long_name.to_owned();
+    update(handle, move |state| {
+        state.capture_set_hover(&hover_name, true);
+    });
+    settle(160);
+    shot(handle, out_dir, "r27-name-rest-light-1000x700.png")?;
+
+    settle(1250);
+    shot(handle, out_dir, "r28-name-half-light-1000x700.png")?;
+
+    settle(1000);
+    shot(handle, out_dir, "r29-name-end-light-1000x700.png")?;
+
+    let press_name = long_name.to_owned();
+    update(handle, move |state| {
+        state.capture_set_pressed(&press_name);
+    });
+    settle(180);
+    shot(handle, out_dir, "r33-name-pressed-light-1000x700.png")?;
+    update(handle, |state| state.capture_clear_pressed());
+
+    let hover_name = long_name.to_owned();
+    update(handle, move |state| {
+        state.capture_set_hover(&hover_name, false);
+        state.capture_clear_flow();
+    });
+    park_pointer(handle, window)?;
+    settle(180);
+
+    update(handle, |state| {
+        state.capture_load_records();
+        state.capture_set_sidebar_width(Some(220));
+    });
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.scroll_to_y("transcript", 0.0);
+    });
+    settle(260);
+    shot_clean(handle, out_dir, "r30-width-narrow-light-1000x700.png")?;
+
+    update(handle, |state| {
+        state.capture_set_sidebar_width(Some(460));
+    });
+    settle(240);
+    shot_clean(handle, out_dir, "r31-width-wide-light-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        state.capture_load_records();
+        let Some(id) = state.capture_record_id(long_name) else {
+            return;
+        };
+        state.open_record(&id);
+    });
+    update_tx(handle, |_, tx| tx.scroll_to_y("transcript", 0.0));
+    settle(260);
+    update(handle, |state| {
+        state.capture_freeze_flow("header-title", 0.5);
+    });
+    settle(160);
+    hover_key(handle, window, "flow-view-header-title")?;
+    settle(180);
+    shot_clean(handle, out_dir, "r32-header-long-light-640x700.png")?;
+    update(handle, |state| state.capture_clear_flow());
+    park_pointer(handle, window)?;
+
+    resize(window, 1000.0, 700.0);
+    update(handle, |state| {
+        state.capture_load_records();
+        state.set_capture_view(
+            ViewPreset::Taku,
+            ThemeMode::Light,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.scroll_to_y("transcript", 0.0);
+    });
+    park_pointer(handle, window)?;
+    settle(220);
+    let undo_name = "2026-12-19_読書会_第14回";
+    update(handle, move |state| {
+        if let Some(id) = state.capture_record_id(undo_name) {
+            state.archive_record(&id);
+        }
+    });
+    settle(200);
+    shot(handle, out_dir, "r34-archive-undo-light-1000x700.png")?;
+
+    let overlays = [
+        (OverlayShot::RowMenu, "16-row-menu"),
+        (OverlayShot::Delete, "17-delete"),
+        (OverlayShot::LabelMenu, "18-label-menu"),
+        (OverlayShot::Labels, "19-labels"),
+    ];
+    for (kind, prefix) in overlays {
+        for (mode, mode_name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            for (width, width_name) in [(1000.0, "1000"), (640.0, "640")] {
+                let name = format!("{prefix}-{mode_name}-{width_name}x700.png");
+                overlay_shot(handle, window, out_dir, kind, mode, width, &name)?;
+            }
+        }
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum OverlayShot {
+    RowMenu,
+    Delete,
+    LabelMenu,
+    Labels,
+}
+
+fn overlay_shot(
+    handle: &AppHandle<UiState>,
+    window: &WindowHandle,
+    out_dir: &Path,
+    kind: OverlayShot,
+    mode: ThemeMode,
+    width: f32,
+    name: &str,
+) -> Result<(), String> {
+    resize(window, width, 700.0);
+    update(handle, move |state| {
+        state.capture_load_records();
+        state.set_capture_view(
+            ViewPreset::Taku,
+            mode,
+            PaletteId::Standard,
+            FontConfig::default(),
+        );
+    });
+    update_tx(handle, move |state, tx| match kind {
+        OverlayShot::RowMenu => {
+            state.capture_open_row_menu("2026-12-11_書店員アンケート聞き取り", tx);
+        }
+        OverlayShot::Delete => {
+            state.capture_open_delete_dialog("2026-12-08_座談会_街の本屋", tx);
+        }
+        OverlayShot::LabelMenu => {
+            state.capture_open_label_menu("2026-12-19_読書会_第14回", tx);
+        }
+        OverlayShot::Labels => {
+            state.capture_open_labels_dialog(Some("修正中"), tx);
+        }
+    });
+    park_pointer(handle, window)?;
+    settle(220);
+    shot(handle, out_dir, name)
+}
+
+fn shot_clean(handle: &AppHandle<UiState>, out_dir: &Path, name: &str) -> Result<(), String> {
+    update_tx(handle, |_, tx| {
+        tx.blur();
+        tx.focus("fold-sidebar", false);
+    });
+    settle(40);
+    shot(handle, out_dir, name)
 }
 
 fn set_taku_appearance(state: &mut UiState, mode: ThemeMode, palette: PaletteId) {
@@ -1060,6 +1414,10 @@ fn load_fixture_top(handle: &AppHandle<UiState>) {
         state.load_completed_fixture();
         tx.scroll_to_y("transcript", 0.0);
     });
+}
+
+fn park_pointer(handle: &AppHandle<UiState>, window: &WindowHandle) -> Result<(), String> {
+    move_pointer(handle, window, (600.0, 680.0))
 }
 
 fn resize(window: &WindowHandle, width: f32, height: f32) {

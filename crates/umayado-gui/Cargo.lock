@@ -1501,10 +1501,13 @@ name = "umayado-gui"
 version = "0.1.0"
 dependencies = [
  "rune",
+ "sha2",
+ "tempfile",
  "umayado",
  "umayado-core",
  "umayado-decode",
  "umayado-models",
+ "umayado-records",
  "umayado-ui-model",
 ]
 
@@ -1518,9 +1521,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "umayado-records"
+version = "0.1.0"
+dependencies = [
+ "fs2",
+ "umayado",
+ "umayado-ui-model",
+]
+
+[[package]]
 name = "umayado-ui-model"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "umayado-core",
 ]
 

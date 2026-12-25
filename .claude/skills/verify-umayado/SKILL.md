@@ -35,13 +35,18 @@ It works from the fastsh MCP `run` tool as is. The built-in Bash and PowerShell 
 | `tree [-Id <key>] [-Label <name>]` | Print the UI tree under `-Id`. `-Label` saves it as evidence |
 | `shot -Label <name>` | Save a PNG of the window. Works while other windows cover it |
 | `click -Id <key>` or `-Name <text>` | Press a button, radio, option or transcript row |
+| `rightclick -Id <key>` | Right-click from the element's centre with window messages |
+| `focus -Id <key>` | Give keyboard focus to the element |
 | `set -Id <key> -Text <text>` | Fill a text field |
-| `key -Text <key>` | Send one key: `j`, `1`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, ... |
+| `key -Text <key>` | Send one key: `j`, `1`, `ctrl+k`, `shift+{F10}`, `{DELETE}`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, ... |
+| `drag -Id <key> -Dx <px> -Dy <px>` | Drag from the element's centre by logical points |
 | `open -Path <file>` | Press the open button and pick the file in the Windows dialog |
 | `wait -Id <key>` or `-Text <text>` `[-Gone] [-Enabled] [-Timeout 60]` | Poll until it holds |
 | `cli -Label <name> -CliArgs "<a>,<b>"` | Run the staged CLI, save stdout, stderr, command, exit code |
 | `quit` | Close the window as a user does |
 | `cleanup` | Stop what this run started, delete its scratch, keep its evidence |
+
+`focus` drives keyboard focus through UI Automation, so keys typed with `key` go to that field even when no window can take the foreground. `drag` posts pointer messages to the app's own window from the element's centre; `Dx` and `Dy` are logical points. `rightclick` posts pointer messages to the app window at the element's centre.
 
 A failed command prints `FAIL: ...` and exits 1. `cli` exits with the CLI's own code.
 
@@ -61,7 +66,8 @@ It synthesizes the recordings into `work\media`:
 - `not-audio.wav`: text with a `.wav` name.
 
 `launch` prints `ready pid=<n>` once the start screen's open button is in the UI tree.
-There is nothing to migrate. Settings start empty, in `work\settings.txt`.
+There is nothing to migrate. Settings start empty, in `work\settings.txt`, and records
+start empty, in `work\library\records`.
 
 These are not in git. `prepare` stops with a message when one is missing:
 
@@ -93,7 +99,7 @@ umayado.ps1 open  -Run <id> -Path V:/tmp/umayado-verify/<id>/work/media/kaigi.wa
 umayado.ps1 click -Run <id> -Id asr-option-0
 umayado.ps1 wait  -Run <id> -Id setup-start -Enabled
 umayado.ps1 click -Run <id> -Id setup-start
-umayado.ps1 wait  -Run <id> -Text 完了 -Timeout 120
+umayado.ps1 wait  -Run <id> -Text 文字起こし済み -Timeout 120
 ```
 
 - Prefer `-Id`. `-Name` takes the first focusable element containing the text.
@@ -110,11 +116,11 @@ action with its time, so labels only need to name the state.
 A proof has all of these:
 
 - The action and the state after it: `tree -Label` and `shot -Label` on both sides.
-- The side effect, read from disk: the `.txt` contents, the `.rsm` resume file appearing
-  or going away, `settings.txt`. Copy the files that prove it into `evidence`, because
-  `cleanup` deletes `work`.
-- The real path: the open dialog, buttons and keys a user has. No edits to `settings.txt`
-  or a `.rsm` file to reach a state.
+- The side effect, read from disk: the `.txt` contents, the record folder under
+  `work\library\records` (its `record` and `recognition.rsm`), `settings.txt`. Copy the files that
+  prove it into `evidence`, because `cleanup` deletes `work`.
+- The real path: the open dialog, buttons and keys a user has. No edits to `settings.txt`,
+  `record` or a `recognition.rsm` file to reach a state.
 
 Open each PNG and look at it. Row selection and playback highlighting exist only in
 pixels, not in the tree.
@@ -124,9 +130,11 @@ window is one: this script cannot do it, and the open dialog does not stand in f
 
 ## Isolation
 
-Runs do not share binaries, settings or recordings, so several can run side by side, and
-beside the user's own umayado. They do share the CPU, so do not time anything with two
-runs going. Playback comes out of the user's speakers: stop it as soon as it is proved.
+Runs do not share binaries, settings, recordings, or libraries, so several can run side by
+side, and beside the user's own umayado. `launch` sets `UMAYADO_RECORDS` to `work\library`
+so no run touches `%LOCALAPPDATA%\umayado`. They do share the CPU, so do not time anything
+with two runs going. Playback comes out of the user's speakers: stop it as soon as it is
+proved.
 
 ## Cleanup
 

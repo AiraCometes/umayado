@@ -281,7 +281,7 @@ fn kill_and_kill_during_replay_preserve_spans_results_and_final_bytes() {
     assert_eq!(expected[1].text(), WHITESPACE_TEXT);
     assert_eq!(expected[6].boundary.span.start().index(), 97_000);
     let control_output = dir.path().join("control.txt");
-    control.publish(&control_output).unwrap();
+    control.publish(&control_output, Retention::Remove).unwrap();
 
     kill_at(dir.path(), "3", 3);
     let prefix = fs::read(&state).unwrap();
@@ -300,7 +300,7 @@ fn kill_and_kill_during_replay_preserve_spans_results_and_final_bytes() {
         (baseline.count, baseline.length)
     );
     assert_eq!(records(&mut journal), expected);
-    journal.publish(&output).unwrap();
+    journal.publish(&output, Retention::Remove).unwrap();
     assert_eq!(
         fs::read(&output).unwrap(),
         fs::read(control_output).unwrap()
@@ -443,7 +443,7 @@ fn quint_journal_recovery_traces() {
         assert_eq!(ending.count, 2, "{}", trace.name);
         journal.end(ending).unwrap();
         let output = dir.path().join("audio.txt");
-        journal.publish(&output).unwrap();
+        journal.publish(&output, Retention::Remove).unwrap();
         assert_eq!(
             fs::read_to_string(&output).unwrap(),
             "同じ  発話\n同じ  発話\n",
@@ -470,7 +470,13 @@ fn an_all_blank_run_is_no_speech_and_leaves_nothing_to_resume() {
         .map(|record| record.text().to_owned())
         .collect();
     assert_eq!(stored, [WHITESPACE_TEXT; REGIONS]);
-    let Err(refusal) = crate::app::finish_pipeline(journal, &input, &output, run) else {
+    let Err(refusal) = crate::app::finish_pipeline(
+        journal,
+        &input,
+        &output,
+        &umayado_ui_model::protocol::JournalPlace::BesideOutput,
+        run,
+    ) else {
         panic!("an all-blank run published a transcript");
     };
     assert!(
@@ -502,6 +508,7 @@ fn a_processing_error_after_a_saved_utterance_keeps_the_journal_reusable() {
         journal,
         &input,
         &output,
+        &umayado_ui_model::protocol::JournalPlace::BesideOutput,
         Err(PipelineError::RegionUnfinished { limit: 960_000 }),
     ) else {
         panic!("a processing error published a transcript");
@@ -522,7 +529,7 @@ fn a_processing_error_after_a_saved_utterance_keeps_the_journal_reusable() {
     assert_eq!(reused.count, first.count);
     assert_eq!(reused.length, first.length);
     journal.end(ending_of(&reused)).unwrap();
-    journal.publish(&output).unwrap();
+    journal.publish(&output, Retention::Remove).unwrap();
     assert_eq!(
         fs::read_to_string(&output).unwrap(),
         "同じ  発話\n同じ  発話\n"
@@ -619,7 +626,7 @@ fn a_whitespace_only_result_adds_no_line_but_text_beside_it_does() {
             damage: None,
         })
         .unwrap();
-    journal.publish(&output).unwrap();
+    journal.publish(&output, Retention::Remove).unwrap();
     assert_eq!(
         fs::read_to_string(&output).unwrap(),
         "\u{3000}発話\u{00a0}\n\u{200B}\n"
@@ -711,7 +718,7 @@ fn text_with_zero_checksum(journal: &Journal) -> String {
         .find(|text| {
             body.truncate(RECORD_FIELDS);
             body.extend_from_slice(text.as_bytes());
-            journal.plain_checksum(&body).last() == Some(&0)
+            journal.frames.plain_checksum(&body).last() == Some(&0)
         })
         .unwrap()
 }
@@ -727,6 +734,7 @@ fn turn_with_zero_checksum(journal: &Journal) -> Settled {
         })
         .find(|settled| {
             journal
+                .frames
                 .tagged_checksum(Kind::Turns, &settled.encode())
                 .last()
                 == Some(&0)
@@ -742,7 +750,7 @@ fn ending_with_zero_checksum(journal: &Journal) -> Ending {
             max_window_samples,
             damage: None,
         })
-        .find(|ending| journal.plain_checksum(&ending.encode()).last() == Some(&0))
+        .find(|ending| journal.frames.plain_checksum(&ending.encode()).last() == Some(&0))
         .unwrap()
 }
 
@@ -922,7 +930,7 @@ fn a_terminal_frame_is_reused_without_running_the_asr_again() {
         "end() wrote a second terminal frame"
     );
     let output = dir.path().join("audio.txt");
-    journal.publish(&output).unwrap();
+    journal.publish(&output, Retention::Remove).unwrap();
     assert!(output.is_file());
     assert!(!state.exists());
 }
@@ -1001,13 +1009,15 @@ fn a_finished_journal_settles_a_crash_after_publish() {
     let journal_bytes = fs::read(&path).unwrap();
     let output_bytes = fs::read(&output).unwrap();
     assert!(matches!(
-        settle(&path, [0; 32], &output, None),
+        settle(&path, [0; 32], &output, Retention::Remove, None),
         Err(StateError::Unusable(_))
     ));
     assert_eq!(fs::read(&path).unwrap(), journal_bytes);
     assert_eq!(fs::read(&output).unwrap(), output_bytes);
 
-    let SettleOutcome::Settled(stored, count) = settle(&path, ID, &output, None).unwrap() else {
+    let SettleOutcome::Settled(stored, count) =
+        settle(&path, ID, &output, Retention::Remove, None).unwrap()
+    else {
         panic!("the finished journal did not settle");
     };
     assert_eq!(stored, ending);
@@ -1042,7 +1052,7 @@ fn settling_leaves_a_transcript_that_does_not_match() {
     fs::write(&output, b"user edited\n").unwrap();
 
     assert!(matches!(
-        settle(&path, ID, &output, None).unwrap(),
+        settle(&path, ID, &output, Retention::Remove, None).unwrap(),
         SettleOutcome::NotReady
     ));
     assert!(path.exists(), "a mismatched journal was removed");
@@ -1059,7 +1069,7 @@ fn settling_leaves_a_transcript_that_does_not_match() {
     fs::copy(&stage, &output).unwrap();
     drop(journal);
     assert!(matches!(
-        settle(&incomplete, ID, &output, None).unwrap(),
+        settle(&incomplete, ID, &output, Retention::Remove, None).unwrap(),
         SettleOutcome::NotReady
     ));
     assert!(incomplete.exists());
@@ -1134,7 +1144,10 @@ fn an_occupied_output_survives_and_retry_rebuilds_staging() {
     journal.text(first_region(), |_| Ok("復旧".into())).unwrap();
     fs::write(&output, b"existing").unwrap();
     assert_eq!(
-        journal.publish(&output).unwrap_err().kind(),
+        journal
+            .publish(&output, Retention::Remove)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read(&output).unwrap(), b"existing");
@@ -1147,7 +1160,7 @@ fn an_occupied_output_survives_and_retry_rebuilds_staging() {
             .unwrap()
     );
     journal.finish().unwrap();
-    journal.publish(&output).unwrap();
+    journal.publish(&output, Retention::Remove).unwrap();
     assert_eq!(fs::read_to_string(output).unwrap(), "復旧\n");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
@@ -1173,7 +1186,7 @@ fn a_complete_frame_left_by_failed_sync_is_synced_on_reopen() {
     );
     journal.finish().unwrap();
     let output = dir.path().join("audio.txt");
-    journal.publish(&output).unwrap();
+    journal.publish(&output, Retention::Remove).unwrap();
     assert_eq!(fs::read_to_string(output).unwrap(), "残った結果\n");
 }
 
@@ -1239,13 +1252,13 @@ fn a_directory_at_the_journal_path_is_unusable_and_missing_is_absent() {
         Err(StateError::Unusable(_))
     ));
     assert!(matches!(
-        settle(&path, ID, &output, None),
+        settle(&path, ID, &output, Retention::Remove, None),
         Err(StateError::Unusable(_))
     ));
     let missing = dir.path().join("missing.rsm");
     assert!(discard_matching(&missing, Key::from(ID)).is_ok());
     assert!(matches!(
-        settle(&missing, ID, &output, None),
+        settle(&missing, ID, &output, Retention::Remove, None),
         Ok(SettleOutcome::NotReady)
     ));
 }
@@ -1318,7 +1331,7 @@ fn a_stopped_settle_replay_keeps_the_journal_and_stage_until_retry() {
 
     let at_ready = RecordingObserver::new(true, None);
     assert!(matches!(
-        settle(&path, ID, &output, Some(&at_ready)).unwrap(),
+        settle(&path, ID, &output, Retention::Remove, Some(&at_ready)).unwrap(),
         SettleOutcome::Stopped(_)
     ));
     assert!(at_ready.ready.get());
@@ -1328,7 +1341,7 @@ fn a_stopped_settle_replay_keeps_the_journal_and_stage_until_retry() {
 
     let on_region = RecordingObserver::new(false, Some(1));
     assert!(matches!(
-        settle(&path, ID, &output, Some(&on_region)).unwrap(),
+        settle(&path, ID, &output, Retention::Remove, Some(&on_region)).unwrap(),
         SettleOutcome::Stopped(_)
     ));
     assert_eq!(on_region.regions.get(), 1);
@@ -1339,7 +1352,8 @@ fn a_stopped_settle_replay_keeps_the_journal_and_stage_until_retry() {
     assert_eq!(fs::read(&output).unwrap(), expected_transcript());
 
     let healthy = RecordingObserver::new(false, None);
-    let SettleOutcome::Settled(ending, count) = settle(&path, ID, &output, Some(&healthy)).unwrap()
+    let SettleOutcome::Settled(ending, count) =
+        settle(&path, ID, &output, Retention::Remove, Some(&healthy)).unwrap()
     else {
         panic!("the healthy retry did not settle");
     };
@@ -1460,7 +1474,9 @@ fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
     assert!(expected.len() > 1);
     assert_eq!(calls.get(), expected.len());
     let baseline_output = dir.path().join("control.txt");
-    journal.publish(&baseline_output).unwrap();
+    journal
+        .publish(&baseline_output, Retention::Remove)
+        .unwrap();
 
     let mut journal = Journal::open(state.clone(), ID).unwrap();
     journal
@@ -1476,7 +1492,7 @@ fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
     assert_eq!(recovered.length, baseline.length);
     assert_eq!(recovered.damage, baseline.damage);
     let output = dir.path().join("audio.txt");
-    journal.publish(&output).unwrap();
+    journal.publish(&output, Retention::Remove).unwrap();
     assert_eq!(
         fs::read(output).unwrap(),
         fs::read(baseline_output).unwrap()
@@ -1619,7 +1635,7 @@ fn the_fuzz_base_journal_settles_when_untouched() {
     let output = dir.path().join("audio.txt");
     fs::write(&path, completed_journal()).unwrap();
     fs::write(&output, expected_transcript()).unwrap();
-    let settled = settle(&path, ID, &output, None).unwrap();
+    let settled = settle(&path, ID, &output, Retention::Remove, None).unwrap();
     assert!(matches!(settled, SettleOutcome::Settled(..)));
     assert!(!path.exists());
     assert_eq!(fs::read(&output).unwrap(), expected_transcript());
@@ -1725,7 +1741,7 @@ proptest! {
         prop_assert!(lines.is_err(), "corrupted journal rendered {lines:?} lines");
         drop(journal);
 
-        let settled = settle(&path, ID, &output, None);
+        let settled = settle(&path, ID, &output, Retention::Remove, None);
         prop_assert!(
             !matches!(settled, Ok(SettleOutcome::Settled(..))),
             "corrupted journal settled: {settled:?}"
@@ -1763,7 +1779,7 @@ proptest! {
             );
             drop(journal);
         }
-        let settled = settle(&path, ID, &output, None);
+        let settled = settle(&path, ID, &output, Retention::Remove, None);
         if length < HEADER_LEN as usize {
             prop_assert!(
                 matches!(settled, Err(StateError::Unusable(_))),
@@ -1802,7 +1818,7 @@ proptest! {
         let _ = journal.final_line_count();
         drop(journal);
 
-        let settled = settle(&path, ID, &output, None);
+        let settled = settle(&path, ID, &output, Retention::Remove, None);
         prop_assert!(
             !matches!(settled, Ok(SettleOutcome::Settled(..))),
             "arbitrary journal body settled: {settled:?}"

@@ -9,8 +9,10 @@ pub mod layout;
 pub mod listen;
 pub mod projection;
 pub mod protocol;
+pub mod record;
 pub mod session;
 pub mod settings;
+pub mod shelf;
 pub mod shown;
 pub mod theme;
 

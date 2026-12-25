@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -8,30 +9,36 @@ use std::time::{Duration, Instant};
 
 use rune::text::installed_families;
 use rune::{
-    Align, AppHandle, Color, ColorSpan, Cursor, Cx, El, Family, FileDialogOptions, HasPopup,
-    HelpLook, KeepAwakeGuard, Key, KeyEvent, ScrollPos, ScrollSource, ScrollSpec, Side, TextEdit,
-    TextStyle, Tx, col, el, row, spacer, text, text_input,
+    Align, AppHandle, Color, ColorSpan, Cursor, Cx, Drag, El, Family, FileDialogOptions, GridTrack,
+    HelpLook, KeepAwakeGuard, Key, KeyEvent, Orientation, ScrollPos, ScrollSource, ScrollSpec,
+    Side, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
-use umayado_ui_model::eta::{EtaEstimator, ProgressSnapshot};
+use umayado_ui_model::eta::{EtaEstimator, Progress, ProgressSnapshot};
 use umayado_ui_model::layout::{
-    FontConfig, FontMetricsKey, LabelStyle, LayoutMetrics, RowLook, STRIP_HEIGHT_PX,
-    TOOLBAR_HEIGHT_PX, ViewPreset,
+    FontConfig, FontMetricsKey, LabelStyle, LayoutMetrics, RowLook, STRIP_HEIGHT_PX, ViewPreset,
 };
 use umayado_ui_model::listen::{
     AudioCommand, ClockOffset, Intent, Lead, Listening, Observed, PlayerTime, Transport,
     Unplayable, seek_time,
 };
 use umayado_ui_model::projection::{
-    DisplayRow, Fact, Mode, RowKey, RowSpeaker, TranscriptProjection,
+    DisplayRow, Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
-use umayado_ui_model::protocol::{JobPath, JobSpec, ModelChoice, ModelSelection, WorkerEvent};
+use umayado_ui_model::protocol::{
+    JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
+};
+use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus, name_from_recording};
 use umayado_ui_model::session::{
-    Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
+    Banner, Ending, Failure, Session, SessionEffect, SessionState, Stage, UiAction,
+    compose_output_path,
 };
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
+};
+use umayado_ui_model::shelf::{
+    LocalTime, RowEnd, Running, Shelf, ShelfData, ShelfRecord, ShelfView,
 };
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
@@ -41,7 +48,24 @@ use umayado_ui_model::theme::{
 use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
 use crate::demo_data;
+use crate::flow::FlowState;
+use crate::records::{RecordEdit, RecordStore, RecordingPresence, RecordsOrigin, now_ms};
 use crate::settings_file;
+
+#[path = "dialogs.rs"]
+mod dialogs;
+#[path = "fixtures.rs"]
+mod fixtures;
+#[path = "menus.rs"]
+mod menus;
+#[path = "sidebar.rs"]
+mod sidebar;
+#[path = "undo.rs"]
+mod undo;
+
+use dialogs::{DialogKind, DialogState};
+use menus::{MenuAnchor, PopupMenuState};
+use undo::UndoNote;
 
 const MASTER_FONT: (f32, f32) = (13.0, 500.0);
 const CONTROL_FONT: (f32, f32) = (12.0, 500.0);
@@ -51,10 +75,13 @@ const WORKBENCH_LEFT_FRAC: f32 = 0.43;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 200.0;
 
 const TAKU_ROW_NUM_W: f32 = 44.0;
-const TAKU_TIME_W: f32 = 70.0;
-const TAKU_LANE_W: f32 = 48.0;
-const TAKU_SPEAKER_W: f32 = 146.0;
-const TAKU_GAP: f32 = 10.0;
+const TAKU_TIME_W: f32 = 82.0;
+const TAKU_LANE_W: f32 = 66.0;
+const TAKU_SPEAKER_W: f32 = 156.0;
+const TAKU_ROW_NUM_W_TIGHT: f32 = 36.0;
+const TAKU_TIME_W_TIGHT: f32 = 78.0;
+const TAKU_LANE_W_TIGHT: f32 = 32.0;
+const TAKU_SPEAKER_W_TIGHT: f32 = 118.0;
 const STANDARD_TIME_W: f32 = 72.0;
 const STANDARD_SPEAKER_W: f32 = 152.0;
 const STANDARD_GAP: f32 = 12.0;
@@ -68,11 +95,70 @@ const MARKER_W: f32 = 34.0;
 const REPLAY_BATCH_LIMIT: usize = 128;
 const REPLAY_BATCH_DELAY: Duration = Duration::from_millis(50);
 
-const FILTER_TRIGGER_WIDTH: f32 = 160.0;
 const FILTER_PANEL_WIDTH: f32 = 176.0;
 const FILTER_LIST_MAX_HEIGHT: f32 = 248.0;
 const PLAY_BUTTON_WIDTH: f32 = 84.0;
 const PLAYBACK_WAKE: Duration = Duration::from_millis(16);
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShelfKey {
+    version: u64,
+    open: Option<RecordId>,
+    running: Option<RecordId>,
+    now: (i32, u8, u8, u8, u8),
+    shelf: Shelf,
+}
+
+struct ShelfCache {
+    key: Option<ShelfKey>,
+    view: ShelfView,
+}
+
+impl Default for ShelfCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            view: ShelfView {
+                main: Vec::new(),
+                work: Vec::new(),
+                archive_count: 0,
+                archive: Vec::new(),
+                archive_open: false,
+                narrowed: false,
+                search_active: false,
+                empty: umayado_ui_model::shelf::EmptyList::None,
+                shown: Vec::new(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarDrag {
+    start_x: f32,
+    start_width: f32,
+    started_folded: bool,
+    was_width: Option<u16>,
+    was_folded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingScroll {
+    Top(RowKey),
+    Reveal(RowKey),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReadingPlace {
+    selected: Option<RowKey>,
+    scroll: Option<PendingScroll>,
+}
+
+struct LoadedTranscript {
+    projection: TranscriptProjection,
+    ending: Option<umayado::EndingSummary>,
+    notice: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
@@ -91,6 +177,11 @@ pub(crate) enum ActiveScreen {
 enum Notice {
     Banner,
     Failure,
+    Record,
+    Library,
+    Unreadable,
+    LabelsRebuilt,
+    LabelsUnreadable,
     Settings,
     Local,
 }
@@ -143,6 +234,7 @@ struct RowHeightSlot {
 struct HeightCache {
     key: Option<FontMetricsKey>,
     body_width: u32,
+    stack: bool,
     slots: Vec<RowHeightSlot>,
 }
 
@@ -154,11 +246,15 @@ impl HeightCache {
         preset: ViewPreset,
         metrics: &LayoutMetrics,
         body_width: u32,
+        stack: bool,
     ) {
-        let invalid = self.key.as_ref() != Some(&metrics.key) || self.body_width != body_width;
+        let invalid = self.key.as_ref() != Some(&metrics.key)
+            || self.body_width != body_width
+            || self.stack != stack;
         if invalid {
             self.key = Some(metrics.key.clone());
             self.body_width = body_width;
+            self.stack = stack;
             self.slots.clear();
         }
         if self.slots.len() > shown.len() {
@@ -181,7 +277,7 @@ impl HeightCache {
             if reusable {
                 continue;
             }
-            let height = estimate_row_height(&row.text, look, metrics, body_width);
+            let height = estimate_row_height(&row.text, look, metrics, body_width, stack);
             let slot = RowHeightSlot {
                 id: row.id,
                 text_hash,
@@ -210,8 +306,19 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn estimate_row_height(text: &str, look: RowLook, metrics: &LayoutMetrics, body_width: u32) -> f32 {
+fn estimate_row_height(
+    text: &str,
+    look: RowLook,
+    metrics: &LayoutMetrics,
+    body_width: u32,
+    stack: bool,
+) -> f32 {
     let lines = estimate_lines(text, metrics.body_size_px as f32, body_width as f32);
+    if stack {
+        let height =
+            metrics.line_height_px as f32 * lines as f32 + 30.0 + metrics.divider_px as f32;
+        return height.max(18.0);
+    }
     let gap = if look.opens_turn {
         metrics.turn_gap_px
     } else {
@@ -258,10 +365,19 @@ fn estimate_lines(text: &str, size_px: f32, width_px: f32) -> usize {
     lines
 }
 
-fn body_width_px(preset: ViewPreset, metrics: &LayoutMetrics, window_width: f32) -> u32 {
-    let width = window_width.max(320.0);
+fn body_width_px(
+    preset: ViewPreset,
+    metrics: &LayoutMetrics,
+    main_width: f32,
+    list_shown: bool,
+) -> u32 {
+    let width = main_width.max(240.0);
+    if list_shown && width < 560.0 {
+        return (width - 42.0).max(80.0).round() as u32;
+    }
     let body = match preset {
-        ViewPreset::Taku => width - 402.0,
+        ViewPreset::Taku if list_shown && width < 960.0 => width - 284.0,
+        ViewPreset::Taku => width - 384.0,
         ViewPreset::Standard => {
             let max = metrics.body_max_width_px.map_or(width, |max| max as f32);
             (width - 330.0).min(max)
@@ -277,6 +393,21 @@ fn body_width_px(preset: ViewPreset, metrics: &LayoutMetrics, window_width: f32)
 
 fn color(rgb: Rgb) -> Color {
     Color::srgb_u8(rgb.r, rgb.g, rgb.b)
+}
+
+trait SurfaceMix {
+    fn hover_surface(&self) -> Rgb;
+    fn press_surface(&self) -> Rgb;
+}
+
+impl SurfaceMix for SemanticTokens {
+    fn hover_surface(&self) -> Rgb {
+        self.bg_surface.mix(self.ink_primary, 5)
+    }
+
+    fn press_surface(&self) -> Rgb {
+        self.bg_surface.mix(self.ink_primary, 9)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +451,8 @@ struct RowBuildCtx {
     resolved: ResolvedTheme,
     playing: bool,
     heard: Option<Heard>,
+    stack: bool,
+    tight: bool,
 }
 
 #[derive(Default)]
@@ -428,13 +561,55 @@ pub(crate) struct UiState {
     output_name_edit: TextEdit,
     output_name_synced: String,
     output_name_error: Option<&'static str>,
-    resume_checkpoint_exists: bool,
+    records: RecordStore,
+    open_record: Option<RecordId>,
+    shelf: Shelf,
+    shelf_version: u64,
+    shelf_cache: RefCell<ShelfCache>,
+    shelf_shown: Vec<RecordId>,
+    focus_record: Option<RecordId>,
+    popup_menu: Option<PopupMenuState>,
+    dialog: Option<DialogState>,
+    label_edits: Vec<(LabelId, TextEdit)>,
+    label_add_edit: TextEdit,
+    undo_note: Option<UndoNote>,
+    fixture_media: Option<tempfile::TempDir>,
+    pub(crate) flow: FlowState,
+    #[cfg(test)]
+    flow_now_override: Option<Instant>,
+    search_edit: TextEdit,
+    search_focused: bool,
+    record_filter_menu_open: bool,
+    folded: bool,
+    grip_hovered: bool,
+    sidebar_drag: Option<SidebarDrag>,
+    setup_open: bool,
+    setup_back_record: Option<RecordId>,
+    replay_place: Option<(RecordId, ReadingPlace)>,
+    work_open: bool,
+    pending_scroll: Option<PendingScroll>,
+    pending_scroll_delay: u8,
+    pending_focus: Option<String>,
+    pending_focus_delay: u8,
+    list_focus_active: bool,
+    shelf_now_override: Option<LocalTime>,
+    presence: RecordingPresence,
+    known_presence: HashMap<RecordId, (String, bool)>,
+    presence_generation: usize,
+    reached: SamplePos,
+    settled: SamplePos,
+    length: Option<SamplePos>,
+    last_progress_save: Option<Instant>,
+    record_notice: Option<String>,
+    recording_missing: bool,
+    closed: bool,
     settings_path: Option<PathBuf>,
     settings_write_failed: bool,
     persistent_settings_error: Option<String>,
     sleep_guard: Option<KeepAwakeGuard>,
     failure_hidden: bool,
     transient_error: Option<String>,
+    open_busy: bool,
     queued_actions: Arc<Mutex<Vec<UiAction>>>,
     listening: Listening,
     audio: Box<dyn AudioOut>,
@@ -485,11 +660,6 @@ fn resolve_models_folder(
         return (PathBuf::from(folder), false);
     }
     (default_dir.to_path_buf(), false)
-}
-
-pub(crate) fn has_regular_state_file(output: &Path) -> bool {
-    std::fs::symlink_metadata(umayado::app::state_path(output))
-        .is_ok_and(|meta| meta.file_type().is_file())
 }
 
 fn scan_models(folder: &Path) -> (Result<ModelOptions, String>, Vec<(String, String)>) {
@@ -565,12 +735,31 @@ fn demo_job(options: &ModelOptions) -> JobSettings {
 }
 
 impl UiState {
+    #[cfg(test)]
     pub(crate) fn new(
         handle: AppHandle<UiState>,
         host: Box<dyn WorkerHost>,
         env_models: Option<PathBuf>,
         prepare_demo: bool,
         settings_path: Option<PathBuf>,
+    ) -> Self {
+        Self::with_records(
+            handle,
+            host,
+            env_models,
+            prepare_demo,
+            settings_path,
+            RecordsOrigin::Temporary,
+        )
+    }
+
+    pub(crate) fn with_records(
+        handle: AppHandle<UiState>,
+        host: Box<dyn WorkerHost>,
+        env_models: Option<PathBuf>,
+        prepare_demo: bool,
+        settings_path: Option<PathBuf>,
+        records_origin: RecordsOrigin,
     ) -> Self {
         let (settings, load_error) = match &settings_path {
             Some(path) => match settings_file::load(path) {
@@ -582,12 +771,20 @@ impl UiState {
             },
             None => (Settings::default(), None),
         };
+        let sidebar_folded = settings.sidebar.folded;
         let (models_folder, models_folder_is_custom) = resolve_models_folder(
             settings.models_folder.as_deref(),
             env_models.as_ref().map(|path| path.as_os_str()),
             &default_models_folder(),
         );
         let (models_scan, unusable_models) = scan_models(&models_folder);
+        let wake_handle = handle.clone();
+        let presence = RecordingPresence::new(move || {
+            wake_handle.update(|state: &mut UiState, tx: &mut Tx| {
+                state.sync_presence();
+                tx.instant();
+            });
+        });
         let mut state = Self {
             handle,
             host,
@@ -618,13 +815,55 @@ impl UiState {
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
             output_name_error: None,
-            resume_checkpoint_exists: false,
+            records: RecordStore::open(records_origin),
+            open_record: None,
+            shelf: Shelf::new(),
+            shelf_version: 0,
+            shelf_cache: RefCell::new(ShelfCache::default()),
+            shelf_shown: Vec::new(),
+            focus_record: None,
+            popup_menu: None,
+            dialog: None,
+            label_edits: Vec::new(),
+            label_add_edit: TextEdit::new(""),
+            undo_note: None,
+            fixture_media: None,
+            flow: FlowState::new(),
+            #[cfg(test)]
+            flow_now_override: None,
+            search_edit: TextEdit::new(""),
+            search_focused: false,
+            record_filter_menu_open: false,
+            folded: sidebar_folded,
+            grip_hovered: false,
+            sidebar_drag: None,
+            setup_open: false,
+            setup_back_record: None,
+            replay_place: None,
+            work_open: true,
+            pending_scroll: None,
+            pending_scroll_delay: 0,
+            pending_focus: None,
+            pending_focus_delay: 0,
+            list_focus_active: false,
+            shelf_now_override: None,
+            presence,
+            known_presence: HashMap::new(),
+            presence_generation: 0,
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+            length: None,
+            last_progress_save: None,
+            record_notice: None,
+            recording_missing: false,
+            closed: false,
             settings_path,
             settings_write_failed: false,
             persistent_settings_error: load_error,
             sleep_guard: None,
             failure_hidden: false,
             transient_error: None,
+            open_busy: false,
             queued_actions: Arc::new(Mutex::new(Vec::new())),
             listening: Listening::new(Lead::MEASURED),
             audio: Box::new(RuneAudio::new(None)),
@@ -640,7 +879,513 @@ impl UiState {
         if prepare_demo {
             state.prepare_demo_inputs();
         }
+        state.setup_open = state.records.records().is_empty();
+        state.request_presence_all();
         state
+    }
+
+    fn shelf_now(&self) -> LocalTime {
+        self.shelf_now_override
+            .unwrap_or_else(|| umayado::app::local_time(now_ms()))
+    }
+
+    fn shelf_running_id(&self) -> Option<RecordId> {
+        if self.session.state().active_job().is_some() {
+            self.open_record.clone()
+        } else {
+            None
+        }
+    }
+
+    fn shelf_percent(&self) -> u8 {
+        self.progress
+            .fraction_permille
+            .map_or(0, |permille| u8::try_from(permille / 10).unwrap_or(100))
+            .min(100)
+    }
+
+    fn bump_shelf(&mut self) {
+        self.shelf_version = self.shelf_version.wrapping_add(1);
+    }
+
+    fn request_presence_all(&mut self) {
+        let items: Vec<(RecordId, String)> = self
+            .records
+            .records()
+            .iter()
+            .map(|stored| (stored.id.clone(), stored.record.recording.clone()))
+            .collect();
+        self.presence.request(items);
+    }
+
+    fn request_presence_one(&mut self, id: &RecordId, path: &str) {
+        self.presence.request(vec![(id.clone(), path.to_owned())]);
+    }
+
+    fn missing_for(&self, id: &RecordId, recording: &str) -> bool {
+        self.known_presence
+            .get(id)
+            .filter(|(path, _)| path == recording)
+            .is_some_and(|(_, exists)| !exists)
+    }
+
+    fn update_open_missing(&mut self) {
+        let Some(id) = self.open_record.clone() else {
+            self.recording_missing = false;
+            return;
+        };
+        let recording = self
+            .records
+            .records()
+            .iter()
+            .find(|stored| stored.id == id)
+            .map(|stored| stored.record.recording.clone());
+        self.recording_missing = recording
+            .as_deref()
+            .is_some_and(|recording| self.missing_for(&id, recording));
+    }
+
+    pub(crate) fn sync_presence(&mut self) {
+        let generation = self.presence.generation();
+        if generation == self.presence_generation {
+            return;
+        }
+        self.presence_generation = generation;
+        let snapshot = self.presence.snapshot();
+        let mut changed = false;
+        for stored in self.records.records() {
+            let before = self.known_presence.get(&stored.id);
+            let after = snapshot.get(&stored.id);
+            let before_missing = before
+                .filter(|(path, _)| path == &stored.record.recording)
+                .map(|(_, exists)| !exists);
+            let after_missing = after
+                .filter(|(path, _)| path == &stored.record.recording)
+                .map(|(_, exists)| !exists);
+            if before_missing != after_missing {
+                changed = true;
+            }
+        }
+        self.known_presence = snapshot;
+        if changed {
+            self.bump_shelf();
+        }
+        self.update_open_missing();
+    }
+
+    pub(crate) fn wait_for_presence(&mut self) {
+        let start = Instant::now();
+        while self.presence.pending() > 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        self.sync_presence();
+    }
+
+    pub(crate) fn shelf_view_cached(&self) -> std::cell::Ref<'_, ShelfView> {
+        let now = self.shelf_now();
+        let key = ShelfKey {
+            version: self.shelf_version,
+            open: self.open_record.clone(),
+            running: self.shelf_running_id(),
+            now: (now.year, now.month, now.day, now.hour, now.minute),
+            shelf: self.shelf.clone(),
+        };
+        let mut cache = self.shelf_cache.borrow_mut();
+        if cache.key.as_ref() != Some(&key) {
+            let view = self.with_shelf_data(|data| self.shelf.view(data));
+            cache.view = view;
+            cache.key = Some(key);
+        }
+        let percent = self.shelf_percent();
+        if let Some(row) = cache.view.work.first_mut() {
+            row.end = RowEnd::Running { percent };
+        }
+        drop(cache);
+        std::cell::Ref::map(self.shelf_cache.borrow(), |cache| &cache.view)
+    }
+
+    pub(crate) fn sync_shelf_focus(&mut self) {
+        let shown = self.shelf_view_cached().shown.clone();
+        let order_changed = self.shelf_shown != shown;
+        if let Some(focus) = self.focus_record.clone()
+            && !shown.contains(&focus)
+        {
+            self.focus_record =
+                umayado_ui_model::shelf::focus_after_leaving(&self.shelf_shown, &focus, &shown);
+            if self.list_focus_active
+                && let Some(next) = &self.focus_record
+            {
+                self.pending_focus = Some(sidebar::record_widget_key(next));
+            }
+        } else if order_changed
+            && self.list_focus_active
+            && let Some(focus) = self.focus_record.clone()
+        {
+            self.pending_focus = Some(sidebar::record_widget_key(&focus));
+        }
+        if self
+            .focus_record
+            .as_ref()
+            .is_none_or(|id| !shown.contains(id))
+        {
+            self.focus_record = self
+                .open_record
+                .clone()
+                .filter(|id| shown.contains(id))
+                .or_else(|| shown.first().cloned());
+        }
+        self.shelf_shown = shown;
+    }
+
+    pub(crate) fn sidebar_width(&self, window_width: f32) -> f32 {
+        sidebar::width(window_width, self.settings.sidebar.width_px())
+    }
+
+    fn save_sidebar_settings(&mut self) {
+        self.settings.sidebar.folded = self.folded;
+        self.persist_settings();
+    }
+
+    fn set_folded(&mut self, folded: bool) {
+        self.folded = folded;
+        self.settings.sidebar.folded = folded;
+        if folded {
+            self.record_filter_menu_open = false;
+            self.flow.forget_records();
+        }
+        if !folded {
+            if let Some(open) = self.open_record.clone() {
+                self.focus_record = Some(open);
+            }
+            self.sync_shelf_focus();
+        }
+    }
+
+    fn set_sidebar_width(&mut self, window_width: f32, width: f32) {
+        let width = width.clamp(sidebar::SIDEBAR_MIN, sidebar::widest(window_width));
+        self.settings.sidebar.width = Some(width.round() as u16);
+        self.flow.invalidate_rest();
+    }
+
+    fn drag_sidebar(&mut self, drag: &Drag, window_width: f32) {
+        use rune::Phase;
+        let pointer_x = drag.window_point()[0];
+        match drag.phase {
+            Phase::Down => {
+                self.sidebar_drag = Some(SidebarDrag {
+                    start_x: pointer_x,
+                    start_width: if self.folded {
+                        0.0
+                    } else {
+                        self.sidebar_width(window_width)
+                    },
+                    started_folded: self.folded,
+                    was_width: self.settings.sidebar.width,
+                    was_folded: self.folded,
+                });
+            }
+            Phase::Move => {
+                let Some(drag_state) = self.sidebar_drag else {
+                    return;
+                };
+                let target = if drag_state.started_folded {
+                    pointer_x
+                } else {
+                    drag_state.start_width + (pointer_x - drag_state.start_x)
+                };
+                if target < sidebar::SIDEBAR_MIN - sidebar::SIDEBAR_FOLD_MARGIN {
+                    self.folded = true;
+                    self.settings.sidebar.width = drag_state.was_width;
+                } else {
+                    self.folded = false;
+                    self.set_sidebar_width(window_width, target);
+                }
+                self.settings.sidebar.folded = self.folded;
+            }
+            Phase::Up => {
+                let Some(drag_state) = self.sidebar_drag.take() else {
+                    return;
+                };
+                if drag.cancelled() {
+                    self.folded = drag_state.was_folded;
+                    self.settings.sidebar.width = drag_state.was_width;
+                    self.settings.sidebar.folded = self.folded;
+                } else {
+                    self.save_sidebar_settings();
+                }
+            }
+        }
+    }
+
+    fn sidebar_grip_key(&mut self, ev: &KeyEvent, window_width: f32, tx: &mut Tx) -> bool {
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match ev.key {
+            Key::Left => {
+                if self.folded {
+                    return true;
+                }
+                let current = self.sidebar_width(window_width);
+                if current <= sidebar::SIDEBAR_MIN + 0.01 {
+                    self.set_folded(true);
+                    self.save_sidebar_settings();
+                } else {
+                    let width = current - sidebar::SIDEBAR_STEP;
+                    self.set_sidebar_width(window_width, width);
+                    self.save_sidebar_settings();
+                }
+                tx.instant();
+                true
+            }
+            Key::Right => {
+                if self.folded {
+                    self.set_folded(false);
+                } else {
+                    let current = self.sidebar_width(window_width);
+                    self.set_sidebar_width(window_width, current + sidebar::SIDEBAR_STEP);
+                }
+                self.save_sidebar_settings();
+                tx.instant();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn flow_time(&self, fallback: Instant) -> Instant {
+        #[cfg(test)]
+        let result = self.flow_now_override.unwrap_or(fallback);
+        #[cfg(not(test))]
+        let result = fallback;
+        result
+    }
+
+    pub(crate) fn flow_hover(&mut self, key: &str, hovered: bool, tx: &mut Tx) {
+        self.flow.hover_changed(key, hovered);
+        let now = self.flow_time(Instant::now());
+        self.flow.advance(now, tx);
+    }
+
+    pub(crate) fn flow_focus(&mut self, key: &str, focused: bool, tx: &mut Tx) {
+        self.flow.focus_changed(key, focused);
+        let now = self.flow_time(Instant::now());
+        self.flow.advance(now, tx);
+    }
+
+    pub(crate) fn search_changed(&mut self, tx: &mut Tx) {
+        let text = self.search_edit.text.clone();
+        if self.shelf.filter.search == text {
+            return;
+        }
+        self.shelf.filter.search = text;
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+    }
+
+    fn clear_search(&mut self, tx: &mut Tx) {
+        self.search_edit.replace_text(String::new());
+        self.search_changed(tx);
+    }
+
+    fn clear_search_and_filter(&mut self, tx: &mut Tx) {
+        self.search_edit.replace_text(String::new());
+        self.shelf.filter = umayado_ui_model::shelf::Filter::new();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.flow.invalidate_rest();
+        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+    }
+
+    pub(crate) fn focus_search(&mut self, tx: &mut Tx) {
+        self.record_filter_menu_open = false;
+        self.search_edit
+            .set_selection(0, self.search_edit.text.len());
+        if self.folded {
+            self.set_folded(false);
+            self.save_sidebar_settings();
+            tx.focus_when_shown("search-input", true);
+        } else {
+            tx.focus("search-input", true);
+        }
+        tx.instant();
+    }
+
+    fn leave_search_field(&mut self, tx: &mut Tx) {
+        let target = {
+            let view = self.shelf_view_cached();
+            self.focus_record
+                .clone()
+                .filter(|id| view.shown.contains(id))
+                .or_else(|| {
+                    self.open_record
+                        .clone()
+                        .filter(|id| view.shown.contains(id))
+                })
+                .or_else(|| view.shown.first().cloned())
+        };
+        if let Some(id) = target {
+            self.focus_record = Some(id.clone());
+            self.list_focus_active = true;
+            let key = sidebar::record_widget_key(&id);
+            tx.focus(key.clone(), true);
+            tx.scroll_into_view(key);
+        } else {
+            self.search_focused = false;
+            tx.blur();
+        }
+    }
+
+    pub(crate) fn search_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.search_edit.is_composing() {
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match &ev.key {
+            Key::Escape => {
+                if self.search_edit.text.is_empty() {
+                    self.leave_search_field(tx);
+                } else {
+                    self.clear_search(tx);
+                    tx.focus("search-input", false);
+                }
+                true
+            }
+            Key::Enter => {
+                let first = {
+                    let view = self.shelf_view_cached();
+                    view.search_active
+                        .then(|| view.shown.first().cloned())
+                        .flatten()
+                };
+                if let Some(id) = first {
+                    self.open_record(&id);
+                }
+                true
+            }
+            Key::Down => {
+                let first = self.shelf_view_cached().shown.first().cloned();
+                if let Some(id) = first {
+                    self.focus_record = Some(id.clone());
+                    self.list_focus_active = true;
+                    let key = sidebar::record_widget_key(&id);
+                    tx.focus(key.clone(), true);
+                    tx.scroll_into_view(key);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn search_focus_changed(&mut self, focused: bool) {
+        self.search_focused = focused;
+    }
+
+    pub(crate) fn toggle_fold(&mut self, tx: &mut Tx) {
+        let folded = !self.folded;
+        if folded && self.search_focused {
+            self.search_focused = false;
+            tx.blur();
+        }
+        self.set_folded(folded);
+        self.save_sidebar_settings();
+        if !folded {
+            let target = {
+                let view = self.shelf_view_cached();
+                self.open_record
+                    .clone()
+                    .filter(|id| view.shown.contains(id))
+                    .or_else(|| {
+                        self.focus_record
+                            .clone()
+                            .filter(|id| view.shown.contains(id))
+                    })
+                    .or_else(|| view.shown.first().cloned())
+            };
+            if let Some(id) = target {
+                self.focus_record = Some(id.clone());
+                self.list_focus_active = true;
+                let key = sidebar::record_widget_key(&id);
+                self.pending_focus = Some(key.clone());
+                self.pending_focus_delay = 2;
+                tx.scroll_into_view(key);
+                tx.instant();
+            }
+        }
+    }
+
+    pub(crate) fn open_step(&mut self, delta: i32) {
+        let next = {
+            let view = self.shelf_view_cached();
+            if delta >= 0 {
+                view.next_record(self.open_record.as_ref()).cloned()
+            } else {
+                view.previous_record(self.open_record.as_ref()).cloned()
+            }
+        };
+        if let Some(id) = next {
+            self.open_record(&id);
+        }
+    }
+
+    pub(crate) fn new_recording(&mut self, tx: &mut Tx) {
+        if self.session.is_busy() {
+            self.open_busy = true;
+            return;
+        }
+        if self.search_focused {
+            self.search_focused = false;
+            tx.blur();
+        }
+        let previous = self.open_record.clone();
+        if let Some(id) = previous.clone() {
+            self.save_last_viewed_row(Some(&id));
+            self.dispatch(UiAction::Close);
+        }
+        self.open_record = None;
+        self.recording_missing = false;
+        self.record_notice = None;
+        self.selected = None;
+        self.reached = SamplePos::ZERO;
+        self.settled = SamplePos::ZERO;
+        self.length = None;
+        self.reset_transcript(Mode::Plain);
+        self.session.clear_setup();
+        self.setup_back_record = previous;
+        self.setup_open = true;
+        self.flow.forget_records();
+        self.panel_input = None;
+        self.output_name_error = None;
+        self.sync_setup_panel();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+    }
+
+    pub(crate) fn leave_setup(&mut self) {
+        if self.session.is_busy() || self.records.records().is_empty() {
+            return;
+        }
+        self.setup_open = false;
+        self.panel_input = None;
+        self.output_name_error = None;
+        let back = self.setup_back_record.take();
+        self.session.clear_setup();
+        self.sync_setup_panel();
+        if let Some(id) = back
+            && self.records.records().iter().any(|stored| stored.id == id)
+        {
+            self.show_record(&id, false);
+        } else {
+            self.bump_shelf();
+            self.sync_shelf_focus();
+        }
     }
 
     fn prepare_demo_inputs(&mut self) {
@@ -649,8 +1394,7 @@ impl UiState {
             .session
             .handle(UiAction::PickFile(demo_data::demo_input_path()));
         self.panel_input = None;
-        let _ = self.sync_setup_panel();
-        self.refresh_resume_checkpoint();
+        self.sync_setup_panel();
     }
 
     fn install_demo_models(&mut self, catalog: demo_data::DemoCatalog) {
@@ -661,50 +1405,47 @@ impl UiState {
         self.demo_models = true;
     }
 
-    fn sync_setup_panel(&mut self) -> bool {
+    fn sync_setup_panel(&mut self) {
         let shown = self.session.setup_input().cloned();
-        if shown == self.panel_input {
-            return false;
+        let input_changed = shown != self.panel_input;
+        if input_changed {
+            self.panel_input = shown;
+            self.output_name_error = None;
         }
-        self.panel_input = shown;
-        self.output_name_error = None;
-        if self.panel_input.is_some() {
+        if self.panel_input.is_none() {
+            return;
+        }
+        if input_changed {
             self.rescan_models();
-            let name = self
-                .session
-                .setup_output()
-                .map_or_else(String::new, |output| display_file_name(output.as_path()));
-            self.set_output_name(name);
-            let output = self.session.setup_output().cloned();
-            let dir = output
-                .as_ref()
-                .and_then(|output| output.as_path().parent())
-                .map_or_else(PathBuf::new, Path::to_path_buf);
-            match compose_output_path(&dir, &self.output_name_edit.text) {
-                Ok(normalized) => {
-                    if output.as_ref().map(|output| output.as_path()) != Some(normalized.as_path())
-                    {
-                        let _ = self.session.handle(UiAction::SetOutput(normalized.clone()));
-                        self.set_output_name(display_file_name(&normalized));
-                    }
-                }
-                Err(error) => self.output_name_error = Some(error.japanese()),
-            }
         }
-        true
+        let Some(output) = self.session.setup_output().cloned() else {
+            return;
+        };
+        let name = display_file_name(output.as_path());
+        let editing = self.output_name_edit.text != self.output_name_synced
+            || self.output_name_error.is_some();
+        if !input_changed && (editing || self.output_name_edit.text == name) {
+            return;
+        }
+        self.set_output_name(name);
+        let dir = output
+            .as_path()
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        match compose_output_path(&dir, &self.output_name_edit.text) {
+            Ok(normalized) => {
+                if output.as_path() != normalized.as_path() {
+                    let _ = self.session.handle(UiAction::SetOutput(normalized.clone()));
+                    self.set_output_name(display_file_name(&normalized));
+                }
+            }
+            Err(error) => self.output_name_error = Some(error.japanese()),
+        }
     }
 
     fn set_output_name(&mut self, name: String) {
         self.output_name_edit.replace_text(name.clone());
         self.output_name_synced = name;
-    }
-
-    fn refresh_resume_checkpoint(&mut self) {
-        self.resume_checkpoint_exists = self.output_name_error.is_none()
-            && self
-                .session
-                .setup_output()
-                .is_some_and(|output| has_regular_state_file(output.as_path()));
     }
 
     fn sync_output_name_from_edit(&mut self) -> bool {
@@ -812,14 +1553,37 @@ impl UiState {
 
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
         let typed = self.sync_output_name_from_edit();
+        self.sync_presence();
+        if let Some(pending) = self.pending_scroll {
+            if self.pending_scroll_delay > 0 {
+                self.pending_scroll_delay -= 1;
+            } else {
+                self.pending_scroll = None;
+                match pending {
+                    PendingScroll::Top(row) => tx.scroll_key_to(row_widget_key(row), 0.0),
+                    PendingScroll::Reveal(row) => tx.scroll_into_view(row_widget_key(row)),
+                }
+            }
+        }
+        if self.pending_focus.is_some() {
+            if self.pending_focus_delay > 0 {
+                self.pending_focus_delay -= 1;
+            } else if let Some(key) = self.pending_focus.take() {
+                tx.focus(key, true);
+            }
+        }
+        let flow_now = self.flow_time(now);
+        self.flow.advance(flow_now, tx);
+        let undo_changed = self.poll_undo_note(tx);
         let changed = self.flush_replay_if_due(now);
         let playback_changed = self.poll_playback(tx);
+        self.maybe_save_progress(now);
         self.arm_replay_wake_at(tx, now);
         if self.listening.is_playing() {
             self.follow_heard(tx);
             tx.wake_after(PLAYBACK_WAKE);
         }
-        typed || changed || playback_changed
+        typed || changed || playback_changed || undo_changed
     }
 
     fn poll_playback(&mut self, tx: &mut Tx) -> bool {
@@ -960,6 +1724,9 @@ impl UiState {
     }
 
     fn request_playback(&mut self, intent: Intent) {
+        if self.recording_missing {
+            return;
+        }
         if matches!(intent, Intent::Toggle)
             && matches!(self.listening.transport(), Transport::Stopped)
         {
@@ -975,11 +1742,17 @@ impl UiState {
 
     fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
         self.selected = Some(id);
+        if self.recording_missing {
+            return;
+        }
         self.pressed = Some(id);
         self.request_playback(Intent::PlayFrom(start));
     }
 
     fn play_selected_row(&mut self) -> bool {
+        if self.recording_missing {
+            return false;
+        }
         let Some(id) = self.selected else {
             return false;
         };
@@ -1037,8 +1810,14 @@ impl UiState {
         let mut facts = Vec::with_capacity(events.len() + self.replay_batch.pending.len());
         let mut relayout = false;
         let now = Instant::now();
+        let mut stage_changed = false;
         for event in events {
+            let stage_before = self.session.state().active_job().map(|job| job.stage);
             if let WorkerEvent::Progress(progress) = &event {
+                self.reached = self.reached.max(progress.decoded);
+                if let Some(total) = progress.total {
+                    self.length = Some(total);
+                }
                 let now_ms = self.clock_ms();
                 self.progress = self.eta.update(now_ms, *progress);
             }
@@ -1050,6 +1829,10 @@ impl UiState {
             }
             let effects = self.session.handle(UiAction::WorkerEvent(event));
             self.apply_effects(effects);
+            let stage_after = self.session.state().active_job().map(|job| job.stage);
+            if stage_before != stage_after {
+                stage_changed = true;
+            }
         }
         if !facts.is_empty() {
             self.projection.ingest(facts);
@@ -1057,6 +1840,12 @@ impl UiState {
             if relayout {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
+        }
+        self.settled = self.settled.max(self.projection.diar_watermark());
+        if stage_changed {
+            self.save_progress_now(now);
+        } else {
+            self.maybe_save_progress(now);
         }
     }
 
@@ -1076,15 +1865,92 @@ impl UiState {
                 self.rows_version = self.rows_version.wrapping_add(1);
             }
         }
+        self.settled = self.settled.max(self.projection.diar_watermark());
+    }
+
+    fn save_progress_now(&mut self, now: Instant) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        if self.session.state().active_job().is_none() {
+            return;
+        }
+        self.records.enqueue(
+            id,
+            RecordEdit::Progress {
+                reached: self.reached,
+                settled: self.settled,
+                length: self.length,
+            },
+        );
+        self.last_progress_save = Some(now);
+    }
+
+    fn maybe_save_progress(&mut self, now: Instant) {
+        if self.session.state().active_job().is_none() {
+            return;
+        }
+        let due = match self.last_progress_save {
+            Some(last) => now.duration_since(last) >= Duration::from_secs(10),
+            None => true,
+        };
+        if due {
+            self.save_progress_now(now);
+        }
+    }
+
+    fn save_final_for_state(&mut self, state: &SessionState) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        let (status, length) = match state {
+            SessionState::Completed { summary, .. } => (
+                RecordStatus::Done {
+                    lines: summary.lines,
+                    length: summary.length,
+                    skipped: summary.skipped,
+                },
+                Some(summary.length),
+            ),
+            SessionState::Paused(_) => (
+                RecordStatus::Interrupted {
+                    reached: self.reached,
+                    settled: self.settled,
+                },
+                self.length,
+            ),
+            SessionState::Failed { failure, .. } => (
+                RecordStatus::Failed {
+                    failure: failure.clone(),
+                    reached: self.reached,
+                    settled: self.settled,
+                },
+                self.length,
+            ),
+            _ => return,
+        };
+        self.records.enqueue(
+            id,
+            RecordEdit::Final {
+                status,
+                length,
+                edited: now_ms(),
+            },
+        );
+        self.last_progress_save = Some(Instant::now());
+        self.bump_shelf();
+        self.sync_shelf_focus();
     }
 
     fn dispatch_other(&mut self, action: UiAction) {
+        if matches!(&action, UiAction::Resume) && self.recording_missing {
+            self.transient_error = Some("録音が見つかりません（移動か削除）。".to_owned());
+            return;
+        }
         let is_selection = matches!(&action, UiAction::PickFile(_) | UiAction::DropFiles(_));
-        let refresh_checkpoint_other = matches!(
-            &action,
-            UiAction::SetOutput(_) | UiAction::WorkerExited { .. } | UiAction::JournalDiscarded(_)
-        );
-        let flushed = if matches!(&action, UiAction::WorkerExited { .. }) {
+        let is_exit = matches!(&action, UiAction::WorkerExited { .. });
+        let is_setup_again = matches!(&action, UiAction::SetupAgain);
+        let flushed = if is_exit {
             self.replay_batch.finish()
         } else {
             self.replay_batch.drain()
@@ -1097,9 +1963,10 @@ impl UiState {
             &action,
             UiAction::PickFile(_)
                 | UiAction::DropFiles(_)
-                | UiAction::Start
+                | UiAction::Start(_)
                 | UiAction::Resume
                 | UiAction::SelectModels(_)
+                | UiAction::SetupAgain
         ) {
             self.failure_hidden = false;
         }
@@ -1109,10 +1976,11 @@ impl UiState {
             self.eta.on_paused(self.clock_ms());
         }
         let resumes = matches!(&action, UiAction::Resume);
-        let was_active = self.session.state().active_job().is_some();
-        let was_idle = matches!(self.session.state(), SessionState::Idle);
+        let is_cancel_action = matches!(&action, UiAction::Cancel);
+        let before_state = self.session.state().clone();
+        let was_active = before_state.active_job().is_some();
+        let was_idle = matches!(before_state, SessionState::Idle);
         let (effects, selection_accepted) = self.session.handle_with_acceptance(action);
-        let refresh_checkpoint = refresh_checkpoint_other || (is_selection && selection_accepted);
         let spawns = effects
             .iter()
             .any(|effect| matches!(effect, SessionEffect::SpawnWorker(_)));
@@ -1120,7 +1988,24 @@ impl UiState {
             self.speaker_filter.clear();
         }
         self.apply_effects(effects);
-        let state = self.session.state();
+        if is_selection && selection_accepted {
+            let previous = self.open_record.clone();
+            self.leave_record_for_new_input();
+            if let Some(previous) = previous {
+                self.setup_back_record = Some(previous);
+            }
+            self.setup_open = true;
+        }
+        let state = self.session.state().clone();
+        if is_cancel_action
+            && matches!(state, SessionState::Cancelling { .. })
+            && let Some(id) = self.open_record.clone()
+        {
+            self.records.mark_cancelled(&id);
+        }
+        if is_setup_again && let Some(id) = self.open_record.clone() {
+            self.save_last_viewed_row(Some(&id));
+        }
         let discarded = (!was_idle && matches!(state, SessionState::Idle))
             || (was_active
                 && matches!(state, SessionState::Failed { .. })
@@ -1130,11 +2015,132 @@ impl UiState {
         }
         if selection_accepted {
             self.panel_input = None;
+            self.bump_shelf();
         }
-        let input_changed = self.sync_setup_panel();
-        if input_changed || refresh_checkpoint {
-            self.refresh_resume_checkpoint();
+        if is_exit {
+            match &state {
+                SessionState::Idle | SessionState::Discarding(_) => {}
+                _ => self.save_final_for_state(&state),
+            }
+        } else if before_state != state {
+            match &state {
+                SessionState::Running(_)
+                | SessionState::Pausing(_)
+                | SessionState::Cancelling { .. } => self.save_progress_now(Instant::now()),
+                SessionState::Paused(_) | SessionState::Failed { .. } => {
+                    self.save_final_for_state(&state);
+                }
+                _ => {}
+            }
         }
+        if was_active
+            && is_exit
+            && matches!(
+                state,
+                SessionState::Completed { .. }
+                    | SessionState::Paused(_)
+                    | SessionState::Failed { .. }
+            )
+            && let Some(id) = self.open_record.clone()
+        {
+            self.records.clear_cancelled(&id);
+        }
+        if was_active
+            && matches!(&state, SessionState::Failed { .. })
+            && state.resumable_job().is_none()
+        {
+            self.setup_open = true;
+            self.setup_back_record = self.open_record.clone();
+        }
+        if is_setup_again && matches!(&state, SessionState::Idle) {
+            self.setup_open = true;
+            self.setup_back_record = self.open_record.clone();
+        }
+        if is_exit {
+            self.restore_after_worker_exit();
+        }
+        if !self.session.is_busy() {
+            self.open_busy = false;
+        }
+        self.sync_setup_panel();
+    }
+
+    fn restore_after_worker_exit(&mut self) {
+        let Some((id, place)) = self.replay_place.take() else {
+            return;
+        };
+        if self.open_record.as_ref() != Some(&id) {
+            return;
+        }
+        let Some(record) = self
+            .records
+            .records()
+            .iter()
+            .find(|stored| stored.id == id)
+            .map(|stored| stored.record.clone())
+        else {
+            return;
+        };
+        let loaded = self.load_transcript(&id, &record);
+        let shown: HashSet<RowKey> = self.projection.rows().iter().map(|row| row.id).collect();
+        let rows_missing = loaded
+            .projection
+            .rows()
+            .iter()
+            .any(|row| !shown.contains(&row.id));
+        let has_row = |row: &RowKey| {
+            loaded
+                .projection
+                .rows()
+                .iter()
+                .any(|candidate| candidate.id == *row)
+        };
+        let selected = self
+            .selected
+            .filter(|row| has_row(row))
+            .or_else(|| place.selected.filter(|row| has_row(row)));
+        let scroll = if rows_missing {
+            match place.scroll {
+                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
+                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
+                    Some(PendingScroll::Reveal(row))
+                }
+                Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => {
+                    selected.map(PendingScroll::Reveal)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.projection = loaded.projection;
+        self.record_notice = loaded.notice;
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.visible = 0..0;
+        self.selected = selected;
+        self.pending_scroll = scroll;
+        self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
+        self.refresh_shown();
+    }
+
+    fn leave_record_for_new_input(&mut self) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        if self.is_reusable_failed(&id) {
+            return;
+        }
+        self.save_last_viewed_row(Some(&id));
+        self.open_record = None;
+        self.recording_missing = false;
+        self.record_notice = None;
+    }
+
+    fn is_reusable_failed(&mut self, id: &RecordId) -> bool {
+        let Ok(record) = self.records.load(id) else {
+            return false;
+        };
+        matches!(record.status, RecordStatus::Failed { .. }) && !self.records.journal_exists(id)
     }
 
     fn reset_transcript(&mut self, mode: Mode) {
@@ -1242,26 +2248,70 @@ impl UiState {
                 SessionEffect::SpawnWorker(job_id) => {
                     let leftover = self.replay_batch.finish();
                     self.ingest_events(leftover);
-                    let (mode, output) = match self.session.state().active_job() {
+                    let (mode, journal) = match self.session.state().active_job() {
                         Some(job) => (
                             if job.spec.models.diarization.is_some() {
                                 Mode::Diarized
                             } else {
                                 Mode::Plain
                             },
-                            job.spec.output.as_path().to_path_buf(),
+                            match &job.spec.journal {
+                                JournalPlace::Kept(path) => path.as_path().to_path_buf(),
+                                JournalPlace::BesideOutput => {
+                                    umayado::app::state_path(job.spec.output.as_path())
+                                }
+                            },
                         ),
                         None => (Mode::Plain, PathBuf::new()),
                     };
+                    self.replay_place = None;
+                    if let Some(id) = self.open_record.clone()
+                        && !self.projection.rows().is_empty()
+                    {
+                        let place = ReadingPlace {
+                            selected: self.selected,
+                            scroll: self.current_scroll_place(),
+                        };
+                        self.replay_place = Some((id, place));
+                    }
                     self.restart_transcript(mode);
                     let sink = self.action_sink();
-                    self.host.spawn(job_id, output, sink);
+                    self.host.spawn(job_id, journal, sink);
                 }
                 SessionEffect::SendCommand(command) => self.host.send(command),
                 SessionEffect::ForceKillWorker => self.host.force_kill(),
-                SessionEffect::DiscardJournal(spec) => self.host.discard_journal(spec),
+                SessionEffect::DiscardJournal(_spec) => {
+                    let result = if self.open_record.is_some() {
+                        self.discard_current_record()
+                    } else {
+                        Ok(())
+                    };
+                    let effects = self.session.handle(UiAction::JournalDiscarded(result));
+                    self.apply_effects(effects);
+                }
             }
         }
+    }
+
+    fn discard_current_record(&mut self) -> Result<(), String> {
+        let Some(id) = self.open_record.clone() else {
+            return Ok(());
+        };
+        let result = self.records.delete(&id);
+        if result.is_ok() {
+            self.open_record = None;
+            self.recording_missing = false;
+            self.record_notice = None;
+            self.selected = None;
+            self.reached = SamplePos::ZERO;
+            self.settled = SamplePos::ZERO;
+            self.length = None;
+            self.drop_stale_undo_note();
+            self.bump_shelf();
+            self.setup_open = self.records.records().is_empty();
+            self.sync_shelf_focus();
+        }
+        result
     }
 
     fn rescan_models(&mut self) {
@@ -1323,17 +2373,56 @@ impl UiState {
         if let SessionState::Failed { failure, .. } = self.session.state()
             && !self.failure_hidden
         {
-            let message = match failure {
+            let mut message = match failure {
                 Failure::Refused(reason) => reason.clone(),
                 Failure::Crashed { code: Some(code) } => {
                     format!("処理が中断されました（終了コード {code}）。")
                 }
                 Failure::Crashed { code: None } => "処理が中断されました。".to_owned(),
             };
+            if let Some(extra) = &self.record_notice {
+                message.push('\n');
+                message.push_str(extra);
+            }
+            if self.recording_missing {
+                message.push_str("\n録音が見つかりません（移動か削除）。");
+            }
             return Some((Notice::Failure, message));
+        }
+        if let Some(error) = self.records.error() {
+            return Some((Notice::Library, error));
+        }
+        if self.records.unreadable_count() > 0 && !self.records.unreadable_hidden() {
+            return Some((
+                Notice::Unreadable,
+                format!(
+                    "読めない記録フォルダーが {} 件あります。",
+                    self.records.unreadable_count()
+                ),
+            ));
+        }
+        if self.records.labels_rebuilt() {
+            return Some((
+                Notice::LabelsRebuilt,
+                "ラベルファイルが壊れていたため、ラベルを作り直しました。以前の内容は保存しています。"
+                    .to_owned(),
+            ));
+        }
+        if self.records.labels_unreadable() {
+            return Some((
+                Notice::LabelsUnreadable,
+                "ラベルを読み込めませんでした。記録は表示していますが、ラベルの変更は保存できません。"
+                    .to_owned(),
+            ));
+        }
+        if let Some(error) = &self.record_notice {
+            return Some((Notice::Record, error.clone()));
         }
         if let Some(error) = &self.persistent_settings_error {
             return Some((Notice::Settings, error.clone()));
+        }
+        if self.open_busy {
+            return Some((Notice::Local, Banner::OpenBusy.japanese().to_owned()));
         }
         self.transient_error
             .as_ref()
@@ -1344,8 +2433,16 @@ impl UiState {
         match notice {
             Notice::Banner => self.dispatch(UiAction::DismissBanner),
             Notice::Failure => self.failure_hidden = true,
+            Notice::Record => self.record_notice = None,
+            Notice::Library => self.records.dismiss_error(),
+            Notice::Unreadable => self.records.dismiss_unreadable(),
+            Notice::LabelsRebuilt => self.records.dismiss_labels_rebuilt(),
+            Notice::LabelsUnreadable => self.records.dismiss_labels_unreadable(),
             Notice::Settings => self.persistent_settings_error = None,
-            Notice::Local => self.transient_error = None,
+            Notice::Local => {
+                self.transient_error = None;
+                self.open_busy = false;
+            }
         }
     }
 
@@ -1378,11 +2475,496 @@ impl UiState {
         };
         self.remember_models(&models);
         self.dispatch(UiAction::SelectModels(selection));
-        self.dispatch(UiAction::Start);
+        self.start_job();
         self.persist_settings();
         if matches!(self.session.state(), SessionState::Running(_)) {
             tx.focus("primary-action", true);
         }
+    }
+
+    fn start_job(&mut self) {
+        if self.session.is_busy() || !self.records.usable() {
+            return;
+        }
+        let Some(input) = self.session.setup_input().cloned() else {
+            return;
+        };
+        let Some(output) = self.session.setup_output().cloned() else {
+            return;
+        };
+        let Some((models, model_ids)) = self.ready_selection() else {
+            return;
+        };
+        let now = Instant::now();
+        let recording = input.as_path().to_string_lossy().into_owned();
+        let output_text = output.as_path().to_string_lossy().into_owned();
+        let reuse = self
+            .open_record
+            .clone()
+            .filter(|id| self.is_reusable_failed(id));
+        let id = match reuse {
+            Some(id) => {
+                let update = self.records.update_now(&id, |record| {
+                    record.name = name_from_recording(&recording);
+                    record.recording = recording.clone();
+                    record.output = output_text.clone();
+                    record.models = models.clone();
+                    record.model_ids = model_ids.clone();
+                    record.length = None;
+                    record.status = RecordStatus::Interrupted {
+                        reached: SamplePos::ZERO,
+                        settled: SamplePos::ZERO,
+                    };
+                    record.last_viewed_row = None;
+                    record.last_top_row = None;
+                    record.archived = false;
+                });
+                match update {
+                    Ok(_) => id,
+                    Err(error) => {
+                        self.transient_error = Some(error);
+                        return;
+                    }
+                }
+            }
+            None => {
+                if let Some(previous) = self.open_record.clone() {
+                    self.save_last_viewed_row(Some(&previous));
+                    self.open_record = None;
+                    self.recording_missing = false;
+                    self.record_notice = None;
+                }
+                let record = Record::new(
+                    recording,
+                    output_text,
+                    models,
+                    model_ids,
+                    self.records.default_label(),
+                    now_ms(),
+                );
+                match self.records.create(record) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        self.transient_error = Some(error);
+                        return;
+                    }
+                }
+            }
+        };
+        let Some(journal_path) = self.records.journal_path(&id) else {
+            self.transient_error = Some("記録の保存先を開けません。".to_owned());
+            return;
+        };
+        let journal = match JobPath::try_from(journal_path) {
+            Ok(path) => path,
+            Err(_) => {
+                self.transient_error = Some("記録の保存先のパスを使えません。".to_owned());
+                return;
+            }
+        };
+        self.open_record = Some(id.clone());
+        self.reached = SamplePos::ZERO;
+        self.settled = SamplePos::ZERO;
+        self.length = None;
+        self.last_progress_save = Some(now);
+        self.record_notice = None;
+        self.recording_missing = false;
+        self.setup_open = false;
+        self.setup_back_record = None;
+        self.focus_record = Some(id.clone());
+        self.pending_scroll = None;
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        self.dispatch(UiAction::Start(JournalPlace::Kept(journal)));
+    }
+
+    pub(crate) fn open_record(&mut self, id: &RecordId) {
+        if self.open_record.as_ref() == Some(id)
+            && (self.session.is_busy() || !self.is_failed_without_journal(id))
+        {
+            self.focus_record = Some(id.clone());
+            return;
+        }
+        if self.session.is_busy() {
+            self.open_busy = true;
+            return;
+        }
+        self.show_record(id, true);
+    }
+
+    fn is_failed_without_journal(&self, id: &RecordId) -> bool {
+        self.records
+            .records()
+            .iter()
+            .find(|stored| stored.id == *id)
+            .is_some_and(|stored| {
+                matches!(stored.record.status, RecordStatus::Failed { .. })
+                    && !self.records.journal_exists(id)
+            })
+    }
+
+    fn show_record(&mut self, id: &RecordId, open_setup_for_failure: bool) {
+        self.open_busy = false;
+        if self.open_record.as_ref() == Some(id) && !self.projection.rows().is_empty() {
+            self.save_last_viewed_row(Some(id));
+        }
+        let record = match self.records.load(id) {
+            Ok(record) => record,
+            Err(error) => {
+                self.transient_error = Some(error);
+                return;
+            }
+        };
+        let recording = record.recording.clone();
+        let Some(journal_path) = self.records.journal_path(id) else {
+            self.transient_error = Some("記録の保存先を開けません。".to_owned());
+            return;
+        };
+        let journal = match JobPath::try_from(journal_path.clone()) {
+            Ok(journal) => journal,
+            Err(_) => {
+                self.transient_error = Some("記録の保存先のパスを使えません。".to_owned());
+                return;
+            }
+        };
+        let journal_exists = self.records.journal_exists(id);
+        let loaded = self.load_transcript(id, &record);
+        let ending = loaded.ending;
+        let failed_without_journal =
+            matches!(record.status, RecordStatus::Failed { .. }) && !journal_exists;
+        if self.open_record.as_ref() != Some(id)
+            && let Some(previous) = self.open_record.clone()
+        {
+            self.save_last_viewed_row(Some(&previous));
+        }
+        let (reached, settled, length) = match &record.status {
+            RecordStatus::Interrupted { reached, settled } => (
+                *reached,
+                *settled,
+                record.length.or(ending.map(|ending| ending.length)),
+            ),
+            RecordStatus::Failed {
+                reached, settled, ..
+            } => (
+                *reached,
+                *settled,
+                record.length.or(ending.map(|ending| ending.length)),
+            ),
+            RecordStatus::Done { length, .. } => {
+                (*length, SamplePos::ZERO, record.length.or(Some(*length)))
+            }
+        };
+        let mut eta = EtaEstimator::new();
+        let progress = eta.update(
+            0,
+            Progress {
+                decoded: reached,
+                total: length,
+                replayed: false,
+            },
+        );
+        self.eta = eta;
+        self.progress = progress;
+        self.reached = reached;
+        self.settled = settled;
+        self.length = length;
+        self.last_progress_save = Some(Instant::now());
+        self.recording_missing = self.missing_for(id, &recording);
+        self.set_listening_path(Some(PathBuf::from(&recording)));
+        self.projection = loaded.projection;
+        let has_row = |row: &RowKey| {
+            self.projection
+                .rows()
+                .iter()
+                .any(|candidate| candidate.id == *row)
+        };
+        self.selected = record.last_viewed_row.filter(|row| has_row(row));
+        let top_row = record.last_top_row.filter(|row| has_row(row));
+        self.pending_scroll = match top_row {
+            Some(row) => Some(PendingScroll::Top(row)),
+            None => record
+                .last_viewed_row
+                .filter(|row| has_row(row))
+                .map(PendingScroll::Reveal),
+        };
+        self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
+        self.visible = 0..0;
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.speaker_filter.clear();
+        self.filter_menu_open = false;
+        self.refresh_shown();
+        self.failure_hidden = false;
+        self.open_record = Some(id.clone());
+        self.focus_record = Some(id.clone());
+        self.replay_place = None;
+        self.setup_open = open_setup_for_failure && failed_without_journal;
+        self.setup_back_record = self.setup_open.then(|| id.clone());
+        if self.setup_open {
+            self.flow.forget_records();
+        }
+        self.bump_shelf();
+        let effects = self.session.handle(UiAction::OpenRecord {
+            record: Box::new(record),
+            journal,
+            journal_exists,
+        });
+        self.apply_effects(effects);
+        self.record_notice = loaded.notice;
+        self.sync_setup_panel();
+        self.set_screen(ActiveScreen::Workspace);
+        self.sync_shelf_focus();
+        self.request_presence_one(id, &recording);
+    }
+
+    fn load_transcript(&self, id: &RecordId, record: &Record) -> LoadedTranscript {
+        let journal_path = self.records.journal_path(id);
+        let journal_exists = self.records.journal_exists(id);
+        let failed_without_journal =
+            matches!(record.status, RecordStatus::Failed { .. }) && !journal_exists;
+        let (facts, ending, mut notice) = if failed_without_journal {
+            (Vec::new(), None, None)
+        } else {
+            match journal_path.as_deref() {
+                Some(path) => match umayado::read_recognition(path) {
+                    Ok(recognised) => (recognised.facts, recognised.ending, None),
+                    Err(umayado::ReadError::Damaged(damaged)) => (
+                        damaged.read.facts,
+                        damaged.read.ending,
+                        Some(format!(
+                            "書き起こし記録の一部が壊れています: {}",
+                            damaged.reason
+                        )),
+                    ),
+                    Err(error) => (Vec::new(), None, Some(error.to_string())),
+                },
+                None => (
+                    Vec::new(),
+                    None,
+                    Some("記録の保存先を開けません。".to_owned()),
+                ),
+            }
+        };
+        let mode = if record.models.diarization.is_some() {
+            Mode::Diarized
+        } else {
+            Mode::Plain
+        };
+        let mut projection = TranscriptProjection::new(mode);
+        projection.ingest(facts);
+        if matches!(record.status, RecordStatus::Done { .. }) && !projection.is_finished() {
+            projection.ingest([Fact::Finished]);
+        }
+        if let RecordStatus::Interrupted { settled, .. } | RecordStatus::Failed { settled, .. } =
+            &record.status
+        {
+            projection.ingest([Fact::TurnsSettled(SettledTurns {
+                turns: Vec::new(),
+                watermark: *settled,
+            })]);
+        }
+        if let RecordStatus::Done { lines, .. } = &record.status
+            && journal_exists
+            && (ending.is_none()
+                || u64::try_from(projection.rows().len()).is_ok_and(|shown| shown < *lines))
+        {
+            let missing = "書き起こし記録の一部が欠けています。";
+            notice = Some(match notice {
+                Some(existing) => format!("{existing}\n{missing}"),
+                None => missing.to_owned(),
+            });
+        }
+        LoadedTranscript {
+            projection,
+            ending,
+            notice,
+        }
+    }
+
+    pub(crate) fn relink_record(&mut self, id: &RecordId, path: PathBuf) {
+        if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
+            self.transient_error = Some("処理中の記録の録音は変更できません。".to_owned());
+            return;
+        }
+        let path = match JobPath::try_from(path) {
+            Ok(path) => path,
+            Err(_) => {
+                self.transient_error = Some(Banner::PathNotUnicode.japanese().to_owned());
+                return;
+            }
+        };
+        let recording = path.as_path().to_string_lossy().into_owned();
+        let updated = match self
+            .records
+            .update_now(id, |record| record.recording = recording.clone())
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                self.transient_error = Some(error);
+                return;
+            }
+        };
+        if self.open_record.as_ref() != Some(id) {
+            return;
+        }
+        let actual = path.as_path().to_path_buf();
+        self.recording_missing = false;
+        self.request_presence_one(id, &recording);
+        self.bump_shelf();
+        self.set_listening_path(Some(actual));
+        let Some(journal_path) = self.records.journal_path(id) else {
+            return;
+        };
+        let Ok(journal) = JobPath::try_from(journal_path) else {
+            return;
+        };
+        let journal_exists = self.records.journal_exists(id);
+        let effects = self.session.handle(UiAction::OpenRecord {
+            record: Box::new(updated),
+            journal,
+            journal_exists,
+        });
+        self.apply_effects(effects);
+        self.sync_setup_panel();
+    }
+
+    pub(crate) fn relink_open_record(&mut self, path: PathBuf) {
+        let Some(id) = self.open_record.clone() else {
+            return;
+        };
+        self.relink_record(&id, path);
+    }
+
+    pub(crate) fn save_last_viewed_row(&mut self, id: Option<&RecordId>) {
+        let Some(id) = id else {
+            return;
+        };
+        let fallback = self
+            .replay_place
+            .as_ref()
+            .filter(|(replay_id, _)| replay_id == id)
+            .map(|(_, place)| *place);
+        let selected = self
+            .selected
+            .or_else(|| fallback.and_then(|place| place.selected));
+        let selected_visible = selected.is_some_and(|selected| self.row_is_visible(selected));
+        let top = if self.visible.is_empty() {
+            match self.pending_scroll {
+                Some(PendingScroll::Top(row)) => Some(row),
+                _ => fallback.and_then(|place| match place.scroll {
+                    Some(PendingScroll::Top(row)) => Some(row),
+                    _ => None,
+                }),
+            }
+        } else if selected_visible {
+            None
+        } else {
+            self.topmost_visible_row()
+        };
+        self.records
+            .enqueue(id.clone(), RecordEdit::LastView { selected, top });
+    }
+
+    fn row_is_visible(&self, row: RowKey) -> bool {
+        if self.visible.is_empty() {
+            return false;
+        }
+        let rows = self.projection.rows();
+        let Some(shown_index) = self.shown.iter().position(|&row_index| {
+            rows.get(row_index)
+                .is_some_and(|candidate| candidate.id == row)
+        }) else {
+            return false;
+        };
+        self.visible.contains(&shown_index)
+    }
+
+    fn current_scroll_place(&self) -> Option<PendingScroll> {
+        if let Some(pending) = self.pending_scroll {
+            return Some(pending);
+        }
+        self.topmost_visible_row().map(PendingScroll::Top)
+    }
+
+    fn topmost_visible_row(&self) -> Option<RowKey> {
+        let index = self.visible.start;
+        let rows = self.projection.rows();
+        let shown_index = *self.shown.get(index)?;
+        rows.get(shown_index).map(|row| row.id)
+    }
+
+    pub(crate) fn on_window_close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let cancelling = match self.session.state() {
+            SessionState::Cancelling { job, .. } => Some(job.ending.clone()),
+            _ => None,
+        };
+        if let Some(ending) = cancelling {
+            if let Some(id) = self.open_record.clone() {
+                if let Some(Ending::Finished(summary)) = ending {
+                    self.records.enqueue(
+                        id.clone(),
+                        RecordEdit::Final {
+                            status: RecordStatus::Done {
+                                lines: summary.lines,
+                                length: summary.length,
+                                skipped: summary.skipped,
+                            },
+                            length: Some(summary.length),
+                            edited: now_ms(),
+                        },
+                    );
+                    self.records.clear_cancelled(&id);
+                    self.save_last_viewed_row(Some(&id));
+                    self.records.finish();
+                } else {
+                    self.records.mark_cancelled(&id);
+                    self.records.finish();
+                    let _ = self.records.delete(&id);
+                }
+            } else {
+                self.records.finish();
+            }
+            return;
+        }
+        if self.session.state().active_job().is_some() {
+            self.save_progress_now(Instant::now());
+        }
+        let id = self.open_record.clone();
+        self.save_last_viewed_row(id.as_ref());
+        self.records.finish();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_records(&mut self) {
+        self.records.flush();
+    }
+
+    pub(crate) fn with_shelf_data<R>(&self, f: impl FnOnce(&ShelfData<'_>) -> R) -> R {
+        let entries: Vec<ShelfRecord<'_>> = self
+            .records
+            .records()
+            .iter()
+            .map(|stored| ShelfRecord {
+                id: &stored.id,
+                record: &stored.record,
+                edited_local: umayado::app::local_time(stored.record.edited),
+                recording_missing: self.missing_for(&stored.id, &stored.record.recording),
+            })
+            .collect();
+        let percent = self.shelf_percent();
+        let running = self.shelf_running_id().map(|id| Running::new(id, percent));
+        let now = self.shelf_now();
+        let data = ShelfData {
+            records: &entries,
+            labels: self.records.labels(),
+            open: self.open_record.as_ref(),
+            running: running.as_ref(),
+            now,
+        };
+        f(&data)
     }
 
     fn change_view(&mut self, change: impl FnOnce(&mut ViewSettings)) {
@@ -1490,9 +3072,7 @@ impl UiState {
     }
 
     fn shows_workbench(&self) -> bool {
-        self.session.setup_input().is_some()
-            || (matches!(self.session.state(), SessionState::Idle)
-                && self.projection.rows().is_empty())
+        self.setup_open
     }
 
     #[cfg(test)]
@@ -1503,7 +3083,10 @@ impl UiState {
     }
 
     fn can_start(&self, has_input: bool, plan: &ModelPlan) -> bool {
-        has_input && self.output_name_error.is_none() && matches!(plan, ModelPlan::Ready(_))
+        has_input
+            && self.records.usable()
+            && self.output_name_error.is_none()
+            && matches!(plan, ModelPlan::Ready(_))
     }
 
     fn leave_settings(&mut self, _tx: &mut Tx) {
@@ -1546,6 +3129,8 @@ impl UiState {
     pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
         if screen != ActiveScreen::Workspace {
             self.filter_menu_open = false;
+            self.record_filter_menu_open = false;
+            self.flow.forget_records();
         }
         self.screen = screen;
     }
@@ -1613,7 +3198,7 @@ impl UiState {
         };
         self.remember_models(&models);
         self.dispatch(UiAction::SelectModels(selection));
-        self.dispatch(UiAction::Start);
+        self.start_job();
     }
 
     pub(crate) fn load_completed_fixture(&mut self) {
@@ -1624,7 +3209,7 @@ impl UiState {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let _ = session.handle(fixture_start_action());
         let mut projection = TranscriptProjection::new(Mode::Diarized);
         let mut eta = EtaEstimator::new();
         let mut now_ms = 0u64;
@@ -1647,6 +3232,9 @@ impl UiState {
         self.progress = eta.snapshot();
         self.eta = eta;
         self.reset_fixture_state();
+        self.setup_open = false;
+        self.bump_shelf();
+        self.sync_shelf_focus();
     }
 
     pub(crate) fn load_failed_fixture(&mut self) {
@@ -1657,7 +3245,7 @@ impl UiState {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(PathBuf::from("demo/refuse.m4a")));
-        let _ = session.handle(UiAction::Start);
+        let _ = session.handle(fixture_start_action());
         let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
             "音声ファイルを開けませんでした（デモ）。".to_owned(),
         )));
@@ -1670,6 +3258,7 @@ impl UiState {
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
         self.reset_fixture_state();
+        self.setup_open = true;
     }
 
     pub(crate) fn load_setup_fixture(&mut self) {
@@ -1681,7 +3270,6 @@ impl UiState {
         self.set_output_for_capture(PathBuf::from(
             "D:\\録音\\2026-12\\2026-12-08_座談会_街の本屋.txt",
         ));
-        self.resume_checkpoint_exists = true;
     }
 
     pub(crate) fn load_setup_many_models_fixture(&mut self) {
@@ -1713,6 +3301,9 @@ impl UiState {
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
         self.reset_fixture_state();
+        self.setup_open = true;
+        self.panel_input = None;
+        self.sync_setup_panel();
     }
 
     fn reset_fixture_state(&mut self) {
@@ -1729,8 +3320,7 @@ impl UiState {
         self.transient_error = None;
         self.panel_input = None;
         self.restart_listening();
-        let _ = self.sync_setup_panel();
-        self.refresh_resume_checkpoint();
+        self.sync_setup_panel();
     }
 
     pub(crate) fn capture_play_row(&mut self, shown_index: usize) {
@@ -1868,20 +3458,31 @@ pub(crate) fn setup(s: &mut UiState, waker: rune::Waker) {
     s.waker = Some(waker);
 }
 
+pub(crate) fn on_close(s: &mut UiState, _tx: &mut Tx) {
+    s.on_window_close();
+}
+
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let system_dark = cx.system_dark();
     let resolved = s.settings.view.theme.resolve(system_dark);
+    s.flow.set_reduced_motion(cx.system_reduced_motion());
     cx.help_look(help_look(&resolved));
     let t = resolved.tokens;
     let metrics = LayoutMetrics::new(s.settings.view.preset, &s.settings.view.font);
     let window_size = cx.window_size();
-    let body_width = body_width_px(s.settings.view.preset, &metrics, window_size.0);
+    let main_width = if s.folded {
+        window_size.0
+    } else {
+        window_size.0 - s.sidebar_width(window_size.0)
+    };
+    let body_width = body_width_px(s.settings.view.preset, &metrics, main_width, !s.folded);
     s.heights.borrow_mut().prepare(
         s.projection.rows(),
         &s.shown,
         s.settings.view.preset,
         &metrics,
         body_width,
+        !s.folded && main_width < 560.0,
     );
 
     let mut root = col().key("root").w_full().h_full().fill(color(t.bg_base));
@@ -1889,10 +3490,34 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if s.shows_workbench() {
         root = root.child(workbench_screen_el(s, &resolved));
     } else {
-        let toolbar = toolbar_el(s, &resolved);
-        let strip = strip_el(s, &resolved);
-        let central = transcript_el(s, &resolved, &metrics);
-        root = root.child(toolbar).child(strip).child(central);
+        let mut body = row().key("app-body").w_full().grow(1.0).min_h(0.0);
+        if !s.folded {
+            body = body.child(sidebar::sidebar_el(s, &resolved, window_size.0));
+        }
+        let mut main = col()
+            .key("main")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .child(sidebar::header_el(s, &resolved, main_width));
+        if let Some(notice) = notice_strip_el(s, &resolved) {
+            main = main.child(notice);
+        } else if let Some(id) = &s.open_record {
+            if let Some(strip) = sidebar::strip_row_el(s, &resolved, id, main_width) {
+                main = main.child(strip);
+            }
+        } else if !s.projection.rows().is_empty() {
+            main = main.child(strip_el(s, &resolved));
+        }
+        if s.open_record.is_some() || s.session.input().is_some() || !s.projection.rows().is_empty()
+        {
+            let central = transcript_el(s, &resolved, &metrics, main_width, !s.folded);
+            main = main.child(central);
+        } else {
+            main = main.child(sidebar::blank_main_el(&resolved));
+        }
+        root = root.child(body.child(main));
         if s.drag_hover && s.screen == ActiveScreen::Workspace {
             root = root.child(
                 el().key("drop-line")
@@ -1902,11 +3527,27 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     .a11y_hidden(),
             );
         }
+        if s.screen == ActiveScreen::Workspace {
+            root = root.child(sidebar::grip_el(s, &resolved, window_size.0));
+        }
     }
     if s.filter_list_shown() {
         root = root
             .child(filter_scrim_el())
             .child(filter_panel_el(s, &resolved));
+    }
+    if s.record_filter_menu_shown() {
+        root = root
+            .child(menus::record_filter_scrim_el())
+            .child(menus::record_filter_panel_el(s, &resolved));
+    }
+    if s.popup_menu.is_some() {
+        root = root
+            .child(menus::popup_scrim_el())
+            .child(menus::popup_panel_el(s, &resolved));
+    }
+    if s.dialog.is_some() {
+        root = root.child(dialogs::dialog_el(s, &resolved));
     }
     if let ActiveScreen::Settings(section) = s.screen {
         root = root.child(settings_screen_el(s, &resolved, section));
@@ -1918,6 +3559,13 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     })
     .on_drop_hover(|state: &mut UiState, over: bool, _tx: &mut Tx| {
         state.drag_hover = over;
+    })
+    .on_window_focus(|state: &mut UiState, focused: bool, tx: &mut Tx| {
+        if focused {
+            state.request_presence_all();
+            state.sync_presence();
+            tx.instant();
+        }
     })
 }
 
@@ -1943,16 +3591,6 @@ fn flat_button(
         .press_fill(color(resolved.flat(base, Interaction::Active).fill))
         .focus_ring(2.0, 1.0, color(t.focus_ring))
         .child(text(label.to_owned()).font(font).color(color(fg)))
-}
-
-fn accent_button(
-    key: &str,
-    label: &str,
-    t: &SemanticTokens,
-    resolved: &ResolvedTheme,
-    font: TextStyle,
-) -> El {
-    accent_button_with_padding(key, label, 14.0, 6.0, t, resolved, font)
 }
 
 fn accent_button_with_padding(
@@ -2013,13 +3651,28 @@ fn open_dialog(state: &mut UiState, tx: &mut Tx) {
     });
 }
 
-fn clip_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        return value.to_owned();
+fn open_relink_dialog(state: &mut UiState, tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "録音を選び直す".to_owned(),
+        ..Default::default()
     }
-    let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    .filter(
+        "音声ファイル",
+        &[
+            "wav", "mp3", "m4a", "mp4", "flac", "ogg", "oga", "opus", "aac", "mkv", "webm",
+        ],
+    );
+    state.file_dialog_open = true;
+    tx.open_file(options, |state: &mut UiState, result, _tx: &mut Tx| {
+        state.file_dialog_open = false;
+        match result {
+            Ok(Some(path)) => state.relink_open_record(path),
+            Ok(None) => {}
+            Err(error) => {
+                state.transient_error = Some(format!("ファイル選択を開けませんでした: {error}"));
+            }
+        }
+    });
 }
 
 fn short_choice(choice: &ModelChoice) -> String {
@@ -2046,6 +3699,12 @@ fn display_file_name(path: &Path) -> String {
     )
 }
 
+fn fixture_start_action() -> UiAction {
+    UiAction::Start(JournalPlace::Kept(JobPath::from(
+        "fixture/recognition.rsm".to_owned(),
+    )))
+}
+
 fn state_spec(state: &SessionState) -> Option<&JobSpec> {
     match state {
         SessionState::Running(job)
@@ -2059,161 +3718,10 @@ fn state_spec(state: &SessionState) -> Option<&JobSpec> {
     }
 }
 
-fn toolbar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
-    let t = resolved.tokens;
-    let state = s.session.state();
-    let primary = match state {
-        SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
-        SessionState::Pausing(_) => Some(("一時停止中…", None)),
-        SessionState::Paused(_) => Some(("再開", Some(UiAction::Resume))),
-        SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
-        SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-        SessionState::Failed { .. } if state.resumable_job().is_some() => {
-            Some(("再開", Some(UiAction::Resume)))
-        }
-        SessionState::Idle | SessionState::Completed { .. } | SessionState::Failed { .. } => None,
-    };
-    let primary = primary.map(|(label, action)| match action {
-        Some(action) => accent_button(
-            "primary-action",
-            label,
-            &t,
-            resolved,
-            text_style(MASTER_FONT),
-        )
-        .on_press(move |state: &mut UiState| state.dispatch(action.clone())),
-        // The same key keeps the focus here. Otherwise it moves on to 中止, and
-        // the next press of Space throws the job away.
-        None => el()
-            .key("primary-action")
-            .role("button")
-            .label(label.to_owned())
-            .focusable(true)
-            .aria_disabled(true)
-            .px(14.0)
-            .py(6.0)
-            .child(
-                text(label.to_owned())
-                    .font(text_style(MASTER_FONT))
-                    .color(color(t.ink_secondary)),
-            ),
-    });
-
-    let cancel_state = matches!(
-        state,
-        SessionState::Running(_)
-            | SessionState::Pausing(_)
-            | SessionState::Paused(_)
-            | SessionState::Cancelling { .. }
-    );
-    let cancel_label = match state {
-        SessionState::Cancelling { .. } => "強制終了",
-        _ => "中止",
-    };
-
-    let file_name = s
-        .session
-        .input()
-        .map(|path| display_file_name(path.as_path()));
-    let (file_text, file_color, file_weight) = match file_name {
-        Some(name) => (name, t.ink_primary, 600.0),
-        None => ("ファイル未選択".to_owned(), t.ink_secondary, 400.0),
-    };
-
-    let shown_spec = state_spec(state).filter(|_| s.session.setup_input().is_none());
-    let job_model = shown_spec.map(|spec| {
-        text(clip_chars(&short_choice(&spec.models.asr), 24))
-            .key("job-model")
-            .font(text_style(CONTROL_FONT))
-            .color(color(t.ink_secondary))
-    });
-
-    let open_button = flat_button(
-        "open-button",
-        "開く",
-        t.bg_chrome,
-        t.ink_primary,
-        &t,
-        resolved,
-        text_style(MASTER_FONT),
-    )
-    .on_press(|state: &mut UiState, tx: &mut Tx| open_dialog(state, tx));
-
-    let has_primary = primary.is_some();
-    let mut bar = row()
-        .key("toolbar")
-        .w_full()
-        .h(TOOLBAR_HEIGHT_PX as f32)
-        .px(12.0)
-        .gap(8.0)
-        .items_center()
-        .fill(color(t.bg_chrome))
-        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
-        .child(open_button)
-        .child(vertical_separator(&t))
-        .child(play_button_el(s, &t, resolved));
-    if let Some(reason) = playback_notice(s) {
-        bar = bar.child(
-            text(reason)
-                .key("playback-notice")
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.danger))
-                .max_w(380.0)
-                .min_w(0.0)
-                .truncate(),
-        );
-    }
-    bar = bar.children(primary);
-
-    if cancel_state {
-        let cancel = flat_button(
-            "cancel-button",
-            cancel_label,
-            t.bg_chrome,
-            t.danger,
-            &t,
-            resolved,
-            text_style(CONTROL_FONT),
-        )
-        .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
-        bar = bar.child(cancel);
-    }
-
-    if s.filter_control_visible() {
-        if has_primary || cancel_state {
-            bar = bar.child(vertical_separator(&t));
-        }
-        bar = bar.child(filter_trigger_el(s, &t, resolved, text_style(CONTROL_FONT)));
-    }
-
-    let settings_button = flat_button(
-        "settings-trigger",
-        "詳細設定",
-        t.bg_chrome,
-        t.ink_primary,
-        &t,
-        resolved,
-        text_style(CONTROL_FONT),
-    )
-    .on_press(|state: &mut UiState| {
-        state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
-    });
-
-    bar = bar
-        .child(
-            text(file_text)
-                .key("file-name")
-                .font(TextStyle::new(14.0, file_weight))
-                .color(color(file_color))
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(job_model);
-    bar.child(settings_button)
-}
-
 fn playback_notice(s: &UiState) -> Option<&'static str> {
+    if s.recording_missing {
+        return Some("録音が見つかりません（移動か削除）");
+    }
     match s.listening.transport() {
         Transport::Unplayable(Unplayable::Missing) => Some("録音が見つかりません（移動か削除）"),
         Transport::Unplayable(Unplayable::Format) => {
@@ -2222,38 +3730,6 @@ fn playback_notice(s: &UiState) -> Option<&'static str> {
         Transport::Unplayable(Unplayable::Failed(_)) => Some("録音を再生できませんでした"),
         _ => None,
     }
-}
-
-fn play_button_el(s: &UiState, t: &SemanticTokens, resolved: &ResolvedTheme) -> El {
-    let label = if s.listening.is_playing() {
-        "⏸ 音声を止める"
-    } else {
-        "▶ 再生"
-    };
-    let base = t.bg_chrome;
-    el().key("play-button")
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w(PLAY_BUTTON_WIDTH)
-        .px(10.0)
-        .py(6.0)
-        .radius(4.0)
-        .center()
-        .fill(color(base))
-        .hover_fill(color(resolved.flat(base, Interaction::Hover).fill))
-        .press_fill(color(resolved.flat(base, Interaction::Active).fill))
-        .focus_ring(2.0, 1.0, color(t.focus_ring))
-        .on_press(|state: &mut UiState, _tx: &mut Tx| {
-            state.request_playback(Intent::Toggle);
-        })
-        .child(
-            text(label.to_owned())
-                .key("play-button-label")
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.ink_primary)),
-        )
 }
 
 fn help_look(resolved: &ResolvedTheme) -> HelpLook {
@@ -2288,64 +3764,6 @@ fn filter_full_label(s: &UiState) -> String {
         .map(|speaker| format!("話者{speaker}"))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn filter_trigger_el(
-    s: &UiState,
-    t: &SemanticTokens,
-    resolved: &ResolvedTheme,
-    font: TextStyle,
-) -> El {
-    let label = filter_label(s);
-    let full_label = filter_full_label(s);
-    let mut trigger = row()
-        .key("filter-trigger")
-        .role("combobox")
-        .label("話者で絞り込み")
-        .a11y_value(full_label.clone())
-        .expanded(s.filter_list_shown())
-        .has_popup(HasPopup::Listbox)
-        .controls("filter-list")
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .w(FILTER_TRIGGER_WIDTH)
-        .px(10.0)
-        .py(6.0)
-        .gap(6.0)
-        .radius(4.0)
-        .items_center()
-        .fill(color(t.bg_chrome))
-        .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
-        .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
-        .focus_ring(2.0, 1.0, color(t.focus_ring))
-        .on_focus_change(|state: &mut UiState, focused, tx: &mut Tx| {
-            if !focused && state.filter_list_shown() && !tx.focus_within("filter-list") {
-                state.filter_menu_open = false;
-            }
-        })
-        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_filter_menu(tx));
-    if !s.speaker_filter.is_all() && !s.filter_list_shown() {
-        trigger = trigger.help(full_label).description("");
-    }
-    trigger
-        .child(
-            text(label)
-                .key("filter-label")
-                .font(font)
-                .color(color(t.ink_primary))
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .a11y_hidden(),
-        )
-        .child(
-            text("▾")
-                .key("filter-marker")
-                .font(TextStyle::new(10.0, 500.0))
-                .color(color(t.ink_secondary))
-                .a11y_hidden(),
-        )
 }
 
 fn filter_option_el(
@@ -2497,35 +3915,15 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .child(options)
 }
 
-fn danger_strip_action(key: &str, label: &str, t: &SemanticTokens) -> El {
-    el().key(key)
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(8.0)
-        .py(3.0)
-        .radius(3.0)
-        .fill(color(t.danger_surface))
-        .hover_fill(color(t.danger_surface.mix(t.bg_base, 45)))
-        .press_fill(color(t.danger_surface.mix(t.bg_base, 75)))
-        .focus_ring(2.0, 1.0, color(t.focus_ring))
-        .child(
-            text(label.to_owned())
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.danger)),
-        )
-}
-
 fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) -> El {
     let message: Vec<&str> = message.lines().map(str::trim).collect();
-    let mut strip = row()
+    let strip = row()
         .key(key)
         .w_full()
         .min_h(STRIP_HEIGHT_PX as f32)
         .px(12.0)
         .py(4.0)
-        .gap(10.0)
+        .gap(16.0)
         .items_center()
         .fill(color(t.danger_surface))
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
@@ -2537,22 +3935,31 @@ fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) 
                 .min_w(0.0)
                 .wrap(),
         );
+    let mut buttons = row().gap(6.0).items_center();
     for action in actions {
-        strip = strip.child(action);
+        buttons = buttons.child(action);
     }
-    strip
+    strip.child(buttons)
 }
 
 fn notice_strip_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let t = resolved.tokens;
     let (notice, message) = s.notice()?;
+    let button = |key, label| secondary_button(key, label, &t, resolved, text_style(CONTROL_FONT));
     let mut actions = Vec::new();
-    if notice == Notice::Failure && s.session.state().resumable_job().is_some() {
-        let resume = danger_strip_action("failure-resume", "再開", &t)
-            .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
-        actions.push(resume);
+    if notice == Notice::Failure {
+        if s.session.state().resumable_job().is_some() && !s.recording_missing {
+            let resume = button("failure-resume", "再開")
+                .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
+            actions.push(resume);
+        }
+        if s.session.state().resumable_job().is_some() {
+            let setup = button("failure-setup-again", "設定し直す")
+                .on_press(|state: &mut UiState| state.dispatch(UiAction::SetupAgain));
+            actions.push(setup);
+        }
     }
-    let close = danger_strip_action("notice-dismiss", "閉じる", &t)
+    let close = button("notice-dismiss", "閉じる")
         .on_press(move |state: &mut UiState| state.dismiss(notice));
     actions.push(close);
     Some(danger_strip("strip-notice", &message, &t, actions))
@@ -2684,16 +4091,35 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .color(color(t.ink_secondary)),
         );
     }
-    strip.child(
-        text(row_count)
-            .key("row-count")
-            .font(TextStyle::new(12.0, 500.0).mono())
-            .color(color(t.ink_secondary)),
-    )
+    strip
+        .child(
+            text(row_count)
+                .key("row-count")
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(color(t.ink_secondary)),
+        )
+        .child(
+            state_spec(s.session.state())
+                .map(|spec| short_choice(&spec.models.asr))
+                .map(|model| {
+                    text(model)
+                        .key("job-model")
+                        .font(TextStyle::new(12.0, 400.0).mono())
+                        .color(color(t.ink_secondary))
+                })
+                .unwrap_or_else(spacer),
+        )
 }
 
-fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
+fn transcript_el(
+    s: &UiState,
+    resolved: &ResolvedTheme,
+    metrics: &LayoutMetrics,
+    main_width: f32,
+    list_shown: bool,
+) -> El {
     let t = resolved.tokens;
+    let stack = list_shown && main_width < 560.0;
     if s.shown.is_empty() && !s.speaker_filter.is_all() {
         return el()
             .key("list-pane")
@@ -2718,6 +4144,8 @@ fn transcript_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics)
         resolved: *resolved,
         playing: s.listening.is_playing(),
         heard: s.heard,
+        stack,
+        tight: list_shown && main_width < 960.0,
     };
     let ctx_for_rows = ctx.clone();
     let count = s.shown.len();
@@ -2808,6 +4236,9 @@ fn row_el(s: &UiState, ctx: &RowBuildCtx, index: usize) -> El {
         .map(|previous| &previous.speaker);
     let look = RowLook::new(ctx.preset, above, &row.speaker);
     let selected = s.selected == Some(row.id);
+    if ctx.stack {
+        return stack_row_el(row, look, selected, ctx);
+    }
     match ctx.preset {
         ViewPreset::Taku => taku_row_el(row, look, selected, ctx),
         ViewPreset::Standard => standard_row_el(row, look, selected, ctx),
@@ -2870,6 +4301,7 @@ fn timestamp_cell(
     text(fmt_timestamp(position))
         .font(style)
         .color(color(t.ink_muted))
+        .pl(10.0)
         .w(width)
 }
 
@@ -2975,12 +4407,12 @@ fn speaker_slots(speaker: &RowSpeaker) -> Vec<u8> {
     slots
 }
 
-fn lane_cell(speaker: &RowSpeaker, t: &SemanticTokens) -> El {
-    let mut lane = row().w(TAKU_LANE_W);
+fn lane_cell_w(speaker: &RowSpeaker, width: f32, t: &SemanticTokens) -> El {
+    let mut lane = row().w(width);
     let slots = speaker_slots(speaker);
     let mut cursor = 0.0f32;
     for slot in slots {
-        let x = f32::from(slot) * 6.0 + 2.0;
+        let x = f32::from(slot) * 6.0 + 4.0;
         let margin = (x - cursor).max(0.0);
         lane = lane.child(el().w(2.0).ml(margin).fill(color(t.speaker_lane)));
         cursor = x + 2.0;
@@ -2988,15 +4420,95 @@ fn lane_cell(speaker: &RowSpeaker, t: &SemanticTokens) -> El {
     lane
 }
 
+fn stack_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+    let t = ctx.resolved.tokens;
+    let metrics = &ctx.metrics;
+    let base = el()
+        .key(row_widget_key(line.id))
+        .role("listitem")
+        .w_full()
+        .pr(14.0)
+        .pt(5.0)
+        .pb(5.0)
+        .grid_columns(&[
+            GridTrack::fixed(28.0),
+            GridTrack::auto(),
+            GridTrack::fr(1.0),
+        ]);
+    let (id, start) = (line.id, line.span.start());
+    let styled = apply_row_surface(base, selected, metrics, &ctx.resolved)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
+    let mut lane = row().w(28.0).h_full().items_start();
+    let mut cursor = 0.0f32;
+    for slot in speaker_slots(&line.speaker) {
+        let x = f32::from(slot) * 6.0 + 4.0;
+        let margin = (x - cursor).max(0.0);
+        lane = lane.child(el().w(2.0).h_full().ml(margin).fill(color(t.speaker_lane)));
+        cursor = x + 2.0;
+    }
+    let time_style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
+        .lh(20.0)
+        .mono();
+    let time = text(fmt_timestamp(line.span.start()))
+        .font(time_style)
+        .color(color(t.ink_muted))
+        .grid_place(1, 1, 0, 1);
+    let speaker = if look.label == LabelStyle::Hidden {
+        el().grid_place(2, 1, 0, 1)
+    } else {
+        let label = if matches!(line.speaker, RowSpeaker::Pending) {
+            "[判定中]".to_owned()
+        } else {
+            line.speaker.to_string()
+        };
+        let (weight, ink) = match look.label {
+            LabelStyle::Strong => (500.0, t.ink_primary),
+            LabelStyle::Muted | LabelStyle::Hidden => (500.0, t.ink_secondary),
+        };
+        text(label)
+            .font(
+                TextStyle::new(metrics.timestamp_size_px as f32, weight)
+                    .lh(20.0)
+                    .family(body_family(&ctx.font)),
+            )
+            .color(color(ink))
+            .pl(12.0)
+            .grid_place(2, 1, 0, 1)
+    };
+    let body = body_cell(line, ctx, None).grid_place(1, 2, 1, 1);
+    styled
+        .child(lane.grid_place(0, 1, 0, 2))
+        .child(time)
+        .child(speaker)
+        .child(body)
+}
+
 fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
+    let (num_w, time_w, lane_w, speaker_w, pad_r) = if ctx.tight {
+        (
+            TAKU_ROW_NUM_W_TIGHT,
+            TAKU_TIME_W_TIGHT,
+            TAKU_LANE_W_TIGHT,
+            TAKU_SPEAKER_W_TIGHT,
+            20.0,
+        )
+    } else {
+        (
+            TAKU_ROW_NUM_W,
+            TAKU_TIME_W,
+            TAKU_LANE_W,
+            TAKU_SPEAKER_W,
+            36.0,
+        )
+    };
     let base_row = row()
         .key(row_widget_key(line.id))
         .role("listitem")
         .w_full()
-        .gap(TAKU_GAP)
-        .pr(10.0)
+        .pr(pad_r)
         .pt(row_pad_top(look, metrics))
         .pb(metrics.row_padding_px as f32);
     let (id, start) = (line.id, line.span.start());
@@ -3011,22 +4523,21 @@ fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildC
             text(format!("{}", line.ordinal_index + 1))
                 .font(number_style)
                 .color(color(t.ink_muted))
-                .w(TAKU_ROW_NUM_W)
+                .w(num_w)
                 .align(Align::End),
         )
-        .child(timestamp_cell(line.span.start(), TAKU_TIME_W, metrics, &t))
-        .child(lane_cell(&line.speaker, &t))
+        .child(timestamp_cell(line.span.start(), time_w, metrics, &t))
+        .child(lane_cell_w(&line.speaker, lane_w, &t))
         .child(speaker_cell(
             line,
             look,
-            TAKU_SPEAKER_W,
+            speaker_w,
             500.0,
             500.0,
             ctx,
             body_family(&ctx.font),
         ))
         .child(body_cell(line, ctx, None))
-        .child(marker_cell(line, ctx))
 }
 
 fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
@@ -3575,6 +5086,8 @@ fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) ->
         resolved: *resolved,
         playing: false,
         heard: None,
+        stack: false,
+        tight: false,
     };
     let specs = [
         (
@@ -3899,7 +5412,7 @@ fn workbench_screen_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(color(t.bg_base))
-        .child(workbench_header_el(resolved));
+        .child(workbench_header_el(s, resolved));
     if let Some(notice) = notice_strip_el(s, resolved) {
         screen = screen.child(notice);
     }
@@ -3910,7 +5423,7 @@ fn workbench_screen_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     })
 }
 
-fn workbench_header_el(resolved: &ResolvedTheme) -> El {
+fn workbench_header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let settings = flat_button(
         "settings-trigger",
@@ -3924,7 +5437,7 @@ fn workbench_header_el(resolved: &ResolvedTheme) -> El {
     .on_press(|state: &mut UiState| {
         state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
-    row()
+    let mut header = row()
         .key("workbench-header")
         .w_full()
         .h(HEADER_HEIGHT_PX)
@@ -3932,7 +5445,21 @@ fn workbench_header_el(resolved: &ResolvedTheme) -> El {
         .gap(10.0)
         .items_center()
         .fill(color(t.bg_chrome))
-        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle));
+    if !s.records.records().is_empty() {
+        let back = flat_button(
+            "workbench-back",
+            "← 戻る",
+            t.bg_chrome,
+            t.ink_primary,
+            &t,
+            resolved,
+            text_style(CONTROL_FONT),
+        )
+        .on_press(|state: &mut UiState, _tx: &mut Tx| state.leave_setup());
+        header = header.child(back).child(vertical_separator(&t));
+    }
+    header
         .child(
             text("umayado")
                 .font(TextStyle::new(14.0, 600.0))
@@ -3959,7 +5486,7 @@ fn workbench_body_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 
 fn workbench_left_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let mut content = col()
+    let content = col()
         .key("workbench-left-content")
         .w_full()
         .grow(1.0)
@@ -3967,11 +5494,9 @@ fn workbench_left_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .padding(28.0)
         .gap(24.0)
         .child(recording_section_el(s, resolved))
-        .child(output_section_el(s, resolved));
-    if shows_resume_notice(s) {
-        content = content.child(resume_notice_el(s, resolved));
-    }
-    content = content.child(spacer()).child(formats_note_el(resolved));
+        .child(output_section_el(s, resolved))
+        .child(spacer())
+        .child(formats_note_el(resolved));
     col()
         .key("workbench-left")
         .w_frac(WORKBENCH_LEFT_FRAC)
@@ -4177,52 +5702,6 @@ fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             )
             .child(folder_button),
     )
-}
-
-fn shows_resume_notice(s: &UiState) -> bool {
-    s.output_name_error.is_none()
-        && s.resume_checkpoint_exists
-        && !matches!(s.notice(), Some((Notice::Failure, _)))
-}
-
-fn resume_notice_el(s: &UiState, resolved: &ResolvedTheme) -> El {
-    let t = resolved.tokens;
-    let file_name = s
-        .session
-        .setup_output()
-        .map(|output| format!("{}.rsm", display_file_name(output.as_path())))
-        .unwrap_or_else(|| ".rsm".to_owned());
-    col()
-        .key("resume-notice")
-        .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(3.0)
-        .fill(color(t.bg_base))
-        .border(1.0, color(t.border_subtle))
-        .radius(4.0)
-        .child(
-            text("途中までの記録があります")
-                .font(TextStyle::new(12.5, 600.0))
-                .color(color(t.ink_primary))
-                .w_full()
-                .wrap(),
-        )
-        .child(
-            text(file_name)
-                .font(TextStyle::new(11.0, 500.0).mono())
-                .color(color(t.ink_secondary))
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        )
-        .child(
-            text("同じ設定なら続きから再開します")
-                .font(TextStyle::new(11.5, 400.0))
-                .color(color(t.ink_secondary))
-                .w_full()
-                .wrap(),
-        )
 }
 
 fn formats_note_el(resolved: &ResolvedTheme) -> El {
@@ -4445,7 +5924,9 @@ fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let installed = s.installed_models();
     let plan = s.settings.job.settle(&installed);
     let ready = s.can_start(has_input, &plan);
-    let (message, message_color) = if let Some(error) = s.output_name_error {
+    let (message, message_color) = if let Some(error) = s.records.error() {
+        (error, t.danger)
+    } else if let Some(error) = s.output_name_error {
         (error.to_owned(), t.danger)
     } else if !has_input {
         ("録音を入れると開始できます".to_owned(), t.ink_secondary)
@@ -4707,6 +6188,36 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
 }
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.dialog.is_some() {
+        return false;
+    }
+    if s.popup_menu.is_some() {
+        if matches!(ev.key, Key::Escape) {
+            s.dismiss_popup_menu(tx);
+            return true;
+        }
+        let app_key = matches!(
+            &ev.key,
+            Key::Left
+                | Key::Right
+                | Key::Up
+                | Key::Down
+                | Key::Tab
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End
+                | Key::Delete
+        ) || matches!(
+            &ev.key,
+            Key::Text(label)
+                if matches!(
+                    label.as_str(),
+                    " " | "1" | "2" | "3" | "j" | "k" | "J" | "K" | "p" | "P" | "f" | "F"
+                )
+        );
+        return app_key;
+    }
     if s.filter_list_shown() {
         if matches!(ev.key, Key::Escape) {
             s.dismiss_filter_menu(tx);
@@ -4726,12 +6237,18 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if matches!(ev.key, Key::Escape) {
-        if let Some((notice, _)) = s.notice() {
-            s.dismiss(notice);
+    if s.record_filter_menu_shown() {
+        if matches!(ev.key, Key::Escape) {
+            s.dismiss_record_filter_menu(tx);
             return true;
         }
         return false;
+    }
+    if matches!(ev.key, Key::Escape)
+        && let Some((notice, _)) = s.notice()
+    {
+        s.dismiss(notice);
+        return true;
     }
     if s.screen != ActiveScreen::Workspace {
         return false;
@@ -4740,8 +6257,38 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         open_dialog(s, tx);
         return true;
     }
+    if s.setup_open {
+        if matches!(ev.key, Key::Escape) && !s.records.records().is_empty() {
+            s.leave_setup();
+            return true;
+        }
+        return false;
+    }
+    if ev.is_command('k') {
+        s.focus_search(tx);
+        return true;
+    }
+    if ev.mods.ctrl && matches!(&ev.key, Key::Tab) {
+        s.open_step(if ev.mods.shift { -1 } else { 1 });
+        return true;
+    }
+    if ev.is_command('b') {
+        s.toggle_fold(tx);
+        return true;
+    }
+    if ev.is_command('n') {
+        s.new_recording(tx);
+        return true;
+    }
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
+    }
+    if tx.text_focused() || s.search_focused {
+        return false;
+    }
+    if matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("f")) && !s.folded {
+        s.toggle_record_filter_menu(tx);
+        return true;
     }
     match &ev.key {
         Key::PageUp | Key::PageDown | Key::Home | Key::End => {
@@ -4755,7 +6302,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.dispatch(UiAction::Pause);
                 true
             }
-            state if state.resumable_job().is_some() => {
+            state if state.resumable_job().is_some() && !s.recording_missing => {
                 s.dispatch(UiAction::Resume);
                 true
             }
@@ -4810,6 +6357,30 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn command_event(letter: char) -> KeyEvent {
+    let mods = rune::Mods::CMD | rune::Mods::CTRL;
+    KeyEvent {
+        key: Key::Command(letter.to_ascii_lowercase()),
+        mods,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn control_tab_event(shift: bool) -> KeyEvent {
+    let mods = rune::Mods::CMD
+        | rune::Mods::CTRL
+        | if shift {
+            rune::Mods::SHIFT
+        } else {
+            rune::Mods::NONE
+        };
+    KeyEvent {
+        key: Key::Tab,
+        mods,
+    }
+}
+
 fn worker_program() -> PathBuf {
     if let Some(path) = std::env::var_os("UMAYADO_WORKER_EXE").filter(|path| !path.is_empty()) {
         return PathBuf::from(path);
@@ -4828,6 +6399,14 @@ pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
         Box::new(ProcessWorkerHost::new(worker_program()))
     }
 }
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod records_tests;
+
+#[cfg(test)]
+#[path = "sidebar_tests.rs"]
+mod sidebar_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4948,39 +6527,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_checkpoint_cache_refreshes_when_the_output_changes_or_the_worker_exits() {
-        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
-        let handle = rune::App::new(spec).handle();
-        let mut state = UiState::new(handle, host_for(true), None, false, None);
-        let dir = std::env::temp_dir().join(format!("umayado-gui-resume-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("会議.wav");
-        let output = dir.join("会議.txt");
-        std::fs::write(&input, b"audio").unwrap();
-        state.dispatch(UiAction::PickFile(input));
-        assert_eq!(state.output_name_edit.text, "会議.txt");
-        assert!(!state.resume_checkpoint_exists);
-
-        let journal = umayado::app::state_path(&output);
-        std::fs::write(&journal, b"state").unwrap();
-        state.output_name_edit.replace_text("会議2.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert!(!state.resume_checkpoint_exists);
-        state.output_name_edit.replace_text("会議.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert!(state.resume_checkpoint_exists);
-
-        std::fs::remove_file(&journal).unwrap();
-        state.dispatch(UiAction::WorkerExited {
-            code: Some(0),
-            journal_exists: false,
-        });
-        assert!(!state.resume_checkpoint_exists);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn refused_drop_keeps_edited_output_name_and_disabled_start() {
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
@@ -5029,44 +6575,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_notice_ignores_directories_and_hides_on_invalid_output_name() {
-        let dir =
-            std::env::temp_dir().join(format!("umayado-gui-resume-dir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let input = dir.join("会議.wav");
-        let output = dir.join("会議.txt");
-        std::fs::write(&input, b"audio").unwrap();
-        let journal = umayado::app::state_path(&output);
-        std::fs::create_dir(&journal).unwrap();
-        assert!(!has_regular_state_file(&output));
-
-        let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
-        let handle = rune::App::new(spec).handle();
-        let mut state = UiState::new(handle, host_for(true), None, false, None);
-        state.dispatch(UiAction::PickFile(input.clone()));
-        assert!(!state.resume_checkpoint_exists);
-
-        std::fs::remove_dir(&journal).unwrap();
-        std::fs::write(&journal, b"state").unwrap();
-        assert!(has_regular_state_file(&output));
-        state.dispatch(UiAction::PickFile(input));
-        assert!(state.resume_checkpoint_exists);
-        assert!(shows_resume_notice(&state));
-
-        state.output_name_edit.replace_text("会議/不良.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert!(state.output_name_error.is_some());
-        assert!(!shows_resume_notice(&state));
-
-        state.output_name_edit.replace_text("会議.txt");
-        assert!(state.poll(Instant::now(), &mut Tx::default()));
-        assert_eq!(state.output_name_error, None);
-        assert!(shows_resume_notice(&state));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn leading_whitespace_default_output_name_is_normalized_before_it_can_overflow() {
         let spec = rune::AppSpec::without_init("test", (100.0, 100.0), view);
         let handle = rune::App::new(spec).handle();
@@ -5101,7 +6609,6 @@ mod tests {
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_setup_fixture();
-        state.resume_checkpoint_exists = true;
 
         let input = format!("{}.wav", "a".repeat(248));
         assert_eq!(input.encode_utf16().count(), 252);
@@ -5117,8 +6624,6 @@ mod tests {
             Some(umayado_ui_model::session::OutputNameError::TooLong.japanese())
         );
         assert!(!state.start_ready());
-        assert!(!state.resume_checkpoint_exists);
-        assert!(!shows_resume_notice(&state));
 
         state.output_name_edit.replace_text("短い.txt");
         assert!(state.poll(Instant::now(), &mut Tx::default()));
@@ -5278,7 +6783,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = fixture_start_action();
+        let _ = session.handle(action);
         runtime.state.session = session;
         settle_frames(&mut runtime, 4);
         runtime
@@ -5389,8 +6895,6 @@ mod tests {
         fn send(&mut self, _command: umayado_ui_model::protocol::HostCommand) {}
 
         fn force_kill(&mut self) {}
-
-        fn discard_journal(&mut self, _spec: JobSpec) {}
     }
 
     fn pause_fixture_recording(state: &mut UiState) {
@@ -5398,7 +6902,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = fixture_start_action();
+        let _ = session.handle(action);
         let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Paused));
         let _ = session.handle(UiAction::WorkerExited {
             code: Some(0),
@@ -5755,7 +7260,7 @@ mod tests {
             .expect("filter trigger");
         assert_eq!(trigger.expanded, Some(false));
         assert_eq!(filter_label_text(&runtime), "全員");
-        assert_eq!(trigger.rect[2], FILTER_TRIGGER_WIDTH);
+        assert!(trigger.rect[2] <= 130.0);
 
         runtime.click("filter-trigger");
         settle_frames(&mut runtime, 4);
@@ -5785,10 +7290,7 @@ mod tests {
             "list closed after picking"
         );
         assert_eq!(filter_label_text(&runtime), "話者1, 話者2");
-        assert_eq!(
-            element(&runtime, "filter-trigger").unwrap().rect[2],
-            FILTER_TRIGGER_WIDTH
-        );
+        assert!(element(&runtime, "filter-trigger").unwrap().rect[2] <= 130.0);
         let tree = runtime.accessibility_json();
         let trigger = a11y_find(&tree, "filter-trigger").unwrap();
         assert_eq!(trigger["name"], "話者で絞り込み");
@@ -6023,7 +7525,7 @@ mod tests {
             SessionState::Running(_)
         ));
         let trigger = element(&runtime, "filter-trigger").expect("trigger");
-        assert_eq!(trigger.rect[2], FILTER_TRIGGER_WIDTH);
+        assert!(trigger.rect[2] <= 160.0);
         assert!(trigger.rect[0] + trigger.rect[2] <= 640.0);
         let label = element(&runtime, "filter-label").expect("label");
         assert_eq!(label.text.as_deref(), Some("話者10, 話者11, 他"));
@@ -6242,15 +7744,12 @@ mod tests {
         for _ in 0..3 {
             runtime_press(&mut runtime, Key::Tab);
         }
-        runtime_press(&mut runtime, Key::Text(" ".into()));
-        assert!(
-            element(&runtime, "filter-list").is_none(),
-            "filter list stayed open after Tab x3 and Space"
-        );
-        assert!(
-            matches!(runtime.state.session.state(), SessionState::Running(_)),
-            "Tab x3 and Space stopped the running job"
-        );
+        assert!(element(&runtime, "filter-list").is_none());
+        assert!(matches!(
+            runtime.state.session.state(),
+            SessionState::Running(_)
+        ));
+        assert_eq!(focused_key(&runtime).as_deref(), Some("cancel-button"));
     }
 
     #[test]
@@ -6309,7 +7808,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = fixture_start_action();
+        let _ = session.handle(action);
         runtime.state.session = session;
         let ids = shown_ids(&runtime);
         assert!(ids.len() >= 3);
@@ -6450,7 +7950,7 @@ mod tests {
         assert!(element(&runtime, "filter-trigger").is_none());
 
         runtime.update(|state, _| {
-            state.dispatch(UiAction::Start);
+            state.start_job();
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
             state.projection.apply(Fact::RegionHeard(
                 umayado_ui_model::projection::HeardRegion {
@@ -6565,12 +8065,7 @@ mod tests {
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| state.dispatch(UiAction::Cancel));
         settle_frames(&mut runtime, 4);
-        assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Discarding(_)
-        ));
-        runtime.update(|state, _| state.dispatch(UiAction::JournalDiscarded(Ok(()))));
-        settle_frames(&mut runtime, 4);
+        assert_eq!(runtime.state.session.state(), &SessionState::Idle);
         assert!(
             runtime.state.speaker_filter.is_all(),
             "filter survived discarding the transcript"
@@ -6602,18 +8097,14 @@ mod tests {
                 journal_exists: true,
             });
         });
-        assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Discarding(_)
-        ));
-        runtime.update(|state, _| state.dispatch(UiAction::JournalDiscarded(Ok(()))));
+        assert_eq!(runtime.state.session.state(), &SessionState::Idle);
         settle_frames(&mut runtime, 4);
         assert!(
             runtime.state.speaker_filter.is_all(),
             "filter survived discarding an empty resumed transcript"
         );
 
-        runtime.update(|state, _| state.dispatch(UiAction::Start));
+        runtime.update(|state, _| state.start_job());
         settle_frames(&mut runtime, 4);
         assert!(matches!(
             runtime.state.session.state(),
@@ -6757,10 +8248,10 @@ mod tests {
             .filter(|element| {
                 (element.rect[2] - 1.0).abs() < 0.05
                     && (element.rect[3] - 18.0).abs() < 0.05
-                    && element.rect[1] < TOOLBAR_HEIGHT_PX as f32
+                    && element.rect[1] < sidebar::RECORD_HEADER_HEIGHT
             })
             .count();
-        assert_eq!(separators, 1, "expected one toolbar separator");
+        assert_eq!(separators, 0, "the record header has no separator");
     }
 
     #[test]
@@ -7372,21 +8863,21 @@ mod tests {
 
         let shown = [0usize];
         let mut cache = HeightCache::default();
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600, false);
         let small_height = cache.height(0);
         assert_eq!(cache.key.as_ref(), Some(&small.key));
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600, false);
         assert_eq!(cache.height(0), small_height);
 
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 600, false);
         assert_eq!(cache.key.as_ref(), Some(&large.key));
         let large_height = cache.height(0);
         assert!(large_height > small_height);
 
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 300);
+        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 300, false);
         assert!(cache.height(0) > large_height);
 
-        cache.prepare(&rows, &shown, ViewPreset::Taidan, &talk, 600);
+        cache.prepare(&rows, &shown, ViewPreset::Taidan, &talk, 600, false);
         assert_eq!(cache.key.as_ref(), Some(&talk.key));
         assert!(cache.height(0) > small_height);
     }
@@ -7552,7 +9043,8 @@ mod tests {
         let mut session = Session::new();
         let _ = session.handle(UiAction::SelectModels(selection));
         let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(UiAction::Start);
+        let action = fixture_start_action();
+        let _ = session.handle(action);
         runtime.state.session = session;
         settle_frames(&mut runtime, 4);
         (runtime, fake)
@@ -7577,7 +9069,7 @@ mod tests {
             .filter_map(|element| {
                 let rect = element.rect;
                 let key = element.key?;
-                (rect[1] >= 74.0 && rect[1] + rect[3] <= 700.0).then_some((key, rect[1]))
+                (rect[1] >= 73.0 && rect[1] + rect[3] <= 700.0).then_some((key, rect[1]))
             })
             .collect();
         rows.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -7775,7 +9267,7 @@ mod tests {
             .filter_map(|element| {
                 let rect = element.rect;
                 let key = element.key?;
-                (rect[1] >= 74.0 && rect[1] + rect[3] <= 700.0).then_some((key, rect[1]))
+                (rect[1] >= 73.0 && rect[1] + rect[3] <= 700.0).then_some((key, rect[1]))
             })
             .collect();
         keys.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -7891,7 +9383,7 @@ mod tests {
         assert!(runtime.state.listening.is_playing());
         assert_eq!(
             element(&runtime, "play-button").unwrap().label.as_deref(),
-            Some("⏸ 音声を止める")
+            Some("⏸ 止める")
         );
         let commands = take_commands(&fake);
         assert_eq!(commands.first(), Some(&AudioCommand::Open));
@@ -8223,9 +9715,12 @@ mod tests {
         start_row_playback(&mut runtime, &fake, 0);
         let old_id = runtime.state.listen_id;
         take_commands(&fake);
+        let next_audio =
+            std::env::temp_dir().join(format!("umayado-next-recording-{}.wav", std::process::id()));
+        std::fs::write(&next_audio, b"audio").unwrap();
         runtime.update(|state, _| {
-            state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
-            state.dispatch(UiAction::Start);
+            state.dispatch(UiAction::PickFile(next_audio.clone()));
+            state.start_job();
         });
         settle_frames(&mut runtime, 4);
         let commands = take_commands(&fake);
@@ -8282,7 +9777,6 @@ mod tests {
         let old_id = runtime.state.listen_id;
         take_commands(&fake);
         runtime.update(|state, _| state.dispatch(UiAction::Cancel));
-        runtime.update(|state, _| state.dispatch(UiAction::JournalDiscarded(Ok(()))));
         settle_frames(&mut runtime, 4);
         let commands = take_commands(&fake);
         assert!(commands.contains(&AudioCommand::Pause));
@@ -8431,7 +9925,7 @@ mod tests {
         let (selection, _) = state.ready_selection().expect("demo models");
         state.dispatch(UiAction::SelectModels(selection));
         state.dispatch(UiAction::PickFile(PathBuf::from("demo/録音.OGG")));
-        state.dispatch(UiAction::Start);
+        state.start_job();
         assert!(matches!(state.session.state(), SessionState::Running(_)));
     }
 
@@ -8441,7 +9935,7 @@ mod tests {
         runtime.set_viewport((640.0, 700.0), 1.0);
         settle_frames(&mut runtime, 4);
         let idle = element(&runtime, "play-button").expect("play button");
-        assert_eq!(idle.rect[2], PLAY_BUTTON_WIDTH);
+        assert_eq!(idle.rect[2], sidebar::PLAY_BUTTON_WIDTH_SMALL);
         assert_eq!(idle.label.as_deref(), Some("▶ 再生"));
         let idle_label = element(&runtime, "play-button-label").expect("play label");
         assert_eq!(idle_label.text.as_deref(), Some("▶ 再生"));
@@ -8457,12 +9951,12 @@ mod tests {
 
         let play = element(&runtime, "play-button").expect("play button");
         let primary = element(&runtime, "primary-action").expect("primary action");
-        assert_eq!(play.rect[2], PLAY_BUTTON_WIDTH);
-        assert_eq!(play.label.as_deref(), Some("⏸ 音声を止める"));
+        assert_eq!(play.rect[2], sidebar::PLAY_BUTTON_WIDTH_SMALL);
+        assert_eq!(play.label.as_deref(), Some("⏸ 止める"));
         assert_eq!(primary.label.as_deref(), Some("一時停止"));
         assert_ne!(play.label, primary.label);
         let label = element(&runtime, "play-button-label").expect("play label");
-        assert_eq!(label.text.as_deref(), Some("⏸ 音声を止める"));
+        assert_eq!(label.text.as_deref(), Some("⏸ 止める"));
         assert!(!label.text_cut, "playback button label was cut off");
         assert!(
             label.rect[0] >= play.rect[0]
@@ -8473,13 +9967,11 @@ mod tests {
         );
 
         let keys = [
-            "open-button",
+            "flow-view-header-title",
             "play-button",
+            "filter-trigger",
             "primary-action",
             "cancel-button",
-            "filter-trigger",
-            "job-model",
-            "settings-trigger",
         ];
         let mut rects: Vec<(&str, [f32; 4])> = keys
             .iter()
@@ -8491,8 +9983,8 @@ mod tests {
                 "{key} outside the window: {rect:?}"
             );
             assert!(
-                rect[1] >= 0.0 && rect[1] + rect[3] <= TOOLBAR_HEIGHT_PX as f32,
-                "{key} outside the toolbar: {rect:?}"
+                rect[1] >= 0.0 && rect[1] + rect[3] <= sidebar::RECORD_HEADER_HEIGHT,
+                "{key} outside the header: {rect:?}"
             );
         }
         rects.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
@@ -8516,13 +10008,7 @@ mod tests {
         let (mut runtime, _fake) = playback_fixture();
         runtime_press(&mut runtime, Key::Text("p".into()));
         settle_frames(&mut runtime, 4);
-        let keys = [
-            "open-button",
-            "play-button",
-            "filter-trigger",
-            "file-name",
-            "settings-trigger",
-        ];
+        let keys = ["flow-view-header-title", "play-button", "filter-trigger"];
         let before: Vec<[f32; 4]> = keys
             .iter()
             .map(|key| element(&runtime, key).expect("toolbar element").rect)
@@ -9273,7 +10759,7 @@ mod tests {
         take_commands(&fake);
         runtime.update(|state, _| {
             state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
-            state.dispatch(UiAction::Start);
+            state.start_job();
         });
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| {

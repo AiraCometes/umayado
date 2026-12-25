@@ -1,38 +1,38 @@
 # Pause, resume and cancel
 
-The user can pause a running job, close the app, and later continue from the same place. Progress lives in a `.rsm` file beside the output. Cancelling removes it.
+The user can pause a running job, close the app, and keep its record on disk. Progress lives in the job's record folder under `work\library\records\<id>\recognition.rsm`. Cancelling removes that folder.
 
 ## Sub-features
 
-- `pause-stop` pauses and keeps the rows and the `.rsm` file.
+- `pause-stop` pauses and keeps the rows and the record folder with its `recognition.rsm`.
 - `pause-resume` continues in the same window.
-- `pause-restart` offers to continue after the app was closed.
+- `pause-keep` keeps the record folder and journal on disk after the app is closed.
 - `pause-cancel` throws the job away and returns to the start screen.
 
 ## How to get to it (user POV)
 
-- Press 一時停止, 再開 or 中止 above the transcript.
+- Press 一時停止, 再開 or 中止 in the header over the transcript.
 - Press Space to pause or resume.
-- Open the same recording again after a restart.
 
 ## Driving it with umayado.ps1
 
 Preconditions:
 
 - The baseline in [README](./README.md).
-- `<media>/kaigi-long.txt` and `<media>/kaigi-long.txt.rsm` do not exist.
+- `<media>/kaigi-long.txt` does not exist.
+- No earlier record in `work\library\records` has a `record` whose `recording` is `<media>/kaigi-long.wav`.
 
 - **Start.** Open `<media>/kaigi-long.wav`, choose a model if needed, click `setup-start`, then `wait -Run <id> -Id row-3-0 -Timeout 90`. The strip reads `文字起こし中`.
-- **Pause.** Run `click -Run <id> -Id primary-action`, then `wait -Run <id> -Text 再開`. The strip reads `一時停止中`. Save `tree -Label paused` and note `#row-count`. `kaigi-long.txt.rsm` exists and `kaigi-long.txt` does not.
-- **Restart.** Run `quit`, then `launch`, then open `kaigi-long.wav` again. The tree shows `途中までの記録があります`, `kaigi-long.txt.rsm` and `同じ設定なら続きから再開します`. Save `tree -Label resume-notice`.
-- **Resume.** Click `setup-start` and `wait` for a row past the count at the pause (`-Id row-<count + 2>-0`). The rows from before the pause are back with the same text.
-- **Resume in place.** Click `primary-action`, `wait -Text 再開`, click it again, and `wait -Text 文字起こし中`.
-- **Cancel.** Run `click -Run <id> -Id cancel-button`, then `wait -Run <id> -Id workbench-open`. `kaigi-long.txt.rsm` is gone and there is no `kaigi-long.txt`.
-- **Finish instead.** To prove the resumed file is whole, let it run to 完了 (`-Timeout 300`). `kaigi-long.txt` has every row once, with none doubled at the pause.
+- **Pause.** Run `click -Run <id> -Id primary-action`, then `wait -Run <id> -Text 再開`. The strip reads `一時停止中`. Save `tree -Label paused` and note `#row-count`. `work\library\records\<id>\record` and `work\library\records\<id>\recognition.rsm` exist, `kaigi-long.txt` does not, and no `kaigi-long.txt.rsm` sits beside the output.
+- **Resume in place.** Run `click -Run <id> -Id primary-action`, wait for `文字起こし中`, then pause again and wait for `再開`.
+- **Keep.** Run `quit`. The record folder and its `recognition.rsm` stay under `work\library\records\<id>`. `launch` shows the list with `開いている記録はありません`; click the paused record row to reopen it and see `再開`.
+- **Cancel.** From the list press + (`new-recording`), open `<media>/kaigi-long.wav` again, choose a model if needed, click `setup-start`, wait for `row-1-0`, then `click -Run <id> -Id cancel-button` and `wait -Run <id> -Id new-recording`. The new record folder is gone while the kept folder from above stays; there is no `kaigi-long.txt`.
+- **Finish instead.** To prove a finished file is whole, run `<media>/kaigi.wav` to 文字起こし済み (`-Timeout 120`). `kaigi.txt` has every row once; its record folder keeps `recognition.rsm` and its `record` says `status=done`.
 
 ## Gotchas
 
 - Do not use `kaigi.wav` here. It can finish before the pause lands.
 - `primary-action` is 一時停止 while running and 再開 while paused. Wait for the label before pressing again.
-- The resume notice needs the same output name, models and speaker setting. Changing one starts over or is refused.
+- Record ids are the 32-character folder names under `work\library\records`; read each `record` to see which recording it belongs to.
 - `一時停止中…` with an ellipsis means the pause is still in progress. 再開 on the button is the settled state.
+- `launch` sets `UMAYADO_RECORDS` to `work\library`; never point a run at the user's real library.

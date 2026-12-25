@@ -885,7 +885,9 @@ mod win {
 
         #[test]
         fn sending_a_large_frame_does_not_block_when_the_worker_never_reads() {
-            use umayado_ui_model::protocol::{JobPath, JobSpec, ModelChoice, ModelSelection};
+            use umayado_ui_model::protocol::{
+                JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection,
+            };
 
             let (read, write) = create_pipe().expect("pipe");
             let job = Arc::new(Mutex::new(None));
@@ -902,10 +904,11 @@ mod win {
                     vad: model.clone(),
                     diarization: Some(model),
                 },
+                journal: JournalPlace::BesideOutput,
             };
             let started = Instant::now();
             writer
-                .send(&HostCommand::Start(spec))
+                .send(&HostCommand::Start(Box::new(spec)))
                 .expect("enqueue a large frame");
             assert!(
                 started.elapsed() < Duration::from_secs(2),

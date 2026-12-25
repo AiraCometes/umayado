@@ -2,11 +2,13 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use umayado_ui_model::protocol::JournalPlace;
+
 use crate::decode::DecodeError;
 use crate::engine::EngineError;
 use crate::models::SelectError;
 use crate::pipeline::PipelineError;
-use crate::resume::{self, StateError};
+use crate::resume::{self, StateError, UnusableReason};
 
 const DAMAGED: &str = "\n  ファイルが破損している可能性があります。";
 
@@ -32,6 +34,14 @@ pub enum Refusal {
     /// The state file beside the transcript cannot be used for this run, and
     /// is left where it is.
     StateUnusable { path: PathBuf, reason: String },
+    /// Another run holds a record's kept journal.
+    RecordBusy,
+    /// A record's kept journal belongs to different input, model, or run
+    /// conditions.
+    RecordConditionsChanged,
+    /// A record's kept journal is damaged or does not match the replay. The
+    /// message leaves the reason out.
+    RecordUnusable { reason: String },
     /// The transcript could not be written or moved into place.
     OutputFailed { path: PathBuf, detail: String },
     /// A model folder or managed model could not be used.
@@ -58,7 +68,12 @@ impl Refusal {
     }
 
     #[must_use]
-    pub fn pipeline(input: &Path, output: &Path, error: PipelineError) -> Self {
+    pub fn pipeline(
+        input: &Path,
+        output: &Path,
+        place: &JournalPlace,
+        error: PipelineError,
+    ) -> Self {
         match error {
             PipelineError::Decode(error) => Self::decode(input, error),
             PipelineError::Engine(error) => Self::engine(error),
@@ -78,10 +93,7 @@ impl Refusal {
             },
             PipelineError::Output(error) => {
                 if let Some(reason) = resume::state_reason(&error) {
-                    Self::StateUnusable {
-                        path: resume::journal_path(output),
-                        reason: reason.to_owned(),
-                    }
+                    Self::unusable(place, &resume::journal_path(output), reason.clone())
                 } else {
                     Self::OutputFailed {
                         path: output.to_path_buf(),
@@ -103,15 +115,10 @@ impl Refusal {
     }
 
     #[must_use]
-    pub(crate) fn state(path: &Path, error: StateError) -> Self {
+    pub(crate) fn state(place: &JournalPlace, path: &Path, error: StateError) -> Self {
         match error {
-            StateError::Busy => Self::StateBusy {
-                path: path.to_path_buf(),
-            },
-            StateError::Unusable(reason) => Self::StateUnusable {
-                path: path.to_path_buf(),
-                reason,
-            },
+            StateError::Busy => Self::busy(place, path),
+            StateError::Unusable(reason) => Self::unusable(place, path, reason),
             StateError::Io(error) => Self::OutputFailed {
                 path: path.to_path_buf(),
                 detail: error.to_string(),
@@ -120,16 +127,39 @@ impl Refusal {
     }
 
     #[must_use]
-    pub(crate) fn journal(path: &Path, error: io::Error) -> Self {
+    pub(crate) fn journal(place: &JournalPlace, path: &Path, error: io::Error) -> Self {
         match resume::state_reason(&error) {
-            Some(reason) => Self::StateUnusable {
-                path: path.to_path_buf(),
-                reason: reason.to_owned(),
-            },
+            Some(reason) => Self::unusable(place, path, reason.clone()),
             None => Self::OutputFailed {
                 path: path.to_path_buf(),
                 detail: error.to_string(),
             },
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn busy(place: &JournalPlace, path: &Path) -> Self {
+        match place {
+            JournalPlace::BesideOutput => Self::StateBusy {
+                path: path.to_path_buf(),
+            },
+            JournalPlace::Kept(_) => Self::RecordBusy,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn unusable(place: &JournalPlace, path: &Path, reason: UnusableReason) -> Self {
+        match (place, reason) {
+            (JournalPlace::BesideOutput, reason) => Self::StateUnusable {
+                path: path.to_path_buf(),
+                reason: reason.to_string(),
+            },
+            (JournalPlace::Kept(_), UnusableReason::OtherConditions) => {
+                Self::RecordConditionsChanged
+            }
+            (JournalPlace::Kept(_), UnusableReason::Unusable(reason)) => {
+                Self::RecordUnusable { reason }
+            }
         }
     }
 
@@ -155,6 +185,9 @@ impl Refusal {
             | Self::PartExists { .. }
             | Self::StateBusy { .. }
             | Self::StateUnusable { .. }
+            | Self::RecordBusy
+            | Self::RecordConditionsChanged
+            | Self::RecordUnusable { .. }
             | Self::Model(_) => 2,
             Self::OutputFailed { .. }
             | Self::Engine { .. }
@@ -222,6 +255,18 @@ impl fmt::Display for Refusal {
                 "再開用のファイルを使えません: {}\n  理由: {reason}\n  このファイルは変更せずに残しています。最初から書き起こすときは、このファイルを別の名前に変えて（移動して）から、もう一度実行してください。",
                 path.display()
             ),
+            Self::RecordBusy => write!(
+                formatter,
+                "別の umayado がこの記録を処理中です。終わってから再開してください。"
+            ),
+            Self::RecordConditionsChanged => write!(
+                formatter,
+                "続きから再開できません。アプリ、録音、モデルのどれかが変わっています。"
+            ),
+            Self::RecordUnusable { .. } => write!(
+                formatter,
+                "続きから再開できません。保存された進捗を使えません。"
+            ),
             Self::OutputFailed { path, detail } => write!(
                 formatter,
                 "出力ファイルを書き込めません: {}\n  理由: {detail}",
@@ -264,6 +309,7 @@ mod tests {
         let refusal = Refusal::pipeline(
             std::path::Path::new("音声.wav"),
             std::path::Path::new("音声.txt"),
+            &JournalPlace::BesideOutput,
             PipelineError::RegionUnfinished { limit: 960_000 },
         );
         let text = refusal.to_string();
@@ -300,6 +346,7 @@ mod tests {
         let refusal = Refusal::pipeline(
             Path::new("音声.wav"),
             Path::new("音声.txt"),
+            &JournalPlace::BesideOutput,
             PipelineError::Output(resume::mismatch(
                 "復旧ファイルと再検出した音声区間が一致しません",
             )),
@@ -328,11 +375,80 @@ mod tests {
 
     #[test]
     fn a_real_io_failure_on_the_state_file_keeps_exit_one() {
-        let refusal = Refusal::journal(Path::new("録音.txt.rsm"), io::Error::other("disk full"));
+        let refusal = Refusal::journal(
+            &JournalPlace::BesideOutput,
+            Path::new("録音.txt.rsm"),
+            io::Error::other("disk full"),
+        );
         assert!(
             matches!(refusal, Refusal::OutputFailed { .. }),
             "{refusal:?}"
         );
         assert_eq!(refusal.exit_code(), 1);
+    }
+
+    #[test]
+    fn the_command_line_keeps_its_journal_messages_and_paths() {
+        let path = Path::new("録音.txt.rsm");
+        let conditions = Refusal::state(
+            &JournalPlace::BesideOutput,
+            path,
+            StateError::Unusable(UnusableReason::OtherConditions),
+        );
+        assert_eq!(
+            conditions.to_string(),
+            "再開用のファイルを使えません: 録音.txt.rsm\n  理由: 前回の実行と入力ファイル・モデル・実行条件のどれかが違います\n  このファイルは変更せずに残しています。最初から書き起こすときは、このファイルを別の名前に変えて（移動して）から、もう一度実行してください。"
+        );
+        assert_eq!(conditions.exit_code(), 2);
+
+        let damaged = Refusal::state(
+            &JournalPlace::BesideOutput,
+            path,
+            StateError::Unusable(UnusableReason::Unusable(String::from(
+                "復旧ファイルのレコード長が不正です",
+            ))),
+        );
+        assert_eq!(
+            damaged.to_string(),
+            "再開用のファイルを使えません: 録音.txt.rsm\n  理由: 復旧ファイルのレコード長が不正です\n  このファイルは変更せずに残しています。最初から書き起こすときは、このファイルを別の名前に変えて（移動して）から、もう一度実行してください。"
+        );
+        assert_eq!(damaged.exit_code(), 2);
+
+        let busy = Refusal::state(&JournalPlace::BesideOutput, path, StateError::Busy);
+        assert_eq!(
+            busy.to_string(),
+            "再開用のファイルが使用中です: 録音.txt.rsm\n  同じ出力先で別の umayado が動いています。それが終わってから、もう一度実行してください。"
+        );
+        assert_eq!(busy.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_kept_journal_refusal_uses_record_variants_and_hides_the_path() {
+        let path = Path::new("records/1/recognition.rsm");
+        let place = JournalPlace::Kept(umayado_ui_model::protocol::JobPath::from(
+            path.to_string_lossy().into_owned(),
+        ));
+        let changed = Refusal::unusable(&place, path, UnusableReason::OtherConditions);
+        assert!(
+            matches!(changed, Refusal::RecordConditionsChanged),
+            "{changed:?}"
+        );
+        let damaged = Refusal::unusable(
+            &place,
+            path,
+            UnusableReason::Unusable(String::from("復旧ファイルのレコード長が不正です")),
+        );
+        assert!(
+            matches!(damaged, Refusal::RecordUnusable { .. }),
+            "{damaged:?}"
+        );
+        let busy = Refusal::busy(&place, path);
+        assert!(matches!(busy, Refusal::RecordBusy), "{busy:?}");
+        for refusal in [changed, damaged, busy] {
+            let text = refusal.to_string();
+            assert!(!text.contains("recognition.rsm"), "{text}");
+            assert!(!text.contains("移動"), "{text}");
+            assert_eq!(refusal.exit_code(), 2);
+        }
     }
 }

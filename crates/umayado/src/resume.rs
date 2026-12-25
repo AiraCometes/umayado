@@ -5,12 +5,15 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use umayado_ui_model::projection::{Fact, HeardRegion, SettledTurns};
+use umayado_ui_model::protocol::SkippedAudio;
 
 use crate::app::move_without_replacing;
 use crate::core::{SamplePos, Span};
 use crate::decode::Damage;
 use crate::engine::{CancelFlag, STREAMING_MODE};
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
+use crate::reading::{Damaged, EndingSummary, ReadError, Recognised};
 use crate::speakers::{Labels, Recognition, Token, Turn, single_line};
 
 type Hash = [u8; 32];
@@ -68,6 +71,12 @@ enum Layout {
     Speakers,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retention {
+    Remove,
+    Keep,
+}
+
 impl From<Hash> for Key {
     fn from(identity: Hash) -> Self {
         Self {
@@ -109,10 +118,29 @@ fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnusableReason {
+    /// The journal was made by a run with different input, models, or conditions.
+    OtherConditions,
+    /// The journal is damaged or disagrees with the audio being replayed.
+    Unusable(String),
+}
+
+impl fmt::Display for UnusableReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OtherConditions => {
+                formatter.write_str("前回の実行と入力ファイル・モデル・実行条件のどれかが違います")
+            }
+            Self::Unusable(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum StateError {
     Busy,
-    Unusable(String),
+    Unusable(UnusableReason),
     Io(io::Error),
 }
 
@@ -123,30 +151,34 @@ impl From<io::Error> for StateError {
 }
 
 #[derive(Debug)]
-struct StateFault(String);
+struct StateFault(UnusableReason);
 
 impl fmt::Display for StateFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        self.0.fmt(formatter)
     }
 }
 
 impl std::error::Error for StateFault {}
 
 pub(crate) fn mismatch(reason: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, StateFault(reason.to_owned()))
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        StateFault(UnusableReason::Unusable(reason.to_owned())),
+    )
 }
 
-pub(crate) fn state_reason(error: &io::Error) -> Option<&str> {
+pub(crate) fn state_reason(error: &io::Error) -> Option<&UnusableReason> {
     error
         .get_ref()
         .and_then(|error| error.downcast_ref::<StateFault>())
-        .map(|fault| fault.0.as_str())
+        .map(|fault| &fault.0)
 }
 
 fn state_read(error: io::Error) -> StateError {
     if error.kind() == io::ErrorKind::InvalidData {
-        StateError::Unusable(error.to_string())
+        let reason = state_reason(&error).cloned();
+        StateError::Unusable(reason.unwrap_or_else(|| UnusableReason::Unusable(error.to_string())))
     } else {
         StateError::Io(error)
     }
@@ -209,8 +241,8 @@ fn open_file(path: &Path, identity: Hash) -> Result<File, StateError> {
     }
     create_journal(path, identity)?;
     if !is_regular(path)? {
-        return Err(StateError::Unusable(String::from(
-            "復旧ファイルが通常のファイルではありません",
+        return Err(StateError::Unusable(UnusableReason::Unusable(
+            String::from("復旧ファイルが通常のファイルではありません"),
         )));
     }
     open_journal_file(path).map_err(StateError::Io)
@@ -257,28 +289,30 @@ fn read_header(file: &mut File, identity: Hash) -> Result<[u8; 16], StateError> 
     let mut prior = [0; HEADER_LEN as usize];
     file.read_exact(&mut prior)
         .map_err(|error| match error.kind() {
-            io::ErrorKind::UnexpectedEof => StateError::Unusable(String::from(
-                "再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）",
-            )),
+            io::ErrorKind::UnexpectedEof => {
+                StateError::Unusable(UnusableReason::Unusable(String::from(
+                    "再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）",
+                )))
+            }
             _ => StateError::Io(error),
         })?;
     if &prior[..8] != MAGIC || Sha256::digest(&prior[..56]).as_slice() != &prior[56..] {
-        return Err(StateError::Unusable(String::from(
-            "復旧ファイルの形式が壊れているか、このプログラムの再開用ファイルではありません",
+        return Err(StateError::Unusable(UnusableReason::Unusable(
+            String::from(
+                "復旧ファイルの形式が壊れているか、このプログラムの再開用ファイルではありません",
+            ),
         )));
     }
     let nonce = std::array::from_fn(|i| prior[40 + i]);
     let stored: Hash = std::array::from_fn(|i| prior[8 + i]);
     if stored != identity {
-        return Err(StateError::Unusable(String::from(
-            "前回の実行と入力ファイル・モデル・実行条件のどれかが違います",
-        )));
+        return Err(StateError::Unusable(UnusableReason::OtherConditions));
     }
     Ok(nonce)
 }
 
-fn end_without_zero_padding(file: &mut File) -> io::Result<u64> {
-    let len = file.seek(SeekFrom::End(0))?;
+fn end_without_zero_padding<R: Read + Seek>(source: &mut R) -> io::Result<u64> {
+    let len = source.seek(SeekFrom::End(0))?;
     if len <= HEADER_LEN {
         return Ok(len);
     }
@@ -287,8 +321,8 @@ fn end_without_zero_padding(file: &mut File) -> io::Result<u64> {
     while at > HEADER_LEN {
         let size = (at - HEADER_LEN).min(chunk.len() as u64) as usize;
         at -= size as u64;
-        file.seek(SeekFrom::Start(at))?;
-        file.read_exact(&mut chunk[..size])?;
+        source.seek(SeekFrom::Start(at))?;
+        source.read_exact(&mut chunk[..size])?;
         if let Some(position) = chunk[..size].iter().rposition(|byte| *byte != 0) {
             return Ok(at + position as u64 + 1);
         }
@@ -521,17 +555,21 @@ enum Frame {
     Eof,
 }
 
+struct FrameReader {
+    nonce: [u8; 16],
+    known_written_end: u64,
+}
+
 pub(crate) struct Journal {
     file: LockedFile,
     path: PathBuf,
-    nonce: [u8; 16],
+    frames: FrameReader,
     layout: Layout,
     audio: Sha256,
     replaying: bool,
     replayed: usize,
     pending_turns: VecDeque<Settled>,
     ending: Option<Ending>,
-    known_written_end: u64,
 }
 
 impl Journal {
@@ -550,8 +588,8 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => {
-                return Err(StateError::Unusable(String::from(
-                    "復旧ファイルが通常のファイルではありません",
+                return Err(StateError::Unusable(UnusableReason::Unusable(
+                    String::from("復旧ファイルが通常のファイルではありません"),
                 )));
             }
             Err(error) => return Err(StateError::Io(error)),
@@ -570,20 +608,19 @@ impl Journal {
         nonce: [u8; 16],
         layout: Layout,
     ) -> io::Result<Self> {
-        let known_written_end = end_without_zero_padding(&mut file)?;
+        let known_written_end = end_without_zero_padding(&mut *file)?;
         let replaying = known_written_end > HEADER_LEN;
         file.seek(SeekFrom::Start(HEADER_LEN))?;
         Ok(Self {
             file,
             path,
-            nonce,
+            frames: FrameReader::new(nonce, known_written_end),
             layout,
             audio: Sha256::new(),
             replaying,
             replayed: 0,
             pending_turns: VecDeque::new(),
             ending: None,
-            known_written_end,
         })
     }
 
@@ -593,6 +630,15 @@ impl Journal {
 
     pub(crate) fn is_replaying(&self) -> bool {
         self.replaying
+    }
+}
+
+impl FrameReader {
+    fn new(nonce: [u8; 16], known_written_end: u64) -> Self {
+        Self {
+            nonce,
+            known_written_end,
+        }
     }
 
     fn plain_checksum(&self, bytes: &[u8]) -> Hash {
@@ -614,9 +660,10 @@ impl Journal {
 
     fn seal(&self, kind: Kind, body: &[u8]) -> Hash {
         if kind == Kind::Text {
-            return self.plain_checksum(body);
+            self.plain_checksum(body)
+        } else {
+            self.tagged_checksum(kind, body)
         }
-        self.tagged_checksum(kind, body)
     }
 
     fn checksum_matches_written_tail(
@@ -635,8 +682,8 @@ impl Journal {
         written <= stored.len() && expected[..written] == stored[..written]
     }
 
-    fn read_frame(&mut self) -> io::Result<Frame> {
-        let offset = self.file.stream_position()?;
+    fn read_frame<R: Read + Seek>(&mut self, source: &mut R) -> io::Result<Frame> {
+        let offset = source.stream_position()?;
         if offset >= self.known_written_end {
             return Ok(Frame::Eof);
         }
@@ -644,13 +691,13 @@ impl Journal {
             return Ok(Frame::Torn);
         }
         let mut size = [0; 8];
-        match self.file.read_exact(&mut size) {
+        match source.read_exact(&mut size) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Frame::Torn),
             Err(error) => return Err(error),
         }
         if size == ENDING_MARK {
-            return self.read_ending(offset);
+            return self.read_ending(source, offset);
         }
         let len = u32::from_le_bytes(std::array::from_fn(|i| size[i]));
         let check = u32::from_le_bytes(std::array::from_fn(|i| size[4 + i]));
@@ -659,7 +706,7 @@ impl Journal {
             .ok_or_else(|| mismatch("復旧ファイルのレコード長が不正です"))?;
         let body_len = kind.fields() + len as usize;
         let mut bytes = vec![0; body_len + 32];
-        match self.file.read_exact(&mut bytes) {
+        match source.read_exact(&mut bytes) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Frame::Torn),
             Err(error) => return Err(error),
@@ -678,8 +725,12 @@ impl Journal {
                 .map(Frame::Turns)
                 .ok_or_else(|| mismatch("復旧ファイルの話者の区間が不正です"));
         }
-        let boundary = Boundary::decode(std::array::from_fn(|i| body[i]))
+        let bytes: [u8; RECORD_FIELDS] = body
+            .get(..RECORD_FIELDS)
+            .and_then(|slice| slice.try_into().ok())
             .ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
+        let boundary =
+            Boundary::decode(bytes).ok_or_else(|| mismatch("復旧ファイルの区間が不正です"))?;
         let heard = &body[RECORD_FIELDS..];
         if kind == Kind::Timed {
             return Record::decode_timed(boundary, heard)
@@ -695,9 +746,9 @@ impl Journal {
         }))
     }
 
-    fn read_ending(&mut self, offset: u64) -> io::Result<Frame> {
+    fn read_ending<R: Read + Seek>(&mut self, source: &mut R, offset: u64) -> io::Result<Frame> {
         let mut bytes = [0_u8; ENDING_FIELDS + 32];
-        match self.file.read_exact(&mut bytes) {
+        match source.read_exact(&mut bytes) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Frame::Torn),
             Err(error) => return Err(error),
@@ -717,6 +768,12 @@ impl Journal {
             return Err(mismatch("復旧ファイルの終了情報が破損しています"));
         }
         Ok(Frame::Ending(Ending::decode(body)?))
+    }
+}
+
+impl Journal {
+    fn read_frame(&mut self) -> io::Result<Frame> {
+        self.frames.read_frame(&mut *self.file)
     }
 
     fn append(
@@ -742,9 +799,9 @@ impl Journal {
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&(!len ^ kind.tag()).to_le_bytes());
         bytes.extend_from_slice(body);
-        bytes.extend_from_slice(&self.seal(kind, body));
+        bytes.extend_from_slice(&self.frames.seal(kind, body));
         self.file.write_all(&bytes)?;
-        self.known_written_end = self.file.stream_position()?;
+        self.frames.known_written_end = self.file.stream_position()?;
         Ok(())
     }
 
@@ -755,9 +812,9 @@ impl Journal {
     ) -> io::Result<()> {
         let body = ending.encode();
         let mut bytes = body.clone();
-        bytes.extend_from_slice(&self.plain_checksum(&body));
+        bytes.extend_from_slice(&self.frames.plain_checksum(&body));
         self.file.write_all(&bytes)?;
-        self.known_written_end = self.file.stream_position()?;
+        self.frames.known_written_end = self.file.stream_position()?;
         sync(&self.file)
     }
 
@@ -775,7 +832,7 @@ impl Journal {
     fn cut(&mut self, offset: u64) -> io::Result<()> {
         self.file.set_len(offset)?;
         self.file.seek(SeekFrom::Start(offset))?;
-        self.known_written_end = offset;
+        self.frames.known_written_end = offset;
         self.file.sync_all()
     }
 
@@ -996,6 +1053,7 @@ impl Journal {
 
     fn stage_path(&self, output: &Path) -> PathBuf {
         let token: String = self
+            .frames
             .nonce
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1036,11 +1094,13 @@ impl Journal {
         &self.path
     }
 
-    pub(crate) fn publish(mut self, output: &Path) -> io::Result<()> {
+    pub(crate) fn publish(mut self, output: &Path, retention: Retention) -> io::Result<()> {
         let stage = self.render_stage(output)?;
         move_without_replacing(&stage, output)?;
         sync_directory(output)?;
-        let _ = self.discard();
+        if retention == Retention::Remove {
+            let _ = self.discard();
+        }
         Ok(())
     }
 
@@ -1072,6 +1132,110 @@ impl fmt::Debug for Journal {
     }
 }
 
+fn read_only_bytes(path: &Path) -> Result<Vec<u8>, ReadError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+    }
+    let mut file = options.open(path).map_err(read_failure)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(read_failure)?;
+    Ok(bytes)
+}
+
+fn read_failure(error: io::Error) -> ReadError {
+    #[cfg(windows)]
+    let busy = matches!(error.raw_os_error(), Some(32) | Some(33));
+    #[cfg(not(windows))]
+    let busy = false;
+    if busy {
+        ReadError::Busy
+    } else {
+        ReadError::Io(error)
+    }
+}
+
+fn recognised(mut facts: Vec<Fact>, ending: Option<Ending>) -> Recognised {
+    let ending = ending.map(|ending| EndingSummary {
+        length: ending.length,
+        lines: ending.count,
+        skipped: ending.damage.map(|damage| SkippedAudio {
+            count: damage.count,
+            first_at: damage.first_at,
+        }),
+    });
+    if ending.is_some() {
+        facts.push(Fact::Finished);
+    }
+    Recognised { facts, ending }
+}
+
+fn read_damage(reason: impl Into<String>, facts: &[Fact], ending: Option<Ending>) -> ReadError {
+    ReadError::Damaged(Damaged {
+        reason: reason.into(),
+        read: recognised(facts.to_vec(), ending),
+    })
+}
+
+pub(crate) fn read_recognition_file(path: &Path) -> Result<Recognised, ReadError> {
+    let bytes = read_only_bytes(path)?;
+    let Some(header) = bytes.get(..HEADER_LEN as usize) else {
+        return Err(ReadError::Header(String::from(
+            "再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）",
+        )));
+    };
+    if &header[..8] != MAGIC || Sha256::digest(&header[..56]).as_slice() != &header[56..] {
+        return Err(ReadError::Header(String::from(
+            "復旧ファイルの形式が壊れているか、このプログラムの再開用ファイルではありません",
+        )));
+    }
+    let nonce: [u8; 16] = std::array::from_fn(|index| header[40 + index]);
+    let mut source = io::Cursor::new(bytes.as_slice());
+    let written_end = end_without_zero_padding(&mut source).map_err(ReadError::Io)?;
+    source
+        .seek(SeekFrom::Start(HEADER_LEN))
+        .map_err(ReadError::Io)?;
+    let mut frames = FrameReader::new(nonce, written_end);
+    let mut facts = Vec::new();
+    let mut ending = None;
+
+    loop {
+        match frames.read_frame(&mut source) {
+            Ok(Frame::Eof | Frame::Torn) => break,
+            Ok(_) if ending.is_some() => {
+                return Err(read_damage(
+                    "復旧ファイルの終了情報の後ろにデータがあります",
+                    &facts,
+                    ending,
+                ));
+            }
+            Ok(Frame::Ending(decoded)) => {
+                ending = Some(decoded);
+            }
+            Ok(Frame::Record(record)) => {
+                facts.push(Fact::RegionHeard(HeardRegion {
+                    span: record.boundary.span,
+                    heard: record.heard,
+                }));
+            }
+            Ok(Frame::Turns(batch)) => {
+                facts.push(Fact::TurnsSettled(SettledTurns {
+                    turns: batch.into_iter().map(|settled| settled.turn).collect(),
+                    watermark: SamplePos::ZERO,
+                }));
+            }
+            Err(error) => return Err(read_damage(error.to_string(), &facts, ending)),
+        }
+    }
+    Ok(recognised(facts, ending))
+}
+
 pub(crate) fn discard_matching(path: &Path, key: Key) -> Result<(), StateError> {
     match Journal::probe(path, key)? {
         Some(journal) => journal.discard().map_err(StateError::Io),
@@ -1090,6 +1254,7 @@ pub(crate) fn settle(
     path: &Path,
     key: impl Into<Key>,
     output: &Path,
+    retention: Retention,
     observer: Option<&dyn StreamObserver>,
 ) -> Result<SettleOutcome, StateError> {
     let Some(mut journal) = Journal::probe(path, key.into())? else {
@@ -1127,7 +1292,10 @@ pub(crate) fn settle(
         }
     }
     let _ = fs::remove_file(journal.stage_path(output));
-    journal.discard().map_err(StateError::Io)?;
+    match retention {
+        Retention::Remove => journal.discard().map_err(StateError::Io)?,
+        Retention::Keep => drop(journal),
+    }
     Ok(SettleOutcome::Settled(ending, count))
 }
 
@@ -1490,3 +1658,7 @@ mod tests;
 #[cfg(all(test, not(miri)))]
 #[path = "resume_speakers_tests.rs"]
 mod speakers_tests;
+
+#[cfg(all(test, not(miri)))]
+#[path = "reading_tests.rs"]
+mod reading_tests;

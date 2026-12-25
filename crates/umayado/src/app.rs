@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{
-    JobSpec, ModelChoice, ModelSelection, SkippedAudio, Summary as WireSummary, WorkerEvent,
+    JournalPlace, ModelChoice, ModelSelection, SkippedAudio, Summary as WireSummary, WorkerEvent,
 };
+use umayado_ui_model::shelf::LocalTime;
 
 use crate::core::{SamplePos, Span};
 use crate::decode::{AudioSource, Damage};
@@ -18,7 +19,8 @@ use crate::models::{Catalog, ModelSource, PinnedModel, Selector};
 use crate::pipeline::{self, PipelineError, Region};
 use crate::refuse::Refusal;
 use crate::resume::{
-    self, Ending, Journal, Key, Resume, ResumeSpeakers, SettleOutcome, StateError, StreamObserver,
+    self, Ending, Journal, Key, Resume, ResumeSpeakers, Retention, SettleOutcome, StateError,
+    StreamObserver,
 };
 use crate::speakers::{Recognition, Turn};
 
@@ -87,7 +89,18 @@ pub fn transcribe_with(
     dll: &Path,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<Summary, Refusal> {
-    match run_job(input, models, output, dll, None, None, progress)? {
+    match run_job(
+        JobRun {
+            input,
+            models,
+            output,
+            place: &JournalPlace::BesideOutput,
+            dll,
+            control: None,
+            observer: None,
+        },
+        progress,
+    )? {
         StreamOutcome::Finished(summary) => Ok(summary),
         StreamOutcome::Paused | StreamOutcome::Cancelled => Err(Refusal::Internal {
             detail: String::from("中断要求のない処理が中断されました"),
@@ -179,6 +192,7 @@ pub fn transcribe_streaming(
     input: &Path,
     models: Models,
     output: &Path,
+    journal: &JournalPlace,
     dll: &Path,
     control: &JobControl,
     events: &mut dyn FnMut(WorkerEvent),
@@ -196,12 +210,15 @@ pub fn transcribe_streaming(
         }));
     };
     run_job(
-        input,
-        models,
-        output,
-        dll,
-        Some(control),
-        Some(&reporter),
+        JobRun {
+            input,
+            models,
+            output,
+            place: journal,
+            dll,
+            control: Some(control),
+            observer: Some(&reporter),
+        },
         &mut progress,
     )
 }
@@ -261,6 +278,80 @@ pub fn wire_summary(summary: &Summary) -> WireSummary {
     }
 }
 
+/// `ms` milliseconds since 1970-01-01T00:00:00Z, read in the local time zone.
+///
+/// On Windows this asks the system for the civil time at that instant, so
+/// daylight saving and the year boundary follow its time zone rules. Other
+/// targets use UTC.
+#[must_use]
+pub fn local_time(ms: u64) -> LocalTime {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+        const EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+        let ticks = ms.saturating_mul(10_000).saturating_add(EPOCH_AS_FILETIME);
+        let filetime = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        // SAFETY: both calls only read a live FILETIME and write into live,
+        // correctly sized SYSTEMTIME out-pointers for the duration of the call.
+        let converted = unsafe {
+            FileTimeToSystemTime(&filetime, &mut utc)
+                .and_then(|()| SystemTimeToTzSpecificLocalTime(None, &utc, &mut local))
+        };
+        if converted.is_ok() {
+            return from_systemtime(local);
+        }
+    }
+    utc_local_time(ms)
+}
+
+#[cfg(windows)]
+fn from_systemtime(time: windows::Win32::Foundation::SYSTEMTIME) -> LocalTime {
+    LocalTime::new(
+        i32::from(time.wYear),
+        u8::try_from(time.wMonth).unwrap_or(0),
+        u8::try_from(time.wDay).unwrap_or(0),
+        u8::try_from(time.wHour).unwrap_or(0),
+        u8::try_from(time.wMinute).unwrap_or(0),
+        u8::try_from(time.wSecond).unwrap_or(0),
+    )
+}
+
+fn utc_local_time(ms: u64) -> LocalTime {
+    let total_seconds = ms / 1_000;
+    let days = total_seconds / 86_400;
+    let seconds_of_day = total_seconds % 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    LocalTime::new(
+        year,
+        month,
+        day,
+        (seconds_of_day / 3_600) as u8,
+        ((seconds_of_day / 60) % 60) as u8,
+        (seconds_of_day % 60) as u8,
+    )
+}
+
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month as u8, day as u8)
+}
+
 fn stop_outcome(control: Option<&JobControl>) -> Option<StreamOutcome> {
     match control?.requested()? {
         StopKind::Pause => Some(StreamOutcome::Paused),
@@ -270,6 +361,7 @@ fn stop_outcome(control: Option<&JobControl>) -> Option<StreamOutcome> {
 
 fn stop_before_ready(
     control: Option<&JobControl>,
+    place: &JournalPlace,
     checkpoint: &Path,
     key: Key,
 ) -> Result<Option<StreamOutcome>, Refusal> {
@@ -278,7 +370,7 @@ fn stop_before_ready(
             Ok(()) | Err(StateError::Busy) | Err(StateError::Unusable(_)) => {
                 Ok(Some(StreamOutcome::Cancelled))
             }
-            Err(StateError::Io(error)) => Err(Refusal::journal(checkpoint, error)),
+            Err(StateError::Io(error)) => Err(Refusal::journal(place, checkpoint, error)),
         },
         outcome => Ok(outcome),
     }
@@ -286,6 +378,7 @@ fn stop_before_ready(
 
 fn stopped_outcome(
     control: Option<&JobControl>,
+    place: &JournalPlace,
     journal: Journal,
 ) -> Result<StreamOutcome, Refusal> {
     match control.and_then(JobControl::requested) {
@@ -293,23 +386,52 @@ fn stopped_outcome(
             let path = journal.path().to_path_buf();
             journal
                 .discard()
-                .map_err(|error| Refusal::journal(&path, error))?;
+                .map_err(|error| Refusal::journal(place, &path, error))?;
             Ok(StreamOutcome::Cancelled)
         }
         Some(StopKind::Pause) | None => Ok(StreamOutcome::Paused),
     }
 }
 
-fn run_job(
-    input: &Path,
+fn checkpoint_path(output: &Path, place: &JournalPlace) -> PathBuf {
+    match place {
+        JournalPlace::BesideOutput => resume::journal_path(output),
+        JournalPlace::Kept(path) => path.as_path().to_path_buf(),
+    }
+}
+
+fn retention(place: &JournalPlace) -> Retention {
+    match place {
+        JournalPlace::BesideOutput => Retention::Remove,
+        JournalPlace::Kept(_) => Retention::Keep,
+    }
+}
+
+struct JobRun<'a> {
+    input: &'a Path,
     models: Models,
-    output: &Path,
-    dll: &Path,
-    control: Option<&JobControl>,
-    observer: Option<&dyn StreamObserver>,
+    output: &'a Path,
+    place: &'a JournalPlace,
+    dll: &'a Path,
+    control: Option<&'a JobControl>,
+    observer: Option<&'a dyn StreamObserver>,
+}
+
+fn run_job(
+    job: JobRun<'_>,
     progress: &mut dyn FnMut(SamplePos, Option<SamplePos>),
 ) -> Result<StreamOutcome, Refusal> {
-    let checkpoint = resume::journal_path(output);
+    let JobRun {
+        input,
+        models,
+        output,
+        place,
+        dll,
+        control,
+        observer,
+    } = job;
+    let checkpoint = checkpoint_path(output, place);
+    let retention = retention(place);
     let output_taken = path_taken(output).map_err(|error| Refusal::output(output, error))?;
     let has_state = path_taken(&checkpoint).map_err(|error| Refusal::output(output, error))?;
     if output_taken && !has_state {
@@ -335,9 +457,17 @@ fn run_job(
     } = pinned;
 
     if output_taken {
-        return settle(&checkpoint, key, output, control, observer);
+        return settle(
+            place,
+            &checkpoint,
+            key,
+            output,
+            retention,
+            control,
+            observer,
+        );
     }
-    if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
+    if let Some(outcome) = stop_before_ready(control, place, &checkpoint, key)? {
         return Ok(outcome);
     }
 
@@ -353,12 +483,12 @@ fn run_job(
         .as_ref()
         .map(|model| load(model, Task::Diarization))
         .transpose()?;
-    if let Some(outcome) = stop_before_ready(control, &checkpoint, key)? {
+    if let Some(outcome) = stop_before_ready(control, place, &checkpoint, key)? {
         return Ok(outcome);
     }
 
     let mut journal = Journal::open(checkpoint.clone(), key)
-        .map_err(|error| Refusal::state(&checkpoint, error))?;
+        .map_err(|error| Refusal::state(place, &checkpoint, error))?;
     check_output(output)?;
     if let Some(observer) = observer {
         observer.set_replaying(journal.is_replaying());
@@ -367,7 +497,7 @@ fn run_job(
         if matches!(outcome, StreamOutcome::Cancelled) {
             journal
                 .discard()
-                .map_err(|error| Refusal::journal(&checkpoint, error))?;
+                .map_err(|error| Refusal::journal(place, &checkpoint, error))?;
         }
         return Ok(outcome);
     }
@@ -399,13 +529,13 @@ fn run_job(
     };
     let run = match run {
         Ok(run) => run,
-        Err(PipelineError::Cancelled) => return stopped_outcome(control, journal),
-        Err(error) => return Err(pipeline_refusal(journal, input, output, error)),
+        Err(PipelineError::Cancelled) => return stopped_outcome(control, place, journal),
+        Err(error) => return Err(pipeline_refusal(journal, input, output, place, error)),
     };
     let count = if diarization.is_some() {
         journal
             .final_line_count()
-            .map_err(|error| Refusal::journal(&checkpoint, error))?
+            .map_err(|error| Refusal::journal(place, &checkpoint, error))?
     } else {
         run.count
     };
@@ -417,15 +547,16 @@ fn run_job(
     };
     journal
         .end(ending)
-        .map_err(|error| Refusal::journal(&checkpoint, error))?;
+        .map_err(|error| Refusal::journal(place, &checkpoint, error))?;
     let recalled = journal.replayed();
-    journal.publish(output).map_err(|error| {
+    let published = journal.publish(output, retention);
+    published.map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             Refusal::OutputExists {
                 path: output.to_path_buf(),
             }
         } else {
-            Refusal::journal(&checkpoint, error)
+            Refusal::journal(place, &checkpoint, error)
         }
     })?;
     Ok(StreamOutcome::Finished(Summary {
@@ -494,41 +625,6 @@ fn model_source(choice: ModelChoice) -> Result<ModelSource, String> {
     })
 }
 
-/// Deletes the resumable state file for `spec` only when it belongs to the
-/// same job and no worker holds it.
-///
-/// # Errors
-///
-/// Returns a [`Refusal`] when the job cannot be identified or the state file
-/// is busy, mismatched or cannot be removed.
-pub fn discard_job_checkpoint(
-    spec: &JobSpec,
-    worker_exe: &Path,
-    dll: &Path,
-) -> Result<(), Refusal> {
-    let models =
-        models_from_spec(spec.models.clone()).map_err(|detail| Refusal::Internal { detail })?;
-    let pinned = pin_models(models)?;
-    let checkpoint = resume::journal_path(spec.output.as_path());
-    let key = compute_key(
-        spec.input.as_path(),
-        &pinned,
-        spec.output.as_path(),
-        dll,
-        worker_exe,
-        Engine::worker_threads(),
-    )?;
-    match resume::discard_matching(&checkpoint, key) {
-        Ok(()) => Ok(()),
-        Err(StateError::Busy) => Err(Refusal::StateBusy { path: checkpoint }),
-        Err(StateError::Unusable(reason)) => Err(Refusal::StateUnusable {
-            path: checkpoint,
-            reason,
-        }),
-        Err(StateError::Io(error)) => Err(Refusal::journal(&checkpoint, error)),
-    }
-}
-
 fn pin_models(models: Models) -> Result<Pinned, Refusal> {
     let mut catalog = None;
     let mut pin = |source: ModelSource, task| match source {
@@ -564,11 +660,12 @@ pub(crate) fn finish_pipeline(
     journal: Journal,
     input: &Path,
     output: &Path,
+    place: &JournalPlace,
     run: Result<pipeline::Transcript, PipelineError>,
 ) -> Result<(pipeline::Transcript, Journal), Refusal> {
     match run {
         Ok(run) => Ok((run, journal)),
-        Err(error) => Err(pipeline_refusal(journal, input, output, error)),
+        Err(error) => Err(pipeline_refusal(journal, input, output, place, error)),
     }
 }
 
@@ -576,6 +673,7 @@ fn pipeline_refusal(
     journal: Journal,
     input: &Path,
     output: &Path,
+    place: &JournalPlace,
     error: PipelineError,
 ) -> Refusal {
     if matches!(
@@ -584,17 +682,20 @@ fn pipeline_refusal(
     ) {
         let _ = journal.discard();
     }
-    Refusal::pipeline(input, output, error)
+    Refusal::pipeline(input, output, place, error)
 }
 
 fn settle(
+    place: &JournalPlace,
     checkpoint: &Path,
     key: impl Into<Key>,
     output: &Path,
+    retention: Retention,
     control: Option<&JobControl>,
     observer: Option<&dyn StreamObserver>,
 ) -> Result<StreamOutcome, Refusal> {
-    match resume::settle(checkpoint, key, output, observer) {
+    let outcome = resume::settle(checkpoint, key, output, retention, observer);
+    match outcome {
         Ok(SettleOutcome::Settled(ending, count)) => Ok(StreamOutcome::Finished(Summary {
             count,
             length: ending.length,
@@ -603,21 +704,25 @@ fn settle(
             max_window_samples: ending.max_window_samples,
             recalled: 0,
         })),
-        Ok(SettleOutcome::NotReady) | Err(StateError::Unusable(_)) => Err(Refusal::OutputExists {
+        Ok(SettleOutcome::NotReady) => Err(Refusal::OutputExists {
             path: output.to_path_buf(),
         }),
+        Err(StateError::Unusable(reason)) => match place {
+            JournalPlace::BesideOutput => Err(Refusal::OutputExists {
+                path: output.to_path_buf(),
+            }),
+            JournalPlace::Kept(_) => Err(Refusal::unusable(place, checkpoint, reason)),
+        },
         Ok(SettleOutcome::Stopped(journal)) => {
             if control.and_then(JobControl::requested) == Some(StopKind::Cancel) {
                 journal
                     .discard()
-                    .map_err(|error| Refusal::journal(checkpoint, error))?;
+                    .map_err(|error| Refusal::journal(place, checkpoint, error))?;
                 return Ok(StreamOutcome::Cancelled);
             }
             Ok(StreamOutcome::Paused)
         }
-        Err(StateError::Busy) => Err(Refusal::StateBusy {
-            path: checkpoint.to_path_buf(),
-        }),
+        Err(StateError::Busy) => Err(Refusal::busy(place, checkpoint)),
         Err(StateError::Io(error)) => Err(Refusal::output(output, error)),
     }
 }
@@ -778,6 +883,8 @@ mod tests {
 
 #[cfg(all(test, not(miri)))]
 mod state_tests {
+    use umayado_ui_model::protocol::JobPath;
+
     use super::*;
 
     const ID: [u8; 32] = [7; 32];
@@ -801,7 +908,16 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"").unwrap();
 
-        let outcome = settle(&state, ID, &output, None, None).unwrap();
+        let outcome = settle(
+            &JournalPlace::BesideOutput,
+            &state,
+            ID,
+            &output,
+            Retention::Remove,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(matches!(outcome, StreamOutcome::Finished(_)));
         let StreamOutcome::Finished(summary) = outcome else {
             return;
@@ -819,8 +935,16 @@ mod state_tests {
         let (state, output) = finished(&dir).unwrap();
         fs::write(&output, b"edited\n").unwrap();
 
-        let refusal =
-            settle(&state, ID, &output, None, None).expect_err("mismatched output settled");
+        let refusal = settle(
+            &JournalPlace::BesideOutput,
+            &state,
+            ID,
+            &output,
+            Retention::Remove,
+            None,
+            None,
+        )
+        .expect_err("mismatched output settled");
         assert!(
             matches!(refusal, Refusal::OutputExists { .. }),
             "{refusal:?}"
@@ -828,6 +952,122 @@ mod state_tests {
         assert_eq!(refusal.exit_code(), 2);
         assert_eq!(fs::read(&output).unwrap(), b"edited\n");
         assert!(state.exists());
+    }
+
+    fn kept_place(dir: &Path) -> Option<(JournalPlace, PathBuf)> {
+        let kept = dir.join("records/1/recognition.rsm");
+        fs::create_dir_all(kept.parent()?).ok()?;
+        let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).ok()?);
+        Some((place, kept))
+    }
+
+    fn refused_kept_job(
+        input: &Path,
+        models: Models,
+        output: &Path,
+        place: &JournalPlace,
+        dll: &Path,
+    ) -> Result<StreamOutcome, Refusal> {
+        transcribe_streaming(
+            input,
+            models,
+            output,
+            place,
+            dll,
+            &JobControl::new(),
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn a_kept_record_with_changed_conditions_says_what_changed_and_keeps_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        drop(Journal::open(kept.clone(), Key::from([9; 32])).unwrap());
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(
+            text,
+            "続きから再開できません。アプリ、録音、モデルのどれかが変わっています。"
+        );
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert!(kept.exists());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "前\n");
+    }
+
+    #[test]
+    fn a_kept_record_with_damaged_progress_says_so_and_keeps_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        fs::write(&kept, b"not a journal").unwrap();
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(text, "続きから再開できません。保存された進捗を使えません。");
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert_eq!(fs::read(&kept).unwrap(), b"not a journal");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "前\n");
+    }
+
+    #[test]
+    fn a_kept_record_whose_replay_differs_says_so_and_keeps_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        drop(Journal::open(kept.clone(), key).unwrap());
+        let mut bytes = fs::read(&kept).unwrap();
+        bytes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        fs::write(&kept, bytes).unwrap();
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(text, "続きから再開できません。保存された進捗を使えません。");
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn a_kept_record_held_by_another_run_says_to_try_again_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        let _held = Journal::open(kept.clone(), key).unwrap();
+        fs::write(&output, "前\n").unwrap();
+
+        let refusal = refused_kept_job(&input, models, &output, &place, &dll)
+            .expect_err("a kept journal was accepted");
+        let text = refusal.to_string();
+        assert_eq!(
+            text,
+            "別の umayado がこの記録を処理中です。終わってから再開してください。"
+        );
+        assert_eq!(refusal.exit_code(), 2);
+        let kept_name = kept.to_string_lossy();
+        assert!(!text.contains(kept_name.as_ref()), "{text}");
+        assert!(!text.contains("移動"), "{text}");
+        assert!(kept.exists());
     }
 
     fn write_wav(path: &Path) -> io::Result<()> {
@@ -887,18 +1127,32 @@ mod state_tests {
         assert!(state.exists());
         let control = JobControl::new();
         control.cancel();
-        let outcome =
-            transcribe_streaming(&input, models.clone(), &output, &dll, &control, &mut |_| {})
-                .expect("cancellation is not an error");
+        let outcome = transcribe_streaming(
+            &input,
+            models.clone(),
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert!(!state.exists(), "matching unlocked state survived cancel");
 
         let locked = Journal::open(state.clone(), key).unwrap();
         let control = JobControl::new();
         control.cancel();
-        let outcome =
-            transcribe_streaming(&input, models.clone(), &output, &dll, &control, &mut |_| {})
-                .expect("cancellation is not an error");
+        let outcome = transcribe_streaming(
+            &input,
+            models.clone(),
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert!(state.exists(), "locked state was removed");
         drop(locked);
@@ -909,8 +1163,16 @@ mod state_tests {
         let before = fs::read(&state).unwrap();
         let control = JobControl::new();
         control.cancel();
-        let outcome = transcribe_streaming(&input, models, &output, &dll, &control, &mut |_| {})
-            .expect("cancellation is not an error");
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert_eq!(
             fs::read(&state).unwrap(),
@@ -920,65 +1182,21 @@ mod state_tests {
         fs::remove_file(&state).unwrap();
     }
 
-    #[test]
-    fn discarding_a_job_checkpoint_uses_the_worker_exe_and_reports_refusals() {
-        use umayado_ui_model::protocol::JobPath;
-
-        let dir = tempfile::tempdir().unwrap();
-        let (input, output, dll, models) = prepare_job(dir.path());
-        let worker_exe = dir.path().join("umayado.exe");
-        fs::write(&worker_exe, b"worker").unwrap();
-        let spec = JobSpec {
-            input: JobPath::try_from(input.clone()).unwrap(),
-            output: JobPath::try_from(output.clone()).unwrap(),
-            models: ModelSelection {
-                asr: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
-                vad: ModelChoice::File(JobPath::try_from(dir.path().join("model.gguf")).unwrap()),
-                diarization: None,
-            },
-        };
-        let state = state_path(&output);
-        let key = job_key(&input, &models, &output, &dll, &worker_exe);
-        drop(Journal::open(state.clone(), key).unwrap());
-        assert!(state.exists());
-        discard_job_checkpoint(&spec, &worker_exe, &dll).unwrap();
-        assert!(!state.exists(), "matching state was not removed");
-
-        let held = Journal::open(state.clone(), key).unwrap();
-        let refusal =
-            discard_job_checkpoint(&spec, &worker_exe, &dll).expect_err("busy state was discarded");
-        assert!(matches!(refusal, Refusal::StateBusy { .. }), "{refusal:?}");
-        assert!(state.exists());
-        drop(held);
-        fs::remove_file(&state).unwrap();
-
-        let other = Journal::open(state.clone(), Key::from([0; 32])).unwrap();
-        drop(other);
-        let before = fs::read(&state).unwrap();
-        let refusal = discard_job_checkpoint(&spec, &worker_exe, &dll)
-            .expect_err("mismatched state was discarded");
-        assert!(
-            matches!(refusal, Refusal::StateUnusable { .. }),
-            "{refusal:?}"
-        );
-        assert_eq!(fs::read(&state).unwrap(), before);
-
-        fs::remove_file(&state).unwrap();
-        fs::create_dir(&state).unwrap();
-        let refusal = discard_job_checkpoint(&spec, &worker_exe, &dll)
-            .expect_err("directory at journal path was discarded");
-        assert!(
-            matches!(refusal, Refusal::StateUnusable { .. }),
-            "{refusal:?}"
-        );
-        assert!(state.is_dir());
-    }
-
     fn settle_ready_job(
         dir: &Path,
     ) -> Result<(PathBuf, PathBuf, PathBuf, Models, PathBuf), String> {
+        settle_ready_job_at(dir, &JournalPlace::BesideOutput)
+    }
+
+    fn settle_ready_job_at(
+        dir: &Path,
+        place: &JournalPlace,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, Models, PathBuf), String> {
         let (input, output, dll, models) = prepare_job(dir);
-        let state = state_path(&output);
+        let state = checkpoint_path(&output, place);
+        if let Some(parent) = state.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
         let key = job_key(&input, &models, &output, &dll, &exe);
         {
@@ -1024,12 +1242,20 @@ mod state_tests {
         let control = JobControl::new();
         let cancel = control.clone();
         let mut events = Vec::new();
-        let outcome = transcribe_streaming(&input, models, &output, &dll, &control, &mut |event| {
-            if matches!(event, WorkerEvent::RegionHeard(_)) {
-                cancel.cancel();
-            }
-            events.push(event);
-        })
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &control,
+            &mut |event| {
+                if matches!(event, WorkerEvent::RegionHeard(_)) {
+                    cancel.cancel();
+                }
+                events.push(event);
+            },
+        )
         .expect("cancelling during settle replay is not an error");
         assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
         assert!(!state.exists(), "cancelled settle replay kept the journal");
@@ -1075,6 +1301,7 @@ mod state_tests {
             &input,
             models.clone(),
             &output,
+            &JournalPlace::BesideOutput,
             &dll,
             &control,
             &mut |event| {
@@ -1093,9 +1320,15 @@ mod state_tests {
 
         let healthy = JobControl::new();
         let mut events = Vec::new();
-        let outcome = transcribe_streaming(&input, models, &output, &dll, &healthy, &mut |event| {
-            events.push(event)
-        })
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &JournalPlace::BesideOutput,
+            &dll,
+            &healthy,
+            &mut |event| events.push(event),
+        )
         .expect("the healthy retry settles");
         assert!(matches!(outcome, StreamOutcome::Finished(_)), "{outcome:?}");
         assert_eq!(
@@ -1112,5 +1345,305 @@ mod state_tests {
         );
         assert!(!state.exists(), "settled journal was not removed");
         assert_eq!(fs::read(&output).unwrap(), "前\n後\n".as_bytes());
+    }
+
+    #[test]
+    fn a_kept_journal_settles_twice_and_cancel_still_discards_it() {
+        use umayado_ui_model::protocol::JobPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("records/1/recognition.rsm");
+        let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
+        let (input, output, dll, models, state) = settle_ready_job_at(dir.path(), &place).unwrap();
+        assert_eq!(state, kept);
+        let journal_bytes = fs::read(&state).unwrap();
+        let output_bytes = fs::read(&output).unwrap();
+        for _ in 0..2 {
+            let mut events = Vec::new();
+            let outcome = transcribe_streaming(
+                &input,
+                models.clone(),
+                &output,
+                &place,
+                &dll,
+                &JobControl::new(),
+                &mut |event| events.push(event),
+            )
+            .expect("a published kept job settles");
+            assert!(matches!(outcome, StreamOutcome::Finished(_)), "{outcome:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, WorkerEvent::Ready)),
+                "settle replay did not announce readiness: {events:?}"
+            );
+            assert_eq!(fs::read(&state).unwrap(), journal_bytes);
+            assert_eq!(fs::read(&output).unwrap(), output_bytes);
+        }
+
+        let control = JobControl::new();
+        let cancel = control.clone();
+        let mut events = Vec::new();
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &place,
+            &dll,
+            &control,
+            &mut |event| {
+                if matches!(event, WorkerEvent::RegionHeard(_)) {
+                    cancel.cancel();
+                }
+                events.push(event);
+            },
+        )
+        .expect("cancelling a settle replay is not an error");
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(!state.exists(), "cancelled kept settle left the journal");
+        assert_eq!(fs::read(&output).unwrap(), output_bytes);
+    }
+
+    #[test]
+    fn cancelling_before_opening_discards_a_kept_journal_and_keeps_the_output_rule() {
+        use umayado_ui_model::protocol::JobPath;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let kept = dir.path().join("records/1/recognition.rsm");
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
+        let key = job_key(
+            &input,
+            &models,
+            &output,
+            &dll,
+            &std::env::current_exe().unwrap(),
+        );
+        drop(Journal::open(kept.clone(), key).unwrap());
+        assert!(kept.exists());
+        let control = JobControl::new();
+        control.cancel();
+        let outcome = transcribe_streaming(
+            &input,
+            models.clone(),
+            &output,
+            &place,
+            &dll,
+            &control,
+            &mut |_| {},
+        )
+        .expect("cancellation is not an error");
+        assert!(matches!(outcome, StreamOutcome::Cancelled), "{outcome:?}");
+        assert!(!kept.exists(), "matching kept state survived cancel");
+        assert!(!state_path(&output).exists());
+
+        fs::write(&output, b"existing").unwrap();
+        let refusal = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &place,
+            &dll,
+            &JobControl::new(),
+            &mut |_| {},
+        )
+        .expect_err("an existing output without a kept journal was accepted");
+        assert!(
+            matches!(refusal, Refusal::OutputExists { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn moving_the_recording_keeps_the_resume_key_and_a_different_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        let journal_path = dir.path().join("records/1/recognition.rsm");
+        fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+        drop(Journal::open(journal_path.clone(), key).unwrap());
+        let moved = dir.path().join("renamed.wav");
+        fs::rename(&input, &moved).unwrap();
+        let moved_key = job_key(&moved, &models, &output, &dll, &exe);
+        assert_eq!(moved_key, key, "moving the recording changed the key");
+        drop(
+            Journal::open(journal_path.clone(), moved_key).expect("moved recording did not resume"),
+        );
+        fs::write(&moved, b"different audio").unwrap();
+        let changed_key = job_key(&moved, &models, &output, &dll, &exe);
+        assert_ne!(changed_key, key);
+        let reason = match Journal::open(journal_path, changed_key) {
+            Err(StateError::Unusable(reason)) => reason,
+            _ => resume::UnusableReason::Unusable(String::new()),
+        };
+        assert!(
+            matches!(reason, resume::UnusableReason::OtherConditions),
+            "a different recording was not refused as changed conditions: {reason:?}"
+        );
+        assert!(
+            reason.to_string().contains("前回の実行と入力ファイル")
+                && reason.to_string().contains("違います"),
+            "a different recording was not refused clearly: {reason:?}"
+        );
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod local_time_tests {
+    use super::*;
+
+    const DAY: u64 = 86_400_000;
+    const HOUR: u64 = 3_600_000;
+    const MINUTE: u64 = 60_000;
+
+    fn at(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> LocalTime {
+        LocalTime::new(year, month, day, hour, minute, 0)
+    }
+
+    #[test]
+    fn utc_calendar_handles_leap_years_and_the_year_boundary() {
+        assert_eq!(utc_local_time(0), at(1970, 1, 1, 0, 0));
+        assert_eq!(utc_local_time(999), at(1970, 1, 1, 0, 0));
+        assert_eq!(utc_local_time(999 + DAY), at(1970, 1, 2, 0, 0));
+        assert_eq!(
+            utc_local_time(1_735_689_599_000),
+            LocalTime::new(2024, 12, 31, 23, 59, 59)
+        );
+        assert_eq!(utc_local_time(1_735_689_600_000), at(2025, 1, 1, 0, 0));
+        assert_eq!(
+            utc_local_time(1_709_210_096_000),
+            LocalTime::new(2024, 2, 29, 12, 34, 56)
+        );
+        assert_eq!(utc_local_time(951_782_400_000), at(2000, 2, 29, 0, 0));
+        assert_eq!(utc_local_time(949_363_200_000), at(2000, 2, 1, 0, 0));
+        assert_eq!(utc_local_time(949_363_200_000 - DAY), at(2000, 1, 31, 0, 0));
+        assert_eq!(
+            utc_local_time(1_735_603_200_000 + 14 * HOUR + 7 * MINUTE),
+            LocalTime::new(2024, 12, 31, 14, 7, 0)
+        );
+    }
+
+    #[cfg(windows)]
+    mod windows_time {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime,
+        };
+
+        use super::*;
+
+        fn utc_systemtime(ms: u64) -> SYSTEMTIME {
+            let ticks = ms
+                .saturating_mul(10_000)
+                .saturating_add(116_444_736_000_000_000);
+            let filetime = FILETIME {
+                dwLowDateTime: ticks as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            let mut utc = SYSTEMTIME::default();
+            // SAFETY: live filetime and a live SYSTEMTIME out-pointer.
+            let converted = unsafe { FileTimeToSystemTime(&filetime, &mut utc) };
+            assert!(converted.is_ok());
+            utc
+        }
+
+        fn systemtime(local: LocalTime) -> SYSTEMTIME {
+            SYSTEMTIME {
+                wYear: u16::try_from(local.year).unwrap_or(0),
+                wMonth: u16::from(local.month),
+                wDay: u16::from(local.day),
+                wHour: u16::from(local.hour),
+                wMinute: u16::from(local.minute),
+                wSecond: u16::from(local.second),
+                ..SYSTEMTIME::default()
+            }
+        }
+
+        fn instant_offset_minutes(ms: u64, local: LocalTime) -> i64 {
+            let days = days_from_civil(local.year, local.month, local.day);
+            let pseudo_ms = days * DAY as i64
+                + i64::from(local.hour) * 3_600_000
+                + i64::from(local.minute) * 60_000
+                + i64::from(local.second) * 1_000;
+            (pseudo_ms - ms as i64) / 60_000
+        }
+
+        fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+            let y = i64::from(year) - i64::from(month <= 2);
+            let era = y.div_euclid(400);
+            let yoe = y - era * 400;
+            let mp = if month > 2 {
+                i64::from(month) - 3
+            } else {
+                i64::from(month) + 9
+            };
+            let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            era * 146_097 + doe - 719_468
+        }
+
+        #[test]
+        fn local_time_round_trips_at_the_year_boundary_and_around_dst() {
+            let instants = [
+                0_u64,
+                1_735_687_800_000,
+                1_735_689_599_000,
+                1_735_689_600_000,
+                1_735_691_400_000,
+                1_735_776_000_000,
+                1_710_050_400_000,
+                1_710_054_000_000,
+                1_710_057_600_000,
+                1_730_590_200_000,
+                1_730_602_800_000,
+                1_730_620_800_000,
+            ];
+            for ms in instants {
+                let utc = utc_systemtime(ms);
+                let local = local_time(ms);
+                assert_eq!(
+                    local_time(ms),
+                    local,
+                    "the same instant gave two local readings"
+                );
+                let mut back = SYSTEMTIME::default();
+                let local_sys = systemtime(local);
+                // SAFETY: live local SYSTEMTIME and a live out-pointer.
+                let result =
+                    unsafe { TzSpecificLocalTimeToSystemTime(None, &local_sys, &mut back) };
+                assert!(result.is_ok(), "reverse conversion failed for {ms}");
+                assert_eq!(back.wYear, utc.wYear, "{ms}");
+                assert_eq!(back.wMonth, utc.wMonth, "{ms}");
+                assert_eq!(back.wDay, utc.wDay, "{ms}");
+                assert_eq!(back.wHour, utc.wHour, "{ms}");
+                assert_eq!(back.wMinute, utc.wMinute, "{ms}");
+                assert_eq!(back.wSecond, utc.wSecond, "{ms}");
+            }
+        }
+
+        #[test]
+        fn local_time_follows_the_system_offset_in_summer_and_winter() {
+            let winter = 1_736_942_400_000;
+            let summer = 1_752_580_800_000;
+            let winter_local = local_time(winter);
+            let summer_local = local_time(summer);
+            let winter_offset = instant_offset_minutes(winter, winter_local);
+            let summer_offset = instant_offset_minutes(summer, summer_local);
+            assert!((-14 * 60..=14 * 60).contains(&winter_offset));
+            assert!((-14 * 60..=14 * 60).contains(&summer_offset));
+            if winter_offset != summer_offset {
+                assert_eq!((summer_offset - winter_offset) % 15, 0);
+                assert_ne!(summer_offset, winter_offset);
+            }
+            let utc = utc_systemtime(summer);
+            let mut expected = SYSTEMTIME::default();
+            // SAFETY: live utc SYSTEMTIME and a live out-pointer.
+            let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut expected).is_ok() };
+            assert!(ok);
+            assert_eq!(summer_local, from_systemtime(expected));
+        }
     }
 }

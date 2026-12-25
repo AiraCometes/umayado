@@ -7,8 +7,12 @@ pub use umayado_models as models;
 
 pub mod app;
 pub mod pipeline;
+pub mod reading;
 pub mod refuse;
 mod resume;
 mod speakers;
 pub mod supervisor;
 pub mod worker;
+
+pub use app::local_time;
+pub use reading::{Damaged, EndingSummary, ReadError, Recognised, read_recognition};

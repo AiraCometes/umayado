@@ -12,19 +12,19 @@ The user listens to the recording from any transcript row. The row being heard i
 ## How to get to it (user POV)
 
 - Press a transcript row.
-- Press ▶ 再生 or ⏸ 音声を止める above the transcript, or `p`.
+- Press ▶ 再生 or ⏸ 止める in the header over the transcript, or `p`.
 - Choose a row with `j`, `k` or the arrows and press Enter.
 
 ## Driving it with umayado.ps1
 
 Preconditions:
 
-- `kaigi.wav` has been transcribed, 完了 is showing and the speaker list is closed.
+- `kaigi.wav` has been transcribed, 文字起こし済み is showing and the speaker list is closed.
 - The machine has an audio output. The sound is audible to the user.
 
-- **Press a row.** Run `click -Run <id> -Id row-4-0`, then `wait -Run <id> -Text 音声を止める -Timeout 5`. Run `shot -Label playing` at once. In the picture, row 5 (`来月の予算は…`) is emphasized and the others are dim.
+- **Press a row.** Run `click -Run <id> -Id row-4-0`, then `wait -Run <id> -Text 止める -Timeout 5`. Run `shot -Label playing` at once. In the picture, row 5 (`来月の予算は…`) is emphasized and the others are dim.
 - **Stop.** Run `click -Run <id> -Id play-button`, then `wait -Run <id> -Text "▶ 再生" -Timeout 5`. `shot -Label stopped` shows every row at full strength.
-- **Key.** Run `key -Run <id> -Text p` and wait for `音声を止める`, then `key -Run <id> -Text p` again and wait for `▶ 再生`.
+- **Key.** Run `key -Run <id> -Text p` and wait for `止める`, then `key -Run <id> -Text p` again and wait for `▶ 再生`.
 - **Select.** Run `key -Run <id> -Text k` twice, then `shot -Label selected`. The highlight has moved down two rows from the row pressed above, to row 7 (`資料は…`). With the default setting `k` moves down. With nothing selected yet, the first `k` selects row 1.
 
 ## Gotchas
