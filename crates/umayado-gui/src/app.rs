@@ -1292,6 +1292,28 @@ impl UiState {
         self.search_focused = focused;
     }
 
+    fn end_list_focus(&mut self) {
+        self.list_focus_active = false;
+        self.pending_focus = None;
+    }
+
+    fn drop_list_focus_when_focus_moved(&mut self, tx: &Tx) {
+        if !self.list_focus_active || self.pending_focus.is_some() {
+            return;
+        }
+        let Some(focused) = tx.focused() else {
+            return;
+        };
+        if tx.focus_within("session-list-scroll")
+            || tx.focus_within("work-list")
+            || tx.focus_within("archive-list")
+            || focus_key_is_session_control(focused)
+        {
+            return;
+        }
+        self.end_list_focus();
+    }
+
     pub(crate) fn toggle_fold(&mut self, tx: &mut Tx) {
         let folded = !self.folded;
         if folded && self.search_focused {
@@ -1595,6 +1617,7 @@ impl UiState {
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
         let typed = self.sync_output_name_from_edit();
         self.sync_presence();
+        self.drop_list_focus_when_focus_moved(tx);
         if let Some(pending) = self.pending_scroll {
             if self.pending_scroll_delay > 0 {
                 self.pending_scroll_delay -= 1;
@@ -2984,6 +3007,24 @@ impl UiState {
 
 fn row_widget_key(id: RowKey) -> String {
     format!("row-{}-{}", id.region, id.line)
+}
+
+fn focus_key_is_session_control(key: &str) -> bool {
+    [
+        "session-",
+        "session-more-",
+        "session-label-",
+        "work-pause-",
+        "work-stop-",
+        "work-up-",
+        "work-down-",
+        "work-take-out-",
+    ]
+    .iter()
+    .any(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|rest| SessionId::parse(rest).is_ok())
+    })
 }
 
 fn body_family(font: &FontConfig) -> Family {

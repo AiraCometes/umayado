@@ -3129,3 +3129,69 @@ fn space_on_a_focused_button_or_row_does_not_pause_the_session_in_view() {
         Some(Phase::Running)
     ));
 }
+
+fn end_first_job(runtime: &mut Runtime<UiState>) {
+    runtime.update(|state, _| {
+        let job = state.jobs.running()[0].id;
+        state.worker_event(
+            job,
+            WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
+                lines: 0,
+                length: umayado_core::SamplePos::new(16_000),
+                skipped: None,
+            }),
+        );
+        state.worker_exited(job, Some(0));
+    });
+    settle(runtime, 6);
+}
+
+#[test]
+fn a_job_that_ends_leaves_focus_in_search_after_a_move() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_one_running_two_waiting(false));
+    settle(&mut runtime, 6);
+    let front = id_named(&runtime, "2026-12-22_著者インタビュー_前編");
+    runtime.click(&sidebar::work_down_key(&front));
+    settle(&mut runtime, 6);
+    runtime.click("search-input");
+    settle(&mut runtime, 6);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    end_first_job(&mut runtime);
+    commit_search(&mut runtime, "著者");
+    settle(&mut runtime, 3);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    assert_eq!(runtime.state.search_edit.text, "著者");
+}
+
+#[test]
+fn a_job_that_ends_leaves_focus_in_search_after_a_menu() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_one_running_two_waiting(false));
+    settle(&mut runtime, 6);
+    let other = id_named(&runtime, "2026-12-19_読書会_第14回");
+    runtime.click(&sidebar::row_more_key(&other));
+    settle(&mut runtime, 6);
+    runtime.click("row-menu-open");
+    settle(&mut runtime, 6);
+    runtime.click("search-input");
+    settle(&mut runtime, 6);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+    end_first_job(&mut runtime);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
+}
+
+#[test]
+fn a_job_that_ends_leaves_focus_on_another_control() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_one_running_two_waiting(false));
+    settle(&mut runtime, 6);
+    let front = id_named(&runtime, "2026-12-22_著者インタビュー_前編");
+    runtime.click(&sidebar::work_down_key(&front));
+    settle(&mut runtime, 6);
+    runtime.click("work-toggle");
+    settle(&mut runtime, 6);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("work-toggle"));
+    end_first_job(&mut runtime);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("work-toggle"));
+}
