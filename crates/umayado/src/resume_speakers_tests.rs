@@ -653,8 +653,13 @@ fn another_answer_about_who_spoke_is_refused_instead_of_swapping_speakers() {
         let mut journal = job.open();
         let calls = Cell::new(0);
         let run = drive(&job.input, &mut journal, other, &calls);
-        let Err(refusal) = crate::app::finish_pipeline(journal, &job.input, &job.output, run)
-        else {
+        let Err(refusal) = crate::app::finish_pipeline(
+            journal,
+            &job.input,
+            &job.output,
+            &umayado_ui_model::protocol::JournalPlace::BesideOutput,
+            run,
+        ) else {
             panic!("another diarization continued the journal");
         };
         assert!(
@@ -894,7 +899,13 @@ fn a_recording_of_turns_without_text_is_no_speech_and_leaves_no_journal() {
         Ok(Recognition::from(" ".to_owned()))
     });
     let run = run_detected(&mut source, Regular::default(), &mut target, &mut |_, _| {});
-    let refused = crate::app::finish_pipeline(journal, &job.input, &job.output, run);
+    let refused = crate::app::finish_pipeline(
+        journal,
+        &job.input,
+        &job.output,
+        &umayado_ui_model::protocol::JournalPlace::BesideOutput,
+        run,
+    );
     assert!(matches!(refused, Err(Refusal::NoSpeech { .. })));
     assert_eq!(fs::read_dir(job.dir.path()).unwrap().count(), 1);
 }

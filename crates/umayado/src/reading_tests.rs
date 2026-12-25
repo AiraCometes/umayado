@@ -5,6 +5,8 @@ use umayado_ui_model::projection::{
     Fact, HeardRegion, Mode, RowSpeaker, SettledTurns, TranscriptProjection,
 };
 
+use umayado_ui_model::protocol::JobPath;
+
 use super::*;
 use crate::engine::EngineError;
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
@@ -777,10 +779,12 @@ fn reading_a_locked_journal_reports_busy_or_reads_it() {
 }
 
 #[test]
-fn a_kept_journal_is_discarded_on_no_speech_and_mismatch_names_its_path() {
+fn a_kept_journal_is_discarded_on_no_speech_and_mismatch_stays_private() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("records/id/recognition.rsm");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let place =
+        umayado_ui_model::protocol::JournalPlace::Kept(JobPath::try_from(path.clone()).unwrap());
     let output = dir.path().join("out/audio.txt");
     let mut journal = Journal::open(path.clone(), Key::from(PLAIN)).unwrap();
     let item = region(0, 0, 1, 3, 100, &SPEECH).unwrap();
@@ -789,6 +793,7 @@ fn a_kept_journal_is_discarded_on_no_speech_and_mismatch_names_its_path() {
         journal,
         Path::new("in.wav"),
         &output,
+        &place,
         Err(PipelineError::NoSpeech { damaged: false }),
     );
     assert!(matches!(
@@ -805,14 +810,15 @@ fn a_kept_journal_is_discarded_on_no_speech_and_mismatch_names_its_path() {
         journal,
         Path::new("in.wav"),
         &output,
+        &place,
         Err(PipelineError::Output(mismatch("bad record"))),
     );
-    assert!(matches!(
-        refused,
-        Err(crate::refuse::Refusal::StateUnusable { .. })
-    ));
-    if let Err(crate::refuse::Refusal::StateUnusable { path: named, .. }) = refused {
-        assert_eq!(named, path);
+    assert!(
+        matches!(refused, Err(crate::refuse::Refusal::RecordUnusable { .. })),
+        "{refused:?}"
+    );
+    if let Err(crate::refuse::Refusal::RecordUnusable { reason }) = refused {
+        assert!(reason.contains("bad record"), "{reason}");
     }
     assert!(path.exists());
 }
