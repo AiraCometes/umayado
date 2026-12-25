@@ -3996,13 +3996,31 @@ fn paused_with_two_rows(root: &Path, dir: &Path, name: &str, edited: u64) -> Ses
     id
 }
 
+const SECOND_ROW: RowKey = RowKey { region: 1, line: 0 };
+
+#[test]
+fn starting_a_new_recording_keeps_the_place_of_the_session_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let new_audio = write_audio(temp.path(), "新.wav");
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_session(&a);
+    state.selected = Some(SECOND_ROW);
+    state.drop_files(vec![new_audio]);
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &a).last_viewed_row, Some(SECOND_ROW));
+    state.start_from_panel(&mut Tx::default());
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &a).last_viewed_row, Some(SECOND_ROW));
+}
+
 fn replay_two_rows(state: &mut UiState, job: JobId) {
     for (start, end, text) in [(0, 16_000, "前"), (16_000, 32_000, "後")] {
         state.worker_event(job, region_heard(start, end, text));
     }
 }
-
-const SECOND_ROW: RowKey = RowKey { region: 1, line: 0 };
 
 #[test]
 fn a_waiting_session_in_view_shows_its_journal_rows_and_keeps_its_saved_place() {

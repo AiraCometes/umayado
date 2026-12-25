@@ -839,16 +839,6 @@ impl UiState {
                 }
             }
             None => {
-                let previous = match &self.view {
-                    InView::Setup {
-                        back: Some(previous),
-                        ..
-                    } => Some(previous.clone()),
-                    _ => None,
-                };
-                if let Some(previous) = previous {
-                    self.save_last_viewed_row(Some(&previous));
-                }
                 self.recording_missing = false;
                 self.session_notice = None;
                 let session = Session::new(
