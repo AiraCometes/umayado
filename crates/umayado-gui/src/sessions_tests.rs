@@ -15,7 +15,7 @@ use umayado_ui_model::protocol::{
 };
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus};
 use umayado_ui_model::settings::Limit;
-use umayado_ui_model::shelf::EmptyList;
+use umayado_ui_model::shelf::{EmptyList, SessionState};
 
 use super::*;
 
@@ -3969,4 +3969,124 @@ fn new_rows_of_a_resumed_session_do_not_pull_the_reader_back() {
     hear(&mut state, 32_000, "新しい行");
     assert_eq!(state.pending_scroll, None, "the view is pulled back");
     assert_eq!(state.selected, None, "the old row is chosen again");
+}
+
+fn paused_with_two_rows(root: &Path, dir: &Path, name: &str, edited: u64) -> SessionId {
+    let library = open_library(root);
+    let audio = write_audio(dir, &format!("{name}.wav"));
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        dir,
+        edited,
+    );
+    session.length = Some(SamplePos::new(64_000));
+    session.output = dir
+        .join(format!("{name}.txt"))
+        .to_string_lossy()
+        .into_owned();
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.write(&library.journal_path(&id));
+    id
+}
+
+fn replay_two_rows(state: &mut UiState, job: JobId) {
+    for (start, end, text) in [(0, 16_000, "前"), (16_000, 32_000, "後")] {
+        state.worker_event(job, region_heard(start, end, text));
+    }
+}
+
+const SECOND_ROW: RowKey = RowKey { region: 1, line: 0 };
+
+#[test]
+fn a_waiting_session_in_view_shows_its_journal_rows_and_keeps_its_saved_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.resume_session(&a);
+    state.open_session(&b);
+    assert_eq!(texts(&state), ["前", "後"]);
+    state.selected = Some(SECOND_ROW);
+    state.open_session(&a);
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &b).last_viewed_row, Some(SECOND_ROW));
+    state.resume_session(&b);
+    assert_eq!(state.jobs.waiting(), std::slice::from_ref(&b));
+
+    state.open_session(&b);
+    assert_eq!(texts(&state), ["前", "後"]);
+    state.open_session(&a);
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &b).last_viewed_row, Some(SECOND_ROW));
+}
+
+#[test]
+fn taking_the_session_in_view_out_of_the_queue_keeps_its_rows_and_chosen_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.resume_session(&a);
+    state.open_session(&b);
+    assert_eq!(texts(&state), ["前", "後"]);
+    state.selected = Some(SECOND_ROW);
+    state.resume_view();
+    assert_eq!(state.view_waiting_place(), Some(1));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(SECOND_ROW));
+
+    assert!(state.take_out_waiting(&b));
+    assert_eq!(state.session_state(&b), SessionState::Paused);
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(SECOND_ROW));
+    state.open_session(&a);
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &b).last_viewed_row, Some(SECOND_ROW));
+}
+
+#[test]
+fn taking_a_waiting_session_in_view_out_shows_its_rows_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.resume_session(&a);
+    state.resume_session(&b);
+    state.open_session(&b);
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert!(state.take_out_waiting(&b));
+    assert_eq!(state.session_state(&b), SessionState::Paused);
+    assert_eq!(texts(&state), ["前", "後"]);
+}
+
+#[test]
+fn a_waiting_session_in_view_keeps_its_chosen_row_when_its_turn_comes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.resume_session(&a);
+    state.open_session(&b);
+    state.selected = Some(SECOND_ROW);
+    state.open_session(&a);
+    state.resume_session(&b);
+    state.open_session(&b);
+    let job_a = job_of_session(&state, &a).unwrap();
+    state.worker_event(job_a, WorkerEvent::Paused);
+    state.worker_exited(job_a, Some(0));
+    let job_b = job_of_session(&state, &b).expect("B starts");
+    replay_two_rows(&mut state, job_b);
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(SECOND_ROW));
 }

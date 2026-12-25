@@ -729,11 +729,6 @@ impl UiState {
             return false;
         };
         self.apply_effects(effects);
-        if self.open_session_id() == Some(id) {
-            self.pending_scroll = None;
-            self.selected = None;
-            self.refresh_shown();
-        }
         self.bump_shelf();
         self.sync_shelf_focus();
         self.set_take_out_note(id, place);

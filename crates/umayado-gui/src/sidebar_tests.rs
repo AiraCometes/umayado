@@ -3029,7 +3029,7 @@ fn waiting_session_in_view_shows_queue_strip_and_take_out_header() {
     );
     let primary = element(&runtime, "primary-action").expect("primary action");
     assert_eq!(primary.label.as_deref(), Some("キューから外す"));
-    assert!(runtime.state.transcript().rows().is_empty());
+    assert!(!runtime.state.transcript().rows().is_empty());
     runtime.click("primary-action");
     settle(&mut runtime, 6);
     assert_eq!(runtime.state.jobs.waiting().len(), 1);

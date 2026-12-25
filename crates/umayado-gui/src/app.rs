@@ -2191,8 +2191,7 @@ impl UiState {
 
     fn show_session(&mut self, id: &SessionId, open_setup_for_failure: bool) {
         let running = matches!(self.jobs.standing(id), Some(Standing::Running(_)));
-        let waiting = matches!(self.jobs.standing(id), Some(Standing::Waiting { .. }));
-        let (session, loaded, journal) = if running || waiting {
+        let (session, loaded, journal) = if running {
             let Some(session) = self.saved_session(id).cloned() else {
                 return;
             };
@@ -2270,12 +2269,6 @@ impl UiState {
             self.selected = None;
             self.refresh_shown();
             self.restore_running_place_ready(id);
-            self.sync_setup_panel(false);
-        } else if waiting {
-            self.view = InView::Session(id.clone());
-            self.read = TranscriptProjection::new(mode);
-            self.selected = None;
-            self.refresh_shown();
             self.sync_setup_panel(false);
         } else {
             let (Some(loaded), Some((journal, failed_without_journal))) = (loaded, journal) else {
