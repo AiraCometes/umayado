@@ -11,7 +11,7 @@ same `umayado.exe` is also the CLI.
 
 The script drives the **release build, unmodified**, through Windows UI Automation.
 An element's `#id` in the UI tree is its `.key("...")` in
-`crates/umayado-gui/src/app.rs`, so new controls are reachable without extra work.
+`crates/umayado-gui/src/` (`app.rs`, `sidebar.rs`, `menus.rs`, `dialogs.rs`), so new controls are reachable without extra work.
 
 Read [features/README.md](features/README.md) before driving a feature.
 
@@ -103,7 +103,8 @@ umayado.ps1 wait  -Run <id> -Text 文字起こし済み -Timeout 120
 ```
 
 - Prefer `-Id`. `-Name` takes the first focusable element containing the text.
-- Find an id with `tree`, or `rg '\.key\("' crates/umayado-gui/src/app.rs`.
+- `tree -Id <key>` prints descendants of `#<key>`, not the element itself. To read a leaf control such as `#output-name-input`, pass a parent like `workbench-screen` or `strip`.
+- Find an id with `tree`, or `rg '\.key\("' crates/umayado-gui/src`.
 - Do not sleep. `wait` for a visible result.
 - `--demo` and `--capture-suite` run a fake worker and fake audio on canned text. They
   show layout, not behavior. Never use them as proof that a feature works.

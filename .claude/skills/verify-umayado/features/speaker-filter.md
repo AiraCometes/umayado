@@ -29,5 +29,6 @@ Preconditions:
 ## Gotchas
 
 - While the list is open, `j`, `k`, `p`, `1`, `2`, `3`, Space and the arrows do nothing to the transcript. Close it first, or later steps look broken.
-- The box is missing when speaker separation is off or no speaker has been decided yet.
+- The box is hidden when speaker separation is off or no speaker has been decided yet (unless a filter is already active).
+- Switching to another session clears the speaker filter. Closing the list with Esc returns keyboard focus to `#filter-trigger`, so pressing Space on a finished session reopens the list.
 - Row ids keep their original numbers under a filter, so `#row-2-0` is the third utterance, not the third visible row.

@@ -13,7 +13,7 @@ The maintained source for verifying what a umayado user sees. Read this index, t
 ## Driving conventions
 
 - Start each feature from a fresh `launch` unless its preconditions say otherwise.
-- The transcript lands beside the recording and is never overwritten. To transcribe `kaigi.wav` again in the same run, change the name first: `set -Id output-name-input -Text second.txt`.
+- The transcript lands beside the recording and is never overwritten. When the output file or an unfinished session already holds that name, the GUI appends a free number such as `kaigi (2).txt`. Change `#output-name-input` only when you want a specific filename.
 - "Transcribe `kaigi.wav`" means steps **Open** to **Finish** in [transcribe.md](./transcribe.md).
 - The app remembers the model choice. Skip that step when `setup-start` is already enabled.
 
@@ -35,4 +35,4 @@ Each file has an H1, one paragraph on the visible behavior, then four H2s in thi
 - [Filter by speaker](./speaker-filter.md): show only the chosen people's rows.
 - [Play the recording from a row](./playback.md): listen from a transcript row and stop.
 - [Settings](./settings.md): layout, theme, `j`/`k` direction, models folder, and that they are remembered.
-- [Keep and reopen sessions](./sessions.md): the list beside the transcript, reopening after quit, resuming a kept session, search, the filter menu, flowing long names, drag-to-resize width, folding and the new recording screen.
+- [Keep and reopen sessions](./sessions.md): the list beside the transcript, switching sessions while transcribing, the queue group below the list, waiting-session rows and playback, numbered session names, reopening after quit, resuming a kept session, search, the filter menu, flowing long names, drag-to-resize width, folding and the new recording screen.
