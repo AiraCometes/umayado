@@ -1287,19 +1287,8 @@ fn a_recording_behind_a_symbolic_link_is_not_missing() {
     let real = temp.path().join("本体.wav");
     fs::rename(&audio, &real).unwrap();
     #[cfg(windows)]
-    if let Err(error) = std::os::windows::fs::symlink_file(&real, &audio) {
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            eprintln!(
-                "SKIP a_recording_behind_a_symbolic_link_is_not_missing: creating a symbolic link needs Developer Mode or SeCreateSymbolicLinkPrivilege: {error}"
-            );
-            return;
-        }
-        assert_eq!(
-            error.raw_os_error(),
-            Some(i32::MIN),
-            "symlink_file failed: {error}"
-        );
-    }
+    std::os::windows::fs::symlink_file(&real, &audio)
+        .expect("creating a symbolic link needs Developer Mode");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&real, &audio).expect("symlink file");
     assert_eq!(fs::read(&audio).unwrap(), b"audio");
