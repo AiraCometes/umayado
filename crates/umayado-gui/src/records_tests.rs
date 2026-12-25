@@ -1221,6 +1221,7 @@ fn a_replayed_resume_does_not_show_rows_twice() {
     state.dispatch(UiAction::Resume);
     state.dispatch(region_heard(0, 16_000, "前"));
     state.dispatch(region_heard(16_000, 32_000, "後"));
+    assert_eq!(texts(&state), ["前", "後"]);
     finish_worker(&mut state, WorkerEvent::Paused, true);
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.projection.rows().len(), 2);
