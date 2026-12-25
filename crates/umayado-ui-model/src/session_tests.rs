@@ -1453,3 +1453,26 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn a_cancel_refused_without_a_journal_is_not_resumable() {
+    let mut session = running();
+    session.handle(UiAction::Cancel);
+    session.handle(says(WorkerEvent::Refused("理由".to_owned())));
+    assert_eq!(
+        session.handle(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: false,
+        }),
+        [MAY_SLEEP]
+    );
+    assert_eq!(
+        session.state(),
+        &SessionState::Failed {
+            spec: spec(),
+            failure: Failure::Refused("理由".to_owned()),
+            resumable: false,
+        }
+    );
+    assert_eq!(session.state().resumable_job(), None);
+}

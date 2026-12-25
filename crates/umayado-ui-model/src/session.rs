@@ -286,7 +286,7 @@ impl SessionState {
                     Self::Failed {
                         spec,
                         failure: Failure::Refused(reason),
-                        resumable: true,
+                        resumable: journal_exists,
                     },
                     Vec::new(),
                 ),
