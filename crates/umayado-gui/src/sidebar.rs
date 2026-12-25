@@ -1040,7 +1040,7 @@ fn active_key(s: &UiState, ids: &[SessionId]) -> String {
     {
         return session_widget_key(focus);
     }
-    if let Some(open) = &s.open_session
+    if let Some(open) = s.open_session_id()
         && ids.contains(open)
     {
         return session_widget_key(open);
@@ -1574,7 +1574,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx)),
         );
     }
-    let open_id = s.open_session.clone();
+    let open_id = s.open_session_id().cloned();
     if let Some(id) = &open_id
         && let Some(session) = s.sessions.sessions().iter().find(|stored| &stored.id == id)
     {
@@ -1595,7 +1595,10 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             .min_w(0.0)
             .mr(if small { 6.0 } else { 10.0 }),
         );
-    } else if let Some(input) = s.run.input() {
+    } else if let Some(input) = s
+        .setup_input()
+        .or_else(|| state_spec(s.run.state()).map(|spec| &spec.input))
+    {
         bar = bar.child(
             flow_name_el(
                 s,
@@ -1616,8 +1619,10 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     } else {
         bar = bar.child(spacer());
     }
-    let controls =
-        open_id.is_some() || s.run.input().is_some() || !s.transcript().rows().is_empty();
+    let controls = open_id.is_some()
+        || s.setup_input().is_some()
+        || !s.transcript().rows().is_empty()
+        || state_spec(s.run.state()).is_some();
     if controls {
         let playing = s.listening.is_playing();
         let play_label = if playing {
@@ -1832,7 +1837,7 @@ fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, small: bool) -> El 
 }
 
 pub(crate) fn session_in_list(s: &UiState, id: &SessionId) -> bool {
-    if s.folded || s.setup_open {
+    if s.folded || s.shows_workbench() {
         return false;
     }
     let view = s.shelf_view_cached();
@@ -1983,7 +1988,7 @@ pub(crate) fn strip_row_el(
                 .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
                 .focus_ring(2.0, -2.0, color(t.focus_ring))
                 .on_press(|state: &mut UiState, tx: &mut Tx| {
-                    let Some(id) = state.open_session.clone() else {
+                    let Some(id) = state.open_session_id().cloned() else {
                         return;
                     };
                     state.list_focus_active = false;
@@ -2014,8 +2019,7 @@ pub(crate) fn strip_row_el(
     }
     if !small {
         let model = s
-            .open_session
-            .as_ref()
+            .open_session_id()
             .and_then(|id| {
                 s.sessions
                     .sessions()

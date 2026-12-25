@@ -5,100 +5,21 @@
 //! second worker can start while the first still holds the journal.
 
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::protocol::{
-    HostCommand, JobPath, JobSpec, JournalPlace, ModelSelection, Summary, WorkerEvent,
-};
+use crate::protocol::{HostCommand, JobPath, JobSpec, Summary, WorkerEvent};
 use crate::session::{Session, SessionStatus};
+use crate::setup::job_spec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputNameError {
-    Empty,
-    TooLong,
-    ReservedName,
-    ForbiddenChar,
-    TrailingDot,
-}
-
-impl OutputNameError {
-    #[must_use]
-    pub const fn japanese(&self) -> &'static str {
-        match self {
-            Self::Empty => "出力ファイル名を入力してください。",
-            Self::TooLong => "出力ファイル名が長すぎます。",
-            Self::ReservedName => {
-                "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
-            }
-            Self::ForbiddenChar => "ファイル名に扱えない文字が含まれています。",
-            Self::TrailingDot => "ファイル名の末尾に . や空白は置けません。",
-        }
-    }
-}
-
-/// Leaves 5 UTF-16 code units for the `.rsm` and `.part` sidecar suffixes
-/// within Windows' 255-unit file name component limit.
-const MAX_OUTPUT_NAME_UTF16: usize = 250;
-
-/// Joins a user-typed file name onto `dir` after checking it is a plain file
-/// name that Windows and the worker can both open.
-pub fn compose_output_path(dir: &Path, file_name: &str) -> Result<PathBuf, OutputNameError> {
-    if file_name.chars().any(|ch| ch <= '\u{001F}') {
-        return Err(OutputNameError::ForbiddenChar);
-    }
-    let trimmed = file_name.trim();
-    if trimmed.is_empty() {
-        return Err(OutputNameError::Empty);
-    }
-    if trimmed.encode_utf16().count() > MAX_OUTPUT_NAME_UTF16 {
-        return Err(OutputNameError::TooLong);
-    }
-    if trimmed == "." || trimmed == ".." {
-        return Err(OutputNameError::ReservedName);
-    }
-    if file_name.trim_end().len() != file_name.len() || trimmed.ends_with('.') {
-        return Err(OutputNameError::TrailingDot);
-    }
-    if trimmed
-        .chars()
-        .any(|ch| matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-    {
-        return Err(OutputNameError::ForbiddenChar);
-    }
-    if is_reserved_device_name(trimmed) {
-        return Err(OutputNameError::ReservedName);
-    }
-    Ok(dir.join(trimmed))
-}
-
-fn is_reserved_device_name(name: &str) -> bool {
-    let (stem, _) = name.split_once('.').unwrap_or((name, ""));
-    let stem = stem.trim_end().to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    let Some(rest) = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-    else {
-        return false;
-    };
-    matches!(
-        rest,
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{00B9}" | "\u{00B2}" | "\u{00B3}"
-    )
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiAction {
     DropFiles(Vec<PathBuf>),
     PickFile(PathBuf),
     SetOutput(PathBuf),
-    SelectModels(ModelSelection),
-    Start(JournalPlace),
+    Start(Box<JobSpec>),
     /// Opens a saved job without starting a worker.
     OpenSession {
         session: Box<Session>,
@@ -142,10 +63,6 @@ pub enum RunEffect {
 pub enum Banner {
     Busy,
     OpenBusy,
-    ManyFiles,
-    PathNotUnicode,
-    NoInput,
-    NoModels,
 }
 
 impl Banner {
@@ -156,12 +73,6 @@ impl Banner {
                 "処理中のためファイルを読み込めません。実行中の文字起こし処理は継続しています。"
             }
             Self::OpenBusy => "文字起こしが終わるか一時停止すると、別のセッションを開けます。",
-            Self::ManyFiles => "ファイルは 1 つずつ指定してください。",
-            Self::PathNotUnicode => {
-                "ファイル名が扱えない文字を含んでいます。名前を変えてからもう一度指定してください。"
-            }
-            Self::NoInput => "音声ファイルを指定してください。",
-            Self::NoModels => "モデルを選んでください。",
         }
     }
 }
@@ -324,18 +235,10 @@ impl RunState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ChosenPaths {
-    input: JobPath,
-    output: JobPath,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Run {
     state: RunState,
     next_job_id: u64,
-    chosen: Option<ChosenPaths>,
-    models: Option<ModelSelection>,
     banner: Option<Banner>,
 }
 
@@ -351,41 +254,12 @@ impl Run {
     }
 
     #[must_use]
-    pub fn input(&self) -> Option<&JobPath> {
-        self.chosen.as_ref().map(|chosen| &chosen.input)
-    }
-
-    #[must_use]
-    pub fn output(&self) -> Option<&JobPath> {
-        self.chosen.as_ref().map(|chosen| &chosen.output)
-    }
-
-    /// The chosen recording when a job can be set up: the run is idle, or
-    /// the last job failed and cannot simply go on.
-    #[must_use]
-    pub fn setup_input(&self) -> Option<&JobPath> {
-        match &self.state {
-            RunState::Idle | RunState::Failed { .. } if self.state.resumable_job().is_none() => {
-                self.input()
-            }
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn setup_output(&self) -> Option<&JobPath> {
-        self.setup_input()?;
-        self.output()
-    }
-
-    #[must_use]
-    pub fn models(&self) -> Option<&ModelSelection> {
-        self.models.as_ref()
-    }
-
-    #[must_use]
     pub fn banner(&self) -> Option<Banner> {
         self.banner
+    }
+
+    pub fn refuse_busy(&mut self) {
+        self.banner = Some(Banner::Busy);
     }
 
     /// Takes one action and returns what the shell must do for it. An action
@@ -409,20 +283,15 @@ impl Run {
 
     fn step(&mut self, action: UiAction) -> (Vec<RunEffect>, bool) {
         match action {
-            UiAction::DropFiles(mut paths) => match (paths.pop(), paths.is_empty()) {
-                (None, _) => (Vec::new(), false),
-                (Some(path), true) => self.choose(path),
-                (Some(_), false) if self.is_busy() => (self.refuse(Banner::Busy), false),
-                (Some(_), false) => (self.refuse(Banner::ManyFiles), false),
-            },
-            UiAction::PickFile(path) => self.choose(path),
-            UiAction::SetOutput(path) => (self.set_output(path), false),
-            UiAction::SelectModels(models) => {
-                self.models = Some(models);
-                self.banner = self.banner.filter(|banner| *banner != Banner::NoModels);
+            UiAction::DropFiles(_) | UiAction::PickFile(_) | UiAction::SetOutput(_) => {
                 (Vec::new(), false)
             }
-            UiAction::Start(journal) => (self.start(journal), false),
+            UiAction::Start(spec) => {
+                if self.is_busy() {
+                    return (Vec::new(), false);
+                }
+                (self.run(*spec), false)
+            }
             UiAction::OpenSession {
                 session,
                 journal,
@@ -505,58 +374,6 @@ impl Run {
         self.state.active_job().is_some() || matches!(self.state, RunState::Discarding(_))
     }
 
-    fn choose(&mut self, path: PathBuf) -> (Vec<RunEffect>, bool) {
-        if self.is_busy() {
-            return (self.refuse(Banner::Busy), false);
-        }
-        match JobPath::try_from(path) {
-            Err(_) => (self.refuse(Banner::PathNotUnicode), false),
-            Ok(input) => {
-                let output = input.default_output();
-                self.chosen = Some(ChosenPaths { input, output });
-                self.banner = None;
-                (self.stay(RunState::Idle), true)
-            }
-        }
-    }
-
-    fn set_output(&mut self, path: PathBuf) -> Vec<RunEffect> {
-        if self.is_busy() {
-            return self.refuse(Banner::Busy);
-        }
-        let Some(chosen) = self.chosen.as_mut() else {
-            return Vec::new();
-        };
-        match JobPath::try_from(path) {
-            Err(_) => self.refuse(Banner::PathNotUnicode),
-            Ok(output) => {
-                chosen.output = output;
-                self.banner = self
-                    .banner
-                    .filter(|banner| !matches!(banner, Banner::PathNotUnicode | Banner::NoInput));
-                Vec::new()
-            }
-        }
-    }
-
-    fn start(&mut self, journal: JournalPlace) -> Vec<RunEffect> {
-        if self.is_busy() {
-            return Vec::new();
-        }
-        let Some(chosen) = self.chosen.clone() else {
-            return self.refuse(Banner::NoInput);
-        };
-        let Some(models) = self.models.clone() else {
-            return self.refuse(Banner::NoModels);
-        };
-        self.run(JobSpec {
-            input: chosen.input,
-            output: chosen.output,
-            models,
-            journal,
-        })
-    }
-
     fn open_session(
         &mut self,
         session: Box<Session>,
@@ -566,24 +383,8 @@ impl Run {
         if self.is_busy() {
             return (self.refuse(Banner::OpenBusy), false);
         }
-        let Session {
-            recording,
-            output,
-            models,
-            status,
-            ..
-        } = *session;
-        let spec = JobSpec {
-            input: JobPath::from(recording),
-            output: JobPath::from(output),
-            models: models.clone(),
-            journal: JournalPlace::Kept(journal),
-        };
-        self.chosen = Some(ChosenPaths {
-            input: spec.input.clone(),
-            output: spec.output.clone(),
-        });
-        self.models = Some(models);
+        let spec = job_spec(&session, journal);
+        let status = session.status.clone();
         self.banner = None;
         self.state = match status {
             SessionStatus::Interrupted { .. } => RunState::Paused(spec),
@@ -611,27 +412,13 @@ impl Run {
     fn setup_again(&mut self) -> Vec<RunEffect> {
         match mem::take(&mut self.state) {
             RunState::Failed {
-                spec,
-                resumable: true,
-                ..
+                resumable: true, ..
             } => {
-                self.chosen = Some(ChosenPaths {
-                    input: spec.input,
-                    output: spec.output,
-                });
-                self.models = Some(spec.models);
                 self.banner = None;
                 self.state = RunState::Idle;
                 Vec::new()
             }
             other => self.stay(other),
-        }
-    }
-
-    pub fn clear_setup(&mut self) {
-        if matches!(self.state, RunState::Idle) {
-            self.chosen = None;
-            self.banner = None;
         }
     }
 
@@ -641,7 +428,6 @@ impl Run {
             RunState::Paused(_) | RunState::Completed { .. } | RunState::Failed { .. }
         ) {
             self.state = RunState::Idle;
-            self.chosen = None;
             self.banner = None;
         }
         Vec::new()

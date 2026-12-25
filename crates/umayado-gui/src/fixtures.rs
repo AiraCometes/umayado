@@ -326,7 +326,7 @@ impl UiState {
         self.capture_close_overlays();
         self.undo_note = None;
         self.run = Run::new();
-        self.open_session = None;
+        self.view = InView::Nothing;
         self.open_busy = false;
         self.recording_missing = false;
         self.session_notice = None;
@@ -350,7 +350,6 @@ impl UiState {
         let media_root = media.path().to_path_buf();
         self.fixture_media = Some(media);
         self.shelf_now_override = Some(at(2026, 12, 24, 15, 10));
-        self.setup_open = false;
         self.folded = false;
         self.settings.sidebar.folded = false;
         self.settings.sidebar.width = None;
@@ -607,18 +606,17 @@ impl UiState {
     }
 
     pub(crate) fn capture_close_open(&mut self) {
-        if let Some(id) = self.open_session.clone() {
+        if let Some(id) = self.open_session_id().cloned() {
             self.save_last_viewed_row(Some(&id));
         }
         let _ = self.run.handle(UiAction::Close);
-        self.open_session = None;
+        self.view = InView::Nothing;
         self.live.clear();
         self.job_sessions.clear();
         self.recording_missing = false;
         self.session_notice = None;
         self.selected = None;
         self.reset_transcript(Mode::Plain);
-        self.setup_open = false;
         self.failure_hidden = true;
         self.bump_shelf();
         self.sync_shelf_focus();

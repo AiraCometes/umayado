@@ -76,9 +76,8 @@ fn write_audio(dir: &Path, name: &str) -> PathBuf {
 
 fn start_demo_job(state: &mut UiState, audio: &Path) {
     state.install_demo_models(demo_data::demo_catalog());
-    let (selection, models) = state.ready_selection().expect("demo models");
+    let (_selection, models) = state.ready_selection().expect("demo models");
     state.remember_models(&models);
-    state.dispatch(UiAction::SelectModels(selection));
     state.dispatch(UiAction::PickFile(audio.to_path_buf()));
     state.start_job();
 }
@@ -246,7 +245,7 @@ fn a_finished_job_saves_a_done_session_and_keeps_its_journal() {
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let journal = state.sessions.journal_path(&id).expect("journal path");
     fs::write(&journal, b"journal").unwrap();
     let created = load_session(&root, &id).created;
@@ -284,7 +283,7 @@ fn a_paused_job_saves_interrupted_progress_and_edited_time() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
     state.dispatch(progress(16_000, Some(32_000)));
@@ -315,7 +314,7 @@ fn a_refused_job_saves_the_reason_and_progress() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
     state.dispatch(progress(8_000, Some(16_000)));
@@ -348,7 +347,7 @@ fn a_crashed_job_saves_the_exit_code_and_progress() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
     state.dispatch(progress(12_000, None));
@@ -376,7 +375,7 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id);
 
     state.dispatch(progress(16_000, Some(32_000)));
@@ -448,11 +447,10 @@ fn cancel_deletes_the_session_folder_even_with_models_and_recording_gone() {
         diarization: Vec::new(),
     });
     state.demo_models = true;
-    let (selection, _) = state.ready_selection().expect("temp models");
-    state.dispatch(UiAction::SelectModels(selection));
+    let (_selection, _) = state.ready_selection().expect("temp models");
     state.dispatch(UiAction::PickFile(audio.clone()));
     state.start_job();
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let dir = root.join("records").join(id.as_str());
     assert!(dir.exists());
     let journal = state.sessions.journal_path(&id).expect("journal path");
@@ -482,7 +480,7 @@ fn kill_between_creating_the_session_and_starting_leaves_an_interrupted_session(
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let journal = state.sessions.journal_path(&id).expect("journal path");
     assert!(!journal.exists());
     drop(state);
@@ -508,7 +506,7 @@ fn open_paused_session_matches_live_rows_progress_and_last_row() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let journal = state.sessions.journal_path(&id).expect("journal path");
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "はい");
@@ -685,7 +683,6 @@ fn opened_failed_session_keeps_rows_shows_reason_and_retries_or_sets_up_again() 
     assert_eq!(
         runtime
             .state
-            .run
             .setup_input()
             .map(|path| path.as_path().to_path_buf()),
         Some(audio)
@@ -723,17 +720,12 @@ fn opened_failed_session_without_journal_opens_setup_and_reuses_the_session() {
     ));
     assert!(state.shows_workbench());
     assert_eq!(
-        state
-            .run
-            .setup_input()
-            .map(|path| path.as_path().to_path_buf()),
+        state.setup_input().map(|path| path.as_path().to_path_buf()),
         Some(old_audio)
     );
     state.dispatch(UiAction::PickFile(new_audio.clone()));
-    let (selection, _) = state.ready_selection().expect("demo models");
-    state.dispatch(UiAction::SelectModels(selection));
     state.start_job();
-    assert_eq!(state.open_session.as_ref(), Some(&id));
+    assert_eq!(state.open_session_id(), Some(&id));
     assert_eq!(
         state
             .run
@@ -870,7 +862,7 @@ fn closing_the_window_while_running_saves_the_progress_of_that_moment() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     state.dispatch(progress(16_000, Some(32_000)));
     state.on_window_close();
     let session = load_session(&root, &id);
@@ -891,7 +883,7 @@ fn window_close_waits_for_the_last_viewed_row_without_changing_edited() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     state.dispatch(progress(16_000, Some(32_000)));
     state.dispatch(region_heard(0, 16_000, "はい"));
     state.dispatch(UiAction::WorkerEvent(WorkerEvent::Paused));
@@ -1060,13 +1052,12 @@ fn an_unopenable_library_is_shown_in_the_notice_strip_and_refuses_start() {
     assert!(state.sessions.error().is_some());
     assert!(matches!(state.notice(), Some((Notice::Library, _))));
     state.install_demo_models(demo_data::demo_catalog());
-    let (selection, _) = state.ready_selection().expect("demo models");
-    state.dispatch(UiAction::SelectModels(selection));
+    let (_selection, _) = state.ready_selection().expect("demo models");
     state.dispatch(UiAction::PickFile(audio));
     assert!(!state.start_ready());
     state.start_job();
     assert!(matches!(state.run.state(), RunState::Idle));
-    assert!(state.open_session.is_none());
+    assert!(state.open_session_id().is_none());
     assert!(shared.lock().unwrap().specs.is_empty());
     let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
     settle(&mut runtime, 4);
@@ -1128,7 +1119,7 @@ fn closing_right_after_cancel_does_not_restore_the_session() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().unwrap();
+    let id = state.open_session_id().cloned().unwrap();
     state.dispatch(progress(16_000, Some(32_000)));
     state.dispatch(UiAction::Cancel);
     assert!(matches!(state.run.state(), RunState::Cancelling { .. }));
@@ -1159,7 +1150,7 @@ fn killing_the_app_right_after_cancel_does_not_restore_the_session() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().unwrap();
+    let id = state.open_session_id().cloned().unwrap();
     let journal = state.sessions.journal_path(&id).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "saved row");
@@ -1191,7 +1182,7 @@ fn cancel_then_close_does_not_hang_while_the_worker_holds_the_journal() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().unwrap();
+    let id = state.open_session_id().cloned().unwrap();
     let journal = state.sessions.journal_path(&id).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "saved row");
@@ -1240,7 +1231,7 @@ fn a_job_finished_before_cancel_is_kept_as_finished() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().unwrap();
+    let id = state.open_session_id().cloned().unwrap();
     let summary = Summary {
         lines: 1,
         length: SamplePos::new(16_000),
@@ -1346,7 +1337,7 @@ fn unreadable_labels_keep_sessions_visible_and_show_a_notice() {
         LabelId::new(1)
     );
     state.open_session(&existing);
-    assert_eq!(state.open_session.as_ref(), Some(&existing));
+    assert_eq!(state.open_session_id(), Some(&existing));
 
     let mut fresh = state_at(&root);
     let other_audio = write_audio(temp.path(), "新しい.wav");
@@ -1381,7 +1372,7 @@ fn a_job_that_finishes_while_cancelling_is_kept_as_finished() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().unwrap();
+    let id = state.open_session_id().cloned().unwrap();
     let summary = Summary {
         lines: 1,
         length: SamplePos::new(16_000),
@@ -1599,7 +1590,7 @@ fn failed_session_without_journal_reports_only_the_failure_and_reopens_setup_fro
     let key = sidebar::session_widget_key(&id);
     runtime.click(&key);
     settle(&mut runtime, 4);
-    assert!(runtime.state.setup_open);
+    assert!(runtime.state.shows_workbench());
     assert!(matches!(
         runtime.state.notice(),
         Some((Notice::Failure, ref message))
@@ -1608,11 +1599,11 @@ fn failed_session_without_journal_reports_only_the_failure_and_reopens_setup_fro
     ));
     runtime.click("workbench-back");
     settle(&mut runtime, 6);
-    assert!(!runtime.state.setup_open);
+    assert!(!runtime.state.shows_workbench());
     assert!(element(&runtime, &key).is_some());
     runtime.click(&key);
     settle(&mut runtime, 6);
-    assert!(runtime.state.setup_open);
+    assert!(runtime.state.shows_workbench());
 }
 
 #[test]
@@ -1955,7 +1946,6 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
     assert!(state.poll(Instant::now(), &mut tx));
     assert_eq!(
         state
-            .run
             .setup_output()
             .and_then(|output| output.as_path().file_name())
             .map(|name| name.to_string_lossy().into_owned()),
@@ -2212,12 +2202,12 @@ fn rows_of_a_running_session_never_reach_another_session_in_view() {
 
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio_a);
-    let id_a = state.open_session.clone().expect("session A");
+    let id_a = state.open_session_id().cloned().expect("session A");
     state.dispatch(region_heard(0, 16_000, "Aの行1"));
     assert_eq!(texts(&state), ["Aの行1"]);
 
     let loaded = state.load_transcript(&id_b, &session_b);
-    state.open_session = Some(id_b.clone());
+    state.view = InView::Session(id_b.clone());
     state.read = loaded.projection;
     state.refresh_shown();
     assert_eq!(texts(&state), ["Bの行"]);
@@ -2264,7 +2254,7 @@ fn a_finished_job_hands_its_rows_to_the_view_of_its_own_session() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_session.clone().expect("session id");
+    let id = state.open_session_id().cloned().expect("session id");
     let journal = state.sessions.journal_path(&id).expect("journal path");
     fs::write(&journal, b"journal").unwrap();
     state.dispatch(region_heard(0, 16_000, "引き継ぐ行"));
@@ -2281,4 +2271,27 @@ fn a_finished_job_hands_its_rows_to_the_view_of_its_own_session() {
     assert_eq!(texts(&state), ["引き継ぐ行"]);
     assert_eq!(state.read.rows().len(), 1);
     assert_eq!(state.transcript().rows()[0].text, "引き継ぐ行");
+}
+
+#[test]
+fn dropping_files_while_a_job_runs_is_refused_and_changes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let other = write_audio(temp.path(), "別の.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().expect("session id");
+    state.dispatch(region_heard(0, 16_000, "残る"));
+    state.dispatch(UiAction::DropFiles(vec![other]));
+    assert_eq!(state.run.banner(), Some(Banner::Busy));
+    assert_eq!(state.open_session_id(), Some(&id));
+    assert_eq!(texts(&state), ["残る"]);
+    assert_eq!(
+        state.notice().map(|(notice, _)| notice),
+        Some(Notice::Banner)
+    );
+    state.dispatch(UiAction::DismissBanner);
+    assert_eq!(state.run.banner(), None);
+    assert_eq!(texts(&state), ["残る"]);
 }

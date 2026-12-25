@@ -107,7 +107,7 @@ fn id_named(runtime: &Runtime<UiState>, name: &str) -> SessionId {
 fn clicking_a_row_opens_it_and_marks_it_selected_in_the_listbox() {
     let mut runtime = sessions_state();
     close_open(&mut runtime);
-    assert!(runtime.state.open_session.is_none());
+    assert!(runtime.state.open_session_id().is_none());
     assert!(element(&runtime, "no-session-open").is_some());
     assert!(element(&runtime, "session-list").is_some());
 
@@ -115,7 +115,7 @@ fn clicking_a_row_opens_it_and_marks_it_selected_in_the_listbox() {
     let key = sidebar::session_widget_key(&id);
     runtime.click(&key);
     settle(&mut runtime, 4);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&id));
+    assert_eq!(runtime.state.open_session_id(), Some(&id));
     assert_eq!(
         runtime
             .state
@@ -151,21 +151,21 @@ fn enter_opens_the_focused_row_and_arrows_move_focus_inside_the_list() {
     let second_key = sidebar::session_widget_key(&second);
     assert_eq!(focused_key(&runtime).as_deref(), Some(second_key.as_str()));
     assert!(
-        runtime.state.open_session.is_none(),
+        runtime.state.open_session_id().is_none(),
         "moving focus opened a session"
     );
 
     runtime_press(&mut runtime, Key::Up, Mods::default());
     assert_eq!(focused_key(&runtime).as_deref(), Some(first_key.as_str()));
     runtime_press(&mut runtime, Key::Enter, Mods::default());
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&first));
+    assert_eq!(runtime.state.open_session_id(), Some(&first));
 }
 
 #[test]
 fn control_tab_walks_the_shown_order_and_wraps() {
     let mut runtime = sessions_state();
     let first = id_named(&runtime, "2026-12-08_座談会_街の本屋");
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&first));
+    assert_eq!(runtime.state.open_session_id(), Some(&first));
     let expected = runtime
         .state
         .shelf_view_cached()
@@ -173,17 +173,21 @@ fn control_tab_walks_the_shown_order_and_wraps() {
         .cloned()
         .expect("next session");
     press_control_tab(&mut runtime, false);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&expected));
+    assert_eq!(runtime.state.open_session_id(), Some(&expected));
     press_control_tab(&mut runtime, true);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&first));
+    assert_eq!(runtime.state.open_session_id(), Some(&first));
 }
 
 #[test]
 fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it() {
     let mut runtime = sessions_state();
-    let opened = runtime.state.open_session.clone().expect("open session");
+    let opened = runtime
+        .state
+        .open_session_id()
+        .cloned()
+        .expect("open session");
     press_command(&mut runtime, 'n');
-    assert!(runtime.state.setup_open);
+    assert!(runtime.state.shows_workbench());
     assert!(element(&runtime, "sidebar").is_none());
     assert!(element(&runtime, "workbench-screen").is_some());
     assert!(element(&runtime, "workbench-back").is_some());
@@ -194,21 +198,20 @@ fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it()
         Some((500.0, 400.0)),
     );
     settle(&mut runtime, 4);
-    assert!(runtime.state.setup_open);
+    assert!(runtime.state.shows_workbench());
     assert!(runtime.state.run.state().active_job().is_none());
     assert!(
         runtime
             .state
-            .run
             .setup_input()
             .is_some_and(|input| input.as_path().ends_with("dropped.wav"))
     );
 
     runtime.click("workbench-back");
     settle(&mut runtime, 6);
-    assert!(!runtime.state.setup_open);
+    assert!(!runtime.state.shows_workbench());
     assert!(element(&runtime, "sidebar").is_some());
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&opened));
+    assert_eq!(runtime.state.open_session_id(), Some(&opened));
 }
 
 #[test]
@@ -243,7 +246,7 @@ fn new_recording_is_refused_while_a_job_runs() {
     });
     settle(&mut runtime, 4);
     press_command(&mut runtime, 'n');
-    assert!(!runtime.state.setup_open);
+    assert!(!runtime.state.shows_workbench());
     assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
     assert!(element(&runtime, "sidebar").is_some());
     assert!(runtime.state.open_busy);
@@ -299,14 +302,14 @@ fn pressing_another_session_while_running_shows_the_busy_text_and_changes_nothin
     });
     settle(&mut runtime, 4);
     let running = id_named(&runtime, "2026-12-23_編集会議");
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&running));
+    assert_eq!(runtime.state.open_session_id(), Some(&running));
     assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
 
     let other = id_named(&runtime, "2026-12-19_読書会_第14回");
     let key = sidebar::session_widget_key(&other);
     runtime.click(&key);
     settle(&mut runtime, 4);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&running));
+    assert_eq!(runtime.state.open_session_id(), Some(&running));
     assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
     assert!(runtime.state.open_busy);
     assert!(matches!(
@@ -325,8 +328,7 @@ fn progress_does_not_invalidate_the_shelf_cache() {
     let handle = rune::App::new(spec).handle();
     let mut state = UiState::new(handle, host_for(true), None, false, None);
     state.install_demo_models(demo_data::demo_catalog());
-    let (selection, _) = state.ready_selection().expect("models");
-    state.dispatch(UiAction::SelectModels(selection));
+    let (_selection, _) = state.ready_selection().expect("models");
     state.dispatch(UiAction::PickFile(audio));
     state.start_job();
     let _ = state.shelf_view_cached();
@@ -447,7 +449,7 @@ fn focus_moves_to_the_next_row_when_the_focused_row_leaves_the_list() {
     runtime.update(|state, _| state.archive_session(&leaving));
     settle(&mut runtime, 4);
     assert_eq!(runtime.state.focus_session.as_ref(), Some(&expected));
-    assert_eq!(runtime.state.open_session.as_ref(), None);
+    assert_eq!(runtime.state.open_session_id(), None);
     assert_eq!(
         focused_key(&runtime).as_deref(),
         Some(sidebar::session_widget_key(&expected).as_str())
@@ -1000,7 +1002,11 @@ fn ctrl_k_selects_existing_search_text_and_shortcuts_work_while_search_has_focus
         focused_key(&runtime)
     );
 
-    let first = runtime.state.open_session.clone().expect("open session");
+    let first = runtime
+        .state
+        .open_session_id()
+        .cloned()
+        .expect("open session");
     let expected = runtime
         .state
         .shelf_view_cached()
@@ -1009,7 +1015,7 @@ fn ctrl_k_selects_existing_search_text_and_shortcuts_work_while_search_has_focus
         .expect("next session");
     focus_search(&mut runtime);
     press_control_tab(&mut runtime, false);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&expected));
+    assert_eq!(runtime.state.open_session_id(), Some(&expected));
     assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
 
     press_command(&mut runtime, 'o');
@@ -1019,7 +1025,7 @@ fn ctrl_k_selects_existing_search_text_and_shortcuts_work_while_search_has_focus
     focus_search(&mut setup);
     commit_search(&mut setup, "対談");
     press_command(&mut setup, 'n');
-    assert!(setup.state.setup_open);
+    assert!(setup.state.shows_workbench());
     assert!(!setup.state.search_focused);
     assert!(element(&setup, "workbench-screen").is_some());
 }
@@ -1033,7 +1039,7 @@ fn search_escape_clears_then_leaves_the_field_and_enter_and_down_move_to_the_lis
     let reading = id_named(&runtime, "2026-12-19_読書会_第14回");
     runtime_press(&mut runtime, Key::Enter, Mods::default());
     settle(&mut runtime, 4);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&reading));
+    assert_eq!(runtime.state.open_session_id(), Some(&reading));
     assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
 
     runtime_press(&mut runtime, Key::Down, Mods::default());
@@ -1065,7 +1071,7 @@ fn search_escape_clears_then_leaves_the_field_and_enter_and_down_move_to_the_lis
 #[test]
 fn composition_keys_never_clear_open_or_leave_search() {
     let mut runtime = sessions_state();
-    let before = runtime.state.open_session.clone();
+    let before = runtime.state.open_session_id().cloned();
     focus_search(&mut runtime);
     commit_search(&mut runtime, "対談");
     runtime.ime(rune::Ime::Preedit(
@@ -1080,7 +1086,7 @@ fn composition_keys_never_clear_open_or_leave_search() {
     runtime_press(&mut runtime, Key::Down, Mods::default());
     runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
     assert_eq!(runtime.state.search_edit.text, "対談");
-    assert_eq!(runtime.state.open_session, before);
+    assert_eq!(runtime.state.open_session_id().cloned(), before);
     assert_eq!(focused_key(&runtime).as_deref(), Some("search-input"));
     runtime.ime(rune::Ime::Commit("録り直し".into()));
     settle(&mut runtime, 4);
@@ -2077,7 +2083,11 @@ fn row_label_menu_changes_label_and_undo_restores_a_filtered_row() {
 #[test]
 fn strip_label_opens_the_label_menu_and_label_dialog_when_the_row_is_not_visible() {
     let mut runtime = sessions_state();
-    let opened = runtime.state.open_session.clone().expect("open session");
+    let opened = runtime
+        .state
+        .open_session_id()
+        .cloned()
+        .expect("open session");
     let done = label_id_named(&runtime, "仕上げ済み");
     runtime.update(|state, _| state.toggle_session_label_filter(done));
     settle(&mut runtime, 4);
@@ -2273,7 +2283,7 @@ fn delete_dialog_focuses_safe_button_deletes_a_paused_open_session_and_leaves_fi
     runtime.click("delete-confirm");
     settle(&mut runtime, 6);
     assert!(element(&runtime, "delete-dialog").is_none());
-    assert!(runtime.state.open_session.is_none());
+    assert!(runtime.state.open_session_id().is_none());
     assert!(element(&runtime, "no-session-open").is_some());
     assert!(
         runtime
@@ -2644,12 +2654,16 @@ fn more_button_shows_on_hover_and_keyboard_focus_and_stays_while_the_menu_is_ope
 #[test]
 fn archiving_the_open_session_keeps_it_open_and_running_cannot_archive() {
     let mut runtime = sessions_state();
-    let opened = runtime.state.open_session.clone().expect("open session");
+    let opened = runtime
+        .state
+        .open_session_id()
+        .cloned()
+        .expect("open session");
     runtime.click(&sidebar::row_more_key(&opened));
     settle(&mut runtime, 4);
     runtime.click("row-menu-archive");
     settle(&mut runtime, 4);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&opened));
+    assert_eq!(runtime.state.open_session_id(), Some(&opened));
     assert!(runtime.state.session_archived(&opened));
     assert!(element(&runtime, "strip-label-button").is_some());
     assert!(
@@ -2662,7 +2676,7 @@ fn archiving_the_open_session_keeps_it_open_and_running_cannot_archive() {
     );
     runtime.click("undo-action");
     settle(&mut runtime, 4);
-    assert_eq!(runtime.state.open_session.as_ref(), Some(&opened));
+    assert_eq!(runtime.state.open_session_id(), Some(&opened));
     assert!(!runtime.state.session_archived(&opened));
 
     runtime.update(|state, _| {
@@ -2679,7 +2693,11 @@ fn archiving_the_open_session_keeps_it_open_and_running_cannot_archive() {
 #[test]
 fn strip_label_menu_chooses_a_label_without_a_row_on_screen() {
     let mut runtime = sessions_state();
-    let opened = runtime.state.open_session.clone().expect("open session");
+    let opened = runtime
+        .state
+        .open_session_id()
+        .cloned()
+        .expect("open session");
     let done = label_id_named(&runtime, "仕上げ済み");
     let fixing = label_id_named(&runtime, "修正中");
     runtime.update(|state, _| state.toggle_session_label_filter(done));
@@ -2739,7 +2757,7 @@ fn pressing_a_row_sets_the_press_fill_behind_the_faded_name() {
     settle(&mut runtime, 4);
     assert!(!runtime.state.flow.pressed(&key));
     assert!(
-        runtime.state.open_session.is_none(),
+        runtime.state.open_session_id().is_none(),
         "cancelled press opened the row"
     );
 }

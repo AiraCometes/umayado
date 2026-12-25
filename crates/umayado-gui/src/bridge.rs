@@ -759,25 +759,16 @@ mod tests {
             host,
             &sink,
             &queue,
-            UiAction::PickFile(PathBuf::from("会議.wav")),
-        );
-        apply_action(
-            &mut run,
-            host,
-            &sink,
-            &queue,
-            UiAction::SelectModels(ModelSelection {
-                asr: model.clone(),
-                vad: model,
-                diarization: None,
-            }),
-        );
-        apply_action(
-            &mut run,
-            host,
-            &sink,
-            &queue,
-            UiAction::Start(JournalPlace::Kept(path("会議.txt.rsm"))),
+            UiAction::Start(Box::new(JobSpec {
+                input: path("会議.wav"),
+                output: path("会議.txt"),
+                models: ModelSelection {
+                    asr: model.clone(),
+                    vad: model,
+                    diarization: None,
+                },
+                journal: JournalPlace::Kept(path("会議.txt.rsm")),
+            })),
         );
         (run, sink, queue)
     }
@@ -907,9 +898,8 @@ mod tests {
             matches!(run.state(), RunState::Failed { .. }),
             "discard failure kept a failed session"
         );
-        assert_eq!(run.setup_input(), None);
         apply_action(&mut run, &mut host, &sink, &queue, UiAction::SetupAgain);
-        assert!(run.setup_input().is_some());
+        assert_eq!(run.state(), &RunState::Idle);
     }
 
     #[cfg(windows)]
