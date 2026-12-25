@@ -506,14 +506,16 @@ impl UiState {
         self.apply_live_change(session_id, change);
     }
 
-    pub(crate) fn drain_worker_messages(&mut self) {
-        let messages = {
-            let mut queued = match self.worker_messages.lock() {
-                Ok(queued) => queued,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            std::mem::take(&mut *queued)
+    fn take_worker_messages(&self) -> Vec<(JobId, FromWorker)> {
+        let mut queued = match self.worker_messages.lock() {
+            Ok(queued) => queued,
+            Err(poisoned) => poisoned.into_inner(),
         };
+        std::mem::take(&mut *queued)
+    }
+
+    pub(crate) fn drain_worker_messages(&mut self) {
+        let messages = self.take_worker_messages();
         let mut index = 0;
         while index < messages.len() {
             let (job, message) = messages[index].clone();
@@ -543,6 +545,45 @@ impl UiState {
             }
         }
         self.flush_replay_if_due(Instant::now());
+    }
+
+    pub(crate) fn drain_worker_messages_for_close(&mut self) -> Vec<(SessionId, Outcome)> {
+        let messages = self.take_worker_messages();
+        let mut exited = Vec::new();
+        let mut index = 0;
+        while index < messages.len() {
+            let (job, message) = messages[index].clone();
+            match message {
+                FromWorker::Event(event) => {
+                    let mut events = vec![event];
+                    let mut next = index + 1;
+                    while let Some((other_job, FromWorker::Event(next_event))) = messages.get(next)
+                    {
+                        if *other_job != job {
+                            break;
+                        }
+                        events.push(next_event.clone());
+                        next += 1;
+                    }
+                    index = next;
+                    self.handle_worker_events(job, events);
+                }
+                FromWorker::Exited { code } => {
+                    index += 1;
+                    if let Some(session) = self.jobs.job(job).map(|job| job.session.clone()) {
+                        self.flush_live_replay_for(&session, true);
+                    }
+                    if let Some((session, outcome)) = self.jobs.exited_for_close(job, code) {
+                        exited.push((session, outcome));
+                    }
+                }
+                FromWorker::CancelTimedOut => {
+                    index += 1;
+                    self.handle_worker_cancel_timeout(job);
+                }
+            }
+        }
+        exited
     }
 
     #[cfg(test)]

@@ -390,18 +390,22 @@ impl Jobs {
         Self::outcome_without_code(self.job(id)?)
     }
 
-    pub fn exited(&mut self, id: JobId, code: Option<i32>) -> Vec<Effect> {
-        let Some(at) = self.running.iter().position(|job| job.id == id) else {
-            return Vec::new();
-        };
-        let job = self.running[at].clone();
-        let outcome = match Self::outcome_without_code(&job) {
+    fn outcome_for(job: &Job, code: Option<i32>) -> Outcome {
+        match Self::outcome_without_code(job) {
             Some(outcome) => outcome,
             None => match job.ending {
                 Some(Ending::Paused) => Outcome::Paused,
                 _ => Outcome::Failed(Failure::Crashed { code }),
             },
+        }
+    }
+
+    pub fn exited(&mut self, id: JobId, code: Option<i32>) -> Vec<Effect> {
+        let Some(at) = self.running.iter().position(|job| job.id == id) else {
+            return Vec::new();
         };
+        let job = self.running[at].clone();
+        let outcome = Self::outcome_for(&job, code);
         let end = Effect::SaveEnd {
             session: job.session,
             outcome,
@@ -409,6 +413,17 @@ impl Jobs {
         self.change(vec![end], |jobs| {
             jobs.running.remove(at);
         })
+    }
+
+    pub fn exited_for_close(
+        &mut self,
+        id: JobId,
+        code: Option<i32>,
+    ) -> Option<(SessionId, Outcome)> {
+        let at = self.running.iter().position(|job| job.id == id)?;
+        let job = self.running.remove(at);
+        let outcome = Self::outcome_for(&job, code);
+        Some((job.session, outcome))
     }
 
     /// The only place where jobs start, the order is saved and sleep is set.

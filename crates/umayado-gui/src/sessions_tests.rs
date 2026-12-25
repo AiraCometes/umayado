@@ -4384,6 +4384,137 @@ fn a_new_session_whose_name_is_taken_gets_a_number() {
 }
 
 #[test]
+fn closing_hears_a_refusal_that_is_still_queued() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "A.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let job = job_of_session(&state, &id).unwrap();
+    state.cancel_session(&id);
+    state.worker_sink()(
+        job,
+        FromWorker::Event(WorkerEvent::Refused("出力先が使えません。".to_owned())),
+    );
+    assert_eq!(state.worker_messages.lock().unwrap().len(), 1);
+    state.on_window_close();
+    let kept = open_library(&root)
+        .load(&id)
+        .ok()
+        .map(|session| session.status);
+    assert!(matches!(
+        kept,
+        Some(SessionStatus::Failed {
+            failure: Failure::Refused(ref reason),
+            ..
+        }) if reason == "出力先が使えません。"
+    ));
+}
+
+#[test]
+fn closing_hears_a_finished_job_that_is_still_queued() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "A.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let job = job_of_session(&state, &id).unwrap();
+    state.cancel_session(&id);
+    state.worker_sink()(
+        job,
+        FromWorker::Event(WorkerEvent::Finished(Summary {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        })),
+    );
+    assert_eq!(state.worker_messages.lock().unwrap().len(), 1);
+    state.on_window_close();
+    let kept = open_library(&root).load(&id).unwrap();
+    assert_eq!(
+        kept.status,
+        SessionStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }
+    );
+}
+
+#[test]
+fn closing_applies_queued_rows_and_pause_before_saving() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "A.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let job = job_of_session(&state, &id).unwrap();
+    let sink = state.worker_sink();
+    sink(
+        job,
+        FromWorker::Event(WorkerEvent::Progress(Progress {
+            decoded: SamplePos::new(24_000),
+            total: Some(SamplePos::new(64_000)),
+            replayed: false,
+        })),
+    );
+    sink(job, FromWorker::Event(region_heard(0, 16_000, "前")));
+    sink(job, FromWorker::Event(WorkerEvent::Paused));
+    assert_eq!(state.worker_messages.lock().unwrap().len(), 3);
+    state.on_window_close();
+    let kept = open_library(&root).load(&id).unwrap();
+    assert_eq!(
+        kept.status,
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(24_000),
+            settled: SamplePos::ZERO,
+        }
+    );
+    assert_eq!(kept.length, Some(SamplePos::new(64_000)));
+}
+
+#[test]
+fn closing_a_queued_exit_does_not_start_the_next_session_or_change_the_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio_a = write_audio(temp.path(), "A.wav");
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    start_demo_job(&mut state, &audio_a);
+    let id_a = state.open_session_id().cloned().unwrap();
+    start_demo_job(&mut state, &audio_b);
+    let id_b = state.open_session_id().cloned().unwrap();
+    assert_eq!(state.jobs.waiting(), std::slice::from_ref(&id_b));
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    let job_a = job_of_session(&state, &id_a).unwrap();
+    state.worker_sink()(job_a, FromWorker::Exited { code: Some(0) });
+    assert_eq!(state.worker_messages.lock().unwrap().len(), 1);
+    state.on_window_close();
+    assert_eq!(
+        shared.lock().unwrap().specs.len(),
+        1,
+        "a queued exit started the next session"
+    );
+    assert_eq!(state.jobs.waiting(), std::slice::from_ref(&id_b));
+    let library = open_library(&root);
+    assert_eq!(
+        library.queue(),
+        umayado_sessions::QueueRead::Order(vec![id_b.clone()])
+    );
+    assert!(matches!(
+        library.load(&id_a).unwrap().status,
+        SessionStatus::Failed {
+            failure: Failure::Crashed { code: Some(0) },
+            ..
+        }
+    ));
+}
+
+#[test]
 fn redoing_a_session_does_not_number_it_against_itself() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");

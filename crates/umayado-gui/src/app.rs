@@ -2518,12 +2518,17 @@ impl UiState {
             return;
         }
         self.closed = true;
-        let running: Vec<(SessionId, Option<Outcome>)> = self
-            .jobs
-            .running()
-            .iter()
-            .map(|job| (job.session.clone(), self.jobs.closing_outcome(job.id)))
+        let mut running: Vec<(SessionId, Option<Outcome>)> = self
+            .drain_worker_messages_for_close()
+            .into_iter()
+            .map(|(session, outcome)| (session, Some(outcome)))
             .collect();
+        running.extend(
+            self.jobs
+                .running()
+                .iter()
+                .map(|job| (job.session.clone(), self.jobs.closing_outcome(job.id))),
+        );
         let now = Instant::now();
         let open_id = self.open_session_id().cloned();
         let mut skip_reading_place = None;
