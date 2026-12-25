@@ -31,7 +31,8 @@ use umayado_ui_model::protocol::{
 };
 use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus, name_from_recording};
 use umayado_ui_model::session::{
-    Banner, Failure, Session, SessionEffect, SessionState, Stage, UiAction, compose_output_path,
+    Banner, Ending, Failure, Session, SessionEffect, SessionState, Stage, UiAction,
+    compose_output_path,
 };
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
@@ -168,6 +169,7 @@ enum Notice {
     Library,
     Unreadable,
     LabelsRebuilt,
+    LabelsUnreadable,
     Settings,
     Local,
 }
@@ -1954,6 +1956,7 @@ impl UiState {
             self.eta.on_paused(self.clock_ms());
         }
         let resumes = matches!(&action, UiAction::Resume);
+        let is_cancel_action = matches!(&action, UiAction::Cancel);
         let before_state = self.session.state().clone();
         let was_active = before_state.active_job().is_some();
         let was_idle = matches!(before_state, SessionState::Idle);
@@ -1974,6 +1977,12 @@ impl UiState {
             self.setup_open = true;
         }
         let state = self.session.state().clone();
+        if is_cancel_action
+            && matches!(state, SessionState::Cancelling { .. })
+            && let Some(id) = self.open_record.clone()
+        {
+            self.records.mark_cancelled(&id);
+        }
         if is_setup_again && let Some(id) = self.open_record.clone() {
             self.save_last_viewed_row(Some(&id));
         }
@@ -2003,6 +2012,18 @@ impl UiState {
                 }
                 _ => {}
             }
+        }
+        if was_active
+            && is_exit
+            && matches!(
+                state,
+                SessionState::Completed { .. }
+                    | SessionState::Paused(_)
+                    | SessionState::Failed { .. }
+            )
+            && let Some(id) = self.open_record.clone()
+        {
+            self.records.clear_cancelled(&id);
         }
         if was_active
             && matches!(&state, SessionState::Failed { .. })
@@ -2194,6 +2215,7 @@ impl UiState {
             self.reached = SamplePos::ZERO;
             self.settled = SamplePos::ZERO;
             self.length = None;
+            self.drop_stale_undo_note();
             self.bump_shelf();
             self.setup_open = self.records.records().is_empty();
             self.sync_shelf_focus();
@@ -2295,6 +2317,13 @@ impl UiState {
                     .to_owned(),
             ));
         }
+        if self.records.labels_unreadable() {
+            return Some((
+                Notice::LabelsUnreadable,
+                "ラベルを読み込めませんでした。記録は表示していますが、ラベルの変更は保存できません。"
+                    .to_owned(),
+            ));
+        }
         if let Some(error) = &self.record_notice {
             return Some((Notice::Record, error.clone()));
         }
@@ -2317,6 +2346,7 @@ impl UiState {
             Notice::Library => self.records.dismiss_error(),
             Notice::Unreadable => self.records.dismiss_unreadable(),
             Notice::LabelsRebuilt => self.records.dismiss_labels_rebuilt(),
+            Notice::LabelsUnreadable => self.records.dismiss_labels_unreadable(),
             Notice::Settings => self.persistent_settings_error = None,
             Notice::Local => {
                 self.transient_error = None;
@@ -2700,6 +2730,38 @@ impl UiState {
             return;
         }
         self.closed = true;
+        let cancelling = match self.session.state() {
+            SessionState::Cancelling { job, .. } => Some(job.ending.clone()),
+            _ => None,
+        };
+        if let Some(ending) = cancelling {
+            if let Some(id) = self.open_record.clone() {
+                if let Some(Ending::Finished(summary)) = ending {
+                    self.records.enqueue(
+                        id.clone(),
+                        RecordEdit::Final {
+                            status: RecordStatus::Done {
+                                lines: summary.lines,
+                                length: summary.length,
+                                skipped: summary.skipped,
+                            },
+                            length: Some(summary.length),
+                            edited: now_ms(),
+                        },
+                    );
+                    self.records.clear_cancelled(&id);
+                    self.save_last_viewed_row(Some(&id));
+                    self.records.finish();
+                } else {
+                    self.records.mark_cancelled(&id);
+                    self.records.finish();
+                    let _ = self.records.delete(&id);
+                }
+            } else {
+                self.records.finish();
+            }
+            return;
+        }
         if self.session.state().active_job().is_some() {
             self.save_progress_now(Instant::now());
         }

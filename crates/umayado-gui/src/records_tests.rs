@@ -1109,3 +1109,315 @@ fn missing_recording_disables_playback_and_resume_in_the_view() {
         "disabled"
     ));
 }
+
+#[test]
+fn closing_right_after_cancel_does_not_restore_the_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_record.clone().unwrap();
+    state.dispatch(progress(16_000, Some(32_000)));
+    state.dispatch(UiAction::Cancel);
+    assert!(matches!(
+        state.session.state(),
+        SessionState::Cancelling { .. }
+    ));
+    state.on_window_close();
+    drop(state);
+    let reopened = state_at(&root);
+    assert!(
+        reopened
+            .records
+            .records()
+            .iter()
+            .all(|stored| stored.id != id)
+    );
+    assert!(
+        reopened
+            .shelf_view_cached()
+            .main
+            .iter()
+            .all(|row| row.id != id)
+    );
+    assert!(audio.exists());
+}
+
+#[test]
+fn killing_the_app_right_after_cancel_does_not_restore_the_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_record.clone().unwrap();
+    let journal = state.records.journal_path(&id).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "saved row");
+    fixture.write(&journal);
+    state.dispatch(UiAction::Cancel);
+    drop(state);
+    let reopened = state_at(&root);
+    assert!(
+        reopened
+            .records
+            .records()
+            .iter()
+            .all(|stored| stored.id != id)
+    );
+    assert!(
+        reopened
+            .shelf_view_cached()
+            .main
+            .iter()
+            .all(|row| row.id != id)
+    );
+    assert!(audio.exists());
+}
+
+#[test]
+fn cancel_then_close_does_not_hang_while_the_worker_holds_the_journal() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_record.clone().unwrap();
+    let journal = state.records.journal_path(&id).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "saved row");
+    fixture.write(&journal);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let held = options.open(&journal).unwrap();
+    state.dispatch(UiAction::Cancel);
+    let started = std::time::Instant::now();
+    state.on_window_close();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "closing waited for the worker"
+    );
+    drop(state);
+    let reopened = state_at(&root);
+    assert!(
+        reopened
+            .records
+            .records()
+            .iter()
+            .all(|stored| stored.id != id)
+    );
+    drop(held);
+    let reopened_again = state_at(&root);
+    assert!(
+        reopened_again
+            .records
+            .records()
+            .iter()
+            .all(|stored| stored.id != id)
+    );
+    assert!(!root.join("records").join(id.as_str()).exists());
+    assert!(audio.exists());
+}
+
+#[test]
+fn a_job_finished_before_cancel_is_kept_as_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_record.clone().unwrap();
+    let summary = Summary {
+        lines: 1,
+        length: SamplePos::new(16_000),
+        skipped: None,
+    };
+    state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(summary)));
+    state.dispatch(UiAction::Cancel);
+    assert!(matches!(
+        state.session.state(),
+        SessionState::Cancelling { .. }
+    ));
+    state.on_window_close();
+    drop(state);
+    let reopened = state_at(&root);
+    let stored = reopened
+        .records
+        .records()
+        .iter()
+        .find(|stored| stored.id == id)
+        .expect("finished record was thrown away");
+    assert_eq!(
+        stored.record.status,
+        RecordStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }
+    );
+}
+
+#[test]
+fn a_recording_behind_a_symbolic_link_is_not_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut record = stored_record(
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        1_700_000_000_000,
+    );
+    record.length = Some(SamplePos::new(64_000));
+    let id = library.create(record).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.write(&library.journal_path(&id));
+    let real = temp.path().join("本体.wav");
+    fs::rename(&audio, &real).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&real, &audio) {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            eprintln!(
+                "SKIP a_recording_behind_a_symbolic_link_is_not_missing: creating a symbolic link needs Developer Mode or SeCreateSymbolicLinkPrivilege: {error}"
+            );
+            return;
+        }
+        assert_eq!(
+            error.raw_os_error(),
+            Some(i32::MIN),
+            "symlink_file failed: {error}"
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &audio).expect("symlink file");
+    assert_eq!(fs::read(&audio).unwrap(), b"audio");
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.open_record(&id);
+    state.wait_for_presence();
+    assert!(!state.recording_missing);
+    state.dispatch(UiAction::Resume);
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+}
+
+#[test]
+fn unreadable_labels_keep_records_visible_and_show_a_notice() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let record = stored_record(
+        RecordStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        },
+        &audio,
+        temp.path(),
+        1_700_000_000_000,
+    );
+    let existing = library.create(record).unwrap();
+    let labels = root.join("labels");
+    fs::create_dir(&labels).unwrap();
+
+    let mut state = state_at(&root);
+    assert_eq!(state.records.records().len(), 1);
+    assert!(state.records.usable());
+    assert!(matches!(
+        state.notice(),
+        Some((Notice::LabelsUnreadable, ref message)) if message.contains("ラベル")
+    ));
+    state.set_record_label(&existing, LabelId::new(2));
+    assert_eq!(
+        state
+            .records
+            .records()
+            .iter()
+            .find(|stored| stored.id == existing)
+            .expect("existing record")
+            .record
+            .label,
+        LabelId::new(1)
+    );
+    state.open_record(&existing);
+    assert_eq!(state.open_record.as_ref(), Some(&existing));
+
+    let mut fresh = state_at(&root);
+    let other_audio = write_audio(temp.path(), "新しい.wav");
+    start_demo_job(&mut fresh, &other_audio);
+    assert_eq!(fresh.records.records().len(), 2);
+    assert!(matches!(fresh.session.state(), SessionState::Running(_)));
+
+    fs::remove_dir(&labels).unwrap();
+    let restored = state_at(&root);
+    assert!(!matches!(
+        restored.notice(),
+        Some((Notice::LabelsUnreadable, _))
+    ));
+    assert_eq!(restored.records.records().len(), 2);
+    assert_eq!(
+        restored
+            .records
+            .records()
+            .iter()
+            .find(|stored| stored.id == existing)
+            .expect("existing record")
+            .record
+            .label,
+        LabelId::new(1)
+    );
+}
+
+#[test]
+fn a_job_that_finishes_while_cancelling_is_kept_as_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_record.clone().unwrap();
+    let summary = Summary {
+        lines: 1,
+        length: SamplePos::new(16_000),
+        skipped: None,
+    };
+    state.dispatch(UiAction::Cancel);
+    state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(summary)));
+    state.dispatch(UiAction::WorkerExited {
+        code: Some(0),
+        journal_exists: true,
+    });
+    assert!(matches!(
+        state.session.state(),
+        SessionState::Completed { .. }
+    ));
+    state.flush_records();
+    drop(state);
+    let stored = open_library(&root)
+        .list()
+        .unwrap()
+        .records
+        .into_iter()
+        .find(|stored| stored.id == id)
+        .expect("finished record was thrown away");
+    assert_eq!(
+        stored.record.status,
+        RecordStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }
+    );
+}

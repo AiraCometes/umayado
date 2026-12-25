@@ -121,7 +121,7 @@ impl RecordingPresence {
             .spawn(move || {
                 while let Ok(items) = receiver.recv() {
                     for (id, path) in items {
-                        let exists = is_regular_file(Path::new(&path));
+                        let exists = is_file_following_links(Path::new(&path));
                         if let Ok(mut map) = shared.lock() {
                             map.insert(id, (path, exists));
                         }
@@ -173,6 +173,8 @@ pub(crate) struct RecordStore {
     unreadable_hidden: bool,
     labels_rebuilt: bool,
     labels_rebuilt_hidden: bool,
+    labels_unreadable: bool,
+    labels_unreadable_hidden: bool,
     open_error: Option<String>,
     open_error_hidden: bool,
     save_error: Arc<Mutex<Option<String>>>,
@@ -215,6 +217,7 @@ impl RecordStore {
             ),
         };
         let labels_rebuilt = listing.labels_rebuilt;
+        let labels_unreadable = listing.labels_unreadable;
         let save_error = Arc::new(Mutex::new(None));
         let saver = library
             .as_ref()
@@ -226,6 +229,8 @@ impl RecordStore {
             unreadable_hidden: false,
             labels_rebuilt,
             labels_rebuilt_hidden: false,
+            labels_unreadable,
+            labels_unreadable_hidden: false,
             open_error,
             open_error_hidden: false,
             save_error,
@@ -283,6 +288,18 @@ impl RecordStore {
         self.labels_rebuilt_hidden = true;
     }
 
+    pub(crate) fn labels_unreadable(&self) -> bool {
+        self.labels_unreadable && !self.labels_unreadable_hidden
+    }
+
+    pub(crate) fn labels_are_unreadable(&self) -> bool {
+        self.labels_unreadable
+    }
+
+    pub(crate) fn dismiss_labels_unreadable(&mut self) {
+        self.labels_unreadable_hidden = true;
+    }
+
     pub(crate) fn default_label(&self) -> LabelId {
         self.listing.labels.first().id
     }
@@ -296,6 +313,24 @@ impl RecordStore {
     pub(crate) fn journal_exists(&self, id: &RecordId) -> bool {
         self.journal_path(id)
             .is_some_and(|path| is_regular_file(&path))
+    }
+
+    pub(crate) fn mark_cancelled(&mut self, id: &RecordId) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        if let Err(error) = library.mark_cancelled(id) {
+            self.set_save_error(error.japanese());
+        }
+    }
+
+    pub(crate) fn clear_cancelled(&mut self, id: &RecordId) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        if let Err(error) = library.clear_cancelled(id) {
+            self.set_save_error(error.japanese());
+        }
     }
 
     pub(crate) fn flush(&mut self) {
@@ -496,6 +531,10 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
 
 pub(crate) fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+pub(crate) fn is_file_following_links(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
 pub(crate) fn now_ms() -> u64 {
