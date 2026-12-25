@@ -114,6 +114,7 @@ impl UiState {
         let Some(note) = self.undo_note.take() else {
             return;
         };
+        let label_applicable = note.action.applicable(self.records.labels());
         match note.action {
             UndoAction::Archive { id, archived } => {
                 match self
@@ -130,7 +131,7 @@ impl UiState {
                 }
             }
             UndoAction::Label { id, previous } => {
-                if self.records.labels().contains(&previous) {
+                if label_applicable {
                     match self
                         .records
                         .update_now(&id, |record| record.label = previous)

@@ -1328,6 +1328,8 @@ fn undo_actions_name_the_record_and_previous_label_they_touch() {
     assert!(!archive.touches_record(&id(8)));
     assert_eq!(archive.previous_label(), None);
     assert!(!archive.uses_label(LabelId::new(2)));
+    let labels = Labels::default();
+    assert!(archive.applicable(&labels));
     let label = UndoAction::Label {
         id: record.clone(),
         previous: LabelId::new(2),
@@ -1335,4 +1337,25 @@ fn undo_actions_name_the_record_and_previous_label_they_touch() {
     assert!(label.touches_record(&record));
     assert!(label.uses_label(LabelId::new(2)));
     assert!(!label.uses_label(LabelId::new(1)));
+    assert!(label.applicable(&labels));
+    let mut without = labels.clone();
+    without.remove(&LabelId::new(2), &LabelId::new(1)).unwrap();
+    assert!(!label.applicable(&without));
+}
+
+#[test]
+fn row_menu_disables_what_the_running_record_cannot_do() {
+    let idle = RowMenu::new(false, false);
+    assert!(!idle.archive_disabled());
+    assert!(!idle.delete_disabled());
+    assert_eq!(idle.archive_label(), "アーカイブ");
+    let running = RowMenu::new(false, true);
+    assert!(running.archive_disabled());
+    assert!(running.delete_disabled());
+    let archived = RowMenu::new(true, false);
+    assert!(!archived.archive_disabled());
+    assert_eq!(archived.archive_label(), "アーカイブから戻す");
+    let archived_running = RowMenu::new(true, true);
+    assert!(!archived_running.archive_disabled());
+    assert!(archived_running.delete_disabled());
 }

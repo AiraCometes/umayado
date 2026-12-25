@@ -1,6 +1,6 @@
 use rune::{Align, Cursor, El, Side, Tx, col, el, row, text};
 use umayado_ui_model::record::{LabelId, RecordId};
-use umayado_ui_model::shelf::RecordState;
+use umayado_ui_model::shelf::{RecordState, RowMenu};
 use umayado_ui_model::theme::{Interaction, ResolvedTheme};
 
 use super::*;
@@ -360,8 +360,7 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     };
     let (title, sealed, body): (&str, bool, El) = match &menu.kind {
         PopupKind::Row { id } => {
-            let archived = s.record_archived(id);
-            let running = s.record_running(id);
+            let menu = RowMenu::new(s.record_archived(id), s.record_running(id));
             let open_id = id.clone();
             let archive_id = id.clone();
             let delete_id = id.clone();
@@ -405,15 +404,11 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 }),
             );
             items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
-            let archive_disabled = !archived && running;
+            let archive_disabled = menu.archive_disabled();
             let archive_item = menu_item_el(
                 MenuItemSpec {
                     key: "row-menu-archive".to_owned(),
-                    label: if archived {
-                        "アーカイブから戻す".to_owned()
-                    } else {
-                        "アーカイブ".to_owned()
-                    },
+                    label: menu.archive_label().to_owned(),
                     hint: Some("A"),
                     checked: None,
                     destructive: false,
@@ -439,14 +434,14 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     hint: Some("Delete"),
                     checked: None,
                     destructive: true,
-                    disabled: running,
+                    disabled: menu.delete_disabled(),
                     autofocus: false,
                     reserve_check: false,
                 },
                 &t,
                 resolved,
             );
-            let delete_item = if running {
+            let delete_item = if menu.delete_disabled() {
                 delete_item
             } else {
                 delete_item.on_press(move |state: &mut UiState, tx: &mut Tx| {

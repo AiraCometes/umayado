@@ -919,6 +919,46 @@ impl UndoAction {
     pub fn uses_label(&self, id: LabelId) -> bool {
         self.previous_label() == Some(id)
     }
+
+    #[must_use]
+    pub fn applicable(&self, labels: &Labels) -> bool {
+        match self {
+            Self::Archive { .. } => true,
+            Self::Label { previous, .. } => labels.contains(previous),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMenu {
+    pub archived: bool,
+    pub running: bool,
+}
+
+impl RowMenu {
+    #[must_use]
+    pub const fn new(archived: bool, running: bool) -> Self {
+        Self { archived, running }
+    }
+
+    #[must_use]
+    pub const fn archive_disabled(self) -> bool {
+        !self.archived && self.running
+    }
+
+    #[must_use]
+    pub const fn delete_disabled(self) -> bool {
+        self.running
+    }
+
+    #[must_use]
+    pub const fn archive_label(self) -> &'static str {
+        if self.archived {
+            "アーカイブから戻す"
+        } else {
+            "アーカイブ"
+        }
+    }
 }
 
 #[cfg(test)]
