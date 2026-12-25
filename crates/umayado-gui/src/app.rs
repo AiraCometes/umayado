@@ -2082,21 +2082,42 @@ impl UiState {
             return;
         };
         let loaded = self.load_transcript(&id, &record);
+        let rows_missing = loaded.projection.rows().iter().any(|row| {
+            !self
+                .projection
+                .rows()
+                .iter()
+                .any(|current| current.id == row.id)
+        });
+        let has_row = |row: &RowKey| {
+            loaded
+                .projection
+                .rows()
+                .iter()
+                .any(|candidate| candidate.id == *row)
+        };
+        let selected = self
+            .selected
+            .filter(|row| has_row(row))
+            .or_else(|| place.selected.filter(|row| has_row(row)));
+        let scroll = if rows_missing {
+            match place.scroll {
+                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
+                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
+                    Some(PendingScroll::Reveal(row))
+                }
+                Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => {
+                    selected.map(PendingScroll::Reveal)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         self.projection = loaded.projection;
         self.record_notice = loaded.notice;
         self.rows_version = self.rows_version.wrapping_add(1);
         self.visible = 0..0;
-        let rows = self.projection.rows();
-        let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
-        let selected = place.selected.filter(|row| has_row(row));
-        let scroll = match place.scroll {
-            Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
-            Some(PendingScroll::Reveal(row)) if has_row(&row) => Some(PendingScroll::Reveal(row)),
-            Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => {
-                selected.map(PendingScroll::Reveal)
-            }
-            None => None,
-        };
         self.selected = selected;
         self.pending_scroll = scroll;
         self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
@@ -2559,7 +2580,9 @@ impl UiState {
     }
 
     pub(crate) fn open_record(&mut self, id: &RecordId) {
-        if self.open_record.as_ref() == Some(id) && self.session.is_busy() {
+        if self.open_record.as_ref() == Some(id)
+            && (self.session.is_busy() || !self.is_failed_without_journal(id))
+        {
             self.focus_record = Some(id.clone());
             return;
         }
@@ -2568,6 +2591,17 @@ impl UiState {
             return;
         }
         self.show_record(id, true);
+    }
+
+    fn is_failed_without_journal(&self, id: &RecordId) -> bool {
+        self.records
+            .records()
+            .iter()
+            .find(|stored| stored.id == *id)
+            .is_some_and(|stored| {
+                matches!(stored.record.status, RecordStatus::Failed { .. })
+                    && !self.records.journal_exists(id)
+            })
     }
 
     fn show_record(&mut self, id: &RecordId, open_setup_for_failure: bool) {

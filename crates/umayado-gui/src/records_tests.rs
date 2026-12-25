@@ -2010,3 +2010,189 @@ fn a_new_job_from_an_archived_failure_returns_the_record_to_the_main_list() {
     assert!(!saved.archived);
     assert_eq!(saved.name, "新しい");
 }
+
+fn resumed_and_replayed(temp: &Path, root: &Path) -> (UiState, RecordId) {
+    let (id, _, _) = store_interrupted_with_two_rows(temp, root);
+    let mut state = state_at(root);
+    state.open_record(&id);
+    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+    state.dispatch(UiAction::Resume);
+    state.dispatch(region_heard(0, 16_000, "前"));
+    state.dispatch(region_heard(16_000, 32_000, "後"));
+    (state, id)
+}
+
+fn replayed_endings() -> [(&'static str, Option<WorkerEvent>, Option<i32>); 3] {
+    [
+        ("paused", Some(WorkerEvent::Paused), Some(0)),
+        (
+            "finished",
+            Some(WorkerEvent::Finished(Summary {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            })),
+            Some(0),
+        ),
+        ("failed", None, Some(7)),
+    ]
+}
+
+fn finish_replayed_worker(state: &mut UiState, event: Option<WorkerEvent>, code: Option<i32>) {
+    if let Some(event) = event {
+        state.dispatch(UiAction::WorkerEvent(event));
+    }
+    state.dispatch(UiAction::WorkerExited {
+        code,
+        journal_exists: true,
+    });
+}
+
+#[test]
+fn a_row_chosen_while_the_job_runs_stays_chosen_when_it_ends() {
+    for (label, event, code) in replayed_endings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let (mut state, _) = resumed_and_replayed(temp.path(), &root);
+        state.selected = Some(RowKey { region: 1, line: 0 });
+        finish_replayed_worker(&mut state, event, code);
+        assert_eq!(
+            state.selected,
+            Some(RowKey { region: 1, line: 0 }),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_replayed_job_does_not_scroll_when_it_ends() {
+    for (label, event, code) in replayed_endings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let (mut state, _) = resumed_and_replayed(temp.path(), &root);
+        state.pending_scroll = None;
+        state.visible = 1..2;
+        finish_replayed_worker(&mut state, event, code);
+        assert!(state.pending_scroll.is_none(), "{label}");
+    }
+}
+
+#[test]
+fn missing_rows_at_exit_restore_the_saved_scroll_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    state.dispatch(UiAction::Resume);
+    state.pending_scroll = None;
+    finish_worker(&mut state, WorkerEvent::Paused, true);
+    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+    assert_eq!(
+        state.pending_scroll,
+        Some(PendingScroll::Top(RowKey { region: 1, line: 0 }))
+    );
+}
+
+#[test]
+fn pressing_the_row_of_the_open_record_keeps_the_speaker_filter() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    state.toggle_speaker(0);
+    assert!(!state.speaker_filter.is_all());
+    let selected = state.selected;
+    let listen_id = state.listen_id;
+    state.open_record(&id);
+    assert!(!state.speaker_filter.is_all());
+    assert_eq!(state.selected, selected);
+    assert_eq!(state.listen_id, listen_id);
+}
+
+#[test]
+fn cancelled_record_stays_out_of_the_list_even_when_its_txt_matches() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut record = stored_record(
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        1_700_000_000_000,
+    );
+    record.length = Some(SamplePos::new(32_000));
+    let output = PathBuf::from(&record.output);
+    let id = library.create(record).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.ending(2, 32_000);
+    fixture.write(&library.journal_path(&id));
+    fs::write(&output, "前\n後\n").unwrap();
+    library.mark_cancelled(&id).unwrap();
+    let listing = library.list().unwrap();
+    assert!(listing.records.iter().all(|stored| stored.id != id));
+}
+
+#[test]
+fn repairing_a_published_record_keeps_its_stored_label_when_labels_are_unreadable() {
+    for operation in ["update", "load"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let audio = write_audio(temp.path(), "会議.wav");
+        let library = open_library(&root);
+        let mut record = stored_record(
+            RecordStatus::Interrupted {
+                reached: SamplePos::new(32_000),
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        );
+        record.label = LabelId::new(9);
+        record.length = Some(SamplePos::new(32_000));
+        let output = PathBuf::from(&record.output);
+        let id = library.create(record).unwrap();
+        let mut fixture = JournalFixture::new();
+        fixture.region(0, 0, 16_000, "前");
+        fixture.region(1, 16_000, 32_000, "後");
+        fixture.ending(2, 32_000);
+        fixture.write(&library.journal_path(&id));
+        fs::write(&output, "前\n後\n").unwrap();
+        let labels = root.join("labels");
+        fs::create_dir(&labels).unwrap();
+        match operation {
+            "update" => {
+                let updated = library
+                    .update(&id, |record| record.name = "changed".to_owned())
+                    .unwrap();
+                assert_eq!(updated.name, "changed");
+            }
+            _ => {
+                let loaded = library.load(&id).unwrap();
+                assert!(matches!(loaded.status, RecordStatus::Done { .. }));
+            }
+        }
+        let raw =
+            Record::decode(&fs::read_to_string(record_file_path(&root, &id)).unwrap()).unwrap();
+        assert_eq!(raw.label, LabelId::new(9), "{operation}");
+        assert!(
+            matches!(
+                raw.status,
+                RecordStatus::Done {
+                    lines: 2,
+                    length,
+                    ..
+                } if length == SamplePos::new(32_000)
+            ),
+            "{operation}"
+        );
+    }
+}
