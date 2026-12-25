@@ -830,7 +830,11 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         RowEnd::Failed => "失敗".to_owned(),
         RowEnd::Time(_) => String::new(),
     };
-    let eta = state.progress.eta_seconds.map(fmt_eta).unwrap_or_default();
+    let eta = state
+        .running_progress()
+        .eta_seconds
+        .map(fmt_eta)
+        .unwrap_or_default();
     let running = matches!(state.run.state(), RunState::Running(_));
     let pausing = matches!(state.run.state(), RunState::Pausing(_));
     let mut acts = row().gap(2.0).items_center();
@@ -910,7 +914,7 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .child(spacer())
         .child(end);
     let fraction = state
-        .progress
+        .running_progress()
         .fraction_permille
         .map_or(0.0, |permille| f32::from(permille) / 1000.0)
         .clamp(0.0, 1.0);
@@ -1612,7 +1616,8 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     } else {
         bar = bar.child(spacer());
     }
-    let controls = open_id.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty();
+    let controls =
+        open_id.is_some() || s.run.input().is_some() || !s.transcript().rows().is_empty();
     if controls {
         let playing = s.listening.is_playing();
         let play_label = if playing {
@@ -1865,13 +1870,14 @@ pub(crate) fn strip_row_el(
         RunState::Cancelling { .. } => ("中止しています…", t.warning),
         RunState::Idle => ("待機中", t.ink_secondary),
     };
+    let view_progress = s.view_progress();
     let (decoded_text, total_text) = match state {
         RunState::Completed { summary, .. } => {
             let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
             (total.clone(), total)
         }
         _ => {
-            let times = progress_times(&s.progress);
+            let times = progress_times(&view_progress);
             match times.split_once(" / ") {
                 Some((decoded, total)) => (decoded.to_owned(), total.to_owned()),
                 None => (times, String::new()),
@@ -1885,8 +1891,7 @@ pub(crate) fn strip_row_el(
     };
     let fraction = match state {
         RunState::Completed { .. } => 1.0,
-        _ => s
-            .progress
+        _ => view_progress
             .fraction_permille
             .map_or(0.0, |permille| f32::from(permille) / 1000.0)
             .clamp(0.0, 1.0),
@@ -1929,7 +1934,7 @@ pub(crate) fn strip_row_el(
             .child(el().w_frac(fraction).h(2.0).fill(color(bar_fill))),
     );
     if matches!(state, RunState::Running(_))
-        && let Some(seconds) = s.progress.eta_seconds
+        && let Some(seconds) = view_progress.eta_seconds
     {
         strip = strip.child(
             text(fmt_eta(seconds))
@@ -1937,7 +1942,7 @@ pub(crate) fn strip_row_el(
                 .color(color(t.ink_secondary)),
         );
     }
-    let total = s.projection.rows().len();
+    let total = s.transcript().rows().len();
     let row_count = if s.speaker_filter.is_all() {
         format!("{total} 行")
     } else {

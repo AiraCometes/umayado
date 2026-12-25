@@ -967,12 +967,10 @@ impl UiState {
         if was_open {
             self.dispatch(UiAction::Close);
             self.open_session = None;
+            self.live.remove(id);
             self.recording_missing = false;
             self.session_notice = None;
             self.selected = None;
-            self.reached = SamplePos::ZERO;
-            self.settled = SamplePos::ZERO;
-            self.length = None;
         }
         self.flow.forget(&sidebar::session_widget_key(id));
         self.bump_shelf();

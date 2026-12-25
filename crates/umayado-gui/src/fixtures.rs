@@ -3,7 +3,6 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use umayado_core::{RATE, SamplePos};
-use umayado_ui_model::eta::ProgressSnapshot;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
 use umayado_ui_model::run::Failure;
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus};
@@ -333,7 +332,8 @@ impl UiState {
         self.session_notice = None;
         self.transient_error = None;
         self.selected = None;
-        self.last_progress_save = None;
+        self.live.clear();
+        self.job_sessions.clear();
         self.reset_transcript(Mode::Plain);
         let existing: Vec<SessionId> = self
             .sessions
@@ -575,21 +575,20 @@ impl UiState {
         self.open_session(id);
         let _ = self.run.handle(UiAction::Resume);
         let _ = self.run.handle(UiAction::WorkerEvent(WorkerEvent::Ready));
-        let length = self
+        let saved = self
             .sessions
             .sessions()
             .iter()
             .find(|stored| &stored.id == id)
-            .and_then(|stored| stored.session.length);
-        let reached = SamplePos::new(reached_s * u64::from(RATE));
-        self.reached = reached;
-        self.length = length;
-        self.progress = ProgressSnapshot {
-            fraction_permille: Some(percent.saturating_mul(10)),
-            decoded: reached,
-            total: length,
-            eta_seconds: Some(eta_s),
-        };
+            .map(|stored| stored.session.clone());
+        if saved.is_some()
+            && let Some(job) = self.run.state().active_job().map(|job| job.id())
+        {
+            self.job_sessions.insert(job, id.clone());
+        }
+        let _ = (reached_s, percent, eta_s);
+        self.live.remove(id);
+        self.refresh_shown();
         self.failure_hidden = true;
         self.bump_shelf();
         self.sync_shelf_focus();
@@ -613,6 +612,8 @@ impl UiState {
         }
         let _ = self.run.handle(UiAction::Close);
         self.open_session = None;
+        self.live.clear();
+        self.job_sessions.clear();
         self.recording_missing = false;
         self.session_notice = None;
         self.selected = None;

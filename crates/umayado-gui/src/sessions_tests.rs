@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use umayado_core::SamplePos;
+use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{
     HostCommand, JobPath, ModelChoice, ModelSelection, SkippedAudio, Summary, WorkerEvent,
@@ -384,7 +385,7 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
     assert_eq!(fresh.length, None, "progress was saved before ten seconds");
     assert_eq!(fresh.status, created.status);
 
-    state.last_progress_save = Some(Instant::now() - Duration::from_secs(11));
+    state.clock = Instant::now() - Duration::from_secs(11);
     state.dispatch(progress(32_000, Some(32_000)));
     state.flush_sessions();
     let saved = load_session(&root, &id);
@@ -398,7 +399,8 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
     );
     assert_eq!(saved.edited, created.edited);
 
-    state.last_progress_save = Some(Instant::now());
+    let now_ms = state.clock_ms();
+    state.live.get_mut(&id).unwrap().mark_saved(now_ms);
     state.dispatch(progress(40_000, Some(64_000)));
     state.dispatch(UiAction::Pause);
     state.flush_sessions();
@@ -524,7 +526,7 @@ fn open_paused_session_matches_live_rows_progress_and_last_row() {
         journal_exists: true,
     });
     state.flush_sessions();
-    let live_rows = state.projection.rows().to_vec();
+    let live_rows = state.transcript().rows().to_vec();
     let last_row = RowKey { region: 0, line: 0 };
     let before = load_session(&root, &id);
     state.selected = Some(last_row);
@@ -538,10 +540,10 @@ fn open_paused_session_matches_live_rows_progress_and_last_row() {
     let mut reopened = state_at(&root);
     reopened.open_session(&id);
     assert!(matches!(reopened.run.state(), RunState::Paused(_)));
-    assert_eq!(reopened.projection.rows(), live_rows.as_slice());
+    assert_eq!(reopened.transcript().rows(), live_rows.as_slice());
     assert_eq!(reopened.selected, Some(last_row));
-    assert_eq!(reopened.progress.decoded, SamplePos::new(32_000));
-    assert_eq!(reopened.progress.total, Some(SamplePos::new(48_000)));
+    assert_eq!(reopened.view_progress().decoded, SamplePos::new(32_000));
+    assert_eq!(reopened.view_progress().total, Some(SamplePos::new(48_000)));
     assert!(!reopened.recording_missing);
     assert_eq!(reopened.listen_path, Some(audio));
     assert_eq!(load_session(&root, &id).edited, edited);
@@ -596,14 +598,14 @@ fn open_done_session_shows_finished_rows_and_progress() {
         }
     );
     let rows: Vec<&str> = state
-        .projection
+        .transcript()
         .rows()
         .iter()
         .map(|row| row.text.as_str())
         .collect();
     assert_eq!(rows, ["前", "後"]);
-    assert!(state.projection.is_finished());
-    assert_eq!(state.progress.fraction_permille, Some(1_000));
+    assert!(state.transcript().is_finished());
+    assert_eq!(state.view_progress().fraction_permille, Some(1_000));
     assert_eq!(state.listen_path, Some(audio));
     assert!(!state.recording_missing);
 }
@@ -643,7 +645,7 @@ fn opened_failed_session_keeps_rows_shows_reason_and_retries_or_sets_up_again() 
             ..
         }
     ));
-    assert_eq!(runtime.state.projection.rows().len(), 1);
+    assert_eq!(runtime.state.transcript().rows().len(), 1);
     assert!(matches!(
         runtime.state.notice(),
         Some((Notice::Failure, ref message)) if message.contains("理由")
@@ -780,7 +782,7 @@ fn damaged_journal_shows_what_was_read_and_says_so() {
     let mut state = state_at(&root);
     state.open_session(&id);
     let rows: Vec<&str> = state
-        .projection
+        .transcript()
         .rows()
         .iter()
         .map(|row| row.text.as_str())
@@ -818,7 +820,7 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
     let mut state = state_with(host, &root);
     state.open_session(&id);
     state.wait_for_presence();
-    assert_eq!(state.projection.rows().len(), 1);
+    assert_eq!(state.transcript().rows().len(), 1);
     assert!(state.recording_missing);
     assert_eq!(
         playback_notice(&state),
@@ -1445,7 +1447,7 @@ fn with_speakers(mut session: Session) -> Session {
 
 fn texts(state: &UiState) -> Vec<String> {
     state
-        .projection
+        .transcript()
         .rows()
         .iter()
         .map(|row| row.text.clone())
@@ -1520,7 +1522,7 @@ fn a_replayed_resume_does_not_show_rows_twice() {
     assert_eq!(texts(&state), ["前", "後"]);
     finish_worker(&mut state, WorkerEvent::Paused, true);
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.projection.rows().len(), 2);
+    assert_eq!(state.transcript().rows().len(), 2);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
 }
 
@@ -1700,7 +1702,7 @@ fn published_txt_with_its_journal_opens_and_stores_as_finished() {
     state.open_session(&id);
     assert!(matches!(state.run.state(), RunState::Completed { .. }));
     assert_eq!(texts(&state), ["前", "後"]);
-    assert!(state.projection.is_finished());
+    assert!(state.transcript().is_finished());
     assert_eq!(state.notice(), None);
 }
 
@@ -1812,7 +1814,7 @@ fn cut_finished_journal_shows_remaining_rows_and_says_some_are_missing() {
     let mut state = state_at(&root);
     state.open_session(&id);
     assert_eq!(texts(&state), ["前"]);
-    assert!(state.projection.is_finished());
+    assert!(state.transcript().is_finished());
     assert!(matches!(
         state.notice(),
         Some((Notice::Session, ref message)) if message.contains("欠け")
@@ -2185,4 +2187,98 @@ fn repairing_a_published_session_keeps_its_stored_label_when_labels_are_unreadab
             "{operation}"
         );
     }
+}
+
+#[test]
+fn rows_of_a_running_session_never_reach_another_session_in_view() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio_a = write_audio(temp.path(), "A.wav");
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let library = open_library(&root);
+    let session_b = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio_b,
+        temp.path(),
+        1_700_000_000_000,
+    );
+    let id_b = library.create(session_b.clone()).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "Bの行");
+    fixture.write(&library.journal_path(&id_b));
+
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio_a);
+    let id_a = state.open_session.clone().expect("session A");
+    state.dispatch(region_heard(0, 16_000, "Aの行1"));
+    assert_eq!(texts(&state), ["Aの行1"]);
+
+    let loaded = state.load_transcript(&id_b, &session_b);
+    state.open_session = Some(id_b.clone());
+    state.read = loaded.projection;
+    state.refresh_shown();
+    assert_eq!(texts(&state), ["Bの行"]);
+
+    state.dispatch(region_heard(16_000, 32_000, "Aの行2"));
+    assert_eq!(texts(&state), ["Bの行"]);
+    assert_eq!(
+        state
+            .live
+            .get(&id_a)
+            .expect("live A")
+            .transcript()
+            .rows()
+            .len(),
+        2
+    );
+
+    state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(Summary {
+        lines: 2,
+        length: SamplePos::new(32_000),
+        skipped: None,
+    })));
+    state.dispatch(UiAction::WorkerExited {
+        code: Some(0),
+        journal_exists: true,
+    });
+    assert_eq!(texts(&state), ["Bの行"]);
+    assert!(state.live.is_empty());
+    state.flush_sessions();
+    assert_eq!(
+        load_session(&root, &id_a).status,
+        SessionStatus::Done {
+            lines: 2,
+            length: SamplePos::new(32_000),
+            skipped: None,
+        }
+    );
+}
+
+#[test]
+fn a_finished_job_hands_its_rows_to_the_view_of_its_own_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session.clone().expect("session id");
+    let journal = state.sessions.journal_path(&id).expect("journal path");
+    fs::write(&journal, b"journal").unwrap();
+    state.dispatch(region_heard(0, 16_000, "引き継ぐ行"));
+    state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(Summary {
+        lines: 1,
+        length: SamplePos::new(16_000),
+        skipped: None,
+    })));
+    state.dispatch(UiAction::WorkerExited {
+        code: Some(0),
+        journal_exists: true,
+    });
+    assert!(state.live.is_empty());
+    assert_eq!(texts(&state), ["引き継ぐ行"]);
+    assert_eq!(state.read.rows().len(), 1);
+    assert_eq!(state.transcript().rows()[0].text, "引き継ぐ行");
 }

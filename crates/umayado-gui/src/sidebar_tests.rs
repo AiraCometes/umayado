@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rune::{Key, KeyEvent, Mods, Runtime};
+use umayado_ui_model::eta::Progress;
 use umayado_ui_model::session::LabelError;
 
 use super::*;
@@ -118,7 +119,7 @@ fn clicking_a_row_opens_it_and_marks_it_selected_in_the_listbox() {
     assert_eq!(
         runtime
             .state
-            .projection
+            .transcript()
             .rows()
             .first()
             .map(|row| row.text.as_str()),
@@ -459,7 +460,7 @@ fn closing_saves_the_top_row_when_away_from_selection_and_reopening_restores_bot
     let id = id_named(&runtime, "2026-12-08_座談会_街の本屋");
     runtime.update(|_, tx| tx.scroll_to_y("transcript", 900.0));
     settle(&mut runtime, 6);
-    let rows = runtime.state.projection.rows().to_vec();
+    let rows = runtime.state.transcript().rows().to_vec();
     let shown = runtime.state.shown.clone();
     let top_index = runtime.state.visible.start;
     assert!(top_index > 0, "transcript did not scroll");
@@ -488,7 +489,7 @@ fn closing_saves_the_top_row_when_away_from_selection_and_reopening_restores_bot
     assert_eq!(runtime.state.selected, Some(selected_row));
     let (offset, _) = transcript_scroll(&runtime);
     assert!(offset > 20.0, "scroll place was not restored: {offset}");
-    let rows = runtime.state.projection.rows();
+    let rows = runtime.state.transcript().rows();
     let visible = runtime.state.visible.clone();
     assert_eq!(
         visible.start, top_index,
@@ -716,7 +717,7 @@ fn closing_saves_the_selected_row_alone_when_it_is_on_screen() {
     let id = id_named(&runtime, "2026-12-08_座談会_街の本屋");
     runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
     settle(&mut runtime, 6);
-    let row = runtime.state.projection.rows()[0].id;
+    let row = runtime.state.transcript().rows()[0].id;
     runtime.update(|state, _| state.selected = Some(row));
     runtime.update(|state, tx| state.new_recording(tx));
     settle(&mut runtime, 4);
@@ -2654,7 +2655,7 @@ fn archiving_the_open_session_keeps_it_open_and_running_cannot_archive() {
     assert!(
         runtime
             .state
-            .projection
+            .transcript()
             .rows()
             .first()
             .is_some_and(|row| !row.text.is_empty())
