@@ -3453,3 +3453,259 @@ fn a_failed_bookkeeping_save_elsewhere_does_not_hold_the_queue_or_clear_its_noti
     state.flush_sessions();
     assert!(state.sessions.error().is_none());
 }
+
+fn setup_output_name(state: &UiState) -> String {
+    state
+        .setup_output()
+        .and_then(|output| output.as_path().file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[test]
+fn setup_numbers_a_taken_txt_name_and_waits_for_waiting_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    fs::write(temp.path().join("会議.txt"), "既存").unwrap();
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.pick_file(audio.clone());
+    assert_eq!(state.output_name_edit.text, "会議 (2).txt");
+    assert_eq!(setup_output_name(&state), "会議 (2).txt");
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "meeting.wav");
+    let library = open_library(&root);
+    let mut waiting = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    waiting.output = temp
+        .path()
+        .join("MEETING.TXT")
+        .to_string_lossy()
+        .into_owned();
+    let waiting = library.create(waiting).unwrap();
+    library.save_queue(std::slice::from_ref(&waiting)).unwrap();
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.pick_file(audio);
+    assert_eq!(state.output_name_edit.text, "meeting (2).txt");
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut done = stored_session(
+        SessionStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    done.output = temp.path().join("会議.txt").to_string_lossy().into_owned();
+    library.create(done).unwrap();
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.pick_file(audio);
+    assert_eq!(state.output_name_edit.text, "会議.txt");
+}
+
+#[test]
+fn starting_the_same_recording_three_times_numbers_each_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    let (_selection, models) = state.ready_selection().unwrap();
+    state.remember_models(&models);
+    for expected in ["会議.txt", "会議 (2).txt", "会議 (3).txt"] {
+        state.pick_file(audio.clone());
+        assert_eq!(state.output_name_edit.text, expected);
+        state.start_job();
+    }
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    assert_eq!(state.jobs.running().len(), 1);
+    assert_eq!(state.jobs.waiting().len(), 2);
+    let mut outputs: Vec<String> = open_library(&root)
+        .list()
+        .unwrap()
+        .sessions
+        .iter()
+        .map(|stored| {
+            Path::new(&stored.session.output)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    outputs.sort();
+    assert_eq!(outputs, ["会議 (2).txt", "会議 (3).txt", "会議.txt"]);
+}
+
+#[test]
+fn start_checks_again_for_a_name_taken_after_choosing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    let (_selection, models) = state.ready_selection().unwrap();
+    state.remember_models(&models);
+    state.pick_file(audio);
+    assert_eq!(state.output_name_edit.text, "会議.txt");
+    fs::write(temp.path().join("会議.txt"), "後から").unwrap();
+    let mut tx = Tx::default();
+    state.start_from_panel(&mut tx);
+    let id = state.open_session_id().cloned().unwrap();
+    state.flush_sessions();
+    let saved = load_session(&root, &id);
+    assert_eq!(
+        Path::new(&saved.output)
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        "会議 (2).txt"
+    );
+    assert_eq!(
+        Path::new(&shared.lock().unwrap().specs[0].output.as_path())
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        "会議 (2).txt"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("会議.txt")).unwrap(),
+        "後から"
+    );
+}
+
+#[test]
+fn typing_a_taken_name_does_not_renumber_under_the_cursor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    fs::write(temp.path().join("会議.txt"), "既存").unwrap();
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.pick_file(audio);
+    assert_eq!(state.output_name_edit.text, "会議 (2).txt");
+    state.output_name_edit.replace_text("会議.txt");
+    assert!(state.poll(Instant::now(), &mut Tx::default()));
+    assert_eq!(state.output_name_edit.text, "会議.txt");
+    assert_eq!(setup_output_name(&state), "会議.txt");
+}
+
+#[test]
+fn setting_again_and_redo_do_not_count_their_own_session_as_holder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut failed = stored_session(
+        SessionStatus::Failed {
+            failure: Failure::Refused("理由".to_owned()),
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    failed.output = temp.path().join("会議.txt").to_string_lossy().into_owned();
+    let id = library.create(failed).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "途中");
+    fixture.write(&library.journal_path(&id));
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_session(&id);
+    assert!(!state.shows_workbench());
+    state.setup_again();
+    assert!(state.shows_workbench());
+    assert_eq!(setup_output_name(&state), "会議.txt");
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut failed = stored_session(
+        SessionStatus::Failed {
+            failure: Failure::Refused("理由".to_owned()),
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    failed.output = temp.path().join("会議.txt").to_string_lossy().into_owned();
+    let id = library.create(failed).unwrap();
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_session(&id);
+    assert!(state.shows_workbench());
+    assert_eq!(setup_output_name(&state), "会議.txt");
+    let mut tx = Tx::default();
+    state.start_from_panel(&mut tx);
+    assert_eq!(state.open_session_id(), Some(&id));
+    state.flush_sessions();
+    assert_eq!(
+        Path::new(&load_session(&root, &id).output)
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        "会議.txt"
+    );
+    assert_eq!(open_library(&root).list().unwrap().sessions.len(), 1);
+}
+
+#[test]
+fn resuming_a_session_keeps_its_output_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    fs::write(temp.path().join("会議.txt"), "既存").unwrap();
+    let library = open_library(&root);
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    session.output = temp.path().join("会議.txt").to_string_lossy().into_owned();
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "途中");
+    fixture.write(&library.journal_path(&id));
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_session(&id);
+    state.resume_view();
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    assert_eq!(
+        Path::new(shared.lock().unwrap().specs[0].output.as_path())
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        "会議.txt"
+    );
+}

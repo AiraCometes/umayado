@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -285,6 +286,7 @@ fn setting_the_output_clears_output_notices_and_leaves_other_notices() {
             output: path("会議.txt"),
         }),
         redo: None,
+        excluded: None,
         problem: Some(Problem::NoInput),
     };
     no_input.set_output(PathBuf::from("別名.txt"));
@@ -384,8 +386,101 @@ fn a_job_spec_comes_from_the_saved_session_and_its_journal() {
     );
 }
 
+#[test]
+fn free_output_names_number_taken_names_and_reuse_gaps() {
+    let dir = Path::new("保存先");
+    let wanted = dir.join("会議.txt");
+    assert_eq!(free_output_name(&wanted, |_| false), wanted);
+
+    let taken: BTreeSet<PathBuf> = [
+        wanted.clone(),
+        dir.join("会議 (2).txt"),
+        dir.join("会議 (4).txt"),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        free_output_name(&wanted, |path| taken.contains(path)),
+        dir.join("会議 (3).txt")
+    );
+
+    let numbered = dir.join("会議 (2).txt");
+    let taken: BTreeSet<PathBuf> = [numbered.clone(), dir.join("会議 (3).txt")]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        free_output_name(&numbered, |path| taken.contains(path)),
+        dir.join("会議 (4).txt")
+    );
+
+    let later = dir.join("会議 (5).txt");
+    let taken: BTreeSet<PathBuf> = [later.clone()].into_iter().collect();
+    assert_eq!(
+        free_output_name(&later, |path| taken.contains(path)),
+        dir.join("会議 (2).txt")
+    );
+}
+
+#[test]
+fn free_output_name_shortens_the_stem_never_the_number_at_the_limit() {
+    let dir = Path::new("保存先");
+    let wanted = dir.join(format!("{}.txt", "a".repeat(246)));
+    assert_eq!(
+        compose_output_path(
+            dir,
+            wanted.file_name().and_then(|name| name.to_str()).unwrap()
+        ),
+        Ok(wanted.clone())
+    );
+    let taken = wanted.clone();
+    let result = free_output_name(&wanted, |path| path == taken);
+    let name = result.file_name().and_then(|name| name.to_str()).unwrap();
+    assert_eq!(name.encode_utf16().count(), 250);
+    assert!(name.ends_with(" (2).txt"));
+    assert_eq!(compose_output_path(dir, name), Ok(result.clone()));
+    assert_eq!(result.parent(), wanted.parent());
+}
+
 proptest! {
     #![proptest_config(crate::test_config())]
+
+    #[test]
+    fn free_output_name_is_free_valid_and_keeps_folder_and_extension(
+        stem in proptest::collection::vec(proptest::char::range('a', 'z'), 1..16)
+            .prop_map(|chars| chars.into_iter().collect::<String>())
+            .prop_filter("unreserved device name", |stem| !is_reserved_device_name(stem)),
+        extension in prop_oneof![Just("txt"), Just("log"), Just("md")],
+        wanted_taken in any::<bool>(),
+        blocked in proptest::collection::vec(2_u64..=7, 0..6),
+    ) {
+        let dir = Path::new("保存先");
+        let wanted = dir.join(format!("{stem}.{extension}"));
+        let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
+        if wanted_taken {
+            taken.insert(wanted.clone());
+            for number in &blocked {
+                taken.insert(dir.join(format!("{stem} ({number}).{extension}")));
+            }
+        }
+        let result = free_output_name(&wanted, |path| taken.contains(path));
+        prop_assert!(!taken.contains(&result));
+        prop_assert_eq!(result.parent(), wanted.parent());
+        prop_assert_eq!(result.extension(), wanted.extension());
+        let name = result.file_name().and_then(|name| name.to_str()).unwrap();
+        prop_assert_eq!(compose_output_path(dir, name), Ok(result.clone()));
+        if !wanted_taken {
+            prop_assert_eq!(result, wanted);
+        } else {
+            let mut number = 2_u64;
+            while blocked.contains(&number) {
+                number += 1;
+            }
+            prop_assert_eq!(
+                result,
+                dir.join(format!("{stem} ({number}).{extension}"))
+            );
+        }
+    }
 
     #[test]
     fn any_output_name_is_either_refused_or_a_plain_child_name(

@@ -13,6 +13,37 @@ use umayado_ui_model::shelf::{SessionState, Work, work_line};
 use super::*;
 
 impl UiState {
+    pub(crate) fn free_output_for(&self, wanted: &Path, redo: Option<&SessionId>) -> PathBuf {
+        let folder = wanted
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let files: HashSet<String> = std::fs::read_dir(&folder)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .map(|name| name.to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let compare_key = |path: &Path| path.to_string_lossy().replace('\\', "/").to_lowercase();
+        free_output_name(wanted, |candidate| {
+            let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+                return true;
+            };
+            if files.contains(&name.to_lowercase()) {
+                return true;
+            }
+            let key = compare_key(candidate);
+            self.sessions.sessions().iter().any(|stored| {
+                Some(&stored.id) != redo
+                    && !matches!(stored.session.status, SessionStatus::Done { .. })
+                    && compare_key(Path::new(&stored.session.output)) == key
+            })
+        })
+    }
+
     pub(crate) fn saved_session(&self, id: &SessionId) -> Option<&Session> {
         self.sessions
             .sessions()
@@ -675,7 +706,15 @@ impl UiState {
             Some(id.clone())
         };
         self.save_last_viewed_row(Some(&id));
-        let draft = Draft::from_job(&spec, redo);
+        let mut draft = Draft::from_job(&spec, redo);
+        draft.set_excluded(Some(id.clone()));
+        if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
+            let excluded = draft.excluded_holder().cloned();
+            let free = self.free_output_for(&output, excluded.as_ref());
+            if free != output {
+                draft.set_output(free);
+            }
+        }
         self.view = InView::Setup {
             draft,
             back: Some(id),
@@ -768,9 +807,23 @@ impl UiState {
             return;
         };
         let recording = input.as_path().to_string_lossy().into_owned();
-        let output_text = output.as_path().to_string_lossy().into_owned();
         let redo = self.view.draft().and_then(|draft| draft.redo().cloned());
-        let reuse = redo.filter(|id| self.is_reusable_failed(id));
+        let reuse = redo.clone().filter(|id| self.is_reusable_failed(id));
+        let excluded = self
+            .view
+            .draft()
+            .and_then(|draft| draft.excluded_holder().cloned());
+        let output = self.free_output_for(output.as_path(), excluded.as_ref());
+        if self
+            .setup_output()
+            .is_some_and(|shown| shown.as_path() != output.as_path())
+        {
+            if let Some(draft) = self.view.draft_mut() {
+                draft.set_output(output.clone());
+            }
+            self.set_output_name(display_file_name(&output));
+        }
+        let output_text = output.to_string_lossy().into_owned();
         let (id, saved) = match reuse {
             Some(id) => {
                 let update = self.sessions.update_now(&id, |session| {

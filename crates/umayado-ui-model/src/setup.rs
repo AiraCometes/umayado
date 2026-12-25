@@ -65,6 +65,66 @@ pub fn compose_output_path(dir: &Path, file_name: &str) -> Result<PathBuf, Outpu
     Ok(dir.join(trimmed))
 }
 
+/// Returns `wanted`, or the lowest free `wanted (n)` name from 2, without
+/// changing its folder or extension. A name near the Windows length limit
+/// loses characters from its stem, never the number.
+#[must_use]
+pub fn free_output_name(wanted: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    if !taken(wanted) {
+        return wanted.to_path_buf();
+    }
+    let Some(file_name) = wanted.file_name().and_then(|name| name.to_str()) else {
+        return wanted.to_path_buf();
+    };
+    let path = Path::new(file_name);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map_or_else(String::new, |ext| format!(".{ext}"));
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file_name);
+    let base = without_number_suffix(stem);
+    let mut number = 2_u64;
+    loop {
+        let suffix = format!(" ({number})");
+        let budget = MAX_OUTPUT_NAME_UTF16
+            .saturating_sub(suffix.encode_utf16().count() + extension.encode_utf16().count());
+        let mut fitted = String::new();
+        let mut used = 0_usize;
+        for ch in base.chars() {
+            let width = ch.len_utf16();
+            if used + width > budget {
+                break;
+            }
+            fitted.push(ch);
+            used += width;
+        }
+        let candidate = wanted.with_file_name(format!("{fitted}{suffix}{extension}"));
+        if !taken(&candidate) {
+            return candidate;
+        }
+        number = number.saturating_add(1);
+    }
+}
+
+fn without_number_suffix(stem: &str) -> &str {
+    let Some(open) = stem.rfind(" (") else {
+        return stem;
+    };
+    let Some(digits) = stem[open + 2..].strip_suffix(')') else {
+        return stem;
+    };
+    if open == 0 || digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return stem;
+    }
+    let Ok(number) = digits.parse::<u64>() else {
+        return stem;
+    };
+    if number >= 2 { &stem[..open] } else { stem }
+}
+
 fn is_reserved_device_name(name: &str) -> bool {
     let (stem, _) = name.split_once('.').unwrap_or((name, ""));
     let stem = stem.trim_end().to_ascii_uppercase();
@@ -115,6 +175,7 @@ struct ChosenPaths {
 pub struct Draft {
     chosen: Option<ChosenPaths>,
     redo: Option<SessionId>,
+    excluded: Option<SessionId>,
     problem: Option<Problem>,
 }
 
@@ -132,6 +193,7 @@ impl Draft {
                 output: spec.output.clone(),
             }),
             redo,
+            excluded: None,
             problem: None,
         }
     }
@@ -199,6 +261,15 @@ impl Draft {
 
     pub fn set_redo(&mut self, redo: Option<SessionId>) {
         self.redo = redo;
+    }
+
+    pub fn set_excluded(&mut self, excluded: Option<SessionId>) {
+        self.excluded = excluded;
+    }
+
+    #[must_use]
+    pub fn excluded_holder(&self) -> Option<&SessionId> {
+        self.excluded.as_ref().or(self.redo.as_ref())
     }
 
     pub fn dismiss(&mut self) {

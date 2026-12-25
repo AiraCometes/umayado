@@ -36,7 +36,7 @@ use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
-use umayado_ui_model::setup::{Draft, Problem, compose_output_path, job_spec};
+use umayado_ui_model::setup::{Draft, Problem, compose_output_path, free_output_name, job_spec};
 use umayado_ui_model::shelf::{LocalTime, RowEnd, Shelf, ShelfData, ShelfSession, ShelfView};
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
@@ -1566,6 +1566,13 @@ impl UiState {
                 self.save_last_viewed_row(Some(id));
             }
             draft.set_redo(redo);
+            if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
+                let excluded = draft.excluded_holder().cloned();
+                let free = self.free_output_for(&output, excluded.as_ref());
+                if free != output {
+                    draft.set_output(free);
+                }
+            }
             self.view = InView::Setup { draft, back };
             self.output_name_error = None;
             self.reset_transcript(Mode::Plain);
@@ -2294,10 +2301,17 @@ impl UiState {
             let setup_view = open_setup_for_failure && failed_without_journal;
             self.read = loaded.projection;
             if setup_view {
-                let draft = Draft::from_job(
+                let mut draft = Draft::from_job(
                     &job_spec(&session, journal, umayado::app::worker_threads()),
                     Some(id.clone()),
                 );
+                if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
+                    let excluded = draft.excluded_holder().cloned();
+                    let free = self.free_output_for(&output, excluded.as_ref());
+                    if free != output {
+                        draft.set_output(free);
+                    }
+                }
                 self.view = InView::Setup {
                     draft,
                     back: Some(id.clone()),
