@@ -3709,3 +3709,217 @@ fn resuming_a_session_keeps_its_output_name() {
         "会議.txt"
     );
 }
+
+#[test]
+fn at_once_control_raises_spawns_lowers_without_stopping_and_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio_a = write_audio(temp.path(), "A.wav");
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let settings_path = temp.path().join("settings.txt");
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.settings_path = Some(settings_path.clone());
+    state.install_demo_models(demo_data::demo_catalog());
+    let (_selection, models) = state.ready_selection().unwrap();
+    state.remember_models(&models);
+    state.pick_file(audio_a);
+    state.start_job();
+    state.pick_file(audio_b);
+    state.start_job();
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    assert_eq!(state.jobs.waiting().len(), 1);
+    state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "transcript-settings").is_some());
+    assert_eq!(
+        element(&runtime, "at-once-value")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("1 件")
+    );
+    assert!(element(&runtime, "at-once-dec").unwrap().disabled);
+    assert!(!element(&runtime, "at-once-inc").unwrap().disabled);
+    assert!(runtime.elements().iter().any(|element| {
+        element.text.as_deref()
+            == Some(
+                "増やすと 1 件ごとの処理は遅くなり、メモリは件数の分だけ使います。減らしても、動いている文字起こしは止まりません。",
+            )
+    }));
+
+    runtime.click("at-once-inc");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.settings.job.at_once.get(), 2);
+    assert_eq!(shared.lock().unwrap().specs.len(), 2);
+    assert!(runtime.state.jobs.waiting().is_empty());
+    assert_eq!(runtime.state.jobs.running().len(), 2);
+    assert_eq!(
+        settings_file::load(&settings_path)
+            .unwrap()
+            .job
+            .at_once
+            .get(),
+        2
+    );
+    assert_eq!(
+        element(&runtime, "at-once-value")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("2 件")
+    );
+
+    runtime.click("at-once-dec");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.settings.job.at_once.get(), 1);
+    assert_eq!(shared.lock().unwrap().specs.len(), 2);
+    assert_eq!(runtime.state.jobs.running().len(), 2);
+    assert_eq!(
+        settings_file::load(&settings_path)
+            .unwrap()
+            .job
+            .at_once
+            .get(),
+        1
+    );
+
+    for _ in 0..7 {
+        runtime.click("at-once-inc");
+        settle(&mut runtime, 2);
+    }
+    assert_eq!(runtime.state.settings.job.at_once.get(), 8);
+    assert_eq!(
+        element(&runtime, "at-once-value")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("8 件")
+    );
+    assert!(element(&runtime, "at-once-inc").unwrap().disabled);
+    assert!(!element(&runtime, "at-once-dec").unwrap().disabled);
+    assert_eq!(
+        settings_file::load(&settings_path)
+            .unwrap()
+            .job
+            .at_once
+            .get(),
+        8
+    );
+}
+
+#[test]
+fn at_once_control_starts_nothing_on_a_held_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let settings_path = temp.path().join("settings.txt");
+    let library = open_library(&root);
+    let waiting = library
+        .create(stored_session(
+            SessionStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            10,
+        ))
+        .unwrap();
+    library.save_queue(std::slice::from_ref(&waiting)).unwrap();
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.settings_path = Some(settings_path.clone());
+    state.install_demo_models(demo_data::demo_catalog());
+    state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle(&mut runtime, 4);
+    assert!(runtime.state.jobs.is_held());
+    runtime.click("at-once-inc");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.settings.job.at_once.get(), 2);
+    assert!(shared.lock().unwrap().specs.is_empty());
+    assert!(runtime.state.jobs.is_held());
+    assert_eq!(runtime.state.jobs.waiting(), std::slice::from_ref(&waiting));
+    assert_eq!(
+        settings_file::load(&settings_path)
+            .unwrap()
+            .job
+            .at_once
+            .get(),
+        2
+    );
+}
+
+#[test]
+fn at_once_applies_when_saving_settings_fails_and_shows_the_settings_notice() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio_a = write_audio(temp.path(), "A.wav");
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let blocker = temp.path().join("blocker");
+    fs::write(&blocker, b"not a folder").unwrap();
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.settings_path = Some(blocker.join("settings.txt"));
+    state.install_demo_models(demo_data::demo_catalog());
+    let (_selection, models) = state.ready_selection().unwrap();
+    state.remember_models(&models);
+    state.pick_file(audio_a);
+    state.start_job();
+    state.pick_file(audio_b);
+    state.start_job();
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle(&mut runtime, 4);
+    runtime.click("at-once-inc");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.settings.job.at_once.get(), 2);
+    assert_eq!(shared.lock().unwrap().specs.len(), 2);
+    assert!(matches!(
+        runtime.state.notice(),
+        Some((Notice::Settings, ref message))
+            if message.contains("設定を保存できませんでした")
+    ));
+}
+
+#[test]
+fn pausing_changing_the_number_and_resuming_keeps_the_saved_threads() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    session.threads = Some(std::num::NonZeroU32::new(2).unwrap());
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.write(&library.journal_path(&id));
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_session(&id);
+    state.resume_view();
+    let first_threads = shared.lock().unwrap().specs[0].threads;
+    let job = job_of_session(&state, &id).unwrap();
+    state.pause_view();
+    state.worker_event(job, WorkerEvent::Paused);
+    state.worker_exited(job, Some(0));
+    assert!(state.jobs.running().is_empty());
+    state.set_at_once(Limit::new(2).unwrap());
+    state.resume_view();
+    let specs = shared.lock().unwrap();
+    assert_eq!(specs.specs.len(), 2);
+    assert_eq!(specs.specs[1].threads, first_threads);
+    assert_eq!(
+        specs.specs[1].threads,
+        std::num::NonZeroU32::new(2).unwrap()
+    );
+}

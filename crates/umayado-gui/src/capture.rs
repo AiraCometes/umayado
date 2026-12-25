@@ -190,6 +190,41 @@ fn run_capture(
 
     update(handle, |state| {
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_completed_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w17-settings-transcript-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(170);
+    shot(handle, out_dir, "w18-settings-transcript-dark-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(190);
+    shot(handle, out_dir, "w19-settings-transcript-light-640x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(170);
+    shot(handle, out_dir, "w20-settings-transcript-dark-640x700.png")?;
+    resize(window, 1000.0, 700.0);
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.set_drag_hover(false);
     });
     settle(120);

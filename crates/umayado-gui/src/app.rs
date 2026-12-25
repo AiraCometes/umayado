@@ -169,6 +169,7 @@ struct LoadedTranscript {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
+    Transcript,
     Appearance,
     Controls,
     Models,
@@ -1397,7 +1398,9 @@ impl UiState {
 
     fn install_demo_models(&mut self, catalog: demo_data::DemoCatalog) {
         let options = demo_model_options(catalog);
+        let at_once = self.settings.job.at_once;
         self.settings.job = demo_job(&options);
+        self.settings.job.at_once = at_once;
         self.models_scan = Ok(options);
         self.unusable_models.clear();
         self.demo_models = true;
@@ -2608,6 +2611,16 @@ impl UiState {
             self.settings.jk_direction = direction;
             self.persist_settings();
         }
+    }
+
+    pub(crate) fn set_at_once(&mut self, limit: umayado_ui_model::settings::Limit) {
+        if self.settings.job.at_once == limit {
+            return;
+        }
+        self.settings.job.at_once = limit;
+        let effects = self.jobs.set_limit(limit);
+        self.apply_effects(effects);
+        self.persist_settings();
     }
 
     fn choose_model(&mut self, slot: Slot, id: &str) {
@@ -4542,6 +4555,78 @@ fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         )
 }
 
+fn transcript_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let at_once = s.settings.job.at_once;
+    let count = at_once.get();
+    let dec = if count > usize::from(umayado_ui_model::settings::Limit::MIN) {
+        step_button("at-once-dec", "同時に進める数を減らす", "-", &t, resolved).on_press(
+            |state: &mut UiState| {
+                let next = state.settings.job.at_once.step(-1);
+                state.set_at_once(next);
+            },
+        )
+    } else {
+        step_button("at-once-dec", "同時に進める数を減らす", "-", &t, resolved)
+            .cursor(Cursor::Default)
+            .aria_disabled(true)
+            .opacity(0.45)
+    };
+    let inc = if count < usize::from(umayado_ui_model::settings::Limit::MAX) {
+        step_button("at-once-inc", "同時に進める数を増やす", "+", &t, resolved).on_press(
+            |state: &mut UiState| {
+                let next = state.settings.job.at_once.step(1);
+                state.set_at_once(next);
+            },
+        )
+    } else {
+        step_button("at-once-inc", "同時に進める数を増やす", "+", &t, resolved)
+            .cursor(Cursor::Default)
+            .aria_disabled(true)
+            .opacity(0.45)
+    };
+    let control = row()
+        .key("at-once-control")
+        .items_center()
+        .gap(8.0)
+        .child(dec)
+        .child(
+            text(format!("{count} 件"))
+                .key("at-once-value")
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(color(t.ink_primary))
+                .w(52.0)
+                .align(Align::Center),
+        )
+        .child(inc);
+    col()
+        .key("transcript-settings")
+        .w_full()
+        .padding(28.0)
+        .child(
+            col()
+                .key("transcript-heading")
+                .w_full()
+                .gap(4.0)
+                .pb(14.0)
+                .child(
+                    text("文字起こし")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(color(t.ink_primary)),
+                ),
+        )
+        .child(settings_row("同時に進める数", "at-once-row", control, &t))
+        .child(
+            text("増やすと 1 件ごとの処理は遅くなり、メモリは件数の分だけ使います。減らしても、動いている文字起こしは止まりません。")
+                .key("at-once-note")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .pt(10.0)
+                .wrap(),
+        )
+}
+
 fn controls_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let options = [
@@ -5639,6 +5724,18 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
         .border_sides([0.0, 1.0, 0.0, 0.0], color(t.border_subtle))
         .child(
             nav_option(
+                "settings-nav-transcript",
+                "文字起こし",
+                section == SettingsSection::Transcript,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+            }),
+        )
+        .child(
+            nav_option(
                 "settings-nav-appearance",
                 "表示とフォント",
                 section == SettingsSection::Appearance,
@@ -5678,6 +5775,7 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
 fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsSection) -> El {
     let t = resolved.tokens;
     let content = match section {
+        SettingsSection::Transcript => transcript_settings_el(s, resolved),
         SettingsSection::Appearance => appearance_settings_el(s, resolved),
         SettingsSection::Controls => controls_settings_el(s, resolved),
         SettingsSection::Models => models_settings_el(s, resolved),
