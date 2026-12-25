@@ -5,8 +5,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use umayado_ui_model::projection::{Mode, TranscriptProjection};
 use umayado_ui_model::record::{
-    LabelError, LabelId, Labels, Record, RecordError, RecordId, RecordIdError,
+    LabelError, LabelId, Labels, Record, RecordError, RecordId, RecordIdError, RecordStatus,
 };
 
 const RECORDS_DIR: &str = "records";
@@ -512,9 +513,25 @@ impl Library {
 
     pub fn load(&self, id: &RecordId) -> Result<Record, LibraryError> {
         let mut record = self.load_record_raw(id)?;
+        if record_may_be_published(&self.record_dir(id), &record)
+            && let Some(reconciled) = self.reconcile_published(id)
+        {
+            record = reconciled;
+        }
         let labels = self.read_labels_view()?.labels;
         record.label = labels.resolve(&record.label);
         Ok(record)
+    }
+
+    fn reconcile_published(&self, id: &RecordId) -> Option<Record> {
+        let dir = self.record_dir(id);
+        let _lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK)).ok()?;
+        let mut record = read_record_at(&self.record_file(id)).ok()?;
+        if !apply_published(&dir, &mut record) {
+            return None;
+        }
+        let _ = write_atomic(&self.record_file(id), record.encode().as_bytes());
+        Some(record)
     }
 
     pub fn update<F>(&self, id: &RecordId, change: F) -> Result<Record, LibraryError>
@@ -542,6 +559,7 @@ impl Library {
             Err(error) => return Err(error.into()),
         };
         let mut record = self.load_record_raw(id)?;
+        apply_published(&dir, &mut record);
         change(&mut record);
         write_atomic(&self.record_file(id), record.encode().as_bytes())?;
         let mut visible = record;
@@ -654,6 +672,12 @@ impl Library {
             };
             match read_record_at(&self.record_file(&id)) {
                 Ok(mut record) => {
+                    let dir = self.record_dir(&id);
+                    if record_may_be_published(&dir, &record)
+                        && let Some(reconciled) = self.reconcile_published(&id)
+                    {
+                        record = reconciled;
+                    }
                     record.label = labels.resolve(&record.label);
                     records.push(StoredRecord { id, record });
                 }
@@ -726,6 +750,60 @@ fn read_record_at(path: &Path) -> Result<Record, ReadError> {
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| ReadError::Record(RecordError::Damaged))?;
     Record::decode(text).map_err(ReadError::Record)
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+fn record_may_be_published(dir: &Path, record: &Record) -> bool {
+    matches!(record.status, RecordStatus::Interrupted { .. })
+        && is_regular_file(Path::new(&record.output))
+        && is_regular_file(&dir.join(JOURNAL_FILE))
+}
+
+fn apply_published(dir: &Path, record: &mut Record) -> bool {
+    if !record_may_be_published(dir, record) {
+        return false;
+    }
+    let Ok(recognised) = umayado::read_recognition(&dir.join(JOURNAL_FILE)) else {
+        return false;
+    };
+    let Some(ending) = recognised.ending else {
+        return false;
+    };
+    let mode = if record.models.diarization.is_some() {
+        Mode::Diarized
+    } else {
+        Mode::Plain
+    };
+    let mut projection = TranscriptProjection::new(mode);
+    projection.ingest(recognised.facts);
+    if !projection.is_finished() {
+        return false;
+    }
+    let Ok(lines) = u64::try_from(projection.rows().len()) else {
+        return false;
+    };
+    if lines != ending.lines {
+        return false;
+    }
+    let Some(rendered) = projection.render_final_txt() else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(Path::new(&record.output)) else {
+        return false;
+    };
+    if bytes != rendered.as_bytes() {
+        return false;
+    }
+    record.status = RecordStatus::Done {
+        lines: ending.lines,
+        length: ending.length,
+        skipped: ending.skipped,
+    };
+    record.length = Some(ending.length);
+    true
 }
 
 fn journal_busy(path: &Path) -> Result<bool, LibraryError> {
