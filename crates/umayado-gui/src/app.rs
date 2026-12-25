@@ -67,53 +67,6 @@ use dialogs::{DialogKind, DialogState};
 use menus::{MenuAnchor, PopupMenuState};
 use undo::UndoNote;
 
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(crate) enum UiAction {
-    WorkerEvent {
-        job: JobId,
-        event: umayado_ui_model::protocol::WorkerEvent,
-    },
-    WorkerExited {
-        job: JobId,
-        code: Option<i32>,
-        journal_exists: bool,
-    },
-    CancelTimedOut(JobId),
-    Pause,
-    Resume,
-    Cancel,
-    SetupAgain,
-    PickFile(std::path::PathBuf),
-    DropFiles(Vec<std::path::PathBuf>),
-    DismissBanner,
-}
-
-#[cfg(test)]
-impl UiState {
-    pub(crate) fn dispatch(&mut self, action: UiAction) {
-        match action {
-            UiAction::WorkerEvent { job, event } => self.worker_event(job, event),
-            UiAction::WorkerExited {
-                job,
-                code,
-                journal_exists,
-            } => {
-                let _ = journal_exists;
-                self.worker_exited(job, code);
-            }
-            UiAction::CancelTimedOut(job) => self.cancel_timed_out(job),
-            UiAction::Pause => self.pause_view(),
-            UiAction::Resume => self.resume_view(),
-            UiAction::Cancel => self.cancel_view(),
-            UiAction::SetupAgain => self.setup_again(),
-            UiAction::PickFile(path) => self.pick_file(path),
-            UiAction::DropFiles(paths) => self.drop_files(paths),
-            UiAction::DismissBanner => self.dismiss_banner(),
-        }
-    }
-}
-
 const MASTER_FONT: (f32, f32) = (13.0, 500.0);
 const CONTROL_FONT: (f32, f32) = (12.0, 500.0);
 const SMALL_FONT: (f32, f32) = (11.0, 500.0);
@@ -6080,16 +6033,13 @@ mod tests {
         assert!(state.output_name_error.is_some());
         assert!(!state.start_ready());
 
-        state.dispatch(UiAction::DropFiles(vec![
-            PathBuf::from("one.wav"),
-            PathBuf::from("two.wav"),
-        ]));
+        state.drop_files(vec![PathBuf::from("one.wav"), PathBuf::from("two.wav")]);
         assert_eq!(state.setup_problem(), Some(Problem::ManyFiles));
         assert_eq!(state.output_name_edit.text, "会議/不良.txt");
         assert!(state.output_name_error.is_some());
         assert!(!state.start_ready());
 
-        state.dispatch(UiAction::PickFile(demo_data::demo_input_path()));
+        state.pick_file(demo_data::demo_input_path());
         assert_eq!(state.setup_problem(), None);
         assert_eq!(
             state.output_name_edit.text,
@@ -6109,7 +6059,7 @@ mod tests {
         assert!(state.poll(Instant::now(), &mut Tx::default()));
         assert!(state.output_name_error.is_some());
 
-        state.dispatch(UiAction::DropFiles(vec![PathBuf::from("次の録音.wav")]));
+        state.drop_files(vec![PathBuf::from("次の録音.wav")]);
         assert_eq!(state.setup_problem(), None);
         assert_eq!(state.output_name_edit.text, "次の録音.txt");
         assert_eq!(state.output_name_error, None);
@@ -6125,7 +6075,7 @@ mod tests {
 
         let input = format!("{}{}.wav", "\u{3000}".repeat(3), "a".repeat(246));
         assert_eq!(input.encode_utf16().count(), 253);
-        state.dispatch(UiAction::PickFile(PathBuf::from(input)));
+        state.pick_file(PathBuf::from(input));
         let output = state.setup_output().unwrap();
         let name = display_file_name(output.as_path());
         assert_eq!(state.output_name_error, None);
@@ -6137,7 +6087,7 @@ mod tests {
 
         let over = format!("{}{}.wav", "\u{3000}".repeat(3), "a".repeat(247));
         assert_eq!(over.encode_utf16().count(), 254);
-        state.dispatch(UiAction::PickFile(PathBuf::from(over)));
+        state.pick_file(PathBuf::from(over));
         assert_eq!(
             state.output_name_error,
             Some(umayado_ui_model::setup::OutputNameError::TooLong.japanese())
@@ -6154,7 +6104,7 @@ mod tests {
 
         let input = format!("{}.wav", "a".repeat(248));
         assert_eq!(input.encode_utf16().count(), 252);
-        state.dispatch(UiAction::PickFile(PathBuf::from(input)));
+        state.pick_file(PathBuf::from(input));
         let output_name = state
             .setup_output()
             .map(|output| display_file_name(output.as_path()))
@@ -7509,7 +7459,7 @@ mod tests {
         assert_eq!(filter_label_text(&runtime), "話者2");
 
         runtime.update(|state, _| {
-            state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
+            state.pick_file(PathBuf::from("demo/別の録音.m4a"));
         });
         settle_frames(&mut runtime, 4);
         assert!(
@@ -7522,13 +7472,13 @@ mod tests {
             state.start_job();
             let job = state.view_job().map(|job| job.id).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
-            state.dispatch(UiAction::WorkerEvent {
+            state.worker_event(
                 job,
-                event: WorkerEvent::RegionHeard(umayado_ui_model::projection::HeardRegion {
+                WorkerEvent::RegionHeard(umayado_ui_model::projection::HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("未判定".to_owned()),
                 }),
-            });
+            );
         });
         settle_frames(&mut runtime, 4);
         assert_eq!(runtime.state.shown, vec![0]);
@@ -7598,7 +7548,7 @@ mod tests {
         settle_frames(&mut runtime, 4);
         assert_eq!(filter_label_text(&runtime), "話者2");
 
-        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        runtime.update(|state, _| state.resume_view());
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.view_job().is_some());
         assert!(
@@ -7656,20 +7606,16 @@ mod tests {
             pause_fixture_recording(state);
             state.toggle_speaker(2);
         });
-        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        runtime.update(|state, _| state.resume_view());
         assert!(runtime.state.view_job().is_some());
         assert!(runtime.state.transcript().rows().is_empty());
         assert!(!runtime.state.speaker_filter.is_all());
 
-        runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+        runtime.update(|state, _| state.cancel_view());
         runtime.update(|state, _| {
             let job = state.view_job().map(|job| job.id);
             if let Some(job) = job {
-                state.dispatch(UiAction::WorkerExited {
-                    job,
-                    code: Some(0),
-                    journal_exists: true,
-                });
+                state.worker_exited(job, Some(0));
             }
         });
         assert!(runtime.state.jobs.running().is_empty());
@@ -7681,7 +7627,7 @@ mod tests {
         );
 
         runtime.update(|state, _| {
-            state.dispatch(UiAction::PickFile(demo_data::demo_input_path()));
+            state.pick_file(demo_data::demo_input_path());
             state.start_job();
         });
         settle_frames(&mut runtime, 4);
@@ -7700,18 +7646,18 @@ mod tests {
             pause_fixture_recording(state);
             state.toggle_speaker(2);
         });
-        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        runtime.update(|state, _| state.resume_view());
         assert!(runtime.state.view_job().is_some());
         runtime.update(|state, _| {
             let job = running_job_id(state).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
-            state.dispatch(UiAction::WorkerEvent {
+            state.worker_event(
                 job,
-                event: WorkerEvent::RegionHeard(HeardRegion {
+                WorkerEvent::RegionHeard(HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("未判定".to_owned()),
                 }),
-            });
+            );
         });
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.shown.is_empty());
@@ -7761,7 +7707,7 @@ mod tests {
             state.toggle_speaker(2);
         });
         settle_frames(&mut runtime, 4);
-        runtime.update(|state, _| state.dispatch(UiAction::Resume));
+        runtime.update(|state, _| state.resume_view());
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.view_job().is_some());
         runtime.update(|_, tx| tx.focus("filter-trigger", true));
@@ -7771,11 +7717,7 @@ mod tests {
 
         runtime.update(|state, _| {
             if let Some(job) = running_job_id(state) {
-                state.dispatch(UiAction::WorkerExited {
-                    job,
-                    code: Some(1),
-                    journal_exists: false,
-                });
+                state.worker_exited(job, Some(1));
             }
         });
         settle_frames(&mut runtime, 4);
@@ -9150,7 +9092,7 @@ mod tests {
             std::env::temp_dir().join(format!("umayado-next-recording-{}.wav", std::process::id()));
         std::fs::write(&next_audio, b"audio").unwrap();
         runtime.update(|state, _| {
-            state.dispatch(UiAction::PickFile(next_audio.clone()));
+            state.pick_file(next_audio.clone());
             state.start_job();
         });
         settle_frames(&mut runtime, 4);
@@ -9163,13 +9105,13 @@ mod tests {
         runtime.update(|state, _| {
             let job = state.view_job().map(|job| job.id).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
-            state.dispatch(UiAction::WorkerEvent {
+            state.worker_event(
                 job,
-                event: WorkerEvent::RegionHeard(HeardRegion {
+                WorkerEvent::RegionHeard(HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("新しい行".to_owned()),
                 }),
-            });
+            );
         });
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| state.receive_offset(old_id, ClockOffset(5_000)));
@@ -9250,10 +9192,7 @@ mod tests {
         );
         runtime.update(|state, _| {
             state.transient_error = Some("消えるエラー".to_owned());
-            state.dispatch(UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Ready,
-            });
+            state.worker_event(JobId(1), WorkerEvent::Ready);
         });
         settle_frames(&mut runtime, 4);
         assert!(element(&runtime, "playback-notice").is_some());
@@ -9363,7 +9302,7 @@ mod tests {
         let mut state = UiState::new(handle, Box::new(SilentHost), None, false, None);
         state.load_setup_fixture();
         let (_selection, _) = state.ready_selection().expect("demo models");
-        state.dispatch(UiAction::PickFile(PathBuf::from("demo/録音.OGG")));
+        state.pick_file(PathBuf::from("demo/録音.OGG"));
         state.start_job();
         assert!(state.view_job().is_some());
     }
@@ -10197,28 +10136,28 @@ mod tests {
         assert_eq!(color_at(&runs, "row-3-0", 21), color(t.ink_secondary));
         take_commands(&fake);
         runtime.update(|state, _| {
-            state.dispatch(UiAction::PickFile(PathBuf::from("demo/別の録音.m4a")));
+            state.pick_file(PathBuf::from("demo/別の録音.m4a"));
             state.start_job();
         });
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| {
             let job = state.view_job().map(|job| job.id).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
-            state.dispatch(UiAction::WorkerEvent {
+            state.worker_event(
                 job,
-                event: WorkerEvent::RegionHeard(HeardRegion {
+                WorkerEvent::RegionHeard(HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("新しい行".to_owned()),
                 }),
-            });
-            state.dispatch(UiAction::WorkerEvent {
+            );
+            state.worker_event(
                 job,
-                event: WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
+                WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
                     lines: 1,
                     length: SamplePos::new(32_000),
                     skipped: None,
                 }),
-            });
+            );
         });
         settle_frames(&mut runtime, 30);
         let runs = body_runs(&mut runtime);

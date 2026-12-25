@@ -349,18 +349,18 @@ fn progress_does_not_invalidate_the_shelf_cache() {
     let mut state = UiState::new(handle, host_for(true), None, false, None);
     state.install_demo_models(demo_data::demo_catalog());
     let (_selection, _) = state.ready_selection().expect("models");
-    state.dispatch(UiAction::PickFile(audio));
+    state.pick_file(audio);
     state.start_job();
     let _ = state.shelf_view_cached();
     let version = state.shelf_version;
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Progress(Progress {
+    state.worker_event(
+        JobId(1),
+        WorkerEvent::Progress(Progress {
             decoded: SamplePos::new(16_000),
             total: Some(SamplePos::new(32_000)),
             replayed: false,
         }),
-    });
+    );
     assert_eq!(state.shelf_version, version);
     let view = state.shelf_view_cached();
     assert_eq!(view.work.len(), 1);
@@ -602,7 +602,7 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
 
     runtime.update(|_, tx| tx.focus("primary-action", true));
     settle(&mut runtime, 2);
-    runtime.update(|state, _| state.dispatch(UiAction::Pause));
+    runtime.update(|state, _| state.pause_view());
     settle(&mut runtime, 3);
     assert_eq!(
         element(&runtime, "strip-state").and_then(|e| e.text),
@@ -613,7 +613,7 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     assert!(primary.disabled);
     assert_eq!(focused_key(&runtime).as_deref(), Some("primary-action"));
 
-    runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+    runtime.update(|state, _| state.cancel_view());
     settle(&mut runtime, 3);
     assert_eq!(
         element(&runtime, "strip-state").and_then(|e| e.text),
@@ -2855,16 +2855,9 @@ fn undo_note_leaves_when_cancel_throws_its_session_away() {
         "expected undo-note after label change hid the filtered row"
     );
     runtime.update(|state, _| {
-        state.dispatch(UiAction::Cancel);
-        state.dispatch(UiAction::WorkerEvent {
-            job: JobId(1),
-            event: WorkerEvent::Cancelled,
-        });
-        state.dispatch(UiAction::WorkerExited {
-            job: JobId(1),
-            code: Some(0),
-            journal_exists: false,
-        });
+        state.cancel_view();
+        state.worker_event(JobId(1), WorkerEvent::Cancelled);
+        state.worker_exited(JobId(1), Some(0));
     });
     settle(&mut runtime, 4);
     assert!(

@@ -80,7 +80,7 @@ fn start_demo_job(state: &mut UiState, audio: &Path) {
     state.install_demo_models(demo_data::demo_catalog());
     let (_selection, models) = state.ready_selection().expect("demo models");
     state.remember_models(&models);
-    state.dispatch(UiAction::PickFile(audio.to_path_buf()));
+    state.pick_file(audio.to_path_buf());
     state.start_job();
 }
 
@@ -220,41 +220,32 @@ fn span(start: u64, end: u64) -> Span {
     Span::new(SamplePos::new(start), SamplePos::new(end)).unwrap()
 }
 
-fn progress(decoded: u64, total: Option<u64>) -> UiAction {
-    UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Progress(Progress {
-            decoded: SamplePos::new(decoded),
-            total: total.map(SamplePos::new),
-            replayed: false,
-        }),
-    }
+fn progress(decoded: u64, total: Option<u64>) -> WorkerEvent {
+    WorkerEvent::Progress(Progress {
+        decoded: SamplePos::new(decoded),
+        total: total.map(SamplePos::new),
+        replayed: false,
+    })
 }
 
-fn region_heard(start: u64, end: u64, text: &str) -> UiAction {
-    UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::RegionHeard(HeardRegion {
-            span: span(start, end),
-            heard: umayado_core::speakers::Recognition::from(text.to_owned()),
-        }),
-    }
+fn region_heard(start: u64, end: u64, text: &str) -> WorkerEvent {
+    WorkerEvent::RegionHeard(HeardRegion {
+        span: span(start, end),
+        heard: umayado_core::speakers::Recognition::from(text.to_owned()),
+    })
 }
 
-fn turns_settled(turns: &[(u64, u64, u32)], watermark: u64) -> UiAction {
-    UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::TurnsSettled(SettledTurns {
-            turns: turns
-                .iter()
-                .map(|&(start, end, speaker)| umayado_core::speakers::Turn {
-                    span: span(start, end),
-                    speaker,
-                })
-                .collect(),
-            watermark: SamplePos::new(watermark),
-        }),
-    }
+fn turns_settled(turns: &[(u64, u64, u32)], watermark: u64) -> WorkerEvent {
+    WorkerEvent::TurnsSettled(SettledTurns {
+        turns: turns
+            .iter()
+            .map(|&(start, end, speaker)| umayado_core::speakers::Turn {
+                span: span(start, end),
+                speaker,
+            })
+            .collect(),
+        watermark: SamplePos::new(watermark),
+    })
 }
 
 #[test]
@@ -270,20 +261,16 @@ fn a_finished_job_saves_a_done_session_and_keeps_its_journal() {
     fs::write(&journal, b"journal").unwrap();
     let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
-    state.dispatch(progress(32_000, Some(48_000)));
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Finished(Summary {
+    state.worker_event(JobId(1), progress(32_000, Some(48_000)));
+    state.worker_event(
+        JobId(1),
+        WorkerEvent::Finished(Summary {
             lines: 2,
             length: SamplePos::new(48_000),
             skipped: None,
         }),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    );
+    state.worker_exited(JobId(1), Some(0));
     state.flush_sessions();
     let session = load_session(&root, &id);
     assert_eq!(
@@ -310,18 +297,11 @@ fn a_paused_job_saves_interrupted_progress_and_edited_time() {
     let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
-    state.dispatch(progress(16_000, Some(32_000)));
-    state.dispatch(region_heard(0, 16_000, "はい"));
-    state.dispatch(turns_settled(&[(0, 16_000, 0)], 16_000));
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Paused,
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    state.worker_event(JobId(1), progress(16_000, Some(32_000)));
+    state.worker_event(JobId(1), region_heard(0, 16_000, "はい"));
+    state.worker_event(JobId(1), turns_settled(&[(0, 16_000, 0)], 16_000));
+    state.worker_event(JobId(1), WorkerEvent::Paused);
+    state.worker_exited(JobId(1), Some(0));
     state.flush_sessions();
     let session = load_session(&root, &id);
     assert_eq!(
@@ -345,17 +325,13 @@ fn a_refused_job_saves_the_reason_and_progress() {
     let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
-    state.dispatch(progress(8_000, Some(16_000)));
-    state.dispatch(region_heard(0, 8_000, "途中"));
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Refused("音声を開けません".to_owned()),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    state.worker_event(JobId(1), progress(8_000, Some(16_000)));
+    state.worker_event(JobId(1), region_heard(0, 8_000, "途中"));
+    state.worker_event(
+        JobId(1),
+        WorkerEvent::Refused("音声を開けません".to_owned()),
+    );
+    state.worker_exited(JobId(1), Some(0));
     state.flush_sessions();
     let session = load_session(&root, &id);
     assert_eq!(
@@ -380,12 +356,8 @@ fn a_crashed_job_saves_the_exit_code_and_progress() {
     let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
-    state.dispatch(progress(12_000, None));
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(7),
-        journal_exists: false,
-    });
+    state.worker_event(JobId(1), progress(12_000, None));
+    state.worker_exited(JobId(1), Some(7));
     state.flush_sessions();
     let session = load_session(&root, &id);
     assert_eq!(
@@ -409,14 +381,14 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
     let id = state.open_session_id().cloned().expect("session id");
     let created = load_session(&root, &id);
 
-    state.dispatch(progress(16_000, Some(32_000)));
+    state.worker_event(JobId(1), progress(16_000, Some(32_000)));
     state.flush_sessions();
     let fresh = load_session(&root, &id);
     assert_eq!(fresh.length, None, "progress was saved before ten seconds");
     assert_eq!(fresh.status, created.status);
 
     state.clock = Instant::now() - Duration::from_secs(11);
-    state.dispatch(progress(32_000, Some(32_000)));
+    state.worker_event(JobId(1), progress(32_000, Some(32_000)));
     state.flush_sessions();
     let saved = load_session(&root, &id);
     assert_eq!(saved.length, Some(SamplePos::new(32_000)));
@@ -431,8 +403,8 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
 
     let now_ms = state.clock_ms();
     state.live.get_mut(&id).unwrap().mark_saved(now_ms);
-    state.dispatch(progress(40_000, Some(64_000)));
-    state.dispatch(UiAction::Pause);
+    state.worker_event(JobId(1), progress(40_000, Some(64_000)));
+    state.pause_view();
     state.flush_sessions();
     let paused = load_session(&root, &id);
     assert_eq!(paused.length, Some(SamplePos::new(64_000)));
@@ -480,7 +452,7 @@ fn cancel_deletes_the_session_folder_even_with_models_and_recording_gone() {
     });
     state.demo_models = true;
     let (_selection, _) = state.ready_selection().expect("temp models");
-    state.dispatch(UiAction::PickFile(audio.clone()));
+    state.pick_file(audio.clone());
     state.start_job();
     let id = state.open_session_id().cloned().expect("session id");
     let dir = root.join("records").join(id.as_str());
@@ -491,12 +463,8 @@ fn cancel_deletes_the_session_folder_even_with_models_and_recording_gone() {
     fs::remove_file(&vad).unwrap();
     fs::remove_file(&audio).unwrap();
 
-    state.dispatch(UiAction::Cancel);
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: false,
-    });
+    state.cancel_view();
+    state.worker_exited(JobId(1), Some(0));
     assert!(state.jobs.running().is_empty());
     assert!(state.open_session_id().is_none());
     assert!(!dir.exists(), "cancel kept the session folder");
@@ -548,19 +516,12 @@ fn open_paused_session_matches_live_rows_progress_and_last_row() {
     fixture.turns(&[(0, 16_000, 0)]);
     fixture.write(&journal);
 
-    state.dispatch(progress(32_000, Some(48_000)));
-    state.dispatch(region_heard(0, 16_000, "はい"));
-    state.dispatch(region_heard(16_000, 32_000, "次"));
-    state.dispatch(turns_settled(&[(0, 16_000, 0)], 16_000));
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Paused,
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    state.worker_event(JobId(1), progress(32_000, Some(48_000)));
+    state.worker_event(JobId(1), region_heard(0, 16_000, "はい"));
+    state.worker_event(JobId(1), region_heard(16_000, 32_000, "次"));
+    state.worker_event(JobId(1), turns_settled(&[(0, 16_000, 0)], 16_000));
+    state.worker_event(JobId(1), WorkerEvent::Paused);
+    state.worker_exited(JobId(1), Some(0));
     state.flush_sessions();
     let live_rows = state.transcript().rows().to_vec();
     let last_row = RowKey { region: 0, line: 0 };
@@ -684,18 +645,11 @@ fn opened_failed_session_keeps_rows_shows_reason_and_retries_or_sets_up_again() 
     assert!(element(&runtime, "failure-resume").is_some());
     assert!(element(&runtime, "failure-setup-again").is_some());
 
-    runtime.update(|state, _| state.dispatch(UiAction::Resume));
+    runtime.update(|state, _| state.resume_view());
     assert_eq!(shared.lock().unwrap().specs.len(), 1);
     runtime.update(|state, _| {
-        state.dispatch(UiAction::WorkerEvent {
-            job: JobId(1),
-            event: WorkerEvent::Refused("また理由".to_owned()),
-        });
-        state.dispatch(UiAction::WorkerExited {
-            job: JobId(1),
-            code: Some(0),
-            journal_exists: true,
-        });
+        state.worker_event(JobId(1), WorkerEvent::Refused("また理由".to_owned()));
+        state.worker_exited(JobId(1), Some(0));
         state.flush_sessions();
     });
     settle(&mut runtime, 4);
@@ -712,7 +666,7 @@ fn opened_failed_session_keeps_rows_shows_reason_and_retries_or_sets_up_again() 
         }
     );
 
-    runtime.update(|state, _| state.dispatch(UiAction::SetupAgain));
+    runtime.update(|state, _| state.setup_again());
     settle(&mut runtime, 4);
     assert!(runtime.state.jobs.running().is_empty());
     assert!(runtime.state.shows_workbench());
@@ -754,7 +708,7 @@ fn opened_failed_session_without_journal_opens_setup_and_reuses_the_session() {
         state.setup_input().map(|path| path.as_path().to_path_buf()),
         Some(old_audio)
     );
-    state.dispatch(UiAction::PickFile(new_audio.clone()));
+    state.pick_file(new_audio.clone());
     state.start_job();
     assert_eq!(state.open_session_id(), Some(&id));
     assert_eq!(
@@ -875,7 +829,7 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
     assert_eq!(after.name, "名前");
     assert!(!state.recording_missing);
     assert_eq!(playback_notice(&state), None);
-    state.dispatch(UiAction::Resume);
+    state.resume_view();
     assert_eq!(
         shared
             .lock()
@@ -895,7 +849,7 @@ fn closing_the_window_while_running_saves_the_progress_of_that_moment() {
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
     let id = state.open_session_id().cloned().expect("session id");
-    state.dispatch(progress(16_000, Some(32_000)));
+    state.worker_event(JobId(1), progress(16_000, Some(32_000)));
     state.on_window_close();
     let session = load_session(&root, &id);
     assert_eq!(
@@ -916,17 +870,10 @@ fn window_close_waits_for_the_last_viewed_row_without_changing_edited() {
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
     let id = state.open_session_id().cloned().expect("session id");
-    state.dispatch(progress(16_000, Some(32_000)));
-    state.dispatch(region_heard(0, 16_000, "はい"));
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Paused,
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    state.worker_event(JobId(1), progress(16_000, Some(32_000)));
+    state.worker_event(JobId(1), region_heard(0, 16_000, "はい"));
+    state.worker_event(JobId(1), WorkerEvent::Paused);
+    state.worker_exited(JobId(1), Some(0));
     state.flush_sessions();
     let before = load_session(&root, &id);
     let row = RowKey { region: 0, line: 0 };
@@ -1089,7 +1036,7 @@ fn an_unopenable_library_is_shown_in_the_notice_strip_and_refuses_start() {
     assert!(matches!(state.notice(), Some((Notice::Library, _))));
     state.install_demo_models(demo_data::demo_catalog());
     let (_selection, _) = state.ready_selection().expect("demo models");
-    state.dispatch(UiAction::PickFile(audio));
+    state.pick_file(audio);
     assert!(!state.start_ready());
     state.start_job();
     assert!(state.jobs.running().is_empty());
@@ -1157,9 +1104,9 @@ fn closing_right_after_cancel_does_not_restore_the_session() {
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
     let id = state.open_session_id().cloned().unwrap();
-    state.dispatch(progress(16_000, Some(32_000)));
+    state.worker_event(JobId(1), progress(16_000, Some(32_000)));
     let job = job_of_session(&state, &id).expect("job");
-    state.dispatch(UiAction::Cancel);
+    state.cancel_view();
     assert!(matches!(
         state.jobs.job(job).map(|job| job.phase),
         Some(Phase::Cancelling { .. })
@@ -1196,7 +1143,7 @@ fn killing_the_app_right_after_cancel_does_not_restore_the_session() {
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "saved row");
     fixture.write(&journal);
-    state.dispatch(UiAction::Cancel);
+    state.cancel_view();
     drop(state);
     let reopened = state_at(&root);
     assert!(
@@ -1236,7 +1183,7 @@ fn cancel_then_close_does_not_hang_while_the_worker_holds_the_journal() {
         options.share_mode(0);
     }
     let held = options.open(&journal).unwrap();
-    state.dispatch(UiAction::Cancel);
+    state.cancel_view();
     let started = std::time::Instant::now();
     state.on_window_close();
     assert!(
@@ -1278,12 +1225,9 @@ fn a_job_finished_before_cancel_is_kept_as_finished() {
         length: SamplePos::new(16_000),
         skipped: None,
     };
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Finished(summary),
-    });
+    state.worker_event(JobId(1), WorkerEvent::Finished(summary));
     let job = job_of_session(&state, &id).expect("job");
-    state.dispatch(UiAction::Cancel);
+    state.cancel_view();
     assert!(matches!(
         state.jobs.job(job).map(|job| job.phase),
         Some(Phase::Cancelling { .. })
@@ -1341,7 +1285,7 @@ fn a_recording_behind_a_symbolic_link_is_not_missing() {
     state.open_session(&id);
     state.wait_for_presence();
     assert!(!state.recording_missing);
-    state.dispatch(UiAction::Resume);
+    state.resume_view();
     assert_eq!(shared.lock().unwrap().specs.len(), 1);
 }
 
@@ -1426,16 +1370,9 @@ fn a_job_that_finishes_while_cancelling_is_kept_as_finished() {
         length: SamplePos::new(16_000),
         skipped: None,
     };
-    state.dispatch(UiAction::Cancel);
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Finished(summary),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    state.cancel_view();
+    state.worker_event(JobId(1), WorkerEvent::Finished(summary));
+    state.worker_exited(JobId(1), Some(0));
     assert!(state.view_job().is_none());
     state.flush_sessions();
     assert!(matches!(
@@ -1501,16 +1438,9 @@ fn texts(state: &UiState) -> Vec<String> {
         .collect()
 }
 
-fn finish_worker(state: &mut UiState, event: WorkerEvent, journal_exists: bool) {
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event,
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists,
-    });
+fn finish_worker(state: &mut UiState, event: WorkerEvent) {
+    state.worker_event(JobId(1), event);
+    state.worker_exited(JobId(1), Some(0));
 }
 
 #[test]
@@ -1521,11 +1451,10 @@ fn refused_resume_keeps_rows_selection_and_saved_place() {
     let mut state = state_at(&root);
     state.open_session(&id);
     assert_eq!(texts(&state), ["前", "後"]);
-    state.dispatch(UiAction::Resume);
+    state.resume_view();
     finish_worker(
         &mut state,
         WorkerEvent::Refused("前回の実行とプログラムが違います".to_owned()),
-        true,
     );
     assert_eq!(texts(&state), ["前", "後"]);
     assert!(state.view_job().is_none());
@@ -1546,9 +1475,9 @@ fn paused_resume_before_replay_ends_keeps_rows_and_selection() {
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
     state.open_session(&id);
-    state.dispatch(UiAction::Resume);
-    state.dispatch(UiAction::Pause);
-    finish_worker(&mut state, WorkerEvent::Paused, true);
+    state.resume_view();
+    state.pause_view();
+    finish_worker(&mut state, WorkerEvent::Paused);
     assert!(state.view_job().is_none());
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
@@ -1565,11 +1494,11 @@ fn a_replayed_resume_does_not_show_rows_twice() {
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
     state.open_session(&id);
-    state.dispatch(UiAction::Resume);
-    state.dispatch(region_heard(0, 16_000, "前"));
-    state.dispatch(region_heard(16_000, 32_000, "後"));
+    state.resume_view();
+    state.worker_event(JobId(1), region_heard(0, 16_000, "前"));
+    state.worker_event(JobId(1), region_heard(16_000, 32_000, "後"));
     assert_eq!(texts(&state), ["前", "後"]);
-    finish_worker(&mut state, WorkerEvent::Paused, true);
+    finish_worker(&mut state, WorkerEvent::Paused);
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.transcript().rows().len(), 2);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
@@ -2010,7 +1939,7 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
     state.open_session(&id);
     let before = state.output_name_edit.text.clone();
     state.output_name_edit.replace_text("入力中.txt");
-    state.dispatch(UiAction::DismissBanner);
+    state.dismiss_banner();
     assert_eq!(state.output_name_edit.text, "入力中.txt");
     assert_ne!(state.output_name_edit.text, before);
     assert!(state.poll(Instant::now(), &mut tx));
@@ -2051,7 +1980,6 @@ fn a_new_job_from_an_archived_failure_returns_the_session_to_the_main_list() {
             length: SamplePos::new(16_000),
             skipped: None,
         }),
-        true,
     );
     state.flush_sessions();
     let view = state.shelf_view_cached();
@@ -2068,9 +1996,9 @@ fn resumed_and_replayed(temp: &Path, root: &Path) -> (UiState, SessionId) {
     let mut state = state_at(root);
     state.open_session(&id);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
-    state.dispatch(UiAction::Resume);
-    state.dispatch(region_heard(0, 16_000, "前"));
-    state.dispatch(region_heard(16_000, 32_000, "後"));
+    state.resume_view();
+    state.worker_event(JobId(1), region_heard(0, 16_000, "前"));
+    state.worker_event(JobId(1), region_heard(16_000, 32_000, "後"));
     (state, id)
 }
 
@@ -2092,16 +2020,9 @@ fn replayed_endings() -> [(&'static str, Option<WorkerEvent>, Option<i32>); 3] {
 
 fn finish_replayed_worker(state: &mut UiState, event: Option<WorkerEvent>, code: Option<i32>) {
     if let Some(event) = event {
-        state.dispatch(UiAction::WorkerEvent {
-            job: JobId(1),
-            event,
-        });
+        state.worker_event(JobId(1), event);
     }
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code,
-        journal_exists: true,
-    });
+    state.worker_exited(JobId(1), code);
 }
 
 #[test]
@@ -2140,9 +2061,9 @@ fn missing_rows_at_exit_restore_the_saved_scroll_place() {
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
     state.open_session(&id);
-    state.dispatch(UiAction::Resume);
+    state.resume_view();
     state.pending_scroll = None;
-    finish_worker(&mut state, WorkerEvent::Paused, true);
+    finish_worker(&mut state, WorkerEvent::Paused);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
     assert_eq!(
         state.pending_scroll,
@@ -2277,7 +2198,7 @@ fn rows_of_a_running_session_never_reach_another_session_in_view() {
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio_a);
     let id_a = state.open_session_id().cloned().expect("session A");
-    state.dispatch(region_heard(0, 16_000, "Aの行1"));
+    state.worker_event(JobId(1), region_heard(0, 16_000, "Aの行1"));
     assert_eq!(texts(&state), ["Aの行1"]);
 
     let loaded = state.load_transcript(&id_b, &session_b);
@@ -2286,7 +2207,7 @@ fn rows_of_a_running_session_never_reach_another_session_in_view() {
     state.refresh_shown();
     assert_eq!(texts(&state), ["Bの行"]);
 
-    state.dispatch(region_heard(16_000, 32_000, "Aの行2"));
+    state.worker_event(JobId(1), region_heard(16_000, 32_000, "Aの行2"));
     assert_eq!(texts(&state), ["Bの行"]);
     assert_eq!(
         state
@@ -2299,19 +2220,15 @@ fn rows_of_a_running_session_never_reach_another_session_in_view() {
         2
     );
 
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Finished(Summary {
+    state.worker_event(
+        JobId(1),
+        WorkerEvent::Finished(Summary {
             lines: 2,
             length: SamplePos::new(32_000),
             skipped: None,
         }),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    );
+    state.worker_exited(JobId(1), Some(0));
     assert_eq!(texts(&state), ["Bの行"]);
     assert!(state.live.is_empty());
     state.flush_sessions();
@@ -2335,20 +2252,16 @@ fn a_finished_job_hands_its_rows_to_the_view_of_its_own_session() {
     let id = state.open_session_id().cloned().expect("session id");
     let journal = state.sessions.journal_path(&id).expect("journal path");
     fs::write(&journal, b"journal").unwrap();
-    state.dispatch(region_heard(0, 16_000, "引き継ぐ行"));
-    state.dispatch(UiAction::WorkerEvent {
-        job: JobId(1),
-        event: WorkerEvent::Finished(Summary {
+    state.worker_event(JobId(1), region_heard(0, 16_000, "引き継ぐ行"));
+    state.worker_event(
+        JobId(1),
+        WorkerEvent::Finished(Summary {
             lines: 1,
             length: SamplePos::new(16_000),
             skipped: None,
         }),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: JobId(1),
-        code: Some(0),
-        journal_exists: true,
-    });
+    );
+    state.worker_exited(JobId(1), Some(0));
     assert!(state.live.is_empty());
     assert_eq!(texts(&state), ["引き継ぐ行"]);
     assert_eq!(state.read.rows().len(), 1);
@@ -2365,8 +2278,8 @@ fn dropping_files_while_a_job_runs_opens_setup_and_the_job_goes_on() {
     start_demo_job(&mut state, &audio);
     let id = state.open_session_id().cloned().expect("session id");
     let job = job_of_session(&state, &id).expect("job");
-    state.dispatch(region_heard(0, 16_000, "残る"));
-    state.dispatch(UiAction::DropFiles(vec![other.clone()]));
+    state.worker_event(JobId(1), region_heard(0, 16_000, "残る"));
+    state.drop_files(vec![other.clone()]);
     assert!(state.shows_workbench());
     assert!(
         state
@@ -2419,14 +2332,14 @@ fn cancelling_a_job_deletes_only_its_own_folder_when_another_session_is_in_view(
     state.refresh_shown();
     assert_eq!(texts(&state), ["Bの行"]);
 
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::Progress(Progress {
+    state.worker_event(
+        job_a,
+        WorkerEvent::Progress(Progress {
             decoded: SamplePos::new(16_000),
             total: Some(SamplePos::new(32_000)),
             replayed: false,
         }),
-    });
+    );
     state.pause_session(&id_a);
     state.flush_sessions();
     assert_eq!(
@@ -2442,11 +2355,7 @@ fn cancelling_a_job_deletes_only_its_own_folder_when_another_session_is_in_view(
     ));
     assert!(dir_a.join("cancel").exists());
     assert!(!dir_b.join("cancel").exists());
-    state.dispatch(UiAction::WorkerExited {
-        job: job_a,
-        code: Some(0),
-        journal_exists: true,
-    });
+    state.worker_exited(job_a, Some(0));
     state.flush_sessions();
     assert!(!dir_a.exists(), "the cancelled job's folder stayed");
     assert!(dir_b.exists(), "another session's folder was deleted");
@@ -2475,58 +2384,50 @@ fn late_messages_and_deadlines_of_an_old_job_change_nothing() {
         .open_session_id()
         .and_then(|id| job_of_session(&state, id))
         .expect("job A");
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::Finished(Summary {
+    state.worker_event(
+        job_a,
+        WorkerEvent::Finished(Summary {
             lines: 0,
             length: SamplePos::new(16_000),
             skipped: None,
         }),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: job_a,
-        code: Some(0),
-        journal_exists: true,
-    });
+    );
+    state.worker_exited(job_a, Some(0));
 
-    state.dispatch(UiAction::PickFile(audio_b));
+    state.pick_file(audio_b);
     state.start_job();
     let job_b = state.view_job().map(|job| job.id).expect("job B");
     assert_ne!(job_a, job_b);
     assert!(state.view_job().is_some());
 
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::RegionHeard(HeardRegion {
+    state.worker_event(
+        job_a,
+        WorkerEvent::RegionHeard(HeardRegion {
             span: span(0, 16_000),
             heard: umayado_core::speakers::Recognition::from("古い行".to_owned()),
         }),
-    });
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::Progress(Progress {
+    );
+    state.worker_event(
+        job_a,
+        WorkerEvent::Progress(Progress {
             decoded: SamplePos::new(8_000),
             total: Some(SamplePos::new(32_000)),
             replayed: false,
         }),
-    });
-    state.dispatch(UiAction::CancelTimedOut(job_a));
-    state.dispatch(UiAction::WorkerExited {
-        job: job_a,
-        code: Some(1),
-        journal_exists: false,
-    });
+    );
+    state.cancel_timed_out(job_a);
+    state.worker_exited(job_a, Some(1));
     assert!(state.view_job().is_some());
     assert_eq!(state.view_job().map(|job| job.id), Some(job_b));
     assert_eq!(texts(&state), Vec::<String>::new());
 
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_b,
-        event: WorkerEvent::RegionHeard(HeardRegion {
+    state.worker_event(
+        job_b,
+        WorkerEvent::RegionHeard(HeardRegion {
             span: span(0, 16_000),
             heard: umayado_core::speakers::Recognition::from("Bの行".to_owned()),
         }),
-    });
+    );
     assert_eq!(texts(&state), ["Bの行"]);
 }
 
@@ -2552,10 +2453,7 @@ fn a_refused_drop_leaves_the_open_session_on_screen() {
     fixture.write(&library.journal_path(&id));
     let mut state = state_at(&root);
     state.open_session(&id);
-    state.dispatch(UiAction::DropFiles(vec![
-        PathBuf::from("一.wav"),
-        PathBuf::from("二.wav"),
-    ]));
+    state.drop_files(vec![PathBuf::from("一.wav"), PathBuf::from("二.wav")]);
     assert!(!state.shows_workbench());
     assert_eq!(texts(&state), ["途中"]);
     assert!(state.view_failure().is_none());
@@ -2567,7 +2465,7 @@ fn a_refused_drop_leaves_the_open_session_on_screen() {
         state.notice(),
         Some((_, ref message)) if message.contains("1 つずつ")
     ));
-    state.dispatch(UiAction::DropFiles(Vec::new()));
+    state.drop_files(Vec::new());
     assert!(!state.shows_workbench());
 }
 
@@ -2777,29 +2675,25 @@ fn a_failed_save_stops_the_queue_keeps_the_ended_rows_and_a_retry_starts_it() {
     state.flush_sessions();
 
     state.open_session(&id_a);
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::RegionHeard(HeardRegion {
+    state.worker_event(
+        job_a,
+        WorkerEvent::RegionHeard(HeardRegion {
             span: span(0, 16_000),
             heard: umayado_core::speakers::Recognition::from("残る".to_owned()),
         }),
-    });
+    );
     let record_a = session_file_path(&root, &id_a);
     let backup = record_a.with_extension("bak");
     fs::rename(&record_a, &backup).unwrap();
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::Finished(Summary {
+    state.worker_event(
+        job_a,
+        WorkerEvent::Finished(Summary {
             lines: 1,
             length: SamplePos::new(16_000),
             skipped: None,
         }),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: job_a,
-        code: Some(0),
-        journal_exists: true,
-    });
+    );
+    state.worker_exited(job_a, Some(0));
     assert_eq!(shared.lock().unwrap().specs.len(), 1);
     assert!(state.jobs.waiting().contains(&id_b));
     assert!(state.jobs.is_held());
@@ -2930,13 +2824,13 @@ fn another_session_stays_readable_with_playback_while_a_finishes_and_keeps_unsee
     assert!(state.listening.is_playing());
     let selected_b = state.selected;
 
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::RegionHeard(HeardRegion {
+    state.worker_event(
+        job_a,
+        WorkerEvent::RegionHeard(HeardRegion {
             span: span(0, 16_000),
             heard: umayado_core::speakers::Recognition::from("Aの行".to_owned()),
         }),
-    });
+    );
     assert_eq!(texts(&state), ["Bの行"]);
     assert_eq!(state.selected, selected_b);
     assert_eq!(state.shown, shown_b);
@@ -2953,19 +2847,15 @@ fn another_session_stays_readable_with_playback_while_a_finishes_and_keeps_unsee
         1
     );
 
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::Finished(Summary {
+    state.worker_event(
+        job_a,
+        WorkerEvent::Finished(Summary {
             lines: 1,
             length: SamplePos::new(16_000),
             skipped: None,
         }),
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job: job_a,
-        code: Some(0),
-        journal_exists: true,
-    });
+    );
+    state.worker_exited(job_a, Some(0));
     state.flush_sessions();
     assert_eq!(state.open_session_id(), Some(&id_b));
     assert_eq!(texts(&state), ["Bの行"]);
@@ -3193,20 +3083,20 @@ fn reopening_a_running_session_shows_live_rows_at_the_saved_place_without_readin
     let job_a = job_of_session(&state, &id_a).unwrap();
     let journal_a = state.sessions.journal_path(&id_a).unwrap();
     fs::write(&journal_a, b"not a journal").unwrap();
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::RegionHeard(HeardRegion {
+    state.worker_event(
+        job_a,
+        WorkerEvent::RegionHeard(HeardRegion {
             span: span(0, 16_000),
             heard: umayado_core::speakers::Recognition::from("一行目".to_owned()),
         }),
-    });
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::RegionHeard(HeardRegion {
+    );
+    state.worker_event(
+        job_a,
+        WorkerEvent::RegionHeard(HeardRegion {
             span: span(16_000, 32_000),
             heard: umayado_core::speakers::Recognition::from("二行目".to_owned()),
         }),
-    });
+    );
     let rows = state.transcript().rows();
     assert_eq!(texts(&state), ["一行目", "二行目"]);
     let second = rows[1].id;
@@ -3242,41 +3132,41 @@ fn two_running_rows_keep_their_own_percent_and_time_left_without_rebuilding_the_
     let job_b = job_of_session(&state, &id_b).unwrap();
     let total = SamplePos::new(1_000_000);
     state.clock = Instant::now();
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::Progress(Progress {
+    state.worker_event(
+        job_a,
+        WorkerEvent::Progress(Progress {
             decoded: SamplePos::new(100_000),
             total: Some(total),
             replayed: false,
         }),
-    });
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_b,
-        event: WorkerEvent::Progress(Progress {
+    );
+    state.worker_event(
+        job_b,
+        WorkerEvent::Progress(Progress {
             decoded: SamplePos::new(100_000),
             total: Some(total),
             replayed: false,
         }),
-    });
+    );
     let _ = state.shelf_view_cached();
     let version = state.shelf_version;
     state.clock = Instant::now() - Duration::from_secs(2);
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_a,
-        event: WorkerEvent::Progress(Progress {
+    state.worker_event(
+        job_a,
+        WorkerEvent::Progress(Progress {
             decoded: SamplePos::new(260_000),
             total: Some(total),
             replayed: false,
         }),
-    });
-    state.dispatch(UiAction::WorkerEvent {
-        job: job_b,
-        event: WorkerEvent::Progress(Progress {
+    );
+    state.worker_event(
+        job_b,
+        WorkerEvent::Progress(Progress {
             decoded: SamplePos::new(420_000),
             total: Some(total),
             replayed: false,
         }),
-    });
+    );
     assert_eq!(state.shelf_version, version);
     let eta_a = state.progress_for(&id_a).eta_seconds.expect("eta A");
     let eta_b = state.progress_for(&id_b).eta_seconds.expect("eta B");
@@ -3308,22 +3198,15 @@ fn an_unasked_cancelled_worker_is_a_failure_and_keeps_its_folder() {
     fixture.region(0, 0, 16_000, "行");
     fixture.write(&journal);
     let dir = root.join("records").join(id.as_str());
-    state.dispatch(UiAction::WorkerEvent {
+    state.worker_event(
         job,
-        event: WorkerEvent::RegionHeard(HeardRegion {
+        WorkerEvent::RegionHeard(HeardRegion {
             span: span(0, 16_000),
             heard: umayado_core::speakers::Recognition::from("行".to_owned()),
         }),
-    });
-    state.dispatch(UiAction::WorkerEvent {
-        job,
-        event: WorkerEvent::Cancelled,
-    });
-    state.dispatch(UiAction::WorkerExited {
-        job,
-        code: Some(0),
-        journal_exists: true,
-    });
+    );
+    state.worker_event(job, WorkerEvent::Cancelled);
+    state.worker_exited(job, Some(0));
     state.flush_sessions();
     assert!(dir.exists(), "an unasked Cancelled deleted the folder");
     assert!(matches!(
@@ -3345,12 +3228,9 @@ fn a_worker_event_does_not_clear_a_notice_from_a_user_action() {
     start_demo_job(&mut state, &audio);
     let job = state.view_job().map(|job| job.id).unwrap();
     state.transient_error = Some("残るお知らせ".to_owned());
-    state.dispatch(progress(100_000, Some(200_000)));
+    state.worker_event(JobId(1), progress(100_000, Some(200_000)));
     assert_eq!(state.transient_error.as_deref(), Some("残るお知らせ"));
-    state.dispatch(UiAction::WorkerEvent {
-        job,
-        event: WorkerEvent::Ready,
-    });
+    state.worker_event(job, WorkerEvent::Ready);
     assert_eq!(state.transient_error.as_deref(), Some("残るお知らせ"));
 }
 
@@ -3409,7 +3289,7 @@ fn cancelling_the_only_session_returns_to_the_start_screen() {
     start_demo_job(&mut state, &audio);
     let id = state.open_session_id().cloned().unwrap();
     let job = job_of_session(&state, &id).unwrap();
-    state.dispatch(UiAction::Cancel);
+    state.cancel_view();
     state.worker_exited(job, Some(0));
     assert!(state.sessions.sessions().is_empty());
     assert!(state.shows_workbench());
