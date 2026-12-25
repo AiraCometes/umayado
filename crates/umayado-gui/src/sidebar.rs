@@ -1450,7 +1450,7 @@ fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
         for child in work_line_children(&line, "work-collapsed-label", "work-collapsed-queue", &t) {
             line_row = line_row.child(child);
         }
-        if s.queue_start_button() {
+        if s.jobs.is_held() {
             line_row = line_row.child(spacer()).child(queue_start_el(resolved));
         }
         return Some(
@@ -1509,7 +1509,7 @@ fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
         })
         .child(header_inner);
     let mut header_row = row().w_full().px(8.0).gap(4.0).items_center().child(header);
-    if s.queue_start_button() {
+    if s.jobs.is_held() {
         header_row = header_row.child(queue_start_el(resolved));
     }
     let mut section = col()

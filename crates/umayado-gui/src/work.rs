@@ -12,6 +12,12 @@ use umayado_ui_model::shelf::{SessionState, Work, work_line};
 
 use super::*;
 
+enum WorkerBatch {
+    Events(Vec<WorkerEvent>),
+    Exited { code: Option<i32> },
+    CancelTimedOut,
+}
+
 impl UiState {
     pub(crate) fn free_output_for(&self, wanted: &Path, redo: Option<&SessionId>) -> PathBuf {
         let folder = wanted
@@ -67,6 +73,13 @@ impl UiState {
                 compare_key(candidate) == compare_key(stored_path)
             })
         })
+    }
+
+    pub(super) fn number_output(&self, draft: &mut Draft, redo: Option<&SessionId>) {
+        if let Some(output) = draft.output() {
+            let free = self.free_output_for(output.as_path(), redo);
+            draft.set_output(free);
+        }
     }
 
     pub(crate) fn saved_session(&self, id: &SessionId) -> Option<&Session> {
@@ -506,16 +519,14 @@ impl UiState {
             .filter(|row| has_row(row))
             .or_else(|| place.selected.filter(|row| has_row(row)));
         let scroll = if rows_missing {
-            match place.scroll {
-                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
-                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
-                    Some(PendingScroll::Reveal(row))
-                }
-                Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => {
+            place.scroll.and_then(|scroll| {
+                let (PendingScroll::Top(row) | PendingScroll::Reveal(row)) = scroll;
+                if has_row(&row) {
+                    Some(scroll)
+                } else {
                     selected.map(PendingScroll::Reveal)
                 }
-                None => None,
-            }
+            })
         } else {
             None
         };
@@ -538,81 +549,54 @@ impl UiState {
         self.apply_live_change(session_id, change);
     }
 
-    fn take_worker_messages(&self) -> Vec<(JobId, FromWorker)> {
-        let mut queued = match self.worker_messages.lock() {
+    fn take_worker_batches(&self) -> Vec<(JobId, WorkerBatch)> {
+        let messages = std::mem::take(&mut *match self.worker_messages.lock() {
             Ok(queued) => queued,
             Err(poisoned) => poisoned.into_inner(),
-        };
-        std::mem::take(&mut *queued)
+        });
+        let mut batches: Vec<(JobId, WorkerBatch)> = Vec::new();
+        for (job, message) in messages {
+            let batch = match message {
+                FromWorker::Event(event) => {
+                    if let Some((last, WorkerBatch::Events(events))) = batches.last_mut()
+                        && *last == job
+                    {
+                        events.push(event);
+                        continue;
+                    }
+                    WorkerBatch::Events(vec![event])
+                }
+                FromWorker::Exited { code } => WorkerBatch::Exited { code },
+                FromWorker::CancelTimedOut => WorkerBatch::CancelTimedOut,
+            };
+            batches.push((job, batch));
+        }
+        batches
     }
 
     pub(crate) fn drain_worker_messages(&mut self) {
-        let messages = self.take_worker_messages();
-        let mut index = 0;
-        while index < messages.len() {
-            let (job, message) = messages[index].clone();
-            match message {
-                FromWorker::Event(event) => {
-                    let mut events = vec![event];
-                    let mut next = index + 1;
-                    while let Some((other_job, FromWorker::Event(next_event))) = messages.get(next)
-                    {
-                        if *other_job != job {
-                            break;
-                        }
-                        events.push(next_event.clone());
-                        next += 1;
-                    }
-                    index = next;
-                    self.handle_worker_events(job, events);
-                }
-                FromWorker::Exited { code } => {
-                    index += 1;
-                    self.handle_worker_exit(job, code);
-                }
-                FromWorker::CancelTimedOut => {
-                    index += 1;
-                    self.handle_worker_cancel_timeout(job);
-                }
+        for (job, batch) in self.take_worker_batches() {
+            match batch {
+                WorkerBatch::Events(events) => self.handle_worker_events(job, events),
+                WorkerBatch::Exited { code } => self.handle_worker_exit(job, code),
+                WorkerBatch::CancelTimedOut => self.handle_worker_cancel_timeout(job),
             }
         }
         self.flush_replay_if_due(Instant::now());
     }
 
     pub(crate) fn drain_worker_messages_for_close(&mut self) -> Vec<(SessionId, Outcome)> {
-        let messages = self.take_worker_messages();
         let mut exited = Vec::new();
-        let mut index = 0;
-        while index < messages.len() {
-            let (job, message) = messages[index].clone();
-            match message {
-                FromWorker::Event(event) => {
-                    let mut events = vec![event];
-                    let mut next = index + 1;
-                    while let Some((other_job, FromWorker::Event(next_event))) = messages.get(next)
-                    {
-                        if *other_job != job {
-                            break;
-                        }
-                        events.push(next_event.clone());
-                        next += 1;
-                    }
-                    index = next;
-                    self.handle_worker_events(job, events);
-                }
-                FromWorker::Exited { code } => {
-                    index += 1;
+        for (job, batch) in self.take_worker_batches() {
+            match batch {
+                WorkerBatch::Events(events) => self.handle_worker_events(job, events),
+                WorkerBatch::Exited { code } => {
                     if let Some(session) = self.jobs.job(job).map(|job| job.session.clone()) {
                         self.flush_live_replay_for(&session, true);
                     }
-                    if let Some((session, outcome)) = self.jobs.exited_for_close(job, code) {
-                        exited.push((session, outcome));
-                    }
+                    exited.extend(self.jobs.exited_for_close(job, code));
                 }
-                FromWorker::CancelTimedOut => {
-                    index += 1;
-                    self.handle_worker_cancel_timeout(job);
-                }
+                WorkerBatch::CancelTimedOut => self.handle_worker_cancel_timeout(job),
             }
         }
         exited
@@ -717,7 +701,7 @@ impl UiState {
         }
     }
 
-    pub(crate) fn ask_session(&mut self, id: &SessionId) {
+    pub(crate) fn resume_session(&mut self, id: &SessionId) {
         if self.jobs.standing(id).is_some() {
             return;
         }
@@ -740,17 +724,9 @@ impl UiState {
         self.apply_effects(effects);
     }
 
-    pub(crate) fn resume_session(&mut self, id: &SessionId) {
-        self.ask_session(id);
-    }
-
     pub(crate) fn resume_view(&mut self) {
         if let Some(id) = self.open_session_id().cloned() {
-            if self.recording_missing {
-                self.transient_error = Some("録音が見つかりません（移動か削除）。".to_owned());
-                return;
-            }
-            self.ask_session(&id);
+            self.resume_session(&id);
         }
     }
 
@@ -785,12 +761,7 @@ impl UiState {
         };
         self.leave_open_session(Some(PathBuf::from(&session.recording)));
         let mut draft = Draft::from_job(&spec, redo.clone());
-        if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
-            let free = self.free_output_for(&output, redo.as_ref());
-            if free != output {
-                draft.set_output(free);
-            }
-        }
+        self.number_output(&mut draft, redo.as_ref());
         self.view = InView::Setup {
             draft,
             back: Some(id),
@@ -841,10 +812,6 @@ impl UiState {
         self.pending_focus = Some(key.clone());
         self.pending_focus_delay = 0;
         tx.focus(key, true);
-    }
-
-    pub(crate) fn queue_start_button(&self) -> bool {
-        self.jobs.is_held()
     }
 
     pub(crate) fn view_failure(&self) -> Option<&Failure> {

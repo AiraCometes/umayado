@@ -841,10 +841,6 @@ impl UiState {
         state
     }
 
-    fn view_session(&self) -> Option<&SessionId> {
-        self.view.session()
-    }
-
     pub(crate) fn open_session_id(&self) -> Option<&SessionId> {
         self.view.session()
     }
@@ -1377,7 +1373,7 @@ impl UiState {
             self.search_focused = false;
             tx.blur();
         }
-        let previous = self.view_session().cloned();
+        let previous = self.open_session_id().cloned();
         self.leave_open_session(None);
         self.view = InView::Setup {
             draft: Draft::new(),
@@ -1441,16 +1437,15 @@ impl UiState {
         if input_changed {
             self.output_name_error = None;
         }
-        let Some(shown_input) = self.setup_input().cloned() else {
+        if self.setup_input().is_none() {
             return;
-        };
+        }
         if input_changed {
             self.rescan_models();
         }
         let Some(output) = self.setup_output().cloned() else {
             return;
         };
-        let _ = shown_input;
         let name = display_file_name(output.as_path());
         let editing = self.output_name_edit.text != self.output_name_synced
             || self.output_name_error.is_some();
@@ -1579,7 +1574,7 @@ impl UiState {
     }
 
     fn choose_setup_file(&mut self, choose: impl FnOnce(&mut Draft) -> bool) {
-        let previous = self.view_session().cloned();
+        let previous = self.open_session_id().cloned();
         let back = match &self.view {
             InView::Setup { back, .. } => back.clone(),
             _ => previous.clone(),
@@ -1596,12 +1591,7 @@ impl UiState {
         if accepted {
             self.leave_open_session(None);
             draft.set_redo(redo.clone());
-            if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
-                let free = self.free_output_for(&output, redo.as_ref());
-                if free != output {
-                    draft.set_output(free);
-                }
-            }
+            self.number_output(&mut draft, redo.as_ref());
             self.view = InView::Setup { draft, back };
             self.output_name_error = None;
             self.reset_transcript(Mode::Plain);
@@ -2317,12 +2307,7 @@ impl UiState {
                     &job_spec(&session, journal, umayado::app::worker_threads()),
                     Some(id.clone()),
                 );
-                if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
-                    let free = self.free_output_for(&output, Some(id));
-                    if free != output {
-                        draft.set_output(free);
-                    }
-                }
+                self.number_output(&mut draft, Some(id));
                 self.view = InView::Setup {
                     draft,
                     back: Some(id.clone()),
