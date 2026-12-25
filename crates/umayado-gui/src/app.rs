@@ -730,6 +730,7 @@ fn demo_job(options: &ModelOptions) -> JobSettings {
         vad: options.vad.first().map(|option| option.id.clone()),
         diarize: true,
         diarizer: options.diarization.first().map(|option| option.id.clone()),
+        at_once: umayado_ui_model::settings::Limit::default(),
     }
 }
 

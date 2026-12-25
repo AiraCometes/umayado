@@ -433,6 +433,7 @@ fn cancel_deletes_the_session_folder_even_with_models_and_recording_gone() {
         vad: Some("vad".to_owned()),
         diarize: false,
         diarizer: None,
+        at_once: umayado_ui_model::settings::Limit::default(),
     };
     state.models_scan = Ok(ModelOptions {
         asr: vec![ModelOption {

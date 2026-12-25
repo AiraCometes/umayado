@@ -18,6 +18,51 @@ impl JkDirection {
     }
 }
 
+/// How many transcriptions may run at once, as the user set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Limit(u8);
+
+impl Limit {
+    pub const MIN: u8 = 1;
+    pub const MAX: u8 = 8;
+
+    #[must_use]
+    pub fn new(value: u8) -> Option<Self> {
+        (Self::MIN..=Self::MAX)
+            .contains(&value)
+            .then_some(Self(value))
+    }
+
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        if bytes.len() == 1 && (b'1'..=b'8').contains(&bytes[0]) {
+            Self(bytes[0] - b'0')
+        } else {
+            Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn get(self) -> usize {
+        usize::from(self.0)
+    }
+
+    #[must_use]
+    pub fn step(self, by: i8) -> Self {
+        let min = i16::from(Self::MIN);
+        let max = i16::from(Self::MAX);
+        let next = (i16::from(self.0) + i16::from(by)).clamp(min, max);
+        Self(u8::try_from(next).unwrap_or(Self::MIN))
+    }
+}
+
+impl Default for Limit {
+    fn default() -> Self {
+        Self(Self::MIN)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
     pub job: JobSettings,
@@ -66,6 +111,7 @@ pub struct JobSettings {
     pub vad: Option<String>,
     pub diarize: bool,
     pub diarizer: Option<String>,
+    pub at_once: Limit,
 }
 
 impl Default for JobSettings {
@@ -75,6 +121,7 @@ impl Default for JobSettings {
             vad: None,
             diarize: true,
             diarizer: None,
+            at_once: Limit::default(),
         }
     }
 }
@@ -175,6 +222,7 @@ impl Settings {
         if let Some(diarizer) = &self.job.diarizer {
             push_line(&mut out, "diarizer", diarizer);
         }
+        push_line(&mut out, "at_once", &self.job.at_once.get().to_string());
         push_line(&mut out, "preset", preset_word(self.view.preset));
         push_line(&mut out, "mode", mode_word(self.view.theme.mode));
         push_line(&mut out, "jk_direction", jk_word(self.jk_direction));
@@ -220,6 +268,7 @@ impl Settings {
                 "vad" => settings.job.vad = parse_value(value),
                 "diarize" => settings.job.diarize = value != "false",
                 "diarizer" => settings.job.diarizer = parse_value(value),
+                "at_once" => settings.job.at_once = Limit::parse(value),
                 "preset" => settings.view.preset = parse_preset(value),
                 "mode" => settings.view.theme.mode = parse_mode(value),
                 "jk_direction" => settings.jk_direction = parse_jk(value),
