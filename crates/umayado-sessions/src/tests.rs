@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use umayado_core::SamplePos;
+use umayado_ui_model::jobs::Failure;
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
-use umayado_ui_model::run::Failure;
 use umayado_ui_model::session::{LabelError, LabelId, Labels, Session, SessionId, SessionStatus};
 use umayado_ui_model::settings::RunModels;
 

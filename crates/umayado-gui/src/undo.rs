@@ -1,4 +1,5 @@
 use rune::{Color, Cursor, El, TextStyle, Tx, el, row, text};
+use umayado_ui_model::jobs::Place;
 use umayado_ui_model::shelf::UndoAction;
 use umayado_ui_model::theme::ResolvedTheme;
 
@@ -8,6 +9,7 @@ pub(crate) struct UndoNote {
     pub(crate) message: String,
     pub(crate) action: UndoAction,
     pub(crate) deadline: Instant,
+    pub(crate) place: Option<Place>,
 }
 
 pub(crate) fn note_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
@@ -65,6 +67,16 @@ impl UiState {
             message: message.to_owned(),
             action,
             deadline: Instant::now() + Duration::from_secs(8),
+            place: None,
+        });
+    }
+
+    pub(crate) fn set_take_out_note(&mut self, id: &SessionId, place: Place) {
+        self.undo_note = Some(UndoNote {
+            message: "キューから外しました".to_owned(),
+            action: UndoAction::TakeOut { id: id.clone() },
+            deadline: Instant::now() + Duration::from_secs(8),
+            place: Some(place),
         });
     }
 
@@ -81,12 +93,18 @@ impl UiState {
         {
             return false;
         }
-        !matches!(&note.action, UndoAction::Archive { archived: true, .. })
-            || !self.session_running(id)
+        match &note.action {
+            UndoAction::Archive { archived: true, .. } => self.jobs.standing(id).is_none(),
+            UndoAction::TakeOut { .. } => note.place.is_some() && self.jobs.standing(id).is_none(),
+            UndoAction::Archive {
+                archived: false, ..
+            }
+            | UndoAction::Label { .. } => true,
+        }
     }
 
     fn set_archived(&mut self, id: &SessionId, archived: bool) -> Result<bool, String> {
-        if archived && self.session_running(id) {
+        if archived && self.jobs.standing(id).is_some() {
             return Ok(false);
         }
         self.sessions
@@ -164,7 +182,12 @@ impl UiState {
                     }
                 }
             }
-            UndoAction::TakeOut { .. } => {}
+            UndoAction::TakeOut { id } => {
+                if let Some(place) = note.place {
+                    self.put_back_waiting(id, &place);
+                    self.focus_session_list(tx);
+                }
+            }
         }
         tx.instant();
     }

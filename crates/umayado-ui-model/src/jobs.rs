@@ -82,6 +82,13 @@ pub struct Job {
     ending: Option<Ending>,
 }
 
+impl Job {
+    #[must_use]
+    pub fn ending(&self) -> Option<&Ending> {
+        self.ending.as_ref()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done(Summary),

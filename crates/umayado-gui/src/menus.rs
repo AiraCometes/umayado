@@ -1,5 +1,6 @@
 use rune::{Align, Cursor, El, Side, Tx, col, el, row, text};
-use umayado_ui_model::session::{LabelId, SessionId, SessionStatus};
+use umayado_ui_model::jobs::Shift;
+use umayado_ui_model::session::{LabelId, SessionId};
 use umayado_ui_model::shelf::{RowMenu, SessionState};
 use umayado_ui_model::theme::{Interaction, ResolvedTheme};
 
@@ -361,11 +362,16 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     };
     let (title, sealed, body): (&str, bool, El) = match &menu.kind {
         PopupKind::Row { id } => {
+            let state = s.session_state(id);
+            let waiting_at = s.jobs.waiting().iter().position(|other| other == id);
+            let waiting_len = s.jobs.waiting().len();
+            let first = waiting_at == Some(0);
+            let last = waiting_at.is_some_and(|at| at + 1 == waiting_len);
             let menu = RowMenu::new(
-                s.session_state(id),
+                state,
                 s.session_archived(id),
-                false,
-                false,
+                first,
+                last,
                 s.session_recording_missing(id),
             );
             let open_id = id.clone();
@@ -410,6 +416,164 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     state.switch_to_label_menu(tx);
                 }),
             );
+            let needs_work_separator = !menu.pause_disabled()
+                || !menu.resume_disabled()
+                || !menu.cancel_disabled()
+                || !menu.take_out_disabled();
+            if needs_work_separator {
+                items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
+            }
+            if !menu.pause_disabled() {
+                let pause_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-pause".to_owned(),
+                            label: "一時停止".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.pause_session(&pause_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
+            if !menu.resume_disabled() {
+                let resume_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-resume".to_owned(),
+                            label: "再開".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.resume_session(&resume_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
+            if !menu.cancel_disabled() {
+                let cancel_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-cancel".to_owned(),
+                            label: "中止".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: true,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.cancel_session(&cancel_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
+            if !menu.take_out_disabled() {
+                items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
+                let up_id = id.clone();
+                let up_disabled = menu.move_up_disabled();
+                let up = menu_item_el(
+                    MenuItemSpec {
+                        key: "row-menu-up".to_owned(),
+                        label: menu.move_up_label().to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: up_disabled,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                );
+                let up = if up_disabled {
+                    up
+                } else {
+                    up.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.move_waiting(&up_id, Shift::Up, tx);
+                    })
+                };
+                items = items.child(up);
+                let down_id = id.clone();
+                let down_disabled = menu.move_down_disabled();
+                let down = menu_item_el(
+                    MenuItemSpec {
+                        key: "row-menu-down".to_owned(),
+                        label: menu.move_down_label().to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: down_disabled,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                );
+                let down = if down_disabled {
+                    down
+                } else {
+                    down.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.move_waiting(&down_id, Shift::Down, tx);
+                    })
+                };
+                items = items.child(down);
+                let out_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-take-out".to_owned(),
+                            label: menu.take_out_label().to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.take_out_waiting(&out_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
             items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
             let archive_disabled = menu.archive_disabled();
             let archive_item = menu_item_el(
@@ -618,25 +782,6 @@ impl UiState {
             .iter()
             .find(|stored| &stored.id == id)
             .is_some_and(|stored| stored.session.archived)
-    }
-
-    pub(crate) fn session_running(&self, id: &SessionId) -> bool {
-        self.shelf_running_id().as_ref() == Some(id)
-    }
-
-    fn session_state(&self, id: &SessionId) -> SessionState {
-        if self.session_running(id) {
-            return SessionState::Running;
-        }
-        self.sessions
-            .sessions()
-            .iter()
-            .find(|stored| &stored.id == id)
-            .map_or(SessionState::Done, |stored| match stored.session.status {
-                SessionStatus::Interrupted { .. } => SessionState::Paused,
-                SessionStatus::Failed { .. } => SessionState::Failed,
-                SessionStatus::Done { .. } => SessionState::Done,
-            })
     }
 
     fn session_recording_missing(&self, id: &SessionId) -> bool {

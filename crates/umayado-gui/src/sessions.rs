@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use umayado_core::SamplePos;
-use umayado_sessions::{Library, Listing, StoredSession, default_data_root};
+use umayado_sessions::{Library, Listing, QueueRead, StoredSession, default_data_root};
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 
@@ -21,6 +21,8 @@ pub(crate) enum SessionsOrigin {
 
 #[derive(Clone, Debug)]
 pub(crate) enum SessionEdit {
+    Asked,
+    Seen(bool),
     Progress {
         reached: SamplePos,
         settled: SamplePos,
@@ -30,6 +32,7 @@ pub(crate) enum SessionEdit {
         status: SessionStatus,
         length: Option<SamplePos>,
         edited: u64,
+        unseen: Option<bool>,
     },
     LastView {
         selected: Option<RowKey>,
@@ -40,6 +43,20 @@ pub(crate) enum SessionEdit {
 impl SessionEdit {
     fn apply(self, session: &mut Session) {
         match self {
+            Self::Asked => {
+                let (reached, settled) = match &session.status {
+                    SessionStatus::Interrupted { reached, settled }
+                    | SessionStatus::Failed {
+                        reached, settled, ..
+                    } => (*reached, *settled),
+                    SessionStatus::Done { length, .. } => (*length, SamplePos::ZERO),
+                };
+                session.archived = false;
+                session.status = SessionStatus::Interrupted { reached, settled };
+            }
+            Self::Seen(unseen) => {
+                session.unseen = unseen;
+            }
             Self::Progress {
                 reached,
                 settled,
@@ -54,12 +71,16 @@ impl SessionEdit {
                 status,
                 length,
                 edited,
+                unseen,
             } => {
                 if let Some(length) = length {
                     session.length = Some(length);
                 }
                 session.status = status;
                 session.edited = edited;
+                if let Some(unseen) = unseen {
+                    session.unseen = unseen;
+                }
             }
             Self::LastView { selected, top } => {
                 session.last_viewed_row = selected;
@@ -74,8 +95,13 @@ struct SaveJob {
     edit: SessionEdit,
 }
 
+enum SaveOp {
+    Edit(SaveJob),
+    Queue(Vec<SessionId>),
+}
+
 enum SaveCommand {
-    Update(SaveJob),
+    Save(SaveOp),
     Barrier(Sender<Result<(), String>>),
 }
 
@@ -175,6 +201,9 @@ pub(crate) struct SessionStore {
     labels_rebuilt_hidden: bool,
     labels_unreadable: bool,
     labels_unreadable_hidden: bool,
+    queue: Vec<SessionId>,
+    queue_damaged: bool,
+    queue_damaged_hidden: bool,
     open_error: Option<String>,
     open_error_hidden: bool,
     save_error: Arc<Mutex<Option<String>>>,
@@ -218,6 +247,11 @@ impl SessionStore {
         };
         let labels_rebuilt = listing.labels_rebuilt;
         let labels_unreadable = listing.labels_unreadable;
+        let (queue, queue_damaged) = match library.as_ref().map(Library::queue) {
+            Some(QueueRead::Order(order)) => (order, false),
+            Some(QueueRead::Unreadable) => (Vec::new(), true),
+            Some(QueueRead::Missing) | None => (Vec::new(), false),
+        };
         let save_error = Arc::new(Mutex::new(None));
         let saver = library
             .as_ref()
@@ -231,6 +265,9 @@ impl SessionStore {
             labels_rebuilt_hidden: false,
             labels_unreadable,
             labels_unreadable_hidden: false,
+            queue,
+            queue_damaged,
+            queue_damaged_hidden: false,
             open_error,
             open_error_hidden: false,
             save_error,
@@ -266,6 +303,42 @@ impl SessionStore {
 
     pub(crate) fn sessions(&self) -> &[StoredSession] {
         &self.listing.sessions
+    }
+
+    pub(crate) fn initial_queue(&self) -> Vec<SessionId> {
+        self.queue.clone()
+    }
+
+    pub(crate) fn can_wait(&self, id: &SessionId) -> bool {
+        self.listing.sessions.iter().any(|stored| {
+            &stored.id == id
+                && !stored.session.archived
+                && matches!(stored.session.status, SessionStatus::Interrupted { .. })
+        })
+    }
+
+    pub(crate) fn queue_damaged(&self) -> bool {
+        self.queue_damaged && !self.queue_damaged_hidden
+    }
+
+    pub(crate) fn dismiss_queue_damaged(&mut self) {
+        self.queue_damaged_hidden = true;
+    }
+
+    pub(crate) fn save_queue(&mut self, order: &[SessionId]) {
+        let op = SaveOp::Queue(order.to_vec());
+        if let Some(saver) = &self.saver
+            && let Some(sender) = &saver.sender
+            && sender.send(SaveCommand::Save(op)).is_ok()
+        {
+            return;
+        }
+        let Some(library) = &self.library else {
+            return;
+        };
+        if let Err(error) = library.save_queue(order) {
+            self.set_save_error(error.japanese());
+        }
     }
 
     pub(crate) fn unreadable_count(&self) -> usize {
@@ -362,10 +435,10 @@ impl SessionStore {
         if let Some(saver) = &self.saver
             && let Some(sender) = &saver.sender
         {
-            let command = SaveCommand::Update(SaveJob {
+            let command = SaveCommand::Save(SaveOp::Edit(SaveJob {
                 id: id.clone(),
                 edit: edit.clone(),
-            });
+            }));
             if sender.send(command).is_ok() {
                 return;
             }
@@ -504,11 +577,11 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
     let spawned = thread::Builder::new()
         .name("umayado-session-save".to_owned())
         .spawn(move || {
-            let mut pending: VecDeque<SaveJob> = VecDeque::new();
+            let mut pending: VecDeque<SaveOp> = VecDeque::new();
             while let Ok(command) = receiver.recv() {
                 match command {
-                    SaveCommand::Update(job) => {
-                        pending.push_back(job);
+                    SaveCommand::Save(op) => {
+                        pending.push_back(op);
                         let error = drain_saves(&library, &mut pending);
                         if let Ok(mut slot) = errors.lock() {
                             *slot = error;
@@ -540,10 +613,15 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
     }
 }
 
-fn drain_saves(library: &Library, pending: &mut VecDeque<SaveJob>) -> Option<String> {
+fn drain_saves(library: &Library, pending: &mut VecDeque<SaveOp>) -> Option<String> {
     let mut failure = None;
-    while let Some(job) = pending.front() {
-        let result = library.update(&job.id, |session| job.edit.clone().apply(session));
+    while let Some(op) = pending.front() {
+        let result = match op {
+            SaveOp::Edit(job) => library
+                .update(&job.id, |session| job.edit.clone().apply(session))
+                .map(|_| ()),
+            SaveOp::Queue(order) => library.save_queue(order),
+        };
         match result {
             Ok(_) => {
                 pending.pop_front();

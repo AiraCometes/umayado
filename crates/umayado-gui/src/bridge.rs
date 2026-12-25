@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
@@ -11,26 +10,18 @@ use std::time::{Duration, Instant};
 use umayado::supervisor::WorkerSupervisor;
 use umayado_core::SamplePos;
 use umayado_ui_model::eta::Progress;
+use umayado_ui_model::jobs::JobId;
+pub(crate) use umayado_ui_model::jobs::Stop;
 use umayado_ui_model::projection::SettledTurns;
-use umayado_ui_model::protocol::{HostCommand, JobSpec, JournalPlace, Summary, WorkerEvent};
-use umayado_ui_model::run::JobId;
+use umayado_ui_model::protocol::{HostCommand, JobSpec, Summary, WorkerEvent};
 
 use crate::demo_data;
 
 #[derive(Clone, Debug)]
 pub(crate) enum FromWorker {
     Event(WorkerEvent),
-    Exited {
-        code: Option<i32>,
-        journal_exists: bool,
-    },
+    Exited { code: Option<i32> },
     CancelTimedOut,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stop {
-    Pause,
-    Cancel,
 }
 
 pub(crate) type WorkerSink = Arc<dyn Fn(JobId, FromWorker) + Send + Sync>;
@@ -46,7 +37,6 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ProcessWorker {
     supervisor: Option<WorkerSupervisor>,
-    journal: Arc<Mutex<Option<PathBuf>>>,
     exited: Arc<AtomicBool>,
     sink: WorkerSink,
 }
@@ -90,11 +80,6 @@ impl ProcessWorkerHost {
         let Some(worker) = self.workers.get_mut(&job) else {
             return;
         };
-        if let HostCommand::Start(spec) = &command
-            && let Ok(mut journal) = worker.journal.lock()
-        {
-            *journal = Some(journal_path(spec));
-        }
         let sent = match worker.supervisor.as_ref() {
             Some(supervisor) => supervisor.send(&command),
             None => return,
@@ -111,56 +96,27 @@ impl ProcessWorkerHost {
     }
 }
 
-fn journal_path(spec: &JobSpec) -> PathBuf {
-    match &spec.journal {
-        JournalPlace::BesideOutput => umayado::app::state_path(spec.output.as_path()),
-        JournalPlace::Kept(path) => path.as_path().to_path_buf(),
-    }
-}
-
-fn journal_exists(journal: &Mutex<Option<PathBuf>>) -> bool {
-    journal
-        .lock()
-        .ok()
-        .and_then(|path| path.clone())
-        .is_some_and(|path| crate::sessions::is_regular_file(&path))
-}
-
-fn report_spawn_failure(sink: &WorkerSink, job: JobId, error: &io::Error, journal_exists: bool) {
+fn report_spawn_failure(sink: &WorkerSink, job: JobId, error: &io::Error) {
     sink(
         job,
         FromWorker::Event(WorkerEvent::Refused(error.to_string())),
     );
-    sink(
-        job,
-        FromWorker::Exited {
-            code: None,
-            journal_exists,
-        },
-    );
+    sink(job, FromWorker::Exited { code: None });
 }
 
 impl WorkerHost for ProcessWorkerHost {
     fn spawn(&mut self, job: JobId, spec: JobSpec, sink: WorkerSink) {
-        let journal = Arc::new(Mutex::new(Some(journal_path(&spec))));
         let exited = Arc::new(AtomicBool::new(false));
 
         let event_sink = Arc::clone(&sink);
         let exit_sink = Arc::clone(&sink);
-        let exit_journal = Arc::clone(&journal);
         let exit_exited = Arc::clone(&exited);
         let on_event = move |event| event_sink(job, FromWorker::Event(event));
         let on_exit = move |code| {
             if exit_exited.swap(true, Ordering::AcqRel) {
                 return;
             }
-            exit_sink(
-                job,
-                FromWorker::Exited {
-                    code,
-                    journal_exists: journal_exists(&exit_journal),
-                },
-            );
+            exit_sink(job, FromWorker::Exited { code });
         };
         match WorkerSupervisor::spawn(&self.program, on_event, on_exit) {
             Ok(supervisor) => {
@@ -168,7 +124,6 @@ impl WorkerHost for ProcessWorkerHost {
                     job,
                     ProcessWorker {
                         supervisor: Some(supervisor),
-                        journal,
                         exited,
                         sink: Arc::clone(&sink),
                     },
@@ -177,8 +132,7 @@ impl WorkerHost for ProcessWorkerHost {
             }
             Err(error) => {
                 exited.store(true, Ordering::Release);
-                let exists = journal_exists(&journal);
-                report_spawn_failure(&sink, job, &error, exists);
+                report_spawn_failure(&sink, job, &error);
             }
         }
     }
@@ -285,13 +239,7 @@ impl WorkerHost for DemoWorkerHost {
                     "デモ用ワーカーを起動できませんでした。".to_owned(),
                 )),
             );
-            fallback(
-                job,
-                FromWorker::Exited {
-                    code: None,
-                    journal_exists: false,
-                },
-            );
+            fallback(job, FromWorker::Exited { code: None });
             return;
         }
         self.workers.insert(job, DemoWorker { sender, kill });
@@ -380,30 +328,24 @@ fn run_demo_worker(
         return;
     };
     let emit = |event: WorkerEvent| sink(job, FromWorker::Event(event));
-    let exit = |code: Option<i32>, journal_exists: bool| {
-        sink(
-            job,
-            FromWorker::Exited {
-                code,
-                journal_exists,
-            },
-        );
+    let exit = |code: Option<i32>| {
+        sink(job, FromWorker::Exited { code });
     };
     let handle_wait = |outcome: WaitOutcome| -> bool {
         match outcome {
             WaitOutcome::Elapsed => false,
             WaitOutcome::Killed => {
-                exit(None, false);
+                exit(None);
                 true
             }
             WaitOutcome::Command(HostCommand::Pause) => {
                 emit(WorkerEvent::Paused);
-                exit(Some(0), true);
+                exit(Some(0));
                 true
             }
             WaitOutcome::Command(HostCommand::Cancel) => {
                 emit(WorkerEvent::Cancelled);
-                exit(Some(0), true);
+                exit(Some(0));
                 true
             }
             WaitOutcome::Command(HostCommand::Start(_)) => false,
@@ -415,7 +357,7 @@ fn run_demo_worker(
         emit(WorkerEvent::Refused(
             "音声ファイルを開けませんでした（デモ）。".to_owned(),
         ));
-        exit(Some(0), false);
+        exit(Some(0));
         return;
     }
 
@@ -438,18 +380,18 @@ fn run_demo_worker(
         match wait_for_command(&receiver, &kill, Duration::from_millis(140)) {
             WaitOutcome::Elapsed => {}
             WaitOutcome::Killed => {
-                exit(None, false);
+                exit(None);
                 return;
             }
             WaitOutcome::Command(command) => match command {
                 HostCommand::Pause => {
                     emit(WorkerEvent::Paused);
-                    exit(Some(0), true);
+                    exit(Some(0));
                     return;
                 }
                 HostCommand::Cancel => {
                     emit(WorkerEvent::Cancelled);
-                    exit(Some(0), true);
+                    exit(Some(0));
                     return;
                 }
                 HostCommand::Start(_) => continue,
@@ -534,15 +476,15 @@ fn run_demo_worker(
     {
         emit(WorkerEvent::Cancelled);
     }
-    exit(Some(0), true);
+    exit(Some(0));
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
 
+    use umayado_ui_model::jobs::JobId;
     use umayado_ui_model::protocol::{JobPath, JournalPlace, ModelChoice, ModelSelection};
-    use umayado_ui_model::run::{Failure, Run, RunEffect, RunState, UiAction};
 
     use super::*;
 
@@ -580,27 +522,9 @@ mod tests {
     }
 
     #[test]
-    fn journal_exists_checks_a_regular_file_at_the_journal_slot() {
-        let dir = std::env::temp_dir().join(format!("umayado-gui-journal-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let journal = dir.join("recognition.rsm");
-        let _ = std::fs::remove_file(&journal);
-        let slot = Mutex::new(Some(journal.clone()));
-        assert!(!journal_exists(&slot));
-        std::fs::create_dir(&journal).unwrap();
-        assert!(!journal_exists(&slot));
-        std::fs::remove_dir(&journal).unwrap();
-        std::fs::write(&journal, b"state").unwrap();
-        assert!(journal_exists(&slot));
-        assert!(!journal_exists(&Mutex::new(None)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_spawn_failure_reports_the_refusal_then_one_exit_with_the_journal_flag() {
+    fn a_spawn_failure_reports_the_refusal_then_one_exit() {
         let (sink, receiver) = sink_channel();
-        report_spawn_failure(&sink, JobId(1), &io::Error::other("no worker"), true);
+        report_spawn_failure(&sink, JobId(1), &io::Error::other("no worker"));
         let refusal = receiver.recv_timeout(Duration::from_secs(5)).ok();
         assert!(
             matches!(
@@ -613,13 +537,7 @@ mod tests {
         let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
         assert!(matches!(
             exit,
-            Some((
-                JobId(1),
-                FromWorker::Exited {
-                    code: None,
-                    journal_exists: true
-                }
-            ))
+            Some((JobId(1), FromWorker::Exited { code: None }))
         ));
         assert!(receiver.try_recv().is_err());
     }
@@ -645,13 +563,7 @@ mod tests {
         let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
         assert!(matches!(
             exit,
-            Some((
-                JobId(1),
-                FromWorker::Exited {
-                    code: None,
-                    journal_exists: false
-                }
-            ))
+            Some((JobId(1), FromWorker::Exited { code: None }))
         ));
 
         host.send(JobId(1), Stop::Cancel);
@@ -724,239 +636,6 @@ mod tests {
         host.forget(JobId(7));
         assert!(!host.workers.contains_key(&JobId(7)));
         while receiver.recv_timeout(Duration::from_millis(100)).is_ok() {}
-    }
-
-    #[test]
-    fn a_spawn_failure_checks_the_journal_known_at_spawn() {
-        let dir =
-            std::env::temp_dir().join(format!("umayado-gui-spawn-journal-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let journal = dir.join("recognition.rsm");
-        std::fs::write(&journal, b"state").unwrap();
-        let (sink, receiver) = sink_channel();
-        let mut host = ProcessWorkerHost::new(missing_program());
-        let spec = plain_spec(JournalPlace::Kept(JobPath::try_from(journal).unwrap()));
-        host.spawn(JobId(1), spec, sink);
-        let _ = receiver.recv_timeout(Duration::from_secs(5));
-        let exit = receiver.recv_timeout(Duration::from_secs(5)).ok();
-        assert!(matches!(
-            exit,
-            Some((
-                JobId(1),
-                FromWorker::Exited {
-                    code: None,
-                    journal_exists: true
-                }
-            ))
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    struct ScriptedHost {
-        discard_result: Result<(), String>,
-        discarded: Vec<JobSpec>,
-        spawned: Vec<(JobId, JobSpec)>,
-        sent: Vec<(JobId, Stop)>,
-        killed: Vec<JobId>,
-        forgotten: Vec<JobId>,
-    }
-
-    impl ScriptedHost {
-        fn new(discard_result: Result<(), String>) -> Self {
-            Self {
-                discard_result,
-                discarded: Vec::new(),
-                spawned: Vec::new(),
-                sent: Vec::new(),
-                killed: Vec::new(),
-                forgotten: Vec::new(),
-            }
-        }
-    }
-
-    impl WorkerHost for ScriptedHost {
-        fn spawn(&mut self, job: JobId, spec: JobSpec, _sink: WorkerSink) {
-            self.spawned.push((job, spec));
-        }
-
-        fn send(&mut self, job: JobId, stop: Stop) {
-            self.sent.push((job, stop));
-        }
-
-        fn kill(&mut self, job: JobId) {
-            self.killed.push(job);
-        }
-
-        fn forget(&mut self, job: JobId) {
-            self.forgotten.push(job);
-        }
-    }
-
-    fn apply_effects(run: &mut Run, host: &mut ScriptedHost, effects: Vec<RunEffect>) {
-        for effect in effects {
-            match effect {
-                RunEffect::SpawnWorker(job) => {
-                    let spec = run
-                        .state()
-                        .active_job()
-                        .map(|job| job.spec.clone())
-                        .unwrap_or_else(|| plain_spec(JournalPlace::BesideOutput));
-                    host.spawn(job, spec, Arc::new(|_, _| {}));
-                }
-                RunEffect::SendCommand(command) => {
-                    let stop = match command {
-                        HostCommand::Pause => Some(Stop::Pause),
-                        HostCommand::Cancel => Some(Stop::Cancel),
-                        HostCommand::Start(_) => None,
-                    };
-                    if let (Some(job), Some(stop)) =
-                        (run.state().active_job().map(|job| job.id()), stop)
-                    {
-                        host.send(job, stop);
-                    }
-                }
-                RunEffect::ForceKillWorker => {
-                    if let Some(job) = run.state().active_job().map(|job| job.id()) {
-                        host.kill(job);
-                    }
-                }
-                RunEffect::DiscardJournal { spec, .. } => {
-                    host.discarded.push(*spec);
-                    let result = host.discard_result.clone();
-                    let effects = run.handle(UiAction::JournalDiscarded(result));
-                    apply_effects(run, host, effects);
-                }
-                RunEffect::SetSleepInhibit(_) => {}
-            }
-        }
-    }
-
-    fn apply_action(run: &mut Run, host: &mut ScriptedHost, action: UiAction) {
-        let effects = run.handle(action);
-        apply_effects(run, host, effects);
-    }
-
-    fn started_session(host: &mut ScriptedHost) -> Run {
-        let mut run = Run::new();
-        let action = UiAction::Start(Box::new(plain_spec(JournalPlace::Kept(JobPath::from(
-            "会議.txt.rsm".to_owned(),
-        )))));
-        apply_action(&mut run, host, action);
-        run
-    }
-
-    #[test]
-    fn gui_cancelling_a_paused_job_discards_its_journal_before_idle() {
-        let mut host = ScriptedHost::new(Ok(()));
-        let mut run = started_session(&mut host);
-        apply_action(
-            &mut run,
-            &mut host,
-            UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Paused,
-            },
-        );
-        apply_action(
-            &mut run,
-            &mut host,
-            UiAction::WorkerExited {
-                job: JobId(1),
-                code: Some(0),
-                journal_exists: true,
-            },
-        );
-        assert!(matches!(run.state(), RunState::Paused(_)));
-        apply_action(&mut run, &mut host, UiAction::Cancel);
-        assert_eq!(run.state(), &RunState::Idle);
-        assert_eq!(host.discarded.len(), 1);
-    }
-
-    #[test]
-    fn gui_pause_raced_with_cancel_discards_the_journal() {
-        let mut host = ScriptedHost::new(Ok(()));
-        let mut run = started_session(&mut host);
-        apply_action(&mut run, &mut host, UiAction::Pause);
-        apply_action(&mut run, &mut host, UiAction::Cancel);
-        apply_action(
-            &mut run,
-            &mut host,
-            UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Paused,
-            },
-        );
-        apply_action(
-            &mut run,
-            &mut host,
-            UiAction::WorkerExited {
-                job: JobId(1),
-                code: Some(0),
-                journal_exists: true,
-            },
-        );
-        assert_eq!(run.state(), &RunState::Idle);
-        assert_eq!(host.discarded.len(), 1);
-    }
-
-    #[test]
-    fn gui_force_kill_with_a_journal_discards_it() {
-        let mut host = ScriptedHost::new(Ok(()));
-        let mut run = started_session(&mut host);
-        let id = run.state().active_job().map(|job| job.id()).unwrap();
-        apply_action(&mut run, &mut host, UiAction::Cancel);
-        apply_action(&mut run, &mut host, UiAction::CancelTimedOut(id));
-        assert_eq!(host.killed, [id]);
-        apply_action(
-            &mut run,
-            &mut host,
-            UiAction::WorkerExited {
-                job: id,
-                code: Some(0xDEAD),
-                journal_exists: true,
-            },
-        );
-        assert_eq!(run.state(), &RunState::Idle);
-        assert_eq!(host.discarded.len(), 1);
-    }
-
-    #[test]
-    fn gui_discard_failure_lets_the_job_be_set_up_again() {
-        let mut host = ScriptedHost::new(Err("消せません".to_owned()));
-        let mut run = started_session(&mut host);
-        apply_action(&mut run, &mut host, UiAction::Pause);
-        apply_action(&mut run, &mut host, UiAction::Cancel);
-        apply_action(
-            &mut run,
-            &mut host,
-            UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Paused,
-            },
-        );
-        apply_action(
-            &mut run,
-            &mut host,
-            UiAction::WorkerExited {
-                job: JobId(1),
-                code: Some(0),
-                journal_exists: true,
-            },
-        );
-        assert_eq!(
-            run.state(),
-            &RunState::Failed {
-                spec: plain_spec(JournalPlace::Kept(JobPath::from("会議.txt.rsm".to_owned()))),
-                failure: Failure::Refused("消せません".to_owned()),
-                resumable: true,
-            }
-        );
-        assert!(
-            matches!(run.state(), RunState::Failed { .. }),
-            "discard failure kept a failed session"
-        );
-        apply_action(&mut run, &mut host, UiAction::SetupAgain);
-        assert_eq!(run.state(), &RunState::Idle);
     }
 
     #[cfg(windows)]

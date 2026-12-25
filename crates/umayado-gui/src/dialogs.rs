@@ -953,24 +953,27 @@ impl UiState {
     }
 
     pub(crate) fn delete_session(&mut self, id: &SessionId) {
-        if self.open_session_id() == Some(id) && self.run.state().active_job().is_some() {
+        if self.session_running(id) {
             self.transient_error = Some("処理中のセッションは削除できません。".to_owned());
             return;
         }
+        let waiting = matches!(self.jobs.standing(id), Some(Standing::Waiting { .. }));
         let was_open = self.open_session_id() == Some(id);
-        let result = self.sessions.delete(id);
-        if let Err(error) = result {
+        if let Err(error) = self.sessions.delete(id) {
             self.transient_error = Some(error);
             return;
         }
+        if waiting && let Some((_place, effects)) = self.jobs.take_out(id) {
+            self.apply_effects(effects);
+        }
         self.drop_stale_undo_note();
         if was_open {
-            self.dispatch(UiAction::Close);
             self.view = InView::Nothing;
             self.live.remove(id);
             self.recording_missing = false;
             self.session_notice = None;
             self.selected = None;
+            self.reset_transcript(Mode::Plain);
         }
         self.flow.forget(&sidebar::session_widget_key(id));
         self.bump_shelf();

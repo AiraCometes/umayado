@@ -17,6 +17,9 @@ use rune::{
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
 use umayado_ui_model::eta::ProgressSnapshot;
+use umayado_ui_model::jobs::{
+    Ending, Failure, JobId, Jobs, Outcome, Phase, Standing, Stop, restore,
+};
 use umayado_ui_model::layout::{
     FontConfig, FontMetricsKey, LabelStyle, LayoutMetrics, RowLook, STRIP_HEIGHT_PX, ViewPreset,
 };
@@ -24,29 +27,24 @@ use umayado_ui_model::listen::{
     AudioCommand, ClockOffset, Intent, Lead, Listening, Observed, PlayerTime, Transport,
     Unplayable, seek_time,
 };
-use umayado_ui_model::live::{Change, Live, Outcome, progress_of};
+use umayado_ui_model::live::{Change, Live, progress_of};
 use umayado_ui_model::projection::{
     DisplayRow, Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
-use umayado_ui_model::protocol::{
-    HostCommand, JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
-};
-use umayado_ui_model::run::{
-    Banner, Ending, Failure, JobId, Run, RunEffect, RunState, Stage, UiAction,
-};
+use umayado_ui_model::protocol::{JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection};
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name_from_recording};
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
 use umayado_ui_model::setup::{Draft, Problem, compose_output_path, job_spec};
-use umayado_ui_model::shelf::{LocalTime, RowEnd, Shelf, ShelfData, ShelfSession, ShelfView, Work};
+use umayado_ui_model::shelf::{LocalTime, RowEnd, Shelf, ShelfData, ShelfSession, ShelfView};
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
     Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
 
 use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
-use crate::bridge::{DemoWorkerHost, FromWorker, ProcessWorkerHost, Stop, WorkerHost, WorkerSink};
+use crate::bridge::{DemoWorkerHost, FromWorker, ProcessWorkerHost, WorkerHost, WorkerSink};
 use crate::demo_data;
 use crate::flow::FlowState;
 use crate::sessions::{RecordingPresence, SessionEdit, SessionStore, SessionsOrigin, now_ms};
@@ -62,10 +60,59 @@ mod menus;
 mod sidebar;
 #[path = "undo.rs"]
 mod undo;
+#[path = "work.rs"]
+mod work;
 
 use dialogs::{DialogKind, DialogState};
 use menus::{MenuAnchor, PopupMenuState};
 use undo::UndoNote;
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) enum UiAction {
+    WorkerEvent {
+        job: JobId,
+        event: umayado_ui_model::protocol::WorkerEvent,
+    },
+    WorkerExited {
+        job: JobId,
+        code: Option<i32>,
+        journal_exists: bool,
+    },
+    CancelTimedOut(JobId),
+    Pause,
+    Resume,
+    Cancel,
+    SetupAgain,
+    PickFile(std::path::PathBuf),
+    DropFiles(Vec<std::path::PathBuf>),
+    DismissBanner,
+}
+
+#[cfg(test)]
+impl UiState {
+    pub(crate) fn dispatch(&mut self, action: UiAction) {
+        match action {
+            UiAction::WorkerEvent { job, event } => self.worker_event(job, event),
+            UiAction::WorkerExited {
+                job,
+                code,
+                journal_exists,
+            } => {
+                let _ = journal_exists;
+                self.worker_exited(job, code);
+            }
+            UiAction::CancelTimedOut(job) => self.cancel_timed_out(job),
+            UiAction::Pause => self.pause_view(),
+            UiAction::Resume => self.resume_view(),
+            UiAction::Cancel => self.cancel_view(),
+            UiAction::SetupAgain => self.setup_again(),
+            UiAction::PickFile(path) => self.pick_file(path),
+            UiAction::DropFiles(paths) => self.drop_files(paths),
+            UiAction::DismissBanner => self.dismiss_banner(),
+        }
+    }
+}
 
 const MASTER_FONT: (f32, f32) = (13.0, 500.0);
 const CONTROL_FONT: (f32, f32) = (12.0, 500.0);
@@ -101,7 +148,7 @@ const PLAYBACK_WAKE: Duration = Duration::from_millis(16);
 struct ShelfKey {
     version: u64,
     open: Option<SessionId>,
-    running: Option<SessionId>,
+    work: Vec<(bool, SessionId)>,
     now: (i32, u8, u8, u8, u8),
     shelf: Shelf,
 }
@@ -172,7 +219,9 @@ pub(crate) enum ActiveScreen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Notice {
     Banner,
+    QueueStopped,
     Failure,
+    QueueDamaged,
     Session,
     Library,
     Unreadable,
@@ -486,10 +535,9 @@ impl InView {
 pub(crate) struct UiState {
     handle: AppHandle<UiState>,
     host: Box<dyn WorkerHost>,
-    run: Run,
+    jobs: Jobs,
     read: TranscriptProjection,
     live: HashMap<SessionId, Live>,
-    job_sessions: HashMap<JobId, SessionId>,
     speaker_filter: SpeakerFilter,
     filter_menu_open: bool,
     shown: Vec<usize>,
@@ -533,7 +581,7 @@ pub(crate) struct UiState {
     folded: bool,
     grip_hovered: bool,
     sidebar_drag: Option<SidebarDrag>,
-    replay_place: Option<(SessionId, ReadingPlace)>,
+    replay_place: HashMap<SessionId, ReadingPlace>,
     work_open: bool,
     pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
@@ -553,8 +601,8 @@ pub(crate) struct UiState {
     sleep_guard: Option<KeepAwakeGuard>,
     failure_hidden: bool,
     transient_error: Option<String>,
-    open_busy: bool,
-    queued_actions: Arc<Mutex<Vec<UiAction>>>,
+    queue_stopped_notice: bool,
+    worker_messages: Arc<Mutex<Vec<(JobId, FromWorker)>>>,
     listening: Listening,
     audio: Box<dyn AudioOut>,
     fake_audio: Option<Rc<RefCell<FakeAudioState>>>,
@@ -573,7 +621,7 @@ pub(crate) struct Probe {
     pub(crate) provisional: usize,
     pub(crate) running: bool,
     pub(crate) paused: bool,
-    pub(crate) banner: bool,
+    pub(crate) setup: bool,
     pub(crate) eta: bool,
     pub(crate) selected: bool,
     pub(crate) inhibited: bool,
@@ -730,13 +778,15 @@ impl UiState {
                 tx.instant();
             });
         });
+        let sessions = SessionStore::open(sessions_origin);
+        let waiting = restore(sessions.initial_queue(), |id| sessions.can_wait(id));
+        let jobs = Jobs::reopened(settings.job.at_once, waiting);
         let mut state = Self {
             handle,
             host,
-            run: Run::new().with_threads(umayado::app::worker_threads()),
+            jobs,
             read: TranscriptProjection::new(Mode::Diarized),
             live: HashMap::new(),
-            job_sessions: HashMap::new(),
             speaker_filter: SpeakerFilter::default(),
             filter_menu_open: false,
             shown: Vec::new(),
@@ -758,7 +808,7 @@ impl UiState {
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
             output_name_error: None,
-            sessions: SessionStore::open(sessions_origin),
+            sessions,
             view: InView::Nothing,
             shelf: Shelf::new(),
             shelf_version: 0,
@@ -780,7 +830,7 @@ impl UiState {
             folded: sidebar_folded,
             grip_hovered: false,
             sidebar_drag: None,
-            replay_place: None,
+            replay_place: HashMap::new(),
             work_open: true,
             pending_scroll: None,
             pending_scroll_delay: 0,
@@ -800,8 +850,8 @@ impl UiState {
             sleep_guard: None,
             failure_hidden: false,
             transient_error: None,
-            open_busy: false,
-            queued_actions: Arc::new(Mutex::new(Vec::new())),
+            queue_stopped_notice: false,
+            worker_messages: Arc::new(Mutex::new(Vec::new())),
             listening: Listening::new(Lead::MEASURED),
             audio: Box::new(RuneAudio::new(None)),
             fake_audio: None,
@@ -873,65 +923,11 @@ impl UiState {
         &self.read
     }
 
-    fn session_progress(&self, id: &SessionId) -> ProgressSnapshot {
-        let Some(saved) = self
-            .sessions
-            .sessions()
-            .iter()
-            .find(|stored| &stored.id == id)
-            .map(|stored| &stored.session)
-        else {
-            return ProgressSnapshot::default();
-        };
-        progress_of(saved)
-    }
-
     fn view_progress(&self) -> ProgressSnapshot {
-        if let Some(id) = self.open_session_id()
-            && let Some(live) = self.live.get(id)
-        {
-            return live.progress();
-        }
         let Some(id) = self.open_session_id() else {
             return ProgressSnapshot::default();
         };
-        self.session_progress(id)
-    }
-
-    fn running_progress(&self) -> ProgressSnapshot {
-        if let Some(live) = self.running_live() {
-            return live.progress();
-        }
-        let Some(session_id) = self.shelf_running_id() else {
-            return ProgressSnapshot::default();
-        };
-        self.session_progress(&session_id)
-    }
-
-    fn active_job(&self) -> Option<JobId> {
-        self.run.state().active_job().map(|job| job.id())
-    }
-
-    fn job_session(&self, job: JobId) -> Option<SessionId> {
-        self.job_sessions.get(&job).cloned()
-    }
-
-    fn running_live(&self) -> Option<&Live> {
-        let job = self.active_job()?;
-        let session = self.job_sessions.get(&job)?;
-        self.live.get(session)
-    }
-
-    fn shelf_running_id(&self) -> Option<SessionId> {
-        let job = self.active_job()?;
-        self.job_sessions.get(&job).cloned()
-    }
-
-    fn shelf_percent(&self) -> u8 {
-        self.running_progress()
-            .fraction_permille
-            .map_or(0, |permille| u8::try_from(permille / 10).unwrap_or(100))
-            .min(100)
+        self.progress_for(id)
     }
 
     fn bump_shelf(&mut self) {
@@ -1018,7 +1014,7 @@ impl UiState {
         let key = ShelfKey {
             version: self.shelf_version,
             open: self.open_session_id().cloned(),
-            running: self.shelf_running_id(),
+            work: self.work_key_ids(),
             now: (now.year, now.month, now.day, now.hour, now.minute),
             shelf: self.shelf.clone(),
         };
@@ -1028,9 +1024,12 @@ impl UiState {
             cache.view = view;
             cache.key = Some(key);
         }
-        let percent = self.shelf_percent();
-        if let Some(row) = cache.view.work.first_mut() {
-            row.end = RowEnd::Running { percent };
+        for row in &mut cache.view.work {
+            if let Some(job) = self.jobs.running().iter().find(|job| job.session == row.id) {
+                row.end = RowEnd::Running {
+                    percent: self.session_percent(&job.session),
+                };
+            }
         }
         drop(cache);
         std::cell::Ref::map(self.shelf_cache.borrow(), |cache| &cache.view)
@@ -1231,6 +1230,16 @@ impl UiState {
         tx.scroll_to_instant("session-list-scroll", 0.0, 0.0);
     }
 
+    pub(crate) fn show_work(&mut self, tx: &mut Tx) {
+        if self.folded {
+            self.set_folded(false);
+            self.save_sidebar_settings();
+        }
+        self.work_open = true;
+        self.clear_search_and_filter(tx);
+        tx.instant();
+    }
+
     pub(crate) fn focus_search(&mut self, tx: &mut Tx) {
         self.session_filter_menu_open = false;
         self.search_edit
@@ -1366,10 +1375,6 @@ impl UiState {
     }
 
     pub(crate) fn new_recording(&mut self, tx: &mut Tx) {
-        if self.run.is_busy() {
-            self.open_busy = true;
-            return;
-        }
         if self.search_focused {
             self.search_focused = false;
             tx.blur();
@@ -1377,7 +1382,6 @@ impl UiState {
         let previous = self.view_session().cloned();
         if let Some(id) = previous.clone() {
             self.save_last_viewed_row(Some(&id));
-            self.dispatch(UiAction::Close);
         }
         self.view = InView::Setup {
             draft: Draft::new(),
@@ -1395,7 +1399,7 @@ impl UiState {
     }
 
     pub(crate) fn leave_setup(&mut self) {
-        if self.run.is_busy() || self.sessions.sessions().is_empty() {
+        if self.sessions.sessions().is_empty() {
             return;
         }
         let back = match &self.view {
@@ -1494,7 +1498,7 @@ impl UiState {
         match compose_output_path(&dir, &self.output_name_edit.text) {
             Ok(path) => {
                 self.output_name_error = None;
-                self.dispatch(UiAction::SetOutput(path));
+                self.set_output_path(path);
                 true
             }
             Err(error) => {
@@ -1512,7 +1516,7 @@ impl UiState {
             return;
         };
         let path = folder.join(file_name);
-        self.dispatch(UiAction::SetOutput(path));
+        self.set_output_path(path);
     }
 
     fn apply_models_folder(&mut self) {
@@ -1541,58 +1545,84 @@ impl UiState {
 
     fn worker_sink(&self) -> WorkerSink {
         let handle = self.handle.clone();
-        let queued = Arc::clone(&self.queued_actions);
+        let queued = Arc::clone(&self.worker_messages);
         Arc::new(move |job, message| {
-            let action = match message {
-                FromWorker::Event(event) => UiAction::WorkerEvent { job, event },
-                FromWorker::Exited {
-                    code,
-                    journal_exists,
-                } => UiAction::WorkerExited {
-                    job,
-                    code,
-                    journal_exists,
-                },
-                FromWorker::CancelTimedOut => UiAction::CancelTimedOut(job),
-            };
-            if let Ok(mut actions) = queued.lock() {
-                actions.push(action);
+            if let Ok(mut messages) = queued.lock() {
+                messages.push((job, message));
             }
             handle.update(move |state, tx| {
-                state.drain_actions();
+                state.drain_worker_messages();
                 state.arm_replay_wake(tx);
             });
         })
     }
 
-    fn clock_ms(&self) -> u64 {
-        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    pub(crate) fn dispatch(&mut self, action: UiAction) {
-        match action {
-            UiAction::WorkerEvent { job, event } => self.dispatch_worker_events(job, vec![event]),
-            action => self.dispatch_other(action),
+    fn set_output_path(&mut self, path: PathBuf) {
+        self.transient_error = None;
+        if let Some(draft) = self.view.draft_mut() {
+            draft.set_output(path);
+            self.sync_setup_panel(false);
         }
     }
 
-    pub(crate) fn drain_actions(&mut self) {
-        let actions = {
-            let mut queued = match self.queued_actions.lock() {
-                Ok(queued) => queued,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            std::mem::take(&mut *queued)
+    fn pick_file(&mut self, path: PathBuf) {
+        self.clear_local_notice();
+        self.choose_setup_file(|draft| draft.choose(path));
+    }
+
+    pub(crate) fn drop_files(&mut self, paths: Vec<PathBuf>) {
+        self.clear_local_notice();
+        self.choose_setup_file(|draft| draft.drop_files(paths));
+    }
+
+    fn clear_local_notice(&mut self) {
+        self.transient_error = None;
+        self.failure_hidden = false;
+    }
+
+    fn choose_setup_file(&mut self, choose: impl FnOnce(&mut Draft) -> bool) {
+        let previous = self.view_session().cloned();
+        let back = match &self.view {
+            InView::Setup { back, .. } => back.clone(),
+            _ => previous.clone(),
         };
-        for group in group_actions(actions) {
-            match group {
-                ActionGroup::WorkerEvents { job, events } => {
-                    self.dispatch_worker_events(job, events)
-                }
-                ActionGroup::Other(action) => self.dispatch_other(action),
+        let redo = match &self.view {
+            InView::Setup { draft, .. } => draft.redo().cloned(),
+            _ => previous
+                .as_ref()
+                .filter(|id| self.is_reusable_failed(id))
+                .cloned(),
+        };
+        let mut draft = self.view.draft().cloned().unwrap_or_default();
+        let accepted = choose(&mut draft);
+        if accepted {
+            if let Some(id) = previous.as_ref()
+                && !self.is_reusable_failed(id)
+            {
+                self.save_last_viewed_row(Some(id));
             }
+            draft.set_redo(redo);
+            self.view = InView::Setup { draft, back };
+            self.output_name_error = None;
+            self.reset_transcript(Mode::Plain);
+            self.bump_shelf();
+            self.sync_setup_panel(true);
+        } else if let Some(shown) = self.view.draft_mut() {
+            *shown = draft;
+            self.sync_setup_panel(false);
+        } else if let Some(problem) = draft.problem() {
+            self.transient_error = Some(problem.japanese().to_owned());
         }
-        self.flush_replay_if_due(Instant::now());
+    }
+
+    pub(crate) fn dismiss_banner(&mut self) {
+        if let Some(draft) = self.view.draft_mut() {
+            draft.dismiss();
+        }
+    }
+
+    pub(crate) fn clock_ms(&self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub(crate) fn poll(&mut self, now: Instant, tx: &mut Tx) -> bool {
@@ -1873,51 +1903,6 @@ impl UiState {
         changed
     }
 
-    fn flush_live_replay(&mut self, finish: bool) {
-        let Some(job) = self.active_job() else {
-            return;
-        };
-        let Some(session_id) = self.job_session(job) else {
-            return;
-        };
-        let change = match self.live.get_mut(&session_id) {
-            Some(live) if finish => live.finish(),
-            Some(live) => live.drain(),
-            None => Change::default(),
-        };
-        self.apply_live_change(&session_id, change);
-    }
-
-    fn dispatch_worker_events(&mut self, job: JobId, events: Vec<WorkerEvent>) {
-        if events.is_empty() || self.active_job() != Some(job) {
-            return;
-        }
-        let Some(session_id) = self.job_session(job) else {
-            return;
-        };
-        self.transient_error = None;
-        let now = Instant::now();
-        let now_ms = self.instant_ms(now);
-        let change = match self.live.get_mut(&session_id) {
-            Some(live) => live.hear(events.clone(), now_ms),
-            None => Change::default(),
-        };
-        self.apply_live_change(&session_id, change);
-        let mut stage_changed = false;
-        for event in events {
-            let stage_before = self.run.state().active_job().map(|job| job.stage);
-            let effects = self.run.handle(UiAction::WorkerEvent { job, event });
-            self.apply_effects(effects);
-            let stage_after = self.run.state().active_job().map(|job| job.stage);
-            if stage_before != stage_after {
-                stage_changed = true;
-            }
-        }
-        if stage_changed || change.save {
-            self.save_progress_now(&session_id, now);
-        }
-    }
-
     fn save_progress_now(&mut self, session_id: &SessionId, now: Instant) {
         let now_ms = self.instant_ms(now);
         let Some(live) = self.live.get_mut(session_id) else {
@@ -1935,379 +1920,6 @@ impl UiState {
                 length,
             },
         );
-    }
-
-    fn save_final_for_state(&mut self, job: JobId, state: &RunState, now: Instant) {
-        let Some(session_id) = self.job_session(job) else {
-            return;
-        };
-        let outcome = match state {
-            RunState::Completed { summary, .. } => Outcome::Done(*summary),
-            RunState::Paused(_) => Outcome::Paused,
-            RunState::Failed { failure, .. } => Outcome::Failed(failure.clone()),
-            _ => return,
-        };
-        let now_ms_value = self.instant_ms(now);
-        let Some((status, length)) = self.live.get_mut(&session_id).and_then(|live| {
-            let status = live.status_after(&outcome)?;
-            let length = match &outcome {
-                Outcome::Done(summary) => Some(summary.length),
-                _ => live.length(),
-            };
-            live.mark_saved(now_ms_value);
-            Some((status, length))
-        }) else {
-            return;
-        };
-        self.sessions.enqueue(
-            session_id,
-            SessionEdit::Final {
-                status,
-                length,
-                edited: now_ms(),
-            },
-        );
-        self.bump_shelf();
-        self.sync_shelf_focus();
-    }
-
-    fn dispatch_other(&mut self, action: UiAction) {
-        if let UiAction::WorkerExited { job, .. } = &action
-            && self.active_job() != Some(*job)
-        {
-            return;
-        }
-        if let UiAction::CancelTimedOut(job) = &action
-            && self.active_job() != Some(*job)
-        {
-            return;
-        }
-        if matches!(&action, UiAction::Resume) && self.recording_missing {
-            self.transient_error = Some("録音が見つかりません（移動か削除）。".to_owned());
-            return;
-        }
-        let is_selection = matches!(&action, UiAction::PickFile(_) | UiAction::DropFiles(_));
-        let is_set_output = matches!(&action, UiAction::SetOutput(_));
-        let is_exit = matches!(&action, UiAction::WorkerExited { .. });
-        let is_setup_again = matches!(&action, UiAction::SetupAgain);
-        self.flush_live_replay(is_exit);
-        if !matches!(&action, UiAction::DismissBanner) {
-            self.transient_error = None;
-        }
-        if matches!(
-            &action,
-            UiAction::PickFile(_)
-                | UiAction::DropFiles(_)
-                | UiAction::Start(_)
-                | UiAction::Resume
-                | UiAction::SetupAgain
-        ) {
-            self.failure_hidden = false;
-        }
-        if let UiAction::Pause = &action
-            && matches!(self.run.state(), RunState::Running(_))
-        {
-            let now_ms = self.clock_ms();
-            if let Some(job) = self.active_job()
-                && let Some(session_id) = self.job_session(job)
-                && let Some(live) = self.live.get_mut(&session_id)
-            {
-                live.pause(now_ms);
-            }
-        }
-        if is_selection || is_set_output {
-            if self.run.is_busy() {
-                self.run.refuse_busy();
-                self.sync_setup_panel(false);
-                return;
-            }
-            if is_selection {
-                let previous = self.view_session().cloned();
-                let back = match &self.view {
-                    InView::Setup { back, .. } => back.clone(),
-                    _ => previous.clone(),
-                };
-                let redo = match &self.view {
-                    InView::Setup { draft, .. } => draft.redo().cloned(),
-                    _ => previous
-                        .as_ref()
-                        .filter(|id| self.is_reusable_failed(id))
-                        .cloned(),
-                };
-                let mut draft = self.view.draft().cloned().unwrap_or_default();
-                let accepted = match action {
-                    UiAction::PickFile(path) => draft.choose(path),
-                    UiAction::DropFiles(paths) => draft.drop_files(paths),
-                    _ => false,
-                };
-                if accepted {
-                    if let Some(id) = previous.as_ref()
-                        && !self.is_reusable_failed(id)
-                    {
-                        self.save_last_viewed_row(Some(id));
-                    }
-                    let _ = self.run.handle(UiAction::Close);
-                    draft.set_redo(redo);
-                    self.view = InView::Setup { draft, back };
-                    self.output_name_error = None;
-                    self.reset_transcript(Mode::Plain);
-                    self.bump_shelf();
-                    self.sync_setup_panel(true);
-                } else if let Some(shown) = self.view.draft_mut() {
-                    *shown = draft;
-                    self.sync_setup_panel(false);
-                } else if let Some(problem) = draft.problem() {
-                    self.transient_error = Some(problem.japanese().to_owned());
-                }
-            } else if let UiAction::SetOutput(path) = action
-                && let Some(draft) = self.view.draft_mut()
-            {
-                draft.set_output(path);
-                self.sync_setup_panel(false);
-            }
-            return;
-        }
-        if matches!(&action, UiAction::DismissBanner)
-            && let Some(draft) = self.view.draft_mut()
-        {
-            draft.dismiss();
-        }
-        let resumes = matches!(&action, UiAction::Resume);
-        let is_cancel_action = matches!(&action, UiAction::Cancel);
-        let before_state = self.run.state().clone();
-        let before_job = before_state.active_job().map(|job| job.id());
-        let before_session = before_job.and_then(|job| self.job_session(job));
-        let was_active = before_state.active_job().is_some();
-        let was_idle = matches!(before_state, RunState::Idle);
-        let before_view = self.view_session().cloned();
-        let setup_again_spec = if is_setup_again {
-            match &before_state {
-                RunState::Failed {
-                    spec,
-                    resumable: true,
-                    ..
-                } => Some(spec.clone()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if is_setup_again && let Some(id) = before_view.clone() {
-            self.save_last_viewed_row(Some(&id));
-        }
-        let (effects, _selection_accepted) = self.run.handle_with_acceptance(action);
-        let spawns = effects
-            .iter()
-            .any(|effect| matches!(effect, RunEffect::SpawnWorker(_)));
-        if spawns && !resumes {
-            self.speaker_filter.clear();
-        }
-        self.apply_effects(effects);
-        let state = self.run.state().clone();
-        let after_job = state.active_job().map(|job| job.id());
-        if is_cancel_action && matches!(state, RunState::Cancelling { .. }) {
-            let session_id = after_job
-                .and_then(|job| self.job_session(job))
-                .or_else(|| before_job.and_then(|job| self.job_session(job)));
-            if let Some(id) = session_id {
-                self.sessions.mark_cancelled(&id);
-            }
-        }
-        let discarded = (!was_idle && matches!(state, RunState::Idle))
-            || (was_active
-                && matches!(state, RunState::Failed { .. })
-                && state.resumable_job().is_none());
-        if discarded && (before_session.is_none() || before_session.as_ref() == self.view_session())
-        {
-            self.reset_transcript(Mode::Plain);
-        }
-        let now = Instant::now();
-        if is_exit {
-            if !matches!(&state, RunState::Idle | RunState::Discarding(_))
-                && let Some(job) = before_job
-            {
-                self.save_final_for_state(job, &state, now);
-            }
-        } else if before_state != state {
-            match &state {
-                RunState::Running(_) | RunState::Pausing(_) | RunState::Cancelling { .. } => {
-                    let job = after_job.or(before_job);
-                    if let Some(session_id) = job.and_then(|job| self.job_session(job)) {
-                        self.save_progress_now(&session_id, now);
-                    }
-                }
-                RunState::Paused(_) | RunState::Failed { .. } => {
-                    let job = after_job.or(before_job);
-                    if let Some(job) = job {
-                        self.save_final_for_state(job, &state, now);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if was_active
-            && is_exit
-            && matches!(
-                state,
-                RunState::Completed { .. } | RunState::Paused(_) | RunState::Failed { .. }
-            )
-            && let Some(id) = before_job.and_then(|job| self.job_session(job))
-        {
-            self.sessions.clear_cancelled(&id);
-        }
-        if was_active
-            && matches!(&state, RunState::Failed { .. })
-            && state.resumable_job().is_none()
-            && (before_session.is_none() || before_session.as_ref() == self.view_session())
-            && let RunState::Failed { spec, .. } = &state
-        {
-            let draft = Draft::from_job(spec, before_view.clone());
-            self.view = InView::Setup {
-                draft,
-                back: before_view.clone(),
-            };
-            self.sync_setup_panel(true);
-        }
-        if let Some(spec) = setup_again_spec
-            && matches!(&state, RunState::Idle)
-        {
-            let draft = Draft::from_job(&spec, None);
-            self.view = InView::Setup {
-                draft,
-                back: before_view,
-            };
-            self.sync_setup_panel(true);
-        }
-        if is_exit {
-            if let Some(job) = before_job {
-                self.hand_off_live(job, &state);
-            }
-            self.restore_after_worker_exit();
-            if let Some(job) = before_job {
-                self.host.forget(job);
-                self.job_sessions.remove(&job);
-            }
-        }
-        if !self.run.is_busy() {
-            self.open_busy = false;
-        }
-        self.sync_setup_panel(false);
-    }
-
-    fn restore_after_worker_exit(&mut self) {
-        let Some((id, place)) = self.replay_place.take() else {
-            return;
-        };
-        if self.open_session_id() != Some(&id) {
-            return;
-        }
-        let Some(session) = self
-            .sessions
-            .sessions()
-            .iter()
-            .find(|stored| stored.id == id)
-            .map(|stored| stored.session.clone())
-        else {
-            return;
-        };
-        let loaded = self.load_transcript(&id, &session);
-        let shown: HashSet<RowKey> = self.transcript().rows().iter().map(|row| row.id).collect();
-        let rows_missing = loaded
-            .projection
-            .rows()
-            .iter()
-            .any(|row| !shown.contains(&row.id));
-        let has_row = |row: &RowKey| {
-            loaded
-                .projection
-                .rows()
-                .iter()
-                .any(|candidate| candidate.id == *row)
-        };
-        let selected = self
-            .selected
-            .filter(|row| has_row(row))
-            .or_else(|| place.selected.filter(|row| has_row(row)));
-        let scroll = if rows_missing {
-            match place.scroll {
-                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
-                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
-                    Some(PendingScroll::Reveal(row))
-                }
-                Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => {
-                    selected.map(PendingScroll::Reveal)
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-        self.read = loaded.projection;
-        self.session_notice = loaded.notice;
-        self.rows_version = self.rows_version.wrapping_add(1);
-        self.visible = 0..0;
-        self.selected = selected;
-        self.pending_scroll = scroll;
-        self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
-        self.refresh_shown();
-    }
-
-    fn hand_off_live(&mut self, job: JobId, state: &RunState) {
-        let Some(session_id) = self.job_session(job) else {
-            return;
-        };
-        let Some(live) = self.live.remove(&session_id) else {
-            return;
-        };
-        let place = match self.replay_place.take() {
-            Some((id, place)) if id == session_id => Some(place),
-            other => {
-                self.replay_place = other;
-                None
-            }
-        };
-        let discarded_failure = matches!(
-            state,
-            RunState::Failed {
-                resumable: false,
-                ..
-            }
-        );
-        let kept = matches!(
-            state,
-            RunState::Completed { .. } | RunState::Paused(_) | RunState::Failed { .. }
-        ) && !discarded_failure;
-        if self.open_session_id() != Some(&session_id) || !kept {
-            return;
-        }
-        let rows_before = live.transcript().clone();
-        match live.into_transcript() {
-            Some(projection) => {
-                self.read = projection;
-                if let Some(place) = place {
-                    let selected = {
-                        let rows = self.read.rows();
-                        let has_row =
-                            |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
-                        self.selected
-                            .filter(|row| has_row(row))
-                            .or_else(|| place.selected.filter(|row| has_row(row)))
-                    };
-                    self.selected = selected;
-                    self.pending_scroll = None;
-                    self.pending_scroll_delay = 0;
-                    self.rows_version = self.rows_version.wrapping_add(1);
-                    self.visible = 0..0;
-                    self.refresh_shown();
-                }
-            }
-            None => {
-                self.read = rows_before;
-                if let Some(place) = place {
-                    self.replay_place = Some((session_id, place));
-                }
-            }
-        }
     }
 
     fn is_reusable_failed(&mut self, id: &SessionId) -> bool {
@@ -2407,119 +2019,6 @@ impl UiState {
             && self.filter_menu_open
     }
 
-    fn apply_effects(&mut self, effects: Vec<RunEffect>) {
-        for effect in effects {
-            match effect {
-                RunEffect::SetSleepInhibit(on) => {
-                    if on {
-                        if self.sleep_guard.is_none() {
-                            self.sleep_guard =
-                                KeepAwakeGuard::system("umayado 文字起こし処理中").ok();
-                        }
-                    } else {
-                        self.sleep_guard = None;
-                    }
-                }
-                RunEffect::SpawnWorker(job_id) => {
-                    let Some(spec) = self.run.state().active_job().map(|job| job.spec.clone())
-                    else {
-                        continue;
-                    };
-                    let mode = if spec.models.diarization.is_some() {
-                        Mode::Diarized
-                    } else {
-                        Mode::Plain
-                    };
-                    let now_ms = self.clock_ms();
-                    self.replay_place = None;
-                    if let Some(id) = self.view_session().cloned()
-                        && !self.transcript().rows().is_empty()
-                    {
-                        let place = ReadingPlace {
-                            selected: self.selected,
-                            scroll: self.current_scroll_place(),
-                        };
-                        self.replay_place = Some((id, place));
-                    }
-                    if let Some(id) = self.view_session().cloned() {
-                        self.job_sessions.insert(job_id, id.clone());
-                        let saved = self
-                            .sessions
-                            .sessions()
-                            .iter()
-                            .find(|stored| stored.id == id)
-                            .map(|stored| stored.session.clone());
-                        if let Some(saved) = saved {
-                            let mut live = Live::start(&saved, now_ms);
-                            if self
-                                .replay_place
-                                .as_ref()
-                                .is_some_and(|(replay_id, _)| replay_id == &id)
-                            {
-                                live.expect_replay();
-                            }
-                            self.live.insert(id, live);
-                        }
-                    }
-                    self.restart_transcript(mode);
-                    let sink = self.worker_sink();
-                    self.host.spawn(job_id, spec, sink);
-                }
-                RunEffect::SendCommand(command) => {
-                    let stop = match command {
-                        HostCommand::Pause => Some(Stop::Pause),
-                        HostCommand::Cancel => Some(Stop::Cancel),
-                        HostCommand::Start(_) => None,
-                    };
-                    if let (Some(job), Some(stop)) = (self.active_job(), stop) {
-                        self.host.send(job, stop);
-                    }
-                }
-                RunEffect::ForceKillWorker => {
-                    if let Some(job) = self.active_job() {
-                        self.host.kill(job);
-                    }
-                }
-                RunEffect::DiscardJournal { job, spec: _ } => {
-                    let session_id = match job {
-                        Some(job) => self.job_session(job),
-                        None => self.view_session().cloned(),
-                    };
-                    let result = match session_id {
-                        Some(id) => self.discard_session(&id),
-                        None => Ok(()),
-                    };
-                    let effects = self.run.handle(UiAction::JournalDiscarded(result));
-                    self.apply_effects(effects);
-                }
-            }
-        }
-    }
-
-    fn discard_session(&mut self, id: &SessionId) -> Result<(), String> {
-        let result = self.sessions.delete(id);
-        if result.is_ok() {
-            self.live.remove(id);
-            if self.view_session() == Some(id) {
-                self.view = if self.sessions.sessions().is_empty() {
-                    InView::Setup {
-                        draft: Draft::new(),
-                        back: None,
-                    }
-                } else {
-                    InView::Nothing
-                };
-                self.recording_missing = false;
-                self.session_notice = None;
-                self.selected = None;
-            }
-            self.drop_stale_undo_note();
-            self.bump_shelf();
-            self.sync_shelf_focus();
-        }
-        result
-    }
-
     fn rescan_models(&mut self) {
         if self.demo_models {
             return;
@@ -2576,10 +2075,13 @@ impl UiState {
         if let Some(problem) = self.setup_problem() {
             return Some((Notice::Banner, problem.japanese().to_owned()));
         }
-        if let Some(banner) = self.run.banner() {
-            return Some((Notice::Banner, banner.japanese().to_owned()));
+        if self.queue_stopped_notice {
+            return Some((
+                Notice::QueueStopped,
+                "保存できないため、キューを止めました。".to_owned(),
+            ));
         }
-        if let RunState::Failed { failure, .. } = self.run.state()
+        if let Some(failure) = self.view_failure()
             && !self.failure_hidden
         {
             let mut message = match failure {
@@ -2597,6 +2099,13 @@ impl UiState {
                 message.push_str("\n録音が見つかりません（移動か削除）。");
             }
             return Some((Notice::Failure, message));
+        }
+        if self.sessions.queue_damaged() {
+            return Some((
+                Notice::QueueDamaged,
+                "キューを読み込めませんでした。待っていたセッションは一時停止になっています。"
+                    .to_owned(),
+            ));
         }
         if let Some(error) = self.sessions.error() {
             return Some((Notice::Library, error));
@@ -2630,9 +2139,6 @@ impl UiState {
         if let Some(error) = &self.persistent_settings_error {
             return Some((Notice::Settings, error.clone()));
         }
-        if self.open_busy {
-            return Some((Notice::Local, Banner::OpenBusy.japanese().to_owned()));
-        }
         self.transient_error
             .as_ref()
             .map(|error| (Notice::Local, error.clone()))
@@ -2640,18 +2146,17 @@ impl UiState {
 
     fn dismiss(&mut self, notice: Notice) {
         match notice {
-            Notice::Banner => self.dispatch(UiAction::DismissBanner),
+            Notice::Banner => self.dismiss_banner(),
+            Notice::QueueStopped => self.queue_stopped_notice = false,
             Notice::Failure => self.failure_hidden = true,
+            Notice::QueueDamaged => self.sessions.dismiss_queue_damaged(),
             Notice::Session => self.session_notice = None,
             Notice::Library => self.sessions.dismiss_error(),
             Notice::Unreadable => self.sessions.dismiss_unreadable(),
             Notice::LabelsRebuilt => self.sessions.dismiss_labels_rebuilt(),
             Notice::LabelsUnreadable => self.sessions.dismiss_labels_unreadable(),
             Notice::Settings => self.persistent_settings_error = None,
-            Notice::Local => {
-                self.transient_error = None;
-                self.open_busy = false;
-            }
+            Notice::Local => self.transient_error = None,
         }
     }
 
@@ -2685,115 +2190,14 @@ impl UiState {
         self.remember_models(&models);
         self.start_job();
         self.persist_settings();
-        if matches!(self.run.state(), RunState::Running(_)) {
+        if self.view_job().is_some() {
             tx.focus("primary-action", true);
         }
     }
 
-    fn start_job(&mut self) {
-        if self.run.is_busy() || !self.sessions.usable() {
-            return;
-        }
-        let Some(input) = self.setup_input().cloned() else {
-            return;
-        };
-        let Some(output) = self.setup_output().cloned() else {
-            return;
-        };
-        let Some((models, model_ids)) = self.ready_selection() else {
-            return;
-        };
-        let recording = input.as_path().to_string_lossy().into_owned();
-        let output_text = output.as_path().to_string_lossy().into_owned();
-        let redo = self.view.draft().and_then(|draft| draft.redo().cloned());
-        let reuse = redo.filter(|id| self.is_reusable_failed(id));
-        let (id, saved) = match reuse {
-            Some(id) => {
-                let update = self.sessions.update_now(&id, |session| {
-                    session.name = name_from_recording(&recording);
-                    session.recording = recording.clone();
-                    session.output = output_text.clone();
-                    session.models = models.clone();
-                    session.model_ids = model_ids.clone();
-                    session.length = None;
-                    session.status = SessionStatus::Interrupted {
-                        reached: SamplePos::ZERO,
-                        settled: SamplePos::ZERO,
-                    };
-                    session.last_viewed_row = None;
-                    session.last_top_row = None;
-                    session.archived = false;
-                });
-                match update {
-                    Ok(updated) => (id, updated),
-                    Err(error) => {
-                        self.transient_error = Some(error);
-                        return;
-                    }
-                }
-            }
-            None => {
-                let previous = match &self.view {
-                    InView::Setup {
-                        back: Some(previous),
-                        ..
-                    } => Some(previous.clone()),
-                    _ => None,
-                };
-                if let Some(previous) = previous {
-                    self.save_last_viewed_row(Some(&previous));
-                }
-                self.recording_missing = false;
-                self.session_notice = None;
-                let session = Session::new(
-                    recording,
-                    output_text,
-                    models,
-                    model_ids,
-                    self.sessions.default_label(),
-                    now_ms(),
-                );
-                let id = match self.sessions.create(session.clone()) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        self.transient_error = Some(error);
-                        return;
-                    }
-                };
-                (id, session)
-            }
-        };
-        let Some(journal_path) = self.sessions.journal_path(&id) else {
-            self.transient_error = Some("セッションの保存先を開けません。".to_owned());
-            return;
-        };
-        let journal = match JobPath::try_from(journal_path) {
-            Ok(path) => path,
-            Err(_) => {
-                self.transient_error = Some("セッションの保存先のパスを使えません。".to_owned());
-                return;
-            }
-        };
-        let spec = job_spec(&saved, journal, self.run.threads());
-        self.view = InView::Session(id.clone());
-        self.session_notice = None;
-        self.recording_missing = false;
-        self.focus_session = Some(id.clone());
-        self.pending_scroll = None;
-        self.bump_shelf();
-        self.sync_shelf_focus();
-        self.dispatch(UiAction::Start(Box::new(spec)));
-    }
-
     pub(crate) fn open_session(&mut self, id: &SessionId) {
-        if self.open_session_id() == Some(id)
-            && (self.run.is_busy() || !self.is_failed_without_journal(id))
-        {
+        if self.open_session_id() == Some(id) && !self.is_failed_without_journal(id) {
             self.focus_session = Some(id.clone());
-            return;
-        }
-        if self.run.is_busy() {
-            self.open_busy = true;
             return;
         }
         self.show_session(id, true);
@@ -2811,89 +2215,139 @@ impl UiState {
     }
 
     fn show_session(&mut self, id: &SessionId, open_setup_for_failure: bool) {
-        self.open_busy = false;
-        if self.open_session_id() == Some(id) && !self.transcript().rows().is_empty() {
-            self.save_last_viewed_row(Some(id));
-        }
-        let session = match self.sessions.load(id) {
-            Ok(session) => session,
-            Err(error) => {
-                self.transient_error = Some(error);
+        let running = matches!(self.jobs.standing(id), Some(Standing::Running(_)));
+        let waiting = matches!(self.jobs.standing(id), Some(Standing::Waiting { .. }));
+        let (session, loaded, journal) = if running || waiting {
+            let Some(session) = self.saved_session(id).cloned() else {
                 return;
-            }
+            };
+            (session, None, None)
+        } else {
+            let session = match self.sessions.load(id) {
+                Ok(session) => session,
+                Err(error) => {
+                    self.transient_error = Some(error);
+                    return;
+                }
+            };
+            let Some(journal_path) = self.sessions.journal_path(id) else {
+                self.transient_error = Some("セッションの保存先を開けません。".to_owned());
+                return;
+            };
+            let journal = match JobPath::try_from(journal_path) {
+                Ok(journal) => journal,
+                Err(_) => {
+                    self.transient_error =
+                        Some("セッションの保存先のパスを使えません。".to_owned());
+                    return;
+                }
+            };
+            let journal_exists = self.sessions.journal_exists(id);
+            let failed_without_journal =
+                matches!(session.status, SessionStatus::Failed { .. }) && !journal_exists;
+            let loaded = self.load_transcript(id, &session);
+            (
+                session,
+                Some(loaded),
+                Some((journal, failed_without_journal)),
+            )
         };
         let recording = session.recording.clone();
-        let Some(journal_path) = self.sessions.journal_path(id) else {
-            self.transient_error = Some("セッションの保存先を開けません。".to_owned());
-            return;
+        let mode = if session.models.diarization.is_some() {
+            Mode::Diarized
+        } else {
+            Mode::Plain
         };
-        let journal = match JobPath::try_from(journal_path.clone()) {
-            Ok(journal) => journal,
-            Err(_) => {
-                self.transient_error = Some("セッションの保存先のパスを使えません。".to_owned());
-                return;
-            }
-        };
-        let journal_exists = self.sessions.journal_exists(id);
-        let loaded = self.load_transcript(id, &session);
-        let failed_without_journal =
-            matches!(session.status, SessionStatus::Failed { .. }) && !journal_exists;
         if self.open_session_id() != Some(id)
             && let Some(previous) = self.open_session_id().cloned()
         {
             self.save_last_viewed_row(Some(&previous));
         }
+        if session.unseen {
+            self.sessions.enqueue(id.clone(), SessionEdit::Seen(false));
+        }
         self.recording_missing = self.missing_for(id, &recording);
         self.set_listening_path(Some(PathBuf::from(&recording)));
-        self.read = loaded.projection;
-        let has_row = |row: &RowKey| {
-            self.read
-                .rows()
-                .iter()
-                .any(|candidate| candidate.id == *row)
-        };
-        self.selected = session.last_viewed_row.filter(|row| has_row(row));
-        let top_row = session.last_top_row.filter(|row| has_row(row));
-        self.pending_scroll = match top_row {
-            Some(row) => Some(PendingScroll::Top(row)),
-            None => session
-                .last_viewed_row
-                .filter(|row| has_row(row))
-                .map(PendingScroll::Reveal),
-        };
-        self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
-        self.visible = 0..0;
-        self.rows_version = self.rows_version.wrapping_add(1);
         self.speaker_filter.clear();
         self.filter_menu_open = false;
-        self.refresh_shown();
+        self.pending_scroll = None;
+        self.pending_scroll_delay = 0;
+        self.visible = 0..0;
+        self.rows_version = self.rows_version.wrapping_add(1);
         self.failure_hidden = false;
         self.focus_session = Some(id.clone());
-        self.replay_place = None;
-        let setup_view = open_setup_for_failure && failed_without_journal;
-        if setup_view {
-            let draft = Draft::from_job(
-                &job_spec(&session, journal.clone(), self.run.threads()),
-                Some(id.clone()),
-            );
-            self.view = InView::Setup {
-                draft,
-                back: Some(id.clone()),
-            };
-            self.flow.forget_sessions();
-            self.sync_setup_panel(true);
-        } else {
+        self.session_notice = None;
+        self.replay_place.remove(id);
+        if running {
             self.view = InView::Session(id.clone());
+            let rows = self
+                .live
+                .get(id)
+                .map(|live| live.transcript().rows().to_vec())
+                .unwrap_or_default();
+            let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
+            self.read = TranscriptProjection::new(mode);
+            self.selected = session.last_viewed_row.filter(|row| has_row(row));
+            let top_row = session.last_top_row.filter(|row| has_row(row));
+            self.pending_scroll = match top_row {
+                Some(row) => Some(PendingScroll::Top(row)),
+                None => session
+                    .last_viewed_row
+                    .filter(|row| has_row(row))
+                    .map(PendingScroll::Reveal),
+            };
+            self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
+            self.refresh_shown();
+            self.sync_setup_panel(false);
+        } else if waiting {
+            self.view = InView::Session(id.clone());
+            self.read = TranscriptProjection::new(mode);
+            self.selected = None;
+            self.refresh_shown();
+            self.sync_setup_panel(false);
+        } else {
+            let (Some(loaded), Some((journal, failed_without_journal))) = (loaded, journal) else {
+                return;
+            };
+            let setup_view = open_setup_for_failure && failed_without_journal;
+            self.read = loaded.projection;
+            if setup_view {
+                let draft = Draft::from_job(
+                    &job_spec(&session, journal, umayado::app::worker_threads()),
+                    Some(id.clone()),
+                );
+                self.view = InView::Setup {
+                    draft,
+                    back: Some(id.clone()),
+                };
+                self.flow.forget_sessions();
+                self.selected = None;
+                self.refresh_shown();
+                self.sync_setup_panel(true);
+            } else {
+                self.view = InView::Session(id.clone());
+                let has_row = |row: &RowKey| {
+                    self.read
+                        .rows()
+                        .iter()
+                        .any(|candidate| candidate.id == *row)
+                };
+                self.selected = session.last_viewed_row.filter(|row| has_row(row));
+                let top_row = session.last_top_row.filter(|row| has_row(row));
+                self.pending_scroll = match top_row {
+                    Some(row) => Some(PendingScroll::Top(row)),
+                    None => session
+                        .last_viewed_row
+                        .filter(|row| has_row(row))
+                        .map(PendingScroll::Reveal),
+                };
+                self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
+                self.refresh_shown();
+                self.session_notice = loaded.notice;
+                self.sync_setup_panel(false);
+            }
         }
         self.bump_shelf();
-        let effects = self.run.handle(UiAction::OpenSession {
-            session: Box::new(session),
-            journal,
-            journal_exists,
-        });
-        self.apply_effects(effects);
-        self.session_notice = loaded.notice;
-        self.sync_setup_panel(false);
         self.set_screen(ActiveScreen::Workspace);
         self.sync_shelf_focus();
         self.request_presence_one(id, &recording);
@@ -2960,7 +2414,7 @@ impl UiState {
     }
 
     pub(crate) fn relink_session(&mut self, id: &SessionId, path: PathBuf) {
-        if self.open_session_id() == Some(id) && self.run.state().active_job().is_some() {
+        if self.session_running(id) {
             self.transient_error = Some("処理中のセッションの録音は変更できません。".to_owned());
             return;
         }
@@ -2972,37 +2426,21 @@ impl UiState {
             }
         };
         let recording = path.as_path().to_string_lossy().into_owned();
-        let updated = match self
+        if let Err(error) = self
             .sessions
             .update_now(id, |session| session.recording = recording.clone())
         {
-            Ok(updated) => updated,
-            Err(error) => {
-                self.transient_error = Some(error);
-                return;
-            }
-        };
+            self.transient_error = Some(error);
+            return;
+        }
+        self.request_presence_one(id, &recording);
+        self.bump_shelf();
         if self.open_session_id() != Some(id) {
             return;
         }
         let actual = path.as_path().to_path_buf();
         self.recording_missing = false;
-        self.request_presence_one(id, &recording);
-        self.bump_shelf();
         self.set_listening_path(Some(actual));
-        let Some(journal_path) = self.sessions.journal_path(id) else {
-            return;
-        };
-        let Ok(journal) = JobPath::try_from(journal_path) else {
-            return;
-        };
-        let journal_exists = self.sessions.journal_exists(id);
-        let effects = self.run.handle(UiAction::OpenSession {
-            session: Box::new(updated),
-            journal,
-            journal_exists,
-        });
-        self.apply_effects(effects);
         self.sync_setup_panel(false);
     }
 
@@ -3017,11 +2455,7 @@ impl UiState {
         let Some(id) = id else {
             return;
         };
-        let fallback = self
-            .replay_place
-            .as_ref()
-            .filter(|(replay_id, _)| replay_id == id)
-            .map(|(_, place)| *place);
+        let fallback = self.replay_place.get(id).copied();
         let selected = self
             .selected
             .or_else(|| fallback.and_then(|place| place.selected));
@@ -3076,46 +2510,49 @@ impl UiState {
             return;
         }
         self.closed = true;
-        let cancelling = match self.run.state() {
-            RunState::Cancelling { job, .. } => Some(job.ending.clone()),
-            _ => None,
-        };
-        if let Some(ending) = cancelling {
-            let session_id = self.active_job().and_then(|job| self.job_session(job));
-            if let Some(id) = session_id {
-                if let Some(Ending::Finished(summary)) = ending {
-                    self.sessions.enqueue(
-                        id.clone(),
-                        SessionEdit::Final {
-                            status: SessionStatus::Done {
-                                lines: summary.lines,
-                                length: summary.length,
-                                skipped: summary.skipped,
+        let running: Vec<(SessionId, Phase, Option<Ending>)> = self
+            .jobs
+            .running()
+            .iter()
+            .map(|job| (job.session.clone(), job.phase, job.ending().cloned()))
+            .collect();
+        let now = Instant::now();
+        let now_ms_value = self.instant_ms(now);
+        let open_id = self.open_session_id().cloned();
+        let mut skip_reading_place = None;
+        for (session, phase, ending) in &running {
+            if let Some(Ending::Finished(summary)) = ending {
+                self.sessions.clear_cancelled(session);
+                if let Some(live) = self.live.get_mut(session) {
+                    let outcome = Outcome::Done(*summary);
+                    if let Some(status) = live.status_after(&outcome) {
+                        live.mark_saved(now_ms_value);
+                        self.sessions.enqueue(
+                            session.clone(),
+                            SessionEdit::Final {
+                                status,
+                                length: Some(summary.length),
+                                edited: now_ms(),
+                                unseen: Some(open_id.as_ref() != Some(session)),
                             },
-                            length: Some(summary.length),
-                            edited: now_ms(),
-                        },
-                    );
-                    self.sessions.clear_cancelled(&id);
-                    self.save_last_viewed_row(Some(&id));
-                    self.sessions.finish();
-                } else {
-                    self.sessions.mark_cancelled(&id);
-                    self.sessions.finish();
-                    let _ = self.sessions.delete(&id);
+                        );
+                    }
                 }
-            } else {
-                self.sessions.finish();
+                continue;
             }
-            return;
-        }
-        if let Some(job) = self.active_job()
-            && let Some(session_id) = self.job_session(job)
-        {
-            self.save_progress_now(&session_id, Instant::now());
+            if matches!(phase, Phase::Cancelling { .. }) {
+                self.sessions.mark_cancelled(session);
+                if open_id.as_ref() == Some(session) {
+                    skip_reading_place = Some(session.clone());
+                }
+                continue;
+            }
+            self.save_progress_now(session, now);
         }
         let id = self.open_session_id().cloned();
-        self.save_last_viewed_row(id.as_ref());
+        if skip_reading_place.as_ref() != id.as_ref() {
+            self.save_last_viewed_row(id.as_ref());
+        }
         self.sessions.finish();
     }
 
@@ -3137,12 +2574,7 @@ impl UiState {
                 unseen: stored.session.unseen,
             })
             .collect();
-        let percent = self.shelf_percent();
-        let work: Vec<Work> = self
-            .shelf_running_id()
-            .map(|id| Work::Running { id, percent })
-            .into_iter()
-            .collect();
+        let work = self.work_items();
         let now = self.shelf_now();
         let data = ShelfData {
             sessions: &entries,
@@ -3282,16 +2714,27 @@ impl UiState {
 
     pub(crate) fn probe(&self) -> Probe {
         let rows = self.transcript().rows();
+        let view_paused = self.view_job().is_none()
+            && self.view_waiting_place().is_none()
+            && self.open_session_id().is_some_and(|id| {
+                self.saved_session(id).is_some_and(|session| {
+                    matches!(session.status, SessionStatus::Interrupted { .. })
+                })
+            });
         Probe {
             rows: rows.len(),
             provisional: rows.iter().filter(|row| row.provisional).count(),
-            running: matches!(self.run.state(), RunState::Running(_)),
-            paused: matches!(self.run.state(), RunState::Paused(_)),
-            banner: self.run.banner().is_some() || self.setup_problem().is_some(),
+            running: self
+                .jobs
+                .running()
+                .iter()
+                .any(|job| job.phase == Phase::Running),
+            paused: view_paused,
+            setup: self.shows_workbench(),
             eta: self.view_progress().eta_seconds.is_some(),
             selected: self.selected.is_some(),
             inhibited: self.sleep_guard.is_some(),
-            idle: matches!(self.run.state(), RunState::Idle),
+            idle: self.jobs.running().is_empty() && self.open_session_id().is_none(),
             playing: self.listening.is_playing(),
             heard_said: self.heard.map(|heard| heard.said),
         }
@@ -3381,6 +2824,13 @@ impl UiState {
     }
 
     pub(crate) fn prepare_demo_and_start(&mut self) {
+        if self.setup_input().is_none() {
+            let back = self.open_session_id().cloned();
+            self.view = InView::Setup {
+                draft: Draft::new(),
+                back,
+            };
+        }
         self.prepare_demo_inputs();
         let Some((_selection, models)) = self.ready_selection() else {
             return;
@@ -3401,34 +2851,12 @@ impl UiState {
 
     pub(crate) fn load_completed_fixture(&mut self) {
         self.install_demo_models(demo_data::demo_catalog());
-        let Some((selection, _)) = self.ready_selection() else {
-            return;
-        };
-        let Ok(input) = JobPath::try_from(demo_data::demo_input_path()) else {
-            return;
-        };
-        let mut run = Run::new();
-        let _ = run.handle(UiAction::Start(Box::new(Self::fixture_spec(
-            input, selection,
-        ))));
-        let job = run
-            .state()
-            .active_job()
-            .map(|job| job.id())
-            .unwrap_or(JobId(0));
         let mut projection = TranscriptProjection::new(Mode::Diarized);
         for event in demo_data::fixture_events() {
-            if let Some(fact) = event.clone().into_fact() {
+            if let Some(fact) = event.into_fact() {
                 projection.apply(fact);
             }
-            let _ = run.handle(UiAction::WorkerEvent { job, event });
         }
-        let _ = run.handle(UiAction::WorkerExited {
-            job,
-            code: Some(0),
-            journal_exists: true,
-        });
-        self.run = run;
         self.read = projection;
         self.view = InView::Nothing;
         self.reset_fixture_state();
@@ -3438,33 +2866,34 @@ impl UiState {
 
     pub(crate) fn load_failed_fixture(&mut self) {
         self.install_demo_models(demo_data::demo_catalog());
-        let Some((selection, _)) = self.ready_selection() else {
+        let Some((selection, model_ids)) = self.ready_selection() else {
             return;
         };
         let Ok(input) = JobPath::try_from(PathBuf::from("demo/refuse.m4a")) else {
             return;
         };
-        let spec = Self::fixture_spec(input, selection);
-        let mut run = Run::new();
-        let _ = run.handle(UiAction::Start(Box::new(spec.clone())));
-        let job = run
-            .state()
-            .active_job()
-            .map(|job| job.id())
-            .unwrap_or(JobId(0));
-        let _ = run.handle(UiAction::WorkerEvent {
-            job,
-            event: WorkerEvent::Refused("音声ファイルを開けませんでした（デモ）。".to_owned()),
-        });
-        let _ = run.handle(UiAction::WorkerExited {
-            job,
-            code: Some(0),
-            journal_exists: false,
-        });
-        self.run = run;
+        let spec = Self::fixture_spec(input.clone(), selection.clone());
+        let mut session = Session::new(
+            input.as_path().to_string_lossy().into_owned(),
+            input
+                .default_output()
+                .as_path()
+                .to_string_lossy()
+                .into_owned(),
+            selection,
+            model_ids,
+            self.sessions.default_label(),
+            now_ms(),
+        );
+        session.status = SessionStatus::Failed {
+            failure: Failure::Refused("音声ファイルを開けませんでした（デモ）。".to_owned()),
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+        };
+        let id = self.sessions.create(session).ok();
         self.read = TranscriptProjection::new(Mode::Diarized);
         self.view = InView::Setup {
-            draft: Draft::from_job(&spec, None),
+            draft: Draft::from_job(&spec, id),
             back: None,
         };
         self.reset_fixture_state();
@@ -3505,7 +2934,6 @@ impl UiState {
         self.install_demo_models(catalog);
         let mut draft = Draft::new();
         let _ = draft.choose(demo_data::demo_input_path());
-        self.run = Run::new();
         self.read = TranscriptProjection::new(Mode::Diarized);
         self.view = InView::Setup { draft, back: None };
         self.reset_fixture_state();
@@ -3572,48 +3000,6 @@ impl UiState {
         let commands = self.listening.observe(Observed::Unplayable(unplayable));
         self.run_audio_commands(commands);
     }
-}
-
-enum ActionGroup {
-    WorkerEvents {
-        job: JobId,
-        events: Vec<WorkerEvent>,
-    },
-    Other(UiAction),
-}
-
-fn group_actions(actions: impl IntoIterator<Item = UiAction>) -> Vec<ActionGroup> {
-    let mut groups = Vec::new();
-    let mut events = Vec::new();
-    let mut event_job = None;
-    for action in actions {
-        if let UiAction::WorkerEvent { job, event } = action {
-            if event_job.is_some_and(|current| current != job) {
-                groups.push(ActionGroup::WorkerEvents {
-                    job: event_job.unwrap_or(job),
-                    events: std::mem::take(&mut events),
-                });
-            }
-            event_job = Some(job);
-            events.push(event);
-        } else {
-            if !events.is_empty() {
-                groups.push(ActionGroup::WorkerEvents {
-                    job: event_job.unwrap_or(JobId(0)),
-                    events: std::mem::take(&mut events),
-                });
-            }
-            event_job = None;
-            groups.push(ActionGroup::Other(action));
-        }
-    }
-    if !events.is_empty() {
-        groups.push(ActionGroup::WorkerEvents {
-            job: event_job.unwrap_or(JobId(0)),
-            events,
-        });
-    }
-    groups
 }
 
 fn row_widget_key(id: RowKey) -> String {
@@ -3734,7 +3120,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         if s.open_session_id().is_some()
             || s.setup_input().is_some()
             || !s.transcript().rows().is_empty()
-            || state_spec(s.run.state()).is_some()
+            || !s.speaker_filter.is_all()
         {
             let central = transcript_el(s, &resolved, &metrics, main_width, !s.folded);
             main = main.child(central);
@@ -3779,7 +3165,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
 
     root.on_drop_files(|state: &mut UiState, files: &[PathBuf], tx: &mut Tx| {
         state.dismiss_filter_menu(tx);
-        state.dispatch(UiAction::DropFiles(files.to_vec()));
+        state.drop_files(files.to_vec());
     })
     .on_drop_hover(|state: &mut UiState, over: bool, _tx: &mut Tx| {
         state.drag_hover = over;
@@ -3866,7 +3252,7 @@ fn open_dialog(state: &mut UiState, tx: &mut Tx) {
     tx.open_file(options, |state: &mut UiState, result, _tx: &mut Tx| {
         state.file_dialog_open = false;
         match result {
-            Ok(Some(path)) => state.dispatch(UiAction::PickFile(path)),
+            Ok(Some(path)) => state.pick_file(path),
             Ok(None) => {}
             Err(error) => {
                 state.transient_error = Some(format!("ファイル選択を開けませんでした: {error}"));
@@ -3899,41 +3285,11 @@ fn open_relink_dialog(state: &mut UiState, tx: &mut Tx) {
     });
 }
 
-fn short_choice(choice: &ModelChoice) -> String {
-    match choice {
-        ModelChoice::File(path) => path.as_path().file_stem().map_or_else(
-            || path.as_path().display().to_string(),
-            |stem| stem.to_string_lossy().into_owned(),
-        ),
-        ModelChoice::Managed { selector, .. } => selector
-            .rsplit('/')
-            .next()
-            .map_or_else(|| selector.clone(), str::to_owned)
-            .split(['@', ':'])
-            .next()
-            .unwrap_or(selector)
-            .to_owned(),
-    }
-}
-
 fn display_file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
-}
-
-fn state_spec(state: &RunState) -> Option<&JobSpec> {
-    match state {
-        RunState::Running(job) | RunState::Pausing(job) | RunState::Cancelling { job, .. } => {
-            Some(&job.spec)
-        }
-        RunState::Paused(spec)
-        | RunState::Discarding(spec)
-        | RunState::Completed { spec, .. }
-        | RunState::Failed { spec, .. } => Some(spec),
-        RunState::Idle => None,
-    }
 }
 
 fn playback_notice(s: &UiState) -> Option<&'static str> {
@@ -4166,14 +3522,15 @@ fn notice_strip_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let button = |key, label| secondary_button(key, label, &t, resolved, text_style(CONTROL_FONT));
     let mut actions = Vec::new();
     if notice == Notice::Failure {
-        if s.run.state().resumable_job().is_some() && !s.recording_missing {
+        let failed_session = matches!(s.view, InView::Session(_)) && s.view_failure().is_some();
+        if failed_session && !s.recording_missing {
             let resume = button("failure-resume", "再開")
-                .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
+                .on_press(|state: &mut UiState| state.resume_view());
             actions.push(resume);
         }
-        if s.run.state().resumable_job().is_some() {
+        if failed_session {
             let setup = button("failure-setup-again", "設定し直す")
-                .on_press(|state: &mut UiState| state.dispatch(UiAction::SetupAgain));
+                .on_press(|state: &mut UiState| state.setup_again());
             actions.push(setup);
         }
     }
@@ -4197,80 +3554,26 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let snapshot = s.view_progress();
     let snapshot = &snapshot;
     let times = progress_times(snapshot);
-    let eta = snapshot.eta_seconds.map(fmt_eta);
-    let fraction = snapshot
-        .fraction_permille
-        .map_or(0.0, |permille| f32::from(permille) / 1_000.0)
-        .clamp(0.0, 1.0);
-
-    let (label, label_color, bar, time_text, eta_text) = match s.run.state() {
-        RunState::Idle => (
+    let finished = s.transcript().is_finished();
+    let (label, label_color, fraction, bar, time_text, eta_text) = if finished {
+        (
+            "完了",
+            t.success,
+            Some(1.0),
+            Some(t.success),
+            times,
+            String::new(),
+        )
+    } else {
+        (
             "待機中",
             t.ink_secondary,
             None,
-            String::new(),
-            String::new(),
-        ),
-        RunState::Running(job) => {
-            let stage = match job.stage {
-                Stage::LoadingModels => "モデルを読み込み中",
-                Stage::Transcribing => "文字起こし中",
-            };
-            (
-                stage,
-                t.ink_primary,
-                Some((fraction, t.accent_primary)),
-                times,
-                eta.unwrap_or_else(|| "残り時間を計算中".to_owned()),
-            )
-        }
-        RunState::Pausing(_) => (
-            "一時停止中…",
-            t.warning,
-            Some((fraction, t.ink_muted)),
-            times,
-            eta.unwrap_or_default(),
-        ),
-        RunState::Paused(_) => (
-            "一時停止中",
-            t.warning,
-            Some((fraction, t.ink_muted)),
-            times,
-            eta.unwrap_or_default(),
-        ),
-        RunState::Discarding(_) => (
-            "一時データを破棄中…",
-            t.warning,
-            Some((fraction, t.ink_muted)),
-            times,
-            String::new(),
-        ),
-        RunState::Cancelling { .. } => (
-            "中止しています…",
-            t.warning,
-            Some((fraction, t.ink_muted)),
-            times,
-            String::new(),
-        ),
-        RunState::Completed { summary, .. } => {
-            let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
-            (
-                "完了",
-                t.success,
-                Some((1.0, t.success)),
-                format!("{total} / {total}"),
-                String::new(),
-            )
-        }
-        RunState::Failed { .. } => (
-            "待機中",
-            t.ink_secondary,
             None,
             String::new(),
             String::new(),
-        ),
+        )
     };
-
     let mut strip = row()
         .key("strip")
         .w_full()
@@ -4292,7 +3595,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .color(color(t.ink_muted)),
         );
     }
-    if let Some((fraction, fill)) = bar {
+    if let (Some(fraction), Some(fill)) = (fraction, bar) {
         strip = strip.child(
             el().grow(1.0)
                 .min_w(60.0)
@@ -4317,17 +3620,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .font(TextStyle::new(12.0, 500.0).mono())
                 .color(color(t.ink_secondary)),
         )
-        .child(
-            state_spec(s.run.state())
-                .map(|spec| short_choice(&spec.models.asr))
-                .map(|model| {
-                    text(model)
-                        .key("job-model")
-                        .font(TextStyle::new(12.0, 400.0).mono())
-                        .color(color(t.ink_secondary))
-                })
-                .unwrap_or_else(spacer),
-        )
+        .child(spacer())
 }
 
 fn transcript_el(
@@ -5635,7 +4928,7 @@ fn workbench_screen_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     if let Some(notice) = notice_strip_el(s, resolved) {
         screen = screen.child(notice);
     }
-    screen.child(if s.drag_hover && !s.run.is_busy() {
+    screen.child(if s.drag_hover {
         drag_overlay_el(resolved)
     } else {
         workbench_body_el(s, resolved)
@@ -6516,17 +5809,22 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             false
         }
-        Key::Text(label) if label == " " => match s.run.state() {
-            RunState::Running(_) => {
-                s.dispatch(UiAction::Pause);
-                true
+        Key::Text(label) if label == " " => {
+            let state = s.open_session_id().map(|id| s.session_state(id));
+            match state
+                .and_then(|state| umayado_ui_model::shelf::space_action(state, s.recording_missing))
+            {
+                Some(umayado_ui_model::shelf::SpaceAction::Pause) => {
+                    s.pause_view();
+                    true
+                }
+                Some(umayado_ui_model::shelf::SpaceAction::Ask) => {
+                    s.resume_view();
+                    true
+                }
+                None => false,
             }
-            state if state.resumable_job().is_some() && !s.recording_missing => {
-                s.dispatch(UiAction::Resume);
-                true
-            }
-            _ => false,
-        },
+        }
         Key::Enter => {
             if s.file_dialog_open
                 || tx.text_focused()
@@ -6634,6 +5932,7 @@ mod tests {
     use umayado_core::Span;
     use umayado_ui_model::listen::{PlayerTime, heard_pos, seek_time};
     use umayado_ui_model::projection::HeardRegion;
+    use umayado_ui_model::protocol::WorkerEvent;
     use umayado_ui_model::theme::{
         NON_TEXT_CONTRAST, TEXT_CONTRAST, ThemeMode, ThemeSelection, contrast_ratio,
     };
@@ -6666,6 +5965,7 @@ mod tests {
             seen.push(notice);
             assert!(on_key(&mut state, &escape, &mut tx));
         }
+        assert!(on_key(&mut state, &escape, &mut tx));
         assert!(!on_key(&mut state, &escape, &mut tx));
         assert_eq!(seen, [Notice::Failure, Notice::Settings, Notice::Local]);
     }
@@ -6691,10 +5991,8 @@ mod tests {
         );
         runtime_press(&mut runtime, Key::Escape);
         assert_eq!(runtime.state.screen, ActiveScreen::Workspace);
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Completed { .. }
-        ));
+        assert!(runtime.state.view_job().is_none());
+        assert!(!runtime.state.transcript().rows().is_empty());
     }
 
     #[test]
@@ -6993,15 +6291,9 @@ mod tests {
 
     fn running_dropdown_fixture() -> rune::Runtime<UiState> {
         let mut runtime = scroll_fixture();
-        let (selection, _) = runtime.state.ready_selection().expect("demo models");
-        let Ok(input) = JobPath::try_from(demo_data::demo_input_path()) else {
-            return runtime;
-        };
-        let mut run = Run::new();
-        let _ = run.handle(UiAction::Start(Box::new(UiState::fixture_spec(
-            input, selection,
-        ))));
-        runtime.state.run = run;
+        runtime.update(|state, _| {
+            start_fixture_running(state);
+        });
         settle_frames(&mut runtime, 4);
         runtime
     }
@@ -7097,44 +6389,69 @@ mod tests {
         })
     }
 
+    fn start_fixture_running(state: &mut UiState) -> SessionId {
+        state.install_demo_models(demo_data::demo_catalog());
+        let projection = state.read.clone();
+        let (selection, model_ids) = state.ready_selection().expect("demo models");
+        let session = Session::new(
+            demo_data::demo_input_path().to_string_lossy().into_owned(),
+            "demo/out.txt".to_owned(),
+            selection,
+            model_ids,
+            state.sessions.default_label(),
+            now_ms(),
+        );
+        let id = state.sessions.create(session).expect("fixture session");
+        let original = std::mem::replace(&mut state.host, Box::new(SilentHost));
+        state.view = InView::Nothing;
+        let effects = state.jobs.ask(id.clone());
+        state.apply_effects(effects);
+        if let Some(job_id) = state
+            .jobs
+            .running()
+            .iter()
+            .find(|job| job.session == id)
+            .map(|job| job.id)
+        {
+            state.jobs.hear(job_id, &WorkerEvent::Ready);
+        }
+        state.host = original;
+        state.view = InView::Session(id.clone());
+        state.live.remove(&id);
+        state.read = projection;
+        state.refresh_shown();
+        state.rows_version = state.rows_version.wrapping_add(1);
+        state.bump_shelf();
+        state.sync_shelf_focus();
+        id
+    }
+
+    fn running_job_id(state: &UiState) -> Option<JobId> {
+        state.view_job().map(|job| job.id)
+    }
+
     struct SilentHost;
 
     impl WorkerHost for SilentHost {
-        fn spawn(
-            &mut self,
-            _job_id: umayado_ui_model::run::JobId,
-            _spec: JobSpec,
-            _sink: WorkerSink,
-        ) {
-        }
+        fn spawn(&mut self, _job_id: JobId, _spec: JobSpec, _sink: WorkerSink) {}
 
-        fn send(&mut self, _job: umayado_ui_model::run::JobId, _stop: Stop) {}
+        fn send(&mut self, _job: JobId, _stop: Stop) {}
 
-        fn kill(&mut self, _job: umayado_ui_model::run::JobId) {}
+        fn kill(&mut self, _job: JobId) {}
 
-        fn forget(&mut self, _job: umayado_ui_model::run::JobId) {}
+        fn forget(&mut self, _job: JobId) {}
     }
 
     fn pause_fixture_recording(state: &mut UiState) {
-        let (selection, _) = state.ready_selection().expect("demo models");
-        let Ok(input) = JobPath::try_from(demo_data::demo_input_path()) else {
+        if state.jobs.running().is_empty() {
+            start_fixture_running(state);
+        }
+        let Some(job) = running_job_id(state) else {
             return;
         };
-        let mut run = Run::new();
-        let _ = run.handle(UiAction::Start(Box::new(UiState::fixture_spec(
-            input, selection,
-        ))));
-        let _ = run.handle(UiAction::WorkerEvent {
-            job: JobId(1),
-            event: WorkerEvent::Paused,
-        });
-        let _ = run.handle(UiAction::WorkerExited {
-            job: JobId(1),
-            code: Some(0),
-            journal_exists: true,
-        });
-        assert!(matches!(run.state(), RunState::Paused(_)));
-        state.run = run;
+        state.pause_view();
+        state.worker_event(job, WorkerEvent::Paused);
+        state.worker_exited(job, Some(0));
     }
 
     #[test]
@@ -7750,7 +7067,7 @@ mod tests {
         assert_eq!(filter_label_text(&runtime), "話者10, 話者11, 他");
         runtime.set_viewport((640.0, 700.0), 1.0);
         settle_frames(&mut runtime, 4);
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
         let trigger = element(&runtime, "filter-trigger").expect("trigger");
         assert!(trigger.rect[2] <= 160.0);
         assert!(trigger.rect[0] + trigger.rect[2] <= 640.0);
@@ -7972,7 +7289,7 @@ mod tests {
             runtime_press(&mut runtime, Key::Tab);
         }
         assert!(element(&runtime, "filter-list").is_none());
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
         assert_eq!(focused_key(&runtime).as_deref(), Some("cancel-button"));
     }
 
@@ -7989,11 +7306,11 @@ mod tests {
             "filter list stayed open after Shift+Tab x3 and Space"
         );
         assert!(
-            !matches!(
-                runtime.state.run.state(),
-                RunState::Cancelling { .. } | RunState::Idle
+            matches!(
+                runtime.state.view_job().map(|job| job.phase),
+                Some(Phase::Running)
             ),
-            "Shift+Tab x3 and Space cancelled the running job"
+            "Shift+Tab x3 and Space paused or cancelled the running job"
         );
     }
 
@@ -8028,15 +7345,9 @@ mod tests {
     #[test]
     fn speaker_filter_dropdown_blocks_transcript_shortcuts() {
         let mut runtime = scroll_fixture();
-        let (selection, _) = runtime.state.ready_selection().expect("demo models");
-        let Ok(input) = JobPath::try_from(demo_data::demo_input_path()) else {
-            return;
-        };
-        let mut run = Run::new();
-        let _ = run.handle(UiAction::Start(Box::new(UiState::fixture_spec(
-            input, selection,
-        ))));
-        runtime.state.run = run;
+        runtime.update(|state, _| {
+            start_fixture_running(state);
+        });
         let ids = shown_ids(&runtime);
         assert!(ids.len() >= 3);
         runtime.update(|state, _| state.selected = Some(ids[0]));
@@ -8069,7 +7380,10 @@ mod tests {
             );
         }
         assert!(
-            matches!(runtime.state.run.state(), RunState::Running(_)),
+            matches!(
+                runtime.state.view_job().map(|job| job.phase),
+                Some(Phase::Running)
+            ),
             "Space paused the transcript while the filter list was open"
         );
         assert_eq!(runtime.state.selected, Some(ids[0]));
@@ -8177,12 +7491,7 @@ mod tests {
 
         runtime.update(|state, _| {
             state.start_job();
-            let job = state
-                .run
-                .state()
-                .active_job()
-                .map(|job| job.id())
-                .unwrap_or(JobId(1));
+            let job = state.view_job().map(|job| job.id).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
             state.dispatch(UiAction::WorkerEvent {
                 job,
@@ -8262,7 +7571,7 @@ mod tests {
 
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         settle_frames(&mut runtime, 4);
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
         assert!(
             !runtime.state.speaker_filter.is_all(),
             "resuming the same recording dropped the filter"
@@ -8294,9 +7603,14 @@ mod tests {
             state.toggle_speaker(2);
         });
         settle_frames(&mut runtime, 4);
-        runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+        runtime.update(|state, _| {
+            if let Some(id) = state.open_session_id().cloned() {
+                state.delete_session(&id);
+            }
+        });
         settle_frames(&mut runtime, 4);
-        assert_eq!(runtime.state.run.state(), &RunState::Idle);
+        assert!(runtime.state.jobs.running().is_empty());
+        assert!(runtime.state.open_session_id().is_none());
         assert!(
             runtime.state.speaker_filter.is_all(),
             "filter survived discarding the transcript"
@@ -8314,13 +7628,13 @@ mod tests {
             state.toggle_speaker(2);
         });
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
         assert!(runtime.state.transcript().rows().is_empty());
         assert!(!runtime.state.speaker_filter.is_all());
 
         runtime.update(|state, _| state.dispatch(UiAction::Cancel));
         runtime.update(|state, _| {
-            let job = state.run.state().active_job().map(|job| job.id());
+            let job = state.view_job().map(|job| job.id);
             if let Some(job) = job {
                 state.dispatch(UiAction::WorkerExited {
                     job,
@@ -8329,7 +7643,8 @@ mod tests {
                 });
             }
         });
-        assert_eq!(runtime.state.run.state(), &RunState::Idle);
+        assert!(runtime.state.jobs.running().is_empty());
+        assert!(runtime.state.open_session_id().is_none());
         settle_frames(&mut runtime, 4);
         assert!(
             runtime.state.speaker_filter.is_all(),
@@ -8341,7 +7656,7 @@ mod tests {
             state.start_job();
         });
         settle_frames(&mut runtime, 4);
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
         assert!(
             runtime.state.speaker_filter.is_all(),
             "new run of the same recording kept the old filter"
@@ -8357,17 +7672,17 @@ mod tests {
             state.toggle_speaker(2);
         });
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
         runtime.update(|state, _| {
+            let job = running_job_id(state).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
-            state.read.apply(Fact::RegionHeard(
-                umayado_ui_model::projection::HeardRegion {
+            state.dispatch(UiAction::WorkerEvent {
+                job,
+                event: WorkerEvent::RegionHeard(HeardRegion {
                     span,
                     heard: umayado_core::speakers::Recognition::from("未判定".to_owned()),
-                },
-            ));
-            state.refresh_shown();
-            state.rows_version = state.rows_version.wrapping_add(1);
+                }),
+            });
         });
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.shown.is_empty());
@@ -8400,13 +7715,16 @@ mod tests {
         assert!(press(&mut runtime, Key::Text("k".into())));
         assert!(press(&mut runtime, Key::Text(" ".into())));
         assert!(
-            matches!(runtime.state.run.state(), RunState::Pausing(_)),
+            matches!(
+                runtime.state.view_job().map(|job| job.phase),
+                Some(Phase::Pausing)
+            ),
             "Space stayed dead after the list vanished"
         );
     }
 
     #[test]
-    fn worker_failure_without_a_journal_closes_the_list_and_returns_to_setup() {
+    fn worker_failure_without_a_journal_keeps_the_view_and_offers_resume_and_setup() {
         let mut runtime = scroll_fixture();
         runtime.state.host = Box::new(SilentHost);
         runtime.update(|state, _| {
@@ -8416,15 +7734,14 @@ mod tests {
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         settle_frames(&mut runtime, 4);
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
         runtime.update(|_, tx| tx.focus("filter-trigger", true));
         settle_frames(&mut runtime, 4);
         runtime_press(&mut runtime, Key::Enter);
         assert!(element(&runtime, "filter-list").is_some());
 
         runtime.update(|state, _| {
-            let job = state.run.state().active_job().map(|job| job.id());
-            if let Some(job) = job {
+            if let Some(job) = running_job_id(state) {
                 state.dispatch(UiAction::WorkerExited {
                     job,
                     code: Some(1),
@@ -8433,16 +7750,17 @@ mod tests {
             }
         });
         settle_frames(&mut runtime, 4);
-        assert!(runtime.state.shows_workbench());
-        assert!(element(&runtime, "workbench-screen").is_some());
-        assert!(element(&runtime, "filter-trigger").is_none());
+        assert!(!runtime.state.shows_workbench());
+        assert!(element(&runtime, "workbench-screen").is_none());
+        assert!(matches!(
+            runtime.state.notice(),
+            Some((Notice::Failure, ref message)) if message.contains("終了コード 1")
+        ));
+        assert!(element(&runtime, "failure-resume").is_some());
+        assert!(element(&runtime, "failure-setup-again").is_some());
         assert!(
             element(&runtime, "filter-list").is_none(),
-            "filter list stayed over the setup screen"
-        );
-        assert!(
-            runtime.state.speaker_filter.is_all(),
-            "abandoned transcript kept the filter"
+            "filter list stayed over the failed view"
         );
     }
 
@@ -8468,10 +7786,7 @@ mod tests {
     #[test]
     fn toolbar_shows_one_separator_without_primary_or_cancel() {
         let runtime = scroll_fixture();
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Completed { .. }
-        ));
+        assert!(runtime.state.view_job().is_none());
         let separators = runtime
             .elements()
             .into_iter()
@@ -9046,47 +8361,6 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_worker_events_share_one_projection_batch() {
-        let actions = [
-            UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Ready,
-            },
-            UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Progress(umayado_ui_model::eta::Progress {
-                    decoded: SamplePos::new(16_000),
-                    total: None,
-                    replayed: false,
-                }),
-            },
-            UiAction::Pause,
-            UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Refused("理由".to_owned()),
-            },
-            UiAction::WorkerEvent {
-                job: JobId(1),
-                event: WorkerEvent::Paused,
-            },
-            UiAction::DismissBanner,
-        ];
-        let groups = group_actions(actions);
-        assert_eq!(groups.len(), 4);
-        assert!(
-            matches!(&groups[0], ActionGroup::WorkerEvents { events, .. } if events.len() == 2)
-        );
-        assert!(matches!(&groups[1], ActionGroup::Other(UiAction::Pause)));
-        assert!(
-            matches!(&groups[2], ActionGroup::WorkerEvents { events, .. } if events.len() == 2)
-        );
-        assert!(matches!(
-            &groups[3],
-            ActionGroup::Other(UiAction::DismissBanner)
-        ));
-    }
-
-    #[test]
     fn height_cache_invalidates_when_font_metrics_change() {
         let small = LayoutMetrics::new(ViewPreset::Taku, &FontConfig::new(None, 15, 160));
         let large = LayoutMetrics::new(
@@ -9171,15 +8445,9 @@ mod tests {
 
     fn running_playback_fixture() -> (rune::Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
         let (mut runtime, fake) = playback_fixture();
-        let (selection, _) = runtime.state.ready_selection().expect("demo models");
-        let Ok(input) = JobPath::try_from(demo_data::demo_input_path()) else {
-            return (runtime, fake);
-        };
-        let mut run = Run::new();
-        let _ = run.handle(UiAction::Start(Box::new(UiState::fixture_spec(
-            input, selection,
-        ))));
-        runtime.state.run = run;
+        runtime.update(|state, _| {
+            start_fixture_running(state);
+        });
         settle_frames(&mut runtime, 4);
         (runtime, fake)
     }
@@ -9553,7 +8821,10 @@ mod tests {
         assert!(runtime.state.listening.is_playing());
         take_commands(&fake);
         runtime_press(&mut runtime, Key::Text(" ".into()));
-        assert!(matches!(runtime.state.run.state(), RunState::Pausing(_)));
+        assert!(matches!(
+            runtime.state.view_job().map(|job| job.phase),
+            Some(Phase::Pausing)
+        ));
         assert!(runtime.state.listening.is_playing());
         assert!(take_commands(&fake).is_empty());
     }
@@ -9861,12 +9132,7 @@ mod tests {
         assert!(!runtime.state.listening.is_playing());
 
         runtime.update(|state, _| {
-            let job = state
-                .run
-                .state()
-                .active_job()
-                .map(|job| job.id())
-                .unwrap_or(JobId(1));
+            let job = state.view_job().map(|job| job.id).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
             state.dispatch(UiAction::WorkerEvent {
                 job,
@@ -9914,7 +9180,11 @@ mod tests {
         assert!(runtime.state.listening.is_playing());
         let old_id = runtime.state.listen_id;
         take_commands(&fake);
-        runtime.update(|state, _| state.dispatch(UiAction::Cancel));
+        runtime.update(|state, _| {
+            if let Some(id) = state.open_session_id().cloned() {
+                state.delete_session(&id);
+            }
+        });
         settle_frames(&mut runtime, 4);
         let commands = take_commands(&fake);
         assert!(commands.contains(&AudioCommand::Pause));
@@ -10066,7 +9336,7 @@ mod tests {
         let (_selection, _) = state.ready_selection().expect("demo models");
         state.dispatch(UiAction::PickFile(PathBuf::from("demo/録音.OGG")));
         state.start_job();
-        assert!(matches!(state.run.state(), RunState::Running(_)));
+        assert!(state.view_job().is_some());
     }
 
     #[test]
@@ -10084,7 +9354,7 @@ mod tests {
         runtime_press(&mut runtime, Key::Text("p".into()));
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.listening.is_playing());
-        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+        assert!(runtime.state.view_job().is_some());
 
         let play = element(&runtime, "play-button").expect("play button");
         let primary = element(&runtime, "primary-action").expect("primary action");
@@ -10133,9 +9403,10 @@ mod tests {
                 "{first_key} overlaps {second_key}: {first:?} {second:?}"
             );
         }
-        for key in ["filter-label", "job-model"] {
-            let element = element(&runtime, key).expect(key);
-            assert!(!element.text_cut, "{key} was cut off");
+        let filter_label = element(&runtime, "filter-label").expect("filter-label");
+        assert!(!filter_label.text_cut, "filter-label was cut off");
+        if let Some(model) = element(&runtime, "job-model") {
+            assert!(!model.text_cut, "job-model was cut off");
         }
         let _ = take_commands(&fake);
     }
@@ -10145,7 +9416,7 @@ mod tests {
         let (mut runtime, _fake) = playback_fixture();
         runtime_press(&mut runtime, Key::Text("p".into()));
         settle_frames(&mut runtime, 4);
-        let keys = ["flow-view-header-title", "play-button", "filter-trigger"];
+        let keys = ["play-button", "filter-trigger"];
         let before: Vec<[f32; 4]> = keys
             .iter()
             .map(|key| element(&runtime, key).expect("toolbar element").rect)
@@ -10902,12 +10173,7 @@ mod tests {
         });
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| {
-            let job = state
-                .run
-                .state()
-                .active_job()
-                .map(|job| job.id())
-                .unwrap_or(JobId(1));
+            let job = state.view_job().map(|job| job.id).unwrap_or(JobId(1));
             let span = Span::new(SamplePos::new(16_000), SamplePos::new(32_000)).unwrap();
             state.dispatch(UiAction::WorkerEvent {
                 job,

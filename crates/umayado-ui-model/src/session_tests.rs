@@ -8,8 +8,8 @@ use super::{
     SessionError, SessionId, SessionStatus, SkippedAudio, decode_queue, encode_queue, escape,
     name_from_recording, unescape,
 };
+use crate::jobs::Failure;
 use crate::protocol::JobPath;
-use crate::run::Failure;
 use crate::test_config;
 
 fn path(text: &str) -> JobPath {

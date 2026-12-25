@@ -4,8 +4,8 @@ use proptest::prelude::*;
 use umayado_core::SamplePos;
 
 use super::*;
+use crate::jobs::Failure;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection};
-use crate::run::Failure;
 use crate::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 use crate::settings::RunModels;
 use crate::test_config;

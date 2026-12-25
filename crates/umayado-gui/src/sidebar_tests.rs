@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use rune::{Key, KeyEvent, Mods, Runtime};
 use umayado_ui_model::eta::Progress;
+use umayado_ui_model::jobs::Phase;
+use umayado_ui_model::protocol::WorkerEvent;
 use umayado_ui_model::session::LabelError;
 
 use super::*;
@@ -191,7 +193,7 @@ fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it()
     assert!(element(&runtime, "sidebar").is_none());
     assert!(element(&runtime, "workbench-screen").is_some());
     assert!(element(&runtime, "workbench-back").is_some());
-    assert!(runtime.state.run.state().active_job().is_none());
+    assert!(runtime.state.jobs.running().is_empty());
 
     runtime.drop_files(
         vec![PathBuf::from("demo/dropped.wav")],
@@ -199,7 +201,7 @@ fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it()
     );
     settle(&mut runtime, 4);
     assert!(runtime.state.shows_workbench());
-    assert!(runtime.state.run.state().active_job().is_none());
+    assert!(runtime.state.jobs.running().is_empty());
     assert!(
         runtime
             .state
@@ -221,10 +223,11 @@ fn running_section_has_named_pause_and_stop_controls_and_collapses() {
         state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
     });
     settle(&mut runtime, 4);
+    let id = id_named(&runtime, "2026-12-23_編集会議");
     let tree = runtime.accessibility_json();
-    let pause = a11y_find(&tree, "work-pause").expect("work pause");
+    let pause = a11y_find(&tree, &sidebar::work_pause_key(&id)).expect("work pause");
     assert_eq!(pause["name"], "一時停止");
-    let stop = a11y_find(&tree, "work-stop").expect("work stop");
+    let stop = a11y_find(&tree, &sidebar::work_stop_key(&id)).expect("work stop");
     assert_eq!(stop["name"], "中止");
     let toggle = a11y_find(&tree, "work-toggle").expect("work toggle");
     assert!(a11y_state(toggle, "expanded"));
@@ -233,27 +236,37 @@ fn running_section_has_named_pause_and_stop_controls_and_collapses() {
     settle(&mut runtime, 4);
     assert!(!runtime.state.work_open);
     assert_eq!(
-        element(&runtime, "work-state").and_then(|element| element.text),
+        element(&runtime, "work-collapsed-label").and_then(|element| element.text),
         Some("文字起こし中 41%".to_owned())
     );
 }
 
 #[test]
-fn new_recording_is_refused_while_a_job_runs() {
+fn new_recording_opens_setup_while_a_job_runs() {
     let mut runtime = sessions_state();
     runtime.update(|state, _| {
         state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
     });
     settle(&mut runtime, 4);
+    let running = id_named(&runtime, "2026-12-23_編集会議");
+    let job = runtime
+        .state
+        .view_job()
+        .map(|job| job.id)
+        .expect("running job");
     press_command(&mut runtime, 'n');
-    assert!(!runtime.state.shows_workbench());
-    assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
-    assert!(element(&runtime, "sidebar").is_some());
-    assert!(runtime.state.open_busy);
-    assert!(matches!(
-        runtime.state.notice(),
-        Some((Notice::Local, ref message)) if message == Banner::OpenBusy.japanese()
-    ));
+    assert!(runtime.state.shows_workbench());
+    assert!(element(&runtime, "workbench-screen").is_some());
+    assert!(element(&runtime, "sidebar").is_none());
+    assert!(runtime.state.jobs.job(job).is_some());
+    assert!(
+        runtime
+            .state
+            .jobs
+            .running()
+            .iter()
+            .any(|job| job.session == running)
+    );
 }
 
 #[test]
@@ -295,7 +308,7 @@ fn fold_hides_the_list_keeps_a_button_in_the_header_and_sizes_by_window() {
 }
 
 #[test]
-fn pressing_another_session_while_running_shows_the_busy_text_and_changes_nothing() {
+fn opening_another_session_while_running_opens_it_and_the_job_goes_on() {
     let mut runtime = sessions_state();
     runtime.update(|state, _| {
         state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
@@ -303,20 +316,27 @@ fn pressing_another_session_while_running_shows_the_busy_text_and_changes_nothin
     settle(&mut runtime, 4);
     let running = id_named(&runtime, "2026-12-23_編集会議");
     assert_eq!(runtime.state.open_session_id(), Some(&running));
-    assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
+    let job = runtime
+        .state
+        .view_job()
+        .map(|job| job.id)
+        .expect("running job");
 
     let other = id_named(&runtime, "2026-12-19_読書会_第14回");
     let key = sidebar::session_widget_key(&other);
     runtime.click(&key);
     settle(&mut runtime, 4);
-    assert_eq!(runtime.state.open_session_id(), Some(&running));
-    assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
-    assert!(runtime.state.open_busy);
-    assert!(matches!(
-        runtime.state.notice(),
-        Some((Notice::Local, ref message)) if message == Banner::OpenBusy.japanese()
-    ));
-    assert!(element(&runtime, "strip-notice").is_some());
+    assert_eq!(runtime.state.open_session_id(), Some(&other));
+    assert!(runtime.state.jobs.job(job).is_some());
+    assert!(
+        runtime
+            .state
+            .jobs
+            .running()
+            .iter()
+            .any(|job| job.session == running)
+    );
+    assert!(runtime.state.notice().is_none());
 }
 
 #[test]
@@ -564,7 +584,7 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     let mut runtime = sessions_state();
     runtime.update(|state, _| {
         state.capture_paused_named("2026-12-23_編集会議");
-        let _ = state.run.handle(UiAction::Resume);
+        state.resume_view();
     });
     settle(&mut runtime, 4);
     assert_eq!(
@@ -572,10 +592,7 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
         Some("モデルを読み込み中".to_owned())
     );
     runtime.update(|state, _| {
-        let _ = state.run.handle(UiAction::WorkerEvent {
-            job: JobId(1),
-            event: WorkerEvent::Ready,
-        });
+        state.worker_event(JobId(1), WorkerEvent::Ready);
     });
     settle(&mut runtime, 3);
     assert_eq!(
@@ -608,32 +625,18 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     assert_eq!(focused_key(&runtime).as_deref(), Some("primary-action"));
     runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
     assert!(matches!(
-        runtime.state.run.state(),
-        RunState::Cancelling {
-            cancellation: umayado_ui_model::run::Cancellation::Waiting,
-            ..
-        }
+        runtime.state.view_job().map(|job| job.phase),
+        Some(Phase::Cancelling { killed: false })
     ));
 
     runtime.update(|state, _| {
-        let _ = state.run.handle(UiAction::WorkerEvent {
-            job: JobId(1),
-            event: WorkerEvent::Cancelled,
-        });
-        let _ = state.run.handle(UiAction::WorkerExited {
-            job: JobId(1),
-            code: Some(0),
-            journal_exists: true,
-        });
+        state.worker_event(JobId(1), WorkerEvent::Cancelled);
+        state.worker_exited(JobId(1), Some(0));
     });
     settle(&mut runtime, 3);
-    assert_eq!(
-        element(&runtime, "strip-state").and_then(|e| e.text),
-        Some("一時データを破棄中…".to_owned())
-    );
-    let primary = element(&runtime, "primary-action").expect("primary action stays");
-    assert_eq!(primary.label.as_deref(), Some("一時データを破棄中…"));
-    assert!(primary.disabled);
+    assert!(runtime.state.open_session_id().is_none());
+    assert!(element(&runtime, "strip-state").is_none());
+    assert!(element(&runtime, "no-session-open").is_some());
 }
 
 #[test]
@@ -2876,4 +2879,260 @@ fn undo_note_leaves_when_cancel_throws_its_session_away() {
         element(&runtime, "undo-note").is_none(),
         "undo-note stayed visible after 中止 threw the session away"
     );
+}
+
+#[test]
+fn waiting_rows_show_queue_controls_and_the_menu_can_take_out_and_undo() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_one_running_two_waiting(false));
+    settle(&mut runtime, 6);
+    let running = id_named(&runtime, "2026-12-23_編集会議");
+    let front = id_named(&runtime, "2026-12-22_著者インタビュー_前編");
+    let back = id_named(&runtime, "2026-12-22_著者インタビュー_後編");
+    assert_eq!(
+        element(&runtime, &sidebar::work_state_key(&running))
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("文字起こし中 41%")
+    );
+    assert_eq!(
+        element(&runtime, &sidebar::work_state_key(&front))
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("キュー 1")
+    );
+    assert_eq!(
+        element(&runtime, &sidebar::work_state_key(&back))
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("キュー 2")
+    );
+    let tree = runtime.accessibility_json();
+    let up = a11y_find(&tree, &sidebar::work_up_key(&front)).expect("up");
+    assert!(a11y_state(up, "disabled"));
+    let down = a11y_find(&tree, &sidebar::work_down_key(&front)).expect("down");
+    assert!(!a11y_state(down, "disabled"));
+    assert_eq!(down["name"], "順番を後へ");
+    let take = a11y_find(&tree, &sidebar::work_take_out_key(&front)).expect("take out");
+    assert_eq!(take["name"], "キューから外す");
+    let up_back = a11y_find(&tree, &sidebar::work_up_key(&back)).expect("up back");
+    assert!(!a11y_state(up_back, "disabled"));
+    let down_back = a11y_find(&tree, &sidebar::work_down_key(&back)).expect("down back");
+    assert!(a11y_state(down_back, "disabled"));
+
+    runtime.update(|state, tx| {
+        state.move_waiting(&front, umayado_ui_model::jobs::Shift::Down, tx);
+    });
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.jobs.waiting(), &[back.clone(), front.clone()]);
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some(sidebar::work_up_key(&front).as_str())
+    );
+    runtime.update(|state, tx| {
+        state.move_waiting(&front, umayado_ui_model::jobs::Shift::Up, tx);
+    });
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.jobs.waiting(), &[front.clone(), back.clone()]);
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some(sidebar::work_down_key(&front).as_str())
+    );
+
+    runtime.click(&sidebar::row_more_key(&front));
+    settle(&mut runtime, 4);
+    let tree = runtime.accessibility_json();
+    assert!(a11y_find(&tree, "row-menu-up").is_some());
+    assert!(a11y_find(&tree, "row-menu-down").is_some());
+    assert!(a11y_find(&tree, "row-menu-take-out").is_some());
+    assert!(a11y_state(
+        a11y_find(&tree, "row-menu-archive").expect("archive"),
+        "disabled"
+    ));
+    runtime.click("row-menu-take-out");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.jobs.waiting(), std::slice::from_ref(&back));
+    assert!(element(&runtime, "undo-note").is_some());
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("キューから外しました"))
+    );
+    runtime.click("undo-action");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.jobs.waiting(), &[front, back]);
+    assert!(element(&runtime, "undo-action").is_none());
+}
+
+#[test]
+fn held_queue_shows_start_button_and_starts_only_when_pressed() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_held());
+    settle(&mut runtime, 6);
+    let front = id_named(&runtime, "2026-12-22_著者インタビュー_前編");
+    let back = id_named(&runtime, "2026-12-22_著者インタビュー_後編");
+    assert_eq!(runtime.state.jobs.waiting(), &[front.clone(), back.clone()]);
+    assert!(runtime.state.jobs.is_held());
+    assert!(runtime.state.jobs.running().is_empty());
+    let start = element(&runtime, "queue-start").expect("queue start");
+    assert_eq!(start.label.as_deref(), Some("キューを開始"));
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("キューを開始"))
+    );
+    runtime.click("queue-start");
+    settle(&mut runtime, 6);
+    assert_eq!(runtime.state.jobs.running().len(), 1);
+    assert_eq!(runtime.state.jobs.running()[0].session, front);
+    assert_eq!(runtime.state.jobs.waiting(), &[back]);
+    assert!(!runtime.state.jobs.is_held());
+    assert!(element(&runtime, "queue-start").is_none());
+}
+
+#[test]
+fn folded_header_shows_the_work_line_and_opens_the_list() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_folded());
+    settle(&mut runtime, 6);
+    assert!(runtime.state.folded);
+    assert!(element(&runtime, "sidebar").is_none());
+    assert_eq!(
+        element(&runtime, "work-show-label")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("文字起こし中 41%")
+    );
+    assert_eq!(
+        element(&runtime, "work-show-queue")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("キュー 2")
+    );
+    runtime.click("work-show");
+    settle(&mut runtime, 6);
+    assert!(!runtime.state.folded);
+    assert!(element(&runtime, "sidebar").is_some());
+    assert!(runtime.state.work_open);
+    assert!(element(&runtime, "work-list").is_some());
+    assert_eq!(
+        element(&runtime, "work-collapsed-label").and_then(|e| e.text),
+        None
+    );
+}
+
+#[test]
+fn waiting_session_in_view_shows_queue_strip_and_take_out_header() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_waiting_open());
+    settle(&mut runtime, 6);
+    let front = id_named(&runtime, "2026-12-22_著者インタビュー_前編");
+    assert_eq!(runtime.state.open_session_id(), Some(&front));
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("キュー 1".to_owned())
+    );
+    let primary = element(&runtime, "primary-action").expect("primary action");
+    assert_eq!(primary.label.as_deref(), Some("キューから外す"));
+    assert!(runtime.state.transcript().rows().is_empty());
+    runtime.click("primary-action");
+    settle(&mut runtime, 6);
+    assert_eq!(runtime.state.jobs.waiting().len(), 1);
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("一時停止".to_owned())
+    );
+    assert!(
+        runtime
+            .elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("キューから外しました"))
+    );
+    runtime.click("undo-action");
+    settle(&mut runtime, 6);
+    assert_eq!(runtime.state.jobs.waiting().len(), 2);
+    assert_eq!(runtime.state.open_session_id(), Some(&front));
+    assert_eq!(
+        element(&runtime, "strip-state").and_then(|e| e.text),
+        Some("キュー 1".to_owned())
+    );
+}
+
+#[test]
+fn work_section_header_count_collapsed_line_and_searching_line() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_one_running_two_waiting(false));
+    settle(&mut runtime, 6);
+    let tree = runtime.accessibility_json();
+    let toggle = a11y_find(&tree, "work-toggle").expect("work toggle");
+    assert_eq!(toggle["name"], "文字起こし 3 件");
+    runtime.click("work-toggle");
+    settle(&mut runtime, 4);
+    assert_eq!(
+        element(&runtime, "work-collapsed-label")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("文字起こし中 41%")
+    );
+    assert_eq!(
+        element(&runtime, "work-collapsed-queue")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("キュー 2")
+    );
+    runtime.update(|state, _| state.capture_set_search("古書市"));
+    settle(&mut runtime, 6);
+    assert!(element(&runtime, "work-toggle").is_none());
+    assert!(element(&runtime, "work-collapsed").is_some());
+    assert_eq!(
+        element(&runtime, "work-collapsed-label")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("文字起こし中 41%")
+    );
+    assert_eq!(
+        element(&runtime, "work-collapsed-queue")
+            .and_then(|e| e.text)
+            .as_deref(),
+        Some("キュー 2")
+    );
+}
+
+#[test]
+fn space_on_a_focused_button_or_row_does_not_pause_the_session_in_view() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_one_running_two_waiting(false));
+    settle(&mut runtime, 6);
+    let running = id_named(&runtime, "2026-12-23_編集会議");
+    let other = id_named(&runtime, "2026-12-19_読書会_第14回");
+    runtime.update(|_, tx| tx.focus("work-toggle", true));
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
+    assert!(!runtime.state.work_open);
+    assert!(matches!(
+        runtime
+            .state
+            .jobs
+            .running()
+            .iter()
+            .find(|job| job.session == running)
+            .map(|job| job.phase),
+        Some(Phase::Running)
+    ));
+    runtime.update(|_, tx| tx.focus(sidebar::session_widget_key(&other), true));
+    settle(&mut runtime, 4);
+    runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
+    assert_eq!(runtime.state.open_session_id(), Some(&other));
+    assert!(matches!(
+        runtime
+            .state
+            .jobs
+            .running()
+            .iter()
+            .find(|job| job.session == running)
+            .map(|job| job.phase),
+        Some(Phase::Running)
+    ));
 }

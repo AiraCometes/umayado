@@ -4,9 +4,9 @@ use umayado_core::speakers::Recognition;
 
 use super::*;
 use crate::eta::Progress as EtaProgress;
+use crate::jobs::Failure;
 use crate::projection::{HeardRegion, SettledTurns};
 use crate::protocol::{JobPath, ModelChoice, ModelSelection, Summary};
-use crate::run::Failure;
 use crate::session::{LabelId, Session, SessionStatus};
 use crate::settings::RunModels;
 

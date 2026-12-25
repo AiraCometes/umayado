@@ -3,9 +3,9 @@
 use umayado_core::SamplePos;
 
 use crate::eta::{EtaEstimator, Progress, ProgressSnapshot};
+use crate::jobs::Outcome;
 use crate::projection::{Fact, Mode, TranscriptProjection};
-use crate::protocol::{Summary, WorkerEvent};
-use crate::run::Failure;
+use crate::protocol::WorkerEvent;
 use crate::session::{Session, SessionStatus};
 
 const REPLAY_BATCH_LIMIT: usize = 128;
@@ -17,14 +17,6 @@ pub struct Change {
     pub rows: bool,
     pub relayout: bool,
     pub save: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Done(Summary),
-    Paused,
-    Failed(Failure),
-    Discarded,
 }
 
 #[derive(Default)]
