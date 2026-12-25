@@ -4686,6 +4686,82 @@ fn leaving_and_returning_during_replay_keeps_the_visible_rows_still() {
 }
 
 #[test]
+fn opening_a_session_partway_through_its_replay_shows_every_saved_row_in_place() {
+    let mut failures = Vec::new();
+    for started_in_view in [true, false] {
+        for top in [true, false] {
+            let label = format!("started_in_view={started_in_view} top={top}");
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("data");
+            let id_b = paused_with_many_rows(&root, temp.path(), "B", 20, MANY_ROWS);
+            let id_c = paused_with_two_rows(&root, temp.path(), "C", 30);
+            let mut state = state_at(&root);
+            state.open_session(&id_b);
+            let mut runtime =
+                rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+            runtime.poll = Some(poll);
+            settle(&mut runtime, 6);
+            let before = scroll_transcript(&mut runtime, top, &label);
+            let leave = |runtime: &mut rune::Runtime<UiState>| {
+                runtime.update(|state, _| state.open_session(&id_c));
+                settle(runtime, 4);
+            };
+            if !started_in_view {
+                leave(&mut runtime);
+            }
+            runtime.update(|state, _| state.resume_session(&id_b));
+            settle(&mut runtime, 3);
+            let job_b = job_of_session(&runtime.state, &id_b).expect("B starts");
+            runtime.update(move |state, _| {
+                state.worker_event(
+                    job_b,
+                    WorkerEvent::Progress(Progress {
+                        decoded: SamplePos::ZERO,
+                        total: Some(SamplePos::new((MANY_ROWS + 10) * 16_000)),
+                        replayed: true,
+                    }),
+                );
+            });
+            replay_row_chunk(&mut runtime, job_b, 0, 200);
+            if started_in_view {
+                leave(&mut runtime);
+            }
+            runtime.update(|state, _| state.open_session(&id_b));
+            settle(&mut runtime, 8);
+            let mut check = |runtime: &rune::Runtime<UiState>, when: &str, rows: u64| {
+                let shown = (
+                    runtime.state.transcript().rows().len() as u64,
+                    runtime.state.visible.clone(),
+                );
+                if shown != (rows, before.clone()) {
+                    failures.push(format!(
+                        "{label} {when}: {shown:?}, expected {:?}",
+                        (rows, &before)
+                    ));
+                }
+            };
+            check(&runtime, "after opening", MANY_ROWS);
+            for (chunk, first) in (ROW_CHUNK..MANY_ROWS)
+                .step_by(ROW_CHUNK as usize)
+                .enumerate()
+            {
+                replay_row_chunk(&mut runtime, job_b, first, 200 * (chunk as u64 + 2));
+                check(
+                    &runtime,
+                    &format!("after replaying from {first}"),
+                    MANY_ROWS,
+                );
+            }
+            finish_replay(&mut runtime, job_b);
+            check(&runtime, "after replay", MANY_ROWS);
+            append_replay_rows(&mut runtime, job_b, MANY_ROWS, 4);
+            check(&runtime, "after new rows", MANY_ROWS + 4);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn setup_again_reserves_the_same_txt_through_an_aliased_folder() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
@@ -4896,7 +4972,7 @@ fn cancelling_during_replay_keeps_the_rows_until_the_folder_is_deleted() {
 }
 
 #[test]
-fn leaving_and_coming_back_during_replay_shows_live_rows_without_duplicates() {
+fn leaving_and_coming_back_during_replay_shows_every_saved_row_once() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let a = paused_with_two_rows(&root, temp.path(), "A", 10);
@@ -4912,7 +4988,7 @@ fn leaving_and_coming_back_during_replay_shows_live_rows_without_duplicates() {
     fs::write(&journal, b"not a journal").unwrap();
     state.open_session(&b);
     state.open_session(&a);
-    assert_eq!(texts(&state), ["前"]);
+    assert_eq!(texts(&state), ["前", "後"]);
     state.worker_event(job, region_heard(16_000, 32_000, "後"));
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.transcript().rows().len(), 2);
