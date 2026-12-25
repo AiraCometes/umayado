@@ -2354,7 +2354,13 @@ impl UiState {
         let journal_exists = self.sessions.journal_exists(id);
         let failed_without_journal =
             matches!(session.status, SessionStatus::Failed { .. }) && !journal_exists;
-        let (facts, ending, mut notice) = if failed_without_journal {
+        let never_ran_without_journal = !journal_exists
+            && matches!(
+                &session.status,
+                SessionStatus::Interrupted { reached, settled }
+                    if *reached == SamplePos::ZERO && *settled == SamplePos::ZERO
+            );
+        let (facts, ending, mut notice) = if failed_without_journal || never_ran_without_journal {
             (Vec::new(), None, None)
         } else {
             match journal_path.as_deref() {

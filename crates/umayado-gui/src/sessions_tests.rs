@@ -4211,3 +4211,22 @@ fn a_row_chosen_during_replay_is_not_scrolled_away() {
     state.worker_event(job, region_heard(16_000, 32_000, "後"));
     assert_eq!(state.pending_scroll, None);
 }
+
+#[test]
+fn a_session_taken_out_before_its_first_run_opens_without_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio_a = write_audio(temp.path(), "A.wav");
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio_a);
+    let a = state.open_session_id().cloned().unwrap();
+    start_demo_job(&mut state, &audio_b);
+    let b = state.open_session_id().cloned().unwrap();
+    assert!(state.take_out_waiting(&b));
+    state.open_session(&a);
+    assert!(state.notice().is_none());
+    state.open_session(&b);
+    assert_eq!(state.notice().map(|(_, message)| message), None);
+    assert!(state.transcript().rows().is_empty());
+}
