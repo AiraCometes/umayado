@@ -109,6 +109,23 @@ pub fn free_output_name(wanted: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf
     }
 }
 
+/// Returns `wanted`, or `wanted (n)` with the lowest free number from 2.
+#[must_use]
+pub fn free_session_name(wanted: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(wanted) {
+        return wanted.to_owned();
+    }
+    let base = without_number_suffix(wanted);
+    let mut number = 2_u64;
+    loop {
+        let candidate = format!("{base} ({number})");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        number = number.saturating_add(1);
+    }
+}
+
 fn without_number_suffix(stem: &str) -> &str {
     let Some(open) = stem.rfind(" (") else {
         return stem;

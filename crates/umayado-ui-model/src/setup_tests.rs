@@ -386,6 +386,17 @@ fn a_job_spec_comes_from_the_saved_session_and_its_journal() {
 }
 
 #[test]
+fn free_session_names_number_taken_names_and_reuse_gaps() {
+    let free =
+        |wanted: &str, taken: &[&str]| free_session_name(wanted, |name| taken.contains(&name));
+    assert_eq!(free("会議", &[]), "会議");
+    assert_eq!(free("会議", &["会議 (2)"]), "会議");
+    assert_eq!(free("会議", &["会議", "会議 (3)"]), "会議 (2)");
+    assert_eq!(free("会議 (2)", &["会議", "会議 (2)"]), "会議 (3)");
+    assert_eq!(free("第1.5回", &["第1.5回"]), "第1.5回 (2)");
+}
+
+#[test]
 fn free_output_names_number_taken_names_and_reuse_gaps() {
     let dir = Path::new("保存先");
     let wanted = dir.join("会議.txt");

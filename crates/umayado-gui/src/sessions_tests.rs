@@ -4358,3 +4358,45 @@ fn a_running_row_in_the_narrowed_list_shows_its_current_percent() {
     drop(view);
     assert_eq!(state.shelf_version, version);
 }
+
+#[test]
+fn a_new_session_whose_name_is_taken_gets_a_number() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        start_demo_job(&mut state, &audio);
+        ids.push(state.open_session_id().cloned().unwrap());
+    }
+    state.flush_sessions();
+    let names: Vec<String> = ids.iter().map(|id| load_session(&root, id).name).collect();
+    assert_eq!(names, ["会議", "会議 (2)", "会議 (3)"]);
+
+    assert!(state.take_out_waiting(&ids[1]));
+    state.archive_session(&ids[1]);
+    start_demo_job(&mut state, &audio);
+    let fourth = state.open_session_id().cloned().unwrap();
+    state.flush_sessions();
+    assert!(load_session(&root, &ids[1]).archived);
+    assert_eq!(load_session(&root, &fourth).name, "会議 (4)");
+}
+
+#[test]
+fn redoing_a_session_does_not_number_it_against_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let job = job_of_session(&state, &id).unwrap();
+    state.worker_event(job, WorkerEvent::Refused("理由".to_owned()));
+    state.worker_exited(job, Some(0));
+    state.setup_again();
+    state.start_job();
+    assert_eq!(state.open_session_id(), Some(&id));
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &id).name, "会議");
+}

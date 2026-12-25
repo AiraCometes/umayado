@@ -818,10 +818,16 @@ impl UiState {
             self.set_output_name(display_file_name(&output));
         }
         let output_text = output.to_string_lossy().into_owned();
+        let name = free_session_name(&name_from_recording(&recording), |name| {
+            self.sessions
+                .sessions()
+                .iter()
+                .any(|stored| Some(&stored.id) != reuse.as_ref() && stored.session.name == name)
+        });
         let (id, saved) = match reuse {
             Some(id) => {
                 let update = self.sessions.update_now(&id, |session| {
-                    session.name = name_from_recording(&recording);
+                    session.name = name.clone();
                     session.recording = recording.clone();
                     session.output = output_text.clone();
                     session.models = models.clone();
@@ -847,7 +853,7 @@ impl UiState {
             None => {
                 self.recording_missing = false;
                 self.session_notice = None;
-                let session = Session::new(
+                let mut session = Session::new(
                     recording,
                     output_text,
                     models,
@@ -855,6 +861,7 @@ impl UiState {
                     self.sessions.default_label(),
                     now_ms(),
                 );
+                session.name = name;
                 let id = match self.sessions.create(session.clone()) {
                     Ok(id) => id,
                     Err(error) => {

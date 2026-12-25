@@ -34,7 +34,9 @@ use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
-use umayado_ui_model::setup::{Draft, Problem, compose_output_path, free_output_name, job_spec};
+use umayado_ui_model::setup::{
+    Draft, Problem, compose_output_path, free_output_name, free_session_name, job_spec,
+};
 use umayado_ui_model::shelf::{LocalTime, RowEnd, Shelf, ShelfData, ShelfSession, ShelfView};
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
