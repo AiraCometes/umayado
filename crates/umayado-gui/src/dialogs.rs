@@ -968,7 +968,14 @@ impl UiState {
         }
         self.drop_stale_undo_note();
         if was_open {
-            self.view = InView::Nothing;
+            self.view = if self.sessions.sessions().is_empty() {
+                InView::Setup {
+                    draft: Draft::new(),
+                    back: None,
+                }
+            } else {
+                InView::Nothing
+            };
             self.live.remove(id);
             self.recording_missing = false;
             self.session_notice = None;

@@ -1946,11 +1946,26 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                 .radius(4.0)
                 .center();
             if let Some(action) = action {
+                let (base_fill, hover_fill, press_fill, ink) = if action == "take_out" {
+                    (
+                        Color::TRANSPARENT,
+                        color(t.bg_base.mix(t.ink_primary, 5)),
+                        color(t.bg_base.mix(t.ink_primary, 9)),
+                        t.ink_primary,
+                    )
+                } else {
+                    (
+                        color(rest.fill),
+                        color(hover.fill),
+                        color(press.fill),
+                        rest.ink,
+                    )
+                };
                 button = button
                     .cursor(Cursor::Pointer)
-                    .fill(color(rest.fill))
-                    .hover_fill(color(hover.fill))
-                    .press_fill(color(press.fill))
+                    .fill(base_fill)
+                    .hover_fill(hover_fill)
+                    .press_fill(press_fill)
                     .focus_ring(2.0, -2.0, color(t.focus_ring))
                     .on_press(move |state: &mut UiState| match action {
                         "pause" => state.pause_view(),
@@ -1962,11 +1977,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                         }
                         _ => {}
                     })
-                    .child(
-                        text(label)
-                            .font(text_style(MASTER_FONT))
-                            .color(color(rest.ink)),
-                    );
+                    .child(text(label).font(text_style(MASTER_FONT)).color(color(ink)));
             } else {
                 button = button
                     .aria_disabled(true)

@@ -198,6 +198,17 @@ struct ReadingPlace {
     scroll: Option<PendingScroll>,
 }
 
+impl ReadingPlace {
+    fn from_saved(session: &Session) -> Option<Self> {
+        let selected = session.last_viewed_row;
+        let scroll = match session.last_top_row {
+            Some(row) => Some(PendingScroll::Top(row)),
+            None => selected.map(PendingScroll::Reveal),
+        };
+        (selected.is_some() || scroll.is_some()).then_some(Self { selected, scroll })
+    }
+}
+
 struct LoadedTranscript {
     projection: TranscriptProjection,
     notice: Option<String>,
@@ -1878,6 +1889,7 @@ impl UiState {
             return;
         }
         self.refresh_shown();
+        self.restore_running_place_ready(session_id);
         if change.relayout {
             self.rows_version = self.rows_version.wrapping_add(1);
         }
@@ -2261,6 +2273,7 @@ impl UiState {
         if self.open_session_id() != Some(id)
             && let Some(previous) = self.open_session_id().cloned()
         {
+            self.remember_running_place(&previous);
             self.save_last_viewed_row(Some(&previous));
         }
         if session.unseen {
@@ -2277,7 +2290,9 @@ impl UiState {
         self.failure_hidden = false;
         self.focus_session = Some(id.clone());
         self.session_notice = None;
-        self.replay_place.remove(id);
+        if !running {
+            self.replay_place.remove(id);
+        }
         if running {
             self.view = InView::Session(id.clone());
             let rows = self
@@ -2286,15 +2301,29 @@ impl UiState {
                 .map(|live| live.transcript().rows().to_vec())
                 .unwrap_or_default();
             let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
+            let place = self
+                .replay_place
+                .get(id)
+                .copied()
+                .or_else(|| ReadingPlace::from_saved(&session));
+            if let Some(place) = place {
+                self.replay_place.insert(id.clone(), place);
+            }
             self.read = TranscriptProjection::new(mode);
-            self.selected = session.last_viewed_row.filter(|row| has_row(row));
-            let top_row = session.last_top_row.filter(|row| has_row(row));
-            self.pending_scroll = match top_row {
-                Some(row) => Some(PendingScroll::Top(row)),
-                None => session
-                    .last_viewed_row
-                    .filter(|row| has_row(row))
-                    .map(PendingScroll::Reveal),
+            let selected = place.and_then(|place| place.selected);
+            self.selected = selected.filter(|row| has_row(row));
+            let scroll = place.and_then(|place| place.scroll);
+            self.pending_scroll = match scroll {
+                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
+                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
+                    Some(PendingScroll::Reveal(row))
+                }
+                Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => None,
+                None => self.pending_scroll.or_else(|| {
+                    selected
+                        .filter(|row| has_row(row))
+                        .map(PendingScroll::Reveal)
+                }),
             };
             self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
             self.refresh_shown();

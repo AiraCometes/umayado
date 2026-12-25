@@ -21,6 +21,53 @@ impl UiState {
             .map(|stored| &stored.session)
     }
 
+    pub(crate) fn remember_running_place(&mut self, id: &SessionId) {
+        if !self.session_running(id) {
+            return;
+        }
+        let old = self.replay_place.get(id).copied();
+        let selected = self
+            .selected
+            .or_else(|| old.and_then(|place| place.selected));
+        let scroll = self
+            .current_scroll_place()
+            .or_else(|| old.and_then(|place| place.scroll));
+        if selected.is_some() || scroll.is_some() {
+            self.replay_place
+                .insert(id.clone(), ReadingPlace { selected, scroll });
+        }
+    }
+
+    pub(crate) fn restore_running_place_ready(&mut self, id: &SessionId) {
+        if self.open_session_id() != Some(id) {
+            return;
+        }
+        let Some(place) = self.replay_place.get(id).copied() else {
+            return;
+        };
+        let (selected, scroll) = {
+            let rows = self.transcript().rows();
+            let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
+            let selected = self.selected.or_else(|| place.selected.filter(&has_row));
+            let scroll = self.pending_scroll.or_else(|| match place.scroll {
+                Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
+                Some(PendingScroll::Reveal(row)) if has_row(&row) => {
+                    Some(PendingScroll::Reveal(row))
+                }
+                _ => None,
+            });
+            (selected, scroll)
+        };
+        if self.selected.is_none() && selected.is_some() {
+            self.selected = selected;
+            self.refresh_shown();
+        }
+        if self.pending_scroll.is_none() && scroll.is_some() {
+            self.pending_scroll = scroll;
+            self.pending_scroll_delay = 1;
+        }
+    }
+
     pub(crate) fn session_state(&self, id: &SessionId) -> SessionState {
         match self.jobs.standing(id) {
             Some(Standing::Running(_)) => SessionState::Running,
@@ -116,7 +163,7 @@ impl UiState {
                     self.sessions.save_queue(&order);
                 }
                 Effect::Flush => {
-                    if self.sessions.flush().is_err() {
+                    if self.sessions.flush_before_start().is_err() {
                         let ids: Vec<JobId> = effects[index..]
                             .iter()
                             .filter_map(|effect| match effect {
@@ -192,8 +239,6 @@ impl UiState {
         } else {
             let chosen = threads_beside(workers, together);
             if saved.threads == Some(chosen) {
-                let mut saved = saved;
-                saved.threads = Some(chosen);
                 saved
             } else {
                 self.sessions
@@ -244,7 +289,14 @@ impl UiState {
                     self.live.remove(session);
                     self.replay_place.remove(session);
                     if view_matches {
-                        self.view = InView::Nothing;
+                        self.view = if self.sessions.sessions().is_empty() {
+                            InView::Setup {
+                                draft: Draft::new(),
+                                back: None,
+                            }
+                        } else {
+                            InView::Nothing
+                        };
                         self.recording_missing = false;
                         self.session_notice = None;
                         self.selected = None;

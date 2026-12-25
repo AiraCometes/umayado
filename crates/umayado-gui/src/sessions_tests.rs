@@ -3353,3 +3353,223 @@ fn a_worker_event_does_not_clear_a_notice_from_a_user_action() {
     });
     assert_eq!(state.transient_error.as_deref(), Some("残るお知らせ"));
 }
+
+#[test]
+fn a_session_that_cannot_be_saved_does_not_stop_the_saves_of_the_others() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = open_library(&root);
+    let make = |name: &str| {
+        let audio = write_audio(temp.path(), name);
+        library
+            .create(stored_session(
+                SessionStatus::Interrupted {
+                    reached: SamplePos::ZERO,
+                    settled: SamplePos::ZERO,
+                },
+                &audio,
+                temp.path(),
+                1_700_000_000_000,
+            ))
+            .unwrap()
+    };
+    let gone = make("消えた.wav");
+    let other = make("別.wav");
+    let mut state = state_at(&root);
+    fs::remove_dir_all(root.join("records").join(gone.as_str())).unwrap();
+    state.save_last_viewed_row(Some(&gone));
+    state.sessions.enqueue(
+        other.clone(),
+        SessionEdit::Progress {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+            length: None,
+        },
+    );
+    let flushed = state.sessions.flush();
+    assert_eq!(
+        load_session(&root, &other).status,
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        }
+    );
+    assert!(
+        flushed.is_ok(),
+        "a deleted folder stops the queue for good: {flushed:?}"
+    );
+}
+
+#[test]
+fn cancelling_the_only_session_returns_to_the_start_screen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let job = job_of_session(&state, &id).unwrap();
+    state.dispatch(UiAction::Cancel);
+    state.worker_exited(job, Some(0));
+    assert!(state.sessions.sessions().is_empty());
+    assert!(state.shows_workbench());
+}
+
+#[test]
+fn leaving_and_reopening_a_session_while_it_replays_keeps_the_reading_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = open_library(&root);
+    let make = |name: &str| {
+        let audio = write_audio(temp.path(), name);
+        let id = library
+            .create(stored_session(
+                SessionStatus::Interrupted {
+                    reached: SamplePos::new(32_000),
+                    settled: SamplePos::ZERO,
+                },
+                &audio,
+                temp.path(),
+                1_700_000_000_000,
+            ))
+            .unwrap();
+        let mut fixture = JournalFixture::new();
+        fixture.region(0, 0, 16_000, "前");
+        fixture.region(1, 16_000, 32_000, "後");
+        fixture.write(&library.journal_path(&id));
+        id
+    };
+    let a = make("A.wav");
+    let b = make("B.wav");
+    let mut state = state_at(&root);
+    state.open_session(&a);
+    let second = state.transcript().rows()[1].id;
+    state.selected = Some(second);
+    state.resume_session(&a);
+    let job = job_of_session(&state, &a).unwrap();
+    state.open_session(&b);
+    state.open_session(&a);
+    for (start, end, text) in [(0, 16_000, "前"), (16_000, 32_000, "後")] {
+        state.worker_event(
+            job,
+            WorkerEvent::RegionHeard(HeardRegion {
+                span: span(start, end),
+                heard: umayado_core::speakers::Recognition::from(text.to_owned()),
+            }),
+        );
+    }
+    state.worker_event(job, WorkerEvent::Paused);
+    state.worker_exited(job, Some(0));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(second));
+}
+
+#[test]
+fn a_background_session_opened_during_replay_keeps_its_saved_reading_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = open_library(&root);
+    let audio_a = write_audio(temp.path(), "A.wav");
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let a = library
+        .create(stored_session(
+            SessionStatus::Interrupted {
+                reached: SamplePos::new(32_000),
+                settled: SamplePos::ZERO,
+            },
+            &audio_a,
+            temp.path(),
+            1_700_000_000_000,
+        ))
+        .unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.write(&library.journal_path(&a));
+    let b = library
+        .create(stored_session(
+            SessionStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
+            &audio_b,
+            temp.path(),
+            1_700_000_001_000,
+        ))
+        .unwrap();
+    let mut state = state_at(&root);
+    state.open_session(&a);
+    let second = state.transcript().rows()[1].id;
+    state.selected = Some(second);
+    state.pending_scroll = Some(PendingScroll::Top(second));
+    state.open_session(&b);
+    state.resume_session(&a);
+    let job = job_of_session(&state, &a).unwrap();
+    state.open_session(&a);
+    for (start, end, text) in [(0, 16_000, "前"), (16_000, 32_000, "後")] {
+        state.worker_event(
+            job,
+            WorkerEvent::RegionHeard(HeardRegion {
+                span: span(start, end),
+                heard: umayado_core::speakers::Recognition::from(text.to_owned()),
+            }),
+        );
+    }
+    assert_eq!(state.selected, Some(second));
+    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(second)));
+    state.worker_event(job, WorkerEvent::Paused);
+    state.worker_exited(job, Some(0));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(second));
+}
+
+#[test]
+fn a_failed_bookkeeping_save_elsewhere_does_not_hold_the_queue_or_clear_its_notice() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = open_library(&root);
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let audio_c = write_audio(temp.path(), "C.wav");
+    let c = library
+        .create(stored_session(
+            SessionStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
+            &audio_c,
+            temp.path(),
+            10,
+        ))
+        .unwrap();
+    let b = library
+        .create(stored_session(
+            SessionStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
+            &audio_b,
+            temp.path(),
+            20,
+        ))
+        .unwrap();
+    library.save_queue(std::slice::from_ref(&b)).unwrap();
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    assert_eq!(state.jobs.waiting(), std::slice::from_ref(&b));
+    assert!(state.jobs.is_held());
+    state.open_session(&c);
+    let record_c = session_file_path(&root, &c);
+    let backup = record_c.with_extension("bak");
+    fs::rename(&record_c, &backup).unwrap();
+    state.open_session(&b);
+    state.release_queue();
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    assert_eq!(state.jobs.running()[0].session, b);
+    assert!(!state.jobs.is_held());
+    assert!(state.sessions.error().is_some());
+    assert!(matches!(state.notice(), Some((Notice::Library, _))));
+
+    fs::rename(&backup, &record_c).unwrap();
+    state.flush_sessions();
+    assert!(state.sessions.error().is_none());
+}

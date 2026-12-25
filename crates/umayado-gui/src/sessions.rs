@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use umayado_core::SamplePos;
-use umayado_sessions::{Library, Listing, QueueRead, StoredSession, default_data_root};
+use umayado_sessions::{
+    Library, LibraryError, Listing, QueueRead, StoredSession, default_data_root,
+};
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 
@@ -41,6 +43,13 @@ pub(crate) enum SessionEdit {
 }
 
 impl SessionEdit {
+    fn needed_for_start(&self) -> bool {
+        matches!(
+            self,
+            Self::Asked | Self::Progress { .. } | Self::Final { .. }
+        )
+    }
+
     fn apply(self, session: &mut Session) {
         match self {
             Self::Asked => {
@@ -95,14 +104,45 @@ struct SaveJob {
     edit: SessionEdit,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SaveTarget {
+    Queue,
+    Session(SessionId),
+}
+
 enum SaveOp {
     Edit(SaveJob),
     Queue(Vec<SessionId>),
 }
 
+impl SaveOp {
+    fn target(&self) -> SaveTarget {
+        match self {
+            Self::Edit(job) => SaveTarget::Session(job.id.clone()),
+            Self::Queue(_) => SaveTarget::Queue,
+        }
+    }
+
+    fn needed_for_start(&self) -> bool {
+        match self {
+            Self::Edit(job) => job.edit.needed_for_start(),
+            Self::Queue(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarrierScope {
+    All,
+    BeforeStart,
+}
+
 enum SaveCommand {
     Save(SaveOp),
-    Barrier(Sender<Result<(), String>>),
+    Barrier {
+        reply: Sender<Result<(), String>>,
+        scope: BarrierScope,
+    },
 }
 
 struct Saver {
@@ -407,6 +447,14 @@ impl SessionStore {
     }
 
     pub(crate) fn flush(&mut self) -> Result<(), String> {
+        self.barrier(BarrierScope::All)
+    }
+
+    pub(crate) fn flush_before_start(&mut self) -> Result<(), String> {
+        self.barrier(BarrierScope::BeforeStart)
+    }
+
+    fn barrier(&mut self, scope: BarrierScope) -> Result<(), String> {
         let Some(saver) = &self.saver else {
             return Ok(());
         };
@@ -415,7 +463,7 @@ impl SessionStore {
         };
         let (reply, receiver) = mpsc::channel();
         sender
-            .send(SaveCommand::Barrier(reply))
+            .send(SaveCommand::Barrier { reply, scope })
             .map_err(|_| "保存を開始できませんでした。".to_owned())?;
         receiver
             .recv()
@@ -578,25 +626,18 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
         .name("umayado-session-save".to_owned())
         .spawn(move || {
             let mut pending: VecDeque<SaveOp> = VecDeque::new();
+            let mut failures: Vec<(SaveTarget, String)> = Vec::new();
             while let Ok(command) = receiver.recv() {
                 match command {
                     SaveCommand::Save(op) => {
                         pending.push_back(op);
-                        let error = drain_saves(&library, &mut pending);
-                        if let Ok(mut slot) = errors.lock() {
-                            *slot = error;
-                        }
+                        drain_saves(&library, &mut pending, &mut failures);
+                        publish_save_errors(&errors, &failures);
                     }
-                    SaveCommand::Barrier(reply) => {
-                        let error = drain_saves(&library, &mut pending);
-                        if let Ok(mut slot) = errors.lock() {
-                            *slot = error.clone();
-                        }
-                        let result = match error {
-                            Some(error) => Err(error),
-                            None => Ok(()),
-                        };
-                        let _ = reply.send(result);
+                    SaveCommand::Barrier { reply, scope } => {
+                        drain_saves(&library, &mut pending, &mut failures);
+                        publish_save_errors(&errors, &failures);
+                        let _ = reply.send(barrier_result(&pending, &failures, scope));
                     }
                 }
             }
@@ -613,27 +654,95 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
     }
 }
 
-fn drain_saves(library: &Library, pending: &mut VecDeque<SaveOp>) -> Option<String> {
-    let mut failure = None;
-    while let Some(op) = pending.front() {
-        let result = match op {
-            SaveOp::Edit(job) => library
-                .update(&job.id, |session| job.edit.clone().apply(session))
-                .map(|_| ()),
-            SaveOp::Queue(order) => library.save_queue(order),
-        };
-        match result {
-            Ok(_) => {
-                pending.pop_front();
-                failure = None;
+enum SaveOutcome {
+    Done,
+    Dropped,
+    Failed(String),
+}
+
+fn drain_saves(
+    library: &Library,
+    pending: &mut VecDeque<SaveOp>,
+    failures: &mut Vec<(SaveTarget, String)>,
+) {
+    let mut blocked: HashSet<SaveTarget> = HashSet::new();
+    let mut index = 0;
+    while index < pending.len() {
+        let target = pending[index].target();
+        if blocked.contains(&target) {
+            index += 1;
+            continue;
+        }
+        let outcome = match &pending[index] {
+            SaveOp::Edit(job) => {
+                match library.update(&job.id, |session| job.edit.clone().apply(session)) {
+                    Ok(_) => SaveOutcome::Done,
+                    Err(LibraryError::NotFound(_)) if !session_folder_exists(library, &job.id) => {
+                        SaveOutcome::Dropped
+                    }
+                    Err(error) => SaveOutcome::Failed(error.japanese()),
+                }
             }
-            Err(error) => {
-                failure = Some(error.japanese());
-                break;
+            SaveOp::Queue(order) => match library.save_queue(order) {
+                Ok(()) => SaveOutcome::Done,
+                Err(error) => SaveOutcome::Failed(error.japanese()),
+            },
+        };
+        match outcome {
+            SaveOutcome::Done | SaveOutcome::Dropped => {
+                pending.remove(index);
+                failures.retain(|(failed, _)| failed != &target);
+            }
+            SaveOutcome::Failed(error) => {
+                set_save_failure(failures, &target, error);
+                blocked.insert(target);
+                index += 1;
             }
         }
     }
-    failure
+}
+
+fn session_folder_exists(library: &Library, id: &SessionId) -> bool {
+    library.journal_path(id).parent().is_some_and(Path::is_dir)
+}
+
+fn set_save_failure(failures: &mut Vec<(SaveTarget, String)>, target: &SaveTarget, error: String) {
+    if let Some((_, existing)) = failures.iter_mut().find(|(failed, _)| failed == target) {
+        *existing = error;
+    } else {
+        failures.push((target.clone(), error));
+    }
+}
+
+fn publish_save_errors(errors: &Arc<Mutex<Option<String>>>, failures: &[(SaveTarget, String)]) {
+    if let Ok(mut slot) = errors.lock() {
+        *slot = failures.first().map(|(_, error)| error.clone());
+    }
+}
+
+fn barrier_result(
+    pending: &VecDeque<SaveOp>,
+    failures: &[(SaveTarget, String)],
+    scope: BarrierScope,
+) -> Result<(), String> {
+    let error = match scope {
+        BarrierScope::All => failures.first().map(|(_, error)| error.clone()),
+        BarrierScope::BeforeStart => {
+            let needed: HashSet<SaveTarget> = pending
+                .iter()
+                .filter(|op| op.needed_for_start())
+                .map(SaveOp::target)
+                .collect();
+            failures
+                .iter()
+                .find(|(target, _)| needed.contains(target))
+                .map(|(_, error)| error.clone())
+        }
+    };
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn is_regular_file(path: &Path) -> bool {
@@ -677,6 +786,49 @@ mod tests {
             LabelId::new(1),
             1,
         )
+    }
+
+    #[test]
+    fn a_failed_save_holds_only_its_own_target_and_orders_that_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let mut store = SessionStore::open(SessionsOrigin::At(root.clone()));
+        let a = store.create(session()).unwrap();
+        let b = store.create(session()).unwrap();
+        let record_a = root.join("records").join(a.as_str()).join("record");
+        let backup = record_a.with_extension("bak");
+        fs::rename(&record_a, &backup).unwrap();
+        let row = |region| RowKey { region, line: 0 };
+        store.enqueue(
+            a.clone(),
+            SessionEdit::LastView {
+                selected: Some(row(1)),
+                top: None,
+            },
+        );
+        store.enqueue(
+            a.clone(),
+            SessionEdit::LastView {
+                selected: Some(row(2)),
+                top: None,
+            },
+        );
+        store.enqueue(
+            b.clone(),
+            SessionEdit::LastView {
+                selected: Some(row(9)),
+                top: None,
+            },
+        );
+        assert!(store.flush().is_err());
+        assert!(store.error().is_some());
+        assert_eq!(store.load(&b).unwrap().last_viewed_row, Some(row(9)));
+
+        fs::rename(&backup, &record_a).unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.load(&a).unwrap().last_viewed_row, Some(row(2)));
+        assert_eq!(store.load(&b).unwrap().last_viewed_row, Some(row(9)));
+        assert!(store.error().is_none());
     }
 
     #[test]
