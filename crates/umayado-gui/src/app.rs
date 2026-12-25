@@ -30,8 +30,8 @@ use umayado_ui_model::protocol::{
     JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
 };
 use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus, name_from_recording};
-use umayado_ui_model::session::{
-    Banner, Ending, Failure, Session, SessionEffect, SessionState, Stage, UiAction,
+use umayado_ui_model::run::{
+    Banner, Ending, Failure, Run, RunEffect, RunState, Stage, UiAction,
     compose_output_path,
 };
 use umayado_ui_model::settings::{
@@ -534,7 +534,7 @@ impl ReplayBatch {
 pub(crate) struct UiState {
     handle: AppHandle<UiState>,
     host: Box<dyn WorkerHost>,
-    session: Session,
+    run: Run,
     projection: TranscriptProjection,
     speaker_filter: SpeakerFilter,
     filter_menu_open: bool,
@@ -788,7 +788,7 @@ impl UiState {
         let mut state = Self {
             handle,
             host,
-            session: Session::new(),
+            run: Run::new(),
             projection: TranscriptProjection::new(Mode::Diarized),
             speaker_filter: SpeakerFilter::default(),
             filter_menu_open: false,
@@ -890,7 +890,7 @@ impl UiState {
     }
 
     fn shelf_running_id(&self) -> Option<RecordId> {
-        if self.session.state().active_job().is_some() {
+        if self.run.state().active_job().is_some() {
             self.open_record.clone()
         } else {
             None
@@ -1336,7 +1336,7 @@ impl UiState {
     }
 
     pub(crate) fn new_recording(&mut self, tx: &mut Tx) {
-        if self.session.is_busy() {
+        if self.run.is_busy() {
             self.open_busy = true;
             return;
         }
@@ -1357,7 +1357,7 @@ impl UiState {
         self.settled = SamplePos::ZERO;
         self.length = None;
         self.reset_transcript(Mode::Plain);
-        self.session.clear_setup();
+        self.run.clear_setup();
         self.setup_back_record = previous;
         self.setup_open = true;
         self.flow.forget_records();
@@ -1369,14 +1369,14 @@ impl UiState {
     }
 
     pub(crate) fn leave_setup(&mut self) {
-        if self.session.is_busy() || self.records.records().is_empty() {
+        if self.run.is_busy() || self.records.records().is_empty() {
             return;
         }
         self.setup_open = false;
         self.panel_input = None;
         self.output_name_error = None;
         let back = self.setup_back_record.take();
-        self.session.clear_setup();
+        self.run.clear_setup();
         self.sync_setup_panel();
         if let Some(id) = back
             && self.records.records().iter().any(|stored| stored.id == id)
@@ -1391,7 +1391,7 @@ impl UiState {
     fn prepare_demo_inputs(&mut self) {
         self.install_demo_models(demo_data::demo_catalog());
         let _ = self
-            .session
+            .run
             .handle(UiAction::PickFile(demo_data::demo_input_path()));
         self.panel_input = None;
         self.sync_setup_panel();
@@ -1406,7 +1406,7 @@ impl UiState {
     }
 
     fn sync_setup_panel(&mut self) {
-        let shown = self.session.setup_input().cloned();
+        let shown = self.run.setup_input().cloned();
         let input_changed = shown != self.panel_input;
         if input_changed {
             self.panel_input = shown;
@@ -1418,7 +1418,7 @@ impl UiState {
         if input_changed {
             self.rescan_models();
         }
-        let Some(output) = self.session.setup_output().cloned() else {
+        let Some(output) = self.run.setup_output().cloned() else {
             return;
         };
         let name = display_file_name(output.as_path());
@@ -1435,7 +1435,7 @@ impl UiState {
         match compose_output_path(&dir, &self.output_name_edit.text) {
             Ok(normalized) => {
                 if output.as_path() != normalized.as_path() {
-                    let _ = self.session.handle(UiAction::SetOutput(normalized.clone()));
+                    let _ = self.run.handle(UiAction::SetOutput(normalized.clone()));
                     self.set_output_name(display_file_name(&normalized));
                 }
             }
@@ -1453,7 +1453,7 @@ impl UiState {
             return false;
         }
         self.output_name_synced = self.output_name_edit.text.clone();
-        let Some(output) = self.session.setup_output().cloned() else {
+        let Some(output) = self.run.setup_output().cloned() else {
             self.output_name_error = None;
             return false;
         };
@@ -1475,7 +1475,7 @@ impl UiState {
     }
 
     fn change_output_folder(&mut self, folder: PathBuf) {
-        let Some(current) = self.session.setup_output().cloned() else {
+        let Some(current) = self.run.setup_output().cloned() else {
             return;
         };
         let Some(file_name) = current.as_path().file_name() else {
@@ -1777,7 +1777,7 @@ impl UiState {
 
     fn restart_listening(&mut self) {
         let path = self
-            .session
+            .run
             .input()
             .map(|input| input.as_path().to_path_buf());
         self.set_listening_path(path);
@@ -1812,7 +1812,7 @@ impl UiState {
         let now = Instant::now();
         let mut stage_changed = false;
         for event in events {
-            let stage_before = self.session.state().active_job().map(|job| job.stage);
+            let stage_before = self.run.state().active_job().map(|job| job.stage);
             if let WorkerEvent::Progress(progress) = &event {
                 self.reached = self.reached.max(progress.decoded);
                 if let Some(total) = progress.total {
@@ -1827,9 +1827,9 @@ impl UiState {
                     facts.push(fact);
                 }
             }
-            let effects = self.session.handle(UiAction::WorkerEvent(event));
+            let effects = self.run.handle(UiAction::WorkerEvent(event));
             self.apply_effects(effects);
-            let stage_after = self.session.state().active_job().map(|job| job.stage);
+            let stage_after = self.run.state().active_job().map(|job| job.stage);
             if stage_before != stage_after {
                 stage_changed = true;
             }
@@ -1872,7 +1872,7 @@ impl UiState {
         let Some(id) = self.open_record.clone() else {
             return;
         };
-        if self.session.state().active_job().is_none() {
+        if self.run.state().active_job().is_none() {
             return;
         }
         self.records.enqueue(
@@ -1887,7 +1887,7 @@ impl UiState {
     }
 
     fn maybe_save_progress(&mut self, now: Instant) {
-        if self.session.state().active_job().is_none() {
+        if self.run.state().active_job().is_none() {
             return;
         }
         let due = match self.last_progress_save {
@@ -1899,12 +1899,12 @@ impl UiState {
         }
     }
 
-    fn save_final_for_state(&mut self, state: &SessionState) {
+    fn save_final_for_state(&mut self, state: &RunState) {
         let Some(id) = self.open_record.clone() else {
             return;
         };
         let (status, length) = match state {
-            SessionState::Completed { summary, .. } => (
+            RunState::Completed { summary, .. } => (
                 RecordStatus::Done {
                     lines: summary.lines,
                     length: summary.length,
@@ -1912,14 +1912,14 @@ impl UiState {
                 },
                 Some(summary.length),
             ),
-            SessionState::Paused(_) => (
+            RunState::Paused(_) => (
                 RecordStatus::Interrupted {
                     reached: self.reached,
                     settled: self.settled,
                 },
                 self.length,
             ),
-            SessionState::Failed { failure, .. } => (
+            RunState::Failed { failure, .. } => (
                 RecordStatus::Failed {
                     failure: failure.clone(),
                     reached: self.reached,
@@ -1971,19 +1971,19 @@ impl UiState {
             self.failure_hidden = false;
         }
         if let UiAction::Pause = &action
-            && matches!(self.session.state(), SessionState::Running(_))
+            && matches!(self.run.state(), RunState::Running(_))
         {
             self.eta.on_paused(self.clock_ms());
         }
         let resumes = matches!(&action, UiAction::Resume);
         let is_cancel_action = matches!(&action, UiAction::Cancel);
-        let before_state = self.session.state().clone();
+        let before_state = self.run.state().clone();
         let was_active = before_state.active_job().is_some();
-        let was_idle = matches!(before_state, SessionState::Idle);
-        let (effects, selection_accepted) = self.session.handle_with_acceptance(action);
+        let was_idle = matches!(before_state, RunState::Idle);
+        let (effects, selection_accepted) = self.run.handle_with_acceptance(action);
         let spawns = effects
             .iter()
-            .any(|effect| matches!(effect, SessionEffect::SpawnWorker(_)));
+            .any(|effect| matches!(effect, RunEffect::SpawnWorker(_)));
         if spawns && !resumes {
             self.speaker_filter.clear();
         }
@@ -1996,9 +1996,9 @@ impl UiState {
             }
             self.setup_open = true;
         }
-        let state = self.session.state().clone();
+        let state = self.run.state().clone();
         if is_cancel_action
-            && matches!(state, SessionState::Cancelling { .. })
+            && matches!(state, RunState::Cancelling { .. })
             && let Some(id) = self.open_record.clone()
         {
             self.records.mark_cancelled(&id);
@@ -2006,9 +2006,9 @@ impl UiState {
         if is_setup_again && let Some(id) = self.open_record.clone() {
             self.save_last_viewed_row(Some(&id));
         }
-        let discarded = (!was_idle && matches!(state, SessionState::Idle))
+        let discarded = (!was_idle && matches!(state, RunState::Idle))
             || (was_active
-                && matches!(state, SessionState::Failed { .. })
+                && matches!(state, RunState::Failed { .. })
                 && state.resumable_job().is_none());
         if selection_accepted || discarded {
             self.reset_transcript(Mode::Plain);
@@ -2019,15 +2019,15 @@ impl UiState {
         }
         if is_exit {
             match &state {
-                SessionState::Idle | SessionState::Discarding(_) => {}
+                RunState::Idle | RunState::Discarding(_) => {}
                 _ => self.save_final_for_state(&state),
             }
         } else if before_state != state {
             match &state {
-                SessionState::Running(_)
-                | SessionState::Pausing(_)
-                | SessionState::Cancelling { .. } => self.save_progress_now(Instant::now()),
-                SessionState::Paused(_) | SessionState::Failed { .. } => {
+                RunState::Running(_)
+                | RunState::Pausing(_)
+                | RunState::Cancelling { .. } => self.save_progress_now(Instant::now()),
+                RunState::Paused(_) | RunState::Failed { .. } => {
                     self.save_final_for_state(&state);
                 }
                 _ => {}
@@ -2037,29 +2037,29 @@ impl UiState {
             && is_exit
             && matches!(
                 state,
-                SessionState::Completed { .. }
-                    | SessionState::Paused(_)
-                    | SessionState::Failed { .. }
+                RunState::Completed { .. }
+                    | RunState::Paused(_)
+                    | RunState::Failed { .. }
             )
             && let Some(id) = self.open_record.clone()
         {
             self.records.clear_cancelled(&id);
         }
         if was_active
-            && matches!(&state, SessionState::Failed { .. })
+            && matches!(&state, RunState::Failed { .. })
             && state.resumable_job().is_none()
         {
             self.setup_open = true;
             self.setup_back_record = self.open_record.clone();
         }
-        if is_setup_again && matches!(&state, SessionState::Idle) {
+        if is_setup_again && matches!(&state, RunState::Idle) {
             self.setup_open = true;
             self.setup_back_record = self.open_record.clone();
         }
         if is_exit {
             self.restore_after_worker_exit();
         }
-        if !self.session.is_busy() {
+        if !self.run.is_busy() {
             self.open_busy = false;
         }
         self.sync_setup_panel();
@@ -2232,10 +2232,10 @@ impl UiState {
             && self.filter_menu_open
     }
 
-    fn apply_effects(&mut self, effects: Vec<SessionEffect>) {
+    fn apply_effects(&mut self, effects: Vec<RunEffect>) {
         for effect in effects {
             match effect {
-                SessionEffect::SetSleepInhibit(on) => {
+                RunEffect::SetSleepInhibit(on) => {
                     if on {
                         if self.sleep_guard.is_none() {
                             self.sleep_guard =
@@ -2245,10 +2245,10 @@ impl UiState {
                         self.sleep_guard = None;
                     }
                 }
-                SessionEffect::SpawnWorker(job_id) => {
+                RunEffect::SpawnWorker(job_id) => {
                     let leftover = self.replay_batch.finish();
                     self.ingest_events(leftover);
-                    let (mode, journal) = match self.session.state().active_job() {
+                    let (mode, journal) = match self.run.state().active_job() {
                         Some(job) => (
                             if job.spec.models.diarization.is_some() {
                                 Mode::Diarized
@@ -2278,15 +2278,15 @@ impl UiState {
                     let sink = self.action_sink();
                     self.host.spawn(job_id, journal, sink);
                 }
-                SessionEffect::SendCommand(command) => self.host.send(command),
-                SessionEffect::ForceKillWorker => self.host.force_kill(),
-                SessionEffect::DiscardJournal(_spec) => {
+                RunEffect::SendCommand(command) => self.host.send(command),
+                RunEffect::ForceKillWorker => self.host.force_kill(),
+                RunEffect::DiscardJournal(_spec) => {
                     let result = if self.open_record.is_some() {
                         self.discard_current_record()
                     } else {
                         Ok(())
                     };
-                    let effects = self.session.handle(UiAction::JournalDiscarded(result));
+                    let effects = self.run.handle(UiAction::JournalDiscarded(result));
                     self.apply_effects(effects);
                 }
             }
@@ -2367,10 +2367,10 @@ impl UiState {
     }
 
     fn notice(&self) -> Option<(Notice, String)> {
-        if let Some(banner) = self.session.banner() {
+        if let Some(banner) = self.run.banner() {
             return Some((Notice::Banner, banner.japanese().to_owned()));
         }
-        if let SessionState::Failed { failure, .. } = self.session.state()
+        if let RunState::Failed { failure, .. } = self.run.state()
             && !self.failure_hidden
         {
             let mut message = match failure {
@@ -2467,7 +2467,7 @@ impl UiState {
 
     fn start_from_panel(&mut self, tx: &mut Tx) {
         let _ = self.sync_output_name_from_edit();
-        if self.output_name_error.is_some() || self.session.setup_input().is_none() {
+        if self.output_name_error.is_some() || self.run.setup_input().is_none() {
             return;
         }
         let Some((selection, models)) = self.ready_selection() else {
@@ -2477,19 +2477,19 @@ impl UiState {
         self.dispatch(UiAction::SelectModels(selection));
         self.start_job();
         self.persist_settings();
-        if matches!(self.session.state(), SessionState::Running(_)) {
+        if matches!(self.run.state(), RunState::Running(_)) {
             tx.focus("primary-action", true);
         }
     }
 
     fn start_job(&mut self) {
-        if self.session.is_busy() || !self.records.usable() {
+        if self.run.is_busy() || !self.records.usable() {
             return;
         }
-        let Some(input) = self.session.setup_input().cloned() else {
+        let Some(input) = self.run.setup_input().cloned() else {
             return;
         };
-        let Some(output) = self.session.setup_output().cloned() else {
+        let Some(output) = self.run.setup_output().cloned() else {
             return;
         };
         let Some((models, model_ids)) = self.ready_selection() else {
@@ -2580,12 +2580,12 @@ impl UiState {
 
     pub(crate) fn open_record(&mut self, id: &RecordId) {
         if self.open_record.as_ref() == Some(id)
-            && (self.session.is_busy() || !self.is_failed_without_journal(id))
+            && (self.run.is_busy() || !self.is_failed_without_journal(id))
         {
             self.focus_record = Some(id.clone());
             return;
         }
-        if self.session.is_busy() {
+        if self.run.is_busy() {
             self.open_busy = true;
             return;
         }
@@ -2703,7 +2703,7 @@ impl UiState {
             self.flow.forget_records();
         }
         self.bump_shelf();
-        let effects = self.session.handle(UiAction::OpenRecord {
+        let effects = self.run.handle(UiAction::OpenRecord {
             record: Box::new(record),
             journal,
             journal_exists,
@@ -2781,7 +2781,7 @@ impl UiState {
     }
 
     pub(crate) fn relink_record(&mut self, id: &RecordId, path: PathBuf) {
-        if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
+        if self.open_record.as_ref() == Some(id) && self.run.state().active_job().is_some() {
             self.transient_error = Some("処理中の記録の録音は変更できません。".to_owned());
             return;
         }
@@ -2818,7 +2818,7 @@ impl UiState {
             return;
         };
         let journal_exists = self.records.journal_exists(id);
-        let effects = self.session.handle(UiAction::OpenRecord {
+        let effects = self.run.handle(UiAction::OpenRecord {
             record: Box::new(updated),
             journal,
             journal_exists,
@@ -2897,8 +2897,8 @@ impl UiState {
             return;
         }
         self.closed = true;
-        let cancelling = match self.session.state() {
-            SessionState::Cancelling { job, .. } => Some(job.ending.clone()),
+        let cancelling = match self.run.state() {
+            RunState::Cancelling { job, .. } => Some(job.ending.clone()),
             _ => None,
         };
         if let Some(ending) = cancelling {
@@ -2929,7 +2929,7 @@ impl UiState {
             }
             return;
         }
-        if self.session.state().active_job().is_some() {
+        if self.run.state().active_job().is_some() {
             self.save_progress_now(Instant::now());
         }
         let id = self.open_record.clone();
@@ -3079,7 +3079,7 @@ impl UiState {
     fn start_ready(&self) -> bool {
         let installed = self.installed_models();
         let plan = self.settings.job.settle(&installed);
-        self.can_start(self.session.setup_input().is_some(), &plan)
+        self.can_start(self.run.setup_input().is_some(), &plan)
     }
 
     fn can_start(&self, has_input: bool, plan: &ModelPlan) -> bool {
@@ -3098,13 +3098,13 @@ impl UiState {
         Probe {
             rows: rows.len(),
             provisional: rows.iter().filter(|row| row.provisional).count(),
-            running: matches!(self.session.state(), SessionState::Running(_)),
-            paused: matches!(self.session.state(), SessionState::Paused(_)),
-            banner: self.session.banner().is_some(),
+            running: matches!(self.run.state(), RunState::Running(_)),
+            paused: matches!(self.run.state(), RunState::Paused(_)),
+            banner: self.run.banner().is_some(),
             eta: self.progress.eta_seconds.is_some(),
             selected: self.selected.is_some(),
             inhibited: self.sleep_guard.is_some(),
-            idle: matches!(self.session.state(), SessionState::Idle),
+            idle: matches!(self.run.state(), RunState::Idle),
             playing: self.listening.is_playing(),
             heard_said: self.heard.map(|heard| heard.said),
         }
@@ -3183,8 +3183,8 @@ impl UiState {
     }
 
     fn set_output_for_capture(&mut self, path: PathBuf) {
-        let _ = self.session.handle(UiAction::SetOutput(path));
-        if let Some(output) = self.session.setup_output() {
+        let _ = self.run.handle(UiAction::SetOutput(path));
+        if let Some(output) = self.run.setup_output() {
             let name = display_file_name(output.as_path());
             self.set_output_name(name);
             self.output_name_error = None;
@@ -3206,10 +3206,10 @@ impl UiState {
         let Some((selection, _)) = self.ready_selection() else {
             return;
         };
-        let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(selection));
-        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        let _ = session.handle(fixture_start_action());
+        let mut run = Run::new();
+        let _ = run.handle(UiAction::SelectModels(selection));
+        let _ = run.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let _ = run.handle(fixture_start_action());
         let mut projection = TranscriptProjection::new(Mode::Diarized);
         let mut eta = EtaEstimator::new();
         let mut now_ms = 0u64;
@@ -3221,13 +3221,13 @@ impl UiState {
             if let Some(fact) = event.clone().into_fact() {
                 projection.apply(fact);
             }
-            let _ = session.handle(UiAction::WorkerEvent(event));
+            let _ = run.handle(UiAction::WorkerEvent(event));
         }
-        let _ = session.handle(UiAction::WorkerExited {
+        let _ = run.handle(UiAction::WorkerExited {
             code: Some(0),
             journal_exists: true,
         });
-        self.session = session;
+        self.run = run;
         self.projection = projection;
         self.progress = eta.snapshot();
         self.eta = eta;
@@ -3242,18 +3242,18 @@ impl UiState {
         let Some((selection, _)) = self.ready_selection() else {
             return;
         };
-        let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(selection));
-        let _ = session.handle(UiAction::PickFile(PathBuf::from("demo/refuse.m4a")));
-        let _ = session.handle(fixture_start_action());
-        let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
+        let mut run = Run::new();
+        let _ = run.handle(UiAction::SelectModels(selection));
+        let _ = run.handle(UiAction::PickFile(PathBuf::from("demo/refuse.m4a")));
+        let _ = run.handle(fixture_start_action());
+        let _ = run.handle(UiAction::WorkerEvent(WorkerEvent::Refused(
             "音声ファイルを開けませんでした（デモ）。".to_owned(),
         )));
-        let _ = session.handle(UiAction::WorkerExited {
+        let _ = run.handle(UiAction::WorkerExited {
             code: Some(0),
             journal_exists: false,
         });
-        self.session = session;
+        self.run = run;
         self.projection = TranscriptProjection::new(Mode::Diarized);
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
@@ -3294,9 +3294,9 @@ impl UiState {
 
     fn load_setup(&mut self, catalog: demo_data::DemoCatalog) {
         self.install_demo_models(catalog);
-        let mut session = Session::new();
-        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
-        self.session = session;
+        let mut run = Run::new();
+        let _ = run.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        self.run = run;
         self.projection = TranscriptProjection::new(Mode::Diarized);
         self.eta = EtaEstimator::new();
         self.progress = ProgressSnapshot::default();
@@ -3510,7 +3510,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         } else if !s.projection.rows().is_empty() {
             main = main.child(strip_el(s, &resolved));
         }
-        if s.open_record.is_some() || s.session.input().is_some() || !s.projection.rows().is_empty()
+        if s.open_record.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty()
         {
             let central = transcript_el(s, &resolved, &metrics, main_width, !s.folded);
             main = main.child(central);
@@ -3705,16 +3705,16 @@ fn fixture_start_action() -> UiAction {
     )))
 }
 
-fn state_spec(state: &SessionState) -> Option<&JobSpec> {
+fn state_spec(state: &RunState) -> Option<&JobSpec> {
     match state {
-        SessionState::Running(job)
-        | SessionState::Pausing(job)
-        | SessionState::Cancelling { job, .. } => Some(&job.spec),
-        SessionState::Paused(spec)
-        | SessionState::Discarding(spec)
-        | SessionState::Completed { spec, .. }
-        | SessionState::Failed { spec, .. } => Some(spec),
-        SessionState::Idle => None,
+        RunState::Running(job)
+        | RunState::Pausing(job)
+        | RunState::Cancelling { job, .. } => Some(&job.spec),
+        RunState::Paused(spec)
+        | RunState::Discarding(spec)
+        | RunState::Completed { spec, .. }
+        | RunState::Failed { spec, .. } => Some(spec),
+        RunState::Idle => None,
     }
 }
 
@@ -3948,12 +3948,12 @@ fn notice_strip_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let button = |key, label| secondary_button(key, label, &t, resolved, text_style(CONTROL_FONT));
     let mut actions = Vec::new();
     if notice == Notice::Failure {
-        if s.session.state().resumable_job().is_some() && !s.recording_missing {
+        if s.run.state().resumable_job().is_some() && !s.recording_missing {
             let resume = button("failure-resume", "再開")
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
             actions.push(resume);
         }
-        if s.session.state().resumable_job().is_some() {
+        if s.run.state().resumable_job().is_some() {
             let setup = button("failure-setup-again", "設定し直す")
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::SetupAgain));
             actions.push(setup);
@@ -3984,15 +3984,15 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .map_or(0.0, |permille| f32::from(permille) / 1_000.0)
         .clamp(0.0, 1.0);
 
-    let (label, label_color, bar, time_text, eta_text) = match s.session.state() {
-        SessionState::Idle => (
+    let (label, label_color, bar, time_text, eta_text) = match s.run.state() {
+        RunState::Idle => (
             "待機中",
             t.ink_secondary,
             None,
             String::new(),
             String::new(),
         ),
-        SessionState::Running(job) => {
+        RunState::Running(job) => {
             let stage = match job.stage {
                 Stage::LoadingModels => "モデルを読み込み中",
                 Stage::Transcribing => "文字起こし中",
@@ -4005,35 +4005,35 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 eta.unwrap_or_else(|| "残り時間を計算中".to_owned()),
             )
         }
-        SessionState::Pausing(_) => (
+        RunState::Pausing(_) => (
             "一時停止中…",
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
             eta.unwrap_or_default(),
         ),
-        SessionState::Paused(_) => (
+        RunState::Paused(_) => (
             "一時停止中",
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
             eta.unwrap_or_default(),
         ),
-        SessionState::Discarding(_) => (
+        RunState::Discarding(_) => (
             "一時データを破棄中…",
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
             String::new(),
         ),
-        SessionState::Cancelling { .. } => (
+        RunState::Cancelling { .. } => (
             "中止しています…",
             t.warning,
             Some((fraction, t.ink_muted)),
             times,
             String::new(),
         ),
-        SessionState::Completed { summary, .. } => {
+        RunState::Completed { summary, .. } => {
             let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
             (
                 "完了",
@@ -4043,7 +4043,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 String::new(),
             )
         }
-        SessionState::Failed { .. } => (
+        RunState::Failed { .. } => (
             "待機中",
             t.ink_secondary,
             None,
@@ -4099,7 +4099,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .color(color(t.ink_secondary)),
         )
         .child(
-            state_spec(s.session.state())
+            state_spec(s.run.state())
                 .map(|spec| short_choice(&spec.models.asr))
                 .map(|model| {
                     text(model)
@@ -5416,7 +5416,7 @@ fn workbench_screen_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     if let Some(notice) = notice_strip_el(s, resolved) {
         screen = screen.child(notice);
     }
-    screen.child(if s.drag_hover && !s.session.is_busy() {
+    screen.child(if s.drag_hover && !s.run.is_busy() {
         drag_overlay_el(resolved)
     } else {
         workbench_body_el(s, resolved)
@@ -5514,7 +5514,7 @@ fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .w_full()
         .gap(8.0)
         .child(section_label("音声ファイル", &t));
-    match s.session.setup_input() {
+    match s.run.setup_input() {
         Some(input) => {
             let path = input.as_path();
             let name = display_file_name(path);
@@ -5604,7 +5604,7 @@ fn display_folder(path: &Path) -> String {
 
 fn output_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let Some(output) = s.session.setup_output() else {
+    let Some(output) = s.run.setup_output() else {
         return col()
             .key("output-section")
             .w_full()
@@ -5920,7 +5920,7 @@ fn diarization_section_el(s: &UiState, options: &[ModelOption], resolved: &Resol
 
 fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let has_input = s.session.setup_input().is_some();
+    let has_input = s.run.setup_input().is_some();
     let installed = s.installed_models();
     let plan = s.settings.job.settle(&installed);
     let ready = s.can_start(has_input, &plan);
@@ -6297,8 +6297,8 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             false
         }
-        Key::Text(label) if label == " " => match s.session.state() {
-            SessionState::Running(_) => {
+        Key::Text(label) if label == " " => match s.run.state() {
+            RunState::Running(_) => {
                 s.dispatch(UiAction::Pause);
                 true
             }
@@ -6415,7 +6415,7 @@ mod tests {
     use umayado_core::Span;
     use umayado_ui_model::listen::{PlayerTime, heard_pos, seek_time};
     use umayado_ui_model::projection::HeardRegion;
-    use umayado_ui_model::session::Banner;
+    use umayado_ui_model::run::Banner;
     use umayado_ui_model::theme::{
         NON_TEXT_CONTRAST, TEXT_CONTRAST, ThemeMode, ThemeSelection, contrast_ratio,
     };
@@ -6474,8 +6474,8 @@ mod tests {
         runtime_press(&mut runtime, Key::Escape);
         assert_eq!(runtime.state.screen, ActiveScreen::Workspace);
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Completed { .. }
+            runtime.state.run.state(),
+            RunState::Completed { .. }
         ));
     }
 
@@ -6485,7 +6485,7 @@ mod tests {
         let handle = rune::App::new(spec).handle();
         let mut state = UiState::new(handle, host_for(true), None, false, None);
         state.load_setup_fixture();
-        assert!(state.session.setup_output().is_some());
+        assert!(state.run.setup_output().is_some());
         let mut tx = Tx::default();
 
         state.output_name_edit.replace_text("別名.txt");
@@ -6493,24 +6493,24 @@ mod tests {
         assert_eq!(state.output_name_error, None);
         assert_eq!(
             state
-                .session
+                .run
                 .setup_output()
                 .map(|output| display_file_name(output.as_path())),
             Some("別名.txt".to_owned())
         );
 
-        let before = state.session.setup_output().cloned();
+        let before = state.run.setup_output().cloned();
         state.output_name_edit.replace_text("bad/name.txt");
         assert!(state.poll(Instant::now(), &mut tx));
         assert!(state.output_name_error.is_some());
-        assert_eq!(state.session.setup_output(), before.as_ref());
+        assert_eq!(state.run.setup_output(), before.as_ref());
 
         state.output_name_edit.replace_text("  整った.txt");
         assert!(state.poll(Instant::now(), &mut tx));
         assert_eq!(state.output_name_error, None);
         assert_eq!(
             state
-                .session
+                .run
                 .setup_output()
                 .map(|output| display_file_name(output.as_path())),
             Some("整った.txt".to_owned())
@@ -6519,7 +6519,7 @@ mod tests {
         state.change_output_folder(PathBuf::from("別フォルダー"));
         assert_eq!(
             state
-                .session
+                .run
                 .setup_output()
                 .map(|output| output.as_path().to_path_buf()),
             Some(PathBuf::from("別フォルダー").join("整った.txt"))
@@ -6542,13 +6542,13 @@ mod tests {
             PathBuf::from("one.wav"),
             PathBuf::from("two.wav"),
         ]));
-        assert_eq!(state.session.banner(), Some(Banner::ManyFiles));
+        assert_eq!(state.run.banner(), Some(Banner::ManyFiles));
         assert_eq!(state.output_name_edit.text, "会議/不良.txt");
         assert!(state.output_name_error.is_some());
         assert!(!state.start_ready());
 
         state.dispatch(UiAction::PickFile(demo_data::demo_input_path()));
-        assert_eq!(state.session.banner(), None);
+        assert_eq!(state.run.banner(), None);
         assert_eq!(
             state.output_name_edit.text,
             "2026-12-08_座談会_街の本屋.txt"
@@ -6568,7 +6568,7 @@ mod tests {
         assert!(state.output_name_error.is_some());
 
         state.dispatch(UiAction::DropFiles(vec![PathBuf::from("次の録音.wav")]));
-        assert_eq!(state.session.banner(), None);
+        assert_eq!(state.run.banner(), None);
         assert_eq!(state.output_name_edit.text, "次の録音.txt");
         assert_eq!(state.output_name_error, None);
         assert!(state.start_ready());
@@ -6584,7 +6584,7 @@ mod tests {
         let input = format!("{}{}.wav", "\u{3000}".repeat(3), "a".repeat(246));
         assert_eq!(input.encode_utf16().count(), 253);
         state.dispatch(UiAction::PickFile(PathBuf::from(input)));
-        let output = state.session.setup_output().unwrap();
+        let output = state.run.setup_output().unwrap();
         let name = display_file_name(output.as_path());
         assert_eq!(state.output_name_error, None);
         assert_eq!(name.encode_utf16().count(), 250);
@@ -6598,7 +6598,7 @@ mod tests {
         state.dispatch(UiAction::PickFile(PathBuf::from(over)));
         assert_eq!(
             state.output_name_error,
-            Some(umayado_ui_model::session::OutputNameError::TooLong.japanese())
+            Some(umayado_ui_model::run::OutputNameError::TooLong.japanese())
         );
         assert!(!state.start_ready());
     }
@@ -6614,14 +6614,14 @@ mod tests {
         assert_eq!(input.encode_utf16().count(), 252);
         state.dispatch(UiAction::PickFile(PathBuf::from(input)));
         let output_name = state
-            .session
+            .run
             .setup_output()
             .map(|output| display_file_name(output.as_path()))
             .unwrap();
         assert_eq!(output_name.encode_utf16().count(), 252);
         assert_eq!(
             state.output_name_error,
-            Some(umayado_ui_model::session::OutputNameError::TooLong.japanese())
+            Some(umayado_ui_model::run::OutputNameError::TooLong.japanese())
         );
         assert!(!state.start_ready());
 
@@ -6780,12 +6780,12 @@ mod tests {
     fn running_dropdown_fixture() -> rune::Runtime<UiState> {
         let mut runtime = scroll_fixture();
         let (selection, _) = runtime.state.ready_selection().expect("demo models");
-        let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(selection));
-        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let mut run = Run::new();
+        let _ = run.handle(UiAction::SelectModels(selection));
+        let _ = run.handle(UiAction::PickFile(demo_data::demo_input_path()));
         let action = fixture_start_action();
-        let _ = session.handle(action);
-        runtime.state.session = session;
+        let _ = run.handle(action);
+        runtime.state.run = run;
         settle_frames(&mut runtime, 4);
         runtime
     }
@@ -6886,7 +6886,7 @@ mod tests {
     impl WorkerHost for SilentHost {
         fn spawn(
             &mut self,
-            _job_id: umayado_ui_model::session::JobId,
+            _job_id: umayado_ui_model::run::JobId,
             _output: PathBuf,
             _actions: ActionSink,
         ) {
@@ -6899,18 +6899,18 @@ mod tests {
 
     fn pause_fixture_recording(state: &mut UiState) {
         let (selection, _) = state.ready_selection().expect("demo models");
-        let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(selection));
-        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let mut run = Run::new();
+        let _ = run.handle(UiAction::SelectModels(selection));
+        let _ = run.handle(UiAction::PickFile(demo_data::demo_input_path()));
         let action = fixture_start_action();
-        let _ = session.handle(action);
-        let _ = session.handle(UiAction::WorkerEvent(WorkerEvent::Paused));
-        let _ = session.handle(UiAction::WorkerExited {
+        let _ = run.handle(action);
+        let _ = run.handle(UiAction::WorkerEvent(WorkerEvent::Paused));
+        let _ = run.handle(UiAction::WorkerExited {
             code: Some(0),
             journal_exists: true,
         });
-        assert!(matches!(session.state(), SessionState::Paused(_)));
-        state.session = session;
+        assert!(matches!(run.state(), RunState::Paused(_)));
+        state.run = run;
     }
 
     #[test]
@@ -7521,8 +7521,8 @@ mod tests {
         runtime.set_viewport((640.0, 700.0), 1.0);
         settle_frames(&mut runtime, 4);
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
         let trigger = element(&runtime, "filter-trigger").expect("trigger");
         assert!(trigger.rect[2] <= 160.0);
@@ -7746,8 +7746,8 @@ mod tests {
         }
         assert!(element(&runtime, "filter-list").is_none());
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
         assert_eq!(focused_key(&runtime).as_deref(), Some("cancel-button"));
     }
@@ -7766,8 +7766,8 @@ mod tests {
         );
         assert!(
             !matches!(
-                runtime.state.session.state(),
-                SessionState::Cancelling { .. } | SessionState::Idle
+                runtime.state.run.state(),
+                RunState::Cancelling { .. } | RunState::Idle
             ),
             "Shift+Tab x3 and Space cancelled the running job"
         );
@@ -7805,12 +7805,12 @@ mod tests {
     fn speaker_filter_dropdown_blocks_transcript_shortcuts() {
         let mut runtime = scroll_fixture();
         let (selection, _) = runtime.state.ready_selection().expect("demo models");
-        let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(selection));
-        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let mut run = Run::new();
+        let _ = run.handle(UiAction::SelectModels(selection));
+        let _ = run.handle(UiAction::PickFile(demo_data::demo_input_path()));
         let action = fixture_start_action();
-        let _ = session.handle(action);
-        runtime.state.session = session;
+        let _ = run.handle(action);
+        runtime.state.run = run;
         let ids = shown_ids(&runtime);
         assert!(ids.len() >= 3);
         runtime.update(|state, _| state.selected = Some(ids[0]));
@@ -7843,7 +7843,7 @@ mod tests {
             );
         }
         assert!(
-            matches!(runtime.state.session.state(), SessionState::Running(_)),
+            matches!(runtime.state.run.state(), RunState::Running(_)),
             "Space paused the transcript while the filter list was open"
         );
         assert_eq!(runtime.state.selected, Some(ids[0]));
@@ -7984,7 +7984,7 @@ mod tests {
         assert!(
             runtime
                 .state
-                .session
+                .run
                 .input()
                 .is_some_and(|input| input.as_path().ends_with("別の録音.m4a")),
             "drop was swallowed while the filter list was open"
@@ -8008,7 +8008,7 @@ mod tests {
             Some((500.0, 400.0)),
         );
         settle_frames(&mut rejected, 4);
-        assert_eq!(rejected.state.session.banner(), Some(Banner::ManyFiles));
+        assert_eq!(rejected.state.run.banner(), Some(Banner::ManyFiles));
         assert!(
             element(&rejected, "filter-list").is_none(),
             "list stayed open after a rejected drop"
@@ -8029,8 +8029,8 @@ mod tests {
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         settle_frames(&mut runtime, 4);
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
         assert!(
             !runtime.state.speaker_filter.is_all(),
@@ -8065,7 +8065,7 @@ mod tests {
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| state.dispatch(UiAction::Cancel));
         settle_frames(&mut runtime, 4);
-        assert_eq!(runtime.state.session.state(), &SessionState::Idle);
+        assert_eq!(runtime.state.run.state(), &RunState::Idle);
         assert!(
             runtime.state.speaker_filter.is_all(),
             "filter survived discarding the transcript"
@@ -8084,8 +8084,8 @@ mod tests {
         });
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
         assert!(runtime.state.projection.rows().is_empty());
         assert!(!runtime.state.speaker_filter.is_all());
@@ -8097,7 +8097,7 @@ mod tests {
                 journal_exists: true,
             });
         });
-        assert_eq!(runtime.state.session.state(), &SessionState::Idle);
+        assert_eq!(runtime.state.run.state(), &RunState::Idle);
         settle_frames(&mut runtime, 4);
         assert!(
             runtime.state.speaker_filter.is_all(),
@@ -8107,8 +8107,8 @@ mod tests {
         runtime.update(|state, _| state.start_job());
         settle_frames(&mut runtime, 4);
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
         assert!(
             runtime.state.speaker_filter.is_all(),
@@ -8126,8 +8126,8 @@ mod tests {
         });
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
         runtime.update(|state, _| {
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
@@ -8171,7 +8171,7 @@ mod tests {
         assert!(press(&mut runtime, Key::Text("k".into())));
         assert!(press(&mut runtime, Key::Text(" ".into())));
         assert!(
-            matches!(runtime.state.session.state(), SessionState::Pausing(_)),
+            matches!(runtime.state.run.state(), RunState::Pausing(_)),
             "Space stayed dead after the list vanished"
         );
     }
@@ -8188,8 +8188,8 @@ mod tests {
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         settle_frames(&mut runtime, 4);
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
         runtime.update(|_, tx| tx.focus("filter-trigger", true));
         settle_frames(&mut runtime, 4);
@@ -8239,8 +8239,8 @@ mod tests {
     fn toolbar_shows_one_separator_without_primary_or_cancel() {
         let runtime = scroll_fixture();
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Completed { .. }
+            runtime.state.run.state(),
+            RunState::Completed { .. }
         ));
         let separators = runtime
             .elements()
@@ -9040,12 +9040,12 @@ mod tests {
     fn running_playback_fixture() -> (rune::Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
         let (mut runtime, fake) = playback_fixture();
         let (selection, _) = runtime.state.ready_selection().expect("demo models");
-        let mut session = Session::new();
-        let _ = session.handle(UiAction::SelectModels(selection));
-        let _ = session.handle(UiAction::PickFile(demo_data::demo_input_path()));
+        let mut run = Run::new();
+        let _ = run.handle(UiAction::SelectModels(selection));
+        let _ = run.handle(UiAction::PickFile(demo_data::demo_input_path()));
         let action = fixture_start_action();
-        let _ = session.handle(action);
-        runtime.state.session = session;
+        let _ = run.handle(action);
+        runtime.state.run = run;
         settle_frames(&mut runtime, 4);
         (runtime, fake)
     }
@@ -9420,8 +9420,8 @@ mod tests {
         take_commands(&fake);
         runtime_press(&mut runtime, Key::Text(" ".into()));
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Pausing(_)
+            runtime.state.run.state(),
+            RunState::Pausing(_)
         ));
         assert!(runtime.state.listening.is_playing());
         assert!(take_commands(&fake).is_empty());
@@ -9926,7 +9926,7 @@ mod tests {
         state.dispatch(UiAction::SelectModels(selection));
         state.dispatch(UiAction::PickFile(PathBuf::from("demo/録音.OGG")));
         state.start_job();
-        assert!(matches!(state.session.state(), SessionState::Running(_)));
+        assert!(matches!(state.run.state(), RunState::Running(_)));
     }
 
     #[test]
@@ -9945,8 +9945,8 @@ mod tests {
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.listening.is_playing());
         assert!(matches!(
-            runtime.state.session.state(),
-            SessionState::Running(_)
+            runtime.state.run.state(),
+            RunState::Running(_)
         ));
 
         let play = element(&runtime, "play-button").expect("play button");

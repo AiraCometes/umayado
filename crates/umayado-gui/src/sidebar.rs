@@ -156,7 +156,7 @@ fn chevron(open: bool, t: &SemanticTokens) -> El {
 
 fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let busy = s.session.is_busy();
+    let busy = s.run.is_busy();
     let fold = icon_button("fold-sidebar", "一覧をたたむ", fold_icon(&t), &t)
         .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx));
     let search_box = row()
@@ -831,8 +831,8 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         RowEnd::Time(_) => String::new(),
     };
     let eta = state.progress.eta_seconds.map(fmt_eta).unwrap_or_default();
-    let running = matches!(state.session.state(), SessionState::Running(_));
-    let pausing = matches!(state.session.state(), SessionState::Pausing(_));
+    let running = matches!(state.run.state(), RunState::Running(_));
+    let pausing = matches!(state.run.state(), RunState::Pausing(_));
     let mut acts = row().gap(2.0).items_center();
     if running || pausing {
         let pause = el()
@@ -1591,7 +1591,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             .min_w(0.0)
             .mr(if small { 6.0 } else { 10.0 }),
         );
-    } else if let Some(input) = s.session.input() {
+    } else if let Some(input) = s.run.input() {
         bar = bar.child(
             flow_name_el(
                 s,
@@ -1613,7 +1613,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         bar = bar.child(spacer());
     }
     let controls =
-        open_id.is_some() || s.session.input().is_some() || !s.projection.rows().is_empty();
+        open_id.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty();
     if controls {
         let playing = s.listening.is_playing();
         let play_label = if playing {
@@ -1681,11 +1681,11 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         if s.filter_control_visible() {
             bar = bar.child(filter_trigger_el_inline(s, &t, small));
         }
-        let state = s.session.state();
+        let state = s.run.state();
         let primary = match state {
-            SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
-            SessionState::Pausing(_) => Some(("一時停止中…", None)),
-            SessionState::Paused(_) => Some((
+            RunState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
+            RunState::Pausing(_) => Some(("一時停止中…", None)),
+            RunState::Paused(_) => Some((
                 "再開",
                 if s.recording_missing {
                     None
@@ -1693,9 +1693,9 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                     Some(UiAction::Resume)
                 },
             )),
-            SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
-            SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-            SessionState::Failed { .. } if state.resumable_job().is_some() => Some((
+            RunState::Discarding(_) => Some(("一時データを破棄中…", None)),
+            RunState::Cancelling { .. } => Some(("中止しています…", None)),
+            RunState::Failed { .. } if state.resumable_job().is_some() => Some((
                 "再開",
                 if s.recording_missing {
                     None
@@ -1750,7 +1750,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         }
         let active_job = state.active_job().is_some();
         if active_job {
-            let cancel_label = if matches!(state, SessionState::Cancelling { .. }) {
+            let cancel_label = if matches!(state, RunState::Cancelling { .. }) {
                 "強制終了"
             } else {
                 "中止"
@@ -1845,25 +1845,25 @@ pub(crate) fn strip_row_el(
     let t = resolved.tokens;
     let small = main_width < 480.0;
     let record = s.records.records().iter().find(|stored| &stored.id == id)?;
-    let state = s.session.state();
+    let state = s.run.state();
     let (label, label_color) = match state {
-        SessionState::Running(job) => (
+        RunState::Running(job) => (
             match job.stage {
                 Stage::LoadingModels => "モデルを読み込み中",
                 Stage::Transcribing => "文字起こし中",
             },
             t.accent_primary,
         ),
-        SessionState::Pausing(_) => ("一時停止中…", t.warning),
-        SessionState::Paused(_) => ("一時停止", t.warning),
-        SessionState::Failed { .. } => ("失敗", t.danger),
-        SessionState::Completed { .. } => ("文字起こし済み", t.success),
-        SessionState::Discarding(_) => ("一時データを破棄中…", t.warning),
-        SessionState::Cancelling { .. } => ("中止しています…", t.warning),
-        SessionState::Idle => ("待機中", t.ink_secondary),
+        RunState::Pausing(_) => ("一時停止中…", t.warning),
+        RunState::Paused(_) => ("一時停止", t.warning),
+        RunState::Failed { .. } => ("失敗", t.danger),
+        RunState::Completed { .. } => ("文字起こし済み", t.success),
+        RunState::Discarding(_) => ("一時データを破棄中…", t.warning),
+        RunState::Cancelling { .. } => ("中止しています…", t.warning),
+        RunState::Idle => ("待機中", t.ink_secondary),
     };
     let (decoded_text, total_text) = match state {
-        SessionState::Completed { summary, .. } => {
+        RunState::Completed { summary, .. } => {
             let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
             (total.clone(), total)
         }
@@ -1881,7 +1881,7 @@ pub(crate) fn strip_row_el(
         format!("{decoded_text} / {total_text}")
     };
     let fraction = match state {
-        SessionState::Completed { .. } => 1.0,
+        RunState::Completed { .. } => 1.0,
         _ => s
             .progress
             .fraction_permille
@@ -1889,9 +1889,9 @@ pub(crate) fn strip_row_el(
             .clamp(0.0, 1.0),
     };
     let bar_fill = match state {
-        SessionState::Running(_) => t.accent_primary,
-        SessionState::Failed { .. } => t.danger,
-        SessionState::Completed { .. } => t.success,
+        RunState::Running(_) => t.accent_primary,
+        RunState::Failed { .. } => t.danger,
+        RunState::Completed { .. } => t.success,
         _ => t.ink_muted,
     };
     let mut strip = row()
@@ -1925,7 +1925,7 @@ pub(crate) fn strip_row_el(
             .fill(color(t.border_subtle))
             .child(el().w_frac(fraction).h(2.0).fill(color(bar_fill))),
     );
-    if matches!(state, SessionState::Running(_))
+    if matches!(state, RunState::Running(_))
         && let Some(seconds) = s.progress.eta_seconds
     {
         strip = strip.child(
@@ -2010,7 +2010,7 @@ pub(crate) fn strip_row_el(
                     .find(|stored| &stored.id == id)
                     .map(|stored| short_model_id(&stored.record.model_ids.asr))
             })
-            .or_else(|| state_spec(s.session.state()).map(|spec| short_choice(&spec.models.asr)))
+            .or_else(|| state_spec(s.run.state()).map(|spec| short_choice(&spec.models.asr)))
             .unwrap_or_default();
         strip = strip.child(
             text(model)

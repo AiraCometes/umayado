@@ -950,7 +950,7 @@ impl UiState {
     }
 
     pub(crate) fn delete_record(&mut self, id: &RecordId) {
-        if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
+        if self.open_record.as_ref() == Some(id) && self.run.state().active_job().is_some() {
             self.transient_error = Some("処理中の記録は削除できません。".to_owned());
             return;
         }

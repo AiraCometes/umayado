@@ -10,7 +10,7 @@ use rune::text::installed_families;
 use rune::{AppHandle, FramePixels, Key, KeyEvent, Mods, Tx, WindowHandle};
 use umayado_ui_model::layout::{FontConfig, ViewPreset};
 use umayado_ui_model::listen::Unplayable;
-use umayado_ui_model::session::UiAction;
+use umayado_ui_model::run::UiAction;
 use umayado_ui_model::theme::{PaletteId, ThemeMode};
 
 use crate::app::{ActiveScreen, Probe, SettingsSection, UiState};

@@ -186,7 +186,7 @@ fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it()
     assert!(element(&runtime, "sidebar").is_none());
     assert!(element(&runtime, "workbench-screen").is_some());
     assert!(element(&runtime, "workbench-back").is_some());
-    assert!(runtime.state.session.state().active_job().is_none());
+    assert!(runtime.state.run.state().active_job().is_none());
 
     runtime.drop_files(
         vec![PathBuf::from("demo/dropped.wav")],
@@ -194,11 +194,11 @@ fn new_recording_opens_a_full_setup_screen_with_back_and_drops_do_not_start_it()
     );
     settle(&mut runtime, 4);
     assert!(runtime.state.setup_open);
-    assert!(runtime.state.session.state().active_job().is_none());
+    assert!(runtime.state.run.state().active_job().is_none());
     assert!(
         runtime
             .state
-            .session
+            .run
             .setup_input()
             .is_some_and(|input| input.as_path().ends_with("dropped.wav"))
     );
@@ -244,8 +244,8 @@ fn new_recording_is_refused_while_a_job_runs() {
     press_command(&mut runtime, 'n');
     assert!(!runtime.state.setup_open);
     assert!(matches!(
-        runtime.state.session.state(),
-        SessionState::Running(_)
+        runtime.state.run.state(),
+        RunState::Running(_)
     ));
     assert!(element(&runtime, "sidebar").is_some());
     assert!(runtime.state.open_busy);
@@ -303,8 +303,8 @@ fn pressing_another_record_while_running_shows_the_busy_text_and_changes_nothing
     let running = id_named(&runtime, "2026-12-23_編集会議");
     assert_eq!(runtime.state.open_record.as_ref(), Some(&running));
     assert!(matches!(
-        runtime.state.session.state(),
-        SessionState::Running(_)
+        runtime.state.run.state(),
+        RunState::Running(_)
     ));
 
     let other = id_named(&runtime, "2026-12-19_読書会_第14回");
@@ -313,8 +313,8 @@ fn pressing_another_record_while_running_shows_the_busy_text_and_changes_nothing
     settle(&mut runtime, 4);
     assert_eq!(runtime.state.open_record.as_ref(), Some(&running));
     assert!(matches!(
-        runtime.state.session.state(),
-        SessionState::Running(_)
+        runtime.state.run.state(),
+        RunState::Running(_)
     ));
     assert!(runtime.state.open_busy);
     assert!(matches!(
@@ -567,7 +567,7 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     let mut runtime = records_state();
     runtime.update(|state, _| {
         state.capture_paused_named("2026-12-23_編集会議");
-        let _ = state.session.handle(UiAction::Resume);
+        let _ = state.run.handle(UiAction::Resume);
     });
     settle(&mut runtime, 4);
     assert_eq!(
@@ -576,7 +576,7 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     );
     runtime.update(|state, _| {
         let _ = state
-            .session
+            .run
             .handle(UiAction::WorkerEvent(WorkerEvent::Ready));
     });
     settle(&mut runtime, 3);
@@ -610,18 +610,18 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     assert_eq!(focused_key(&runtime).as_deref(), Some("primary-action"));
     runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
     assert!(matches!(
-        runtime.state.session.state(),
-        SessionState::Cancelling {
-            cancellation: umayado_ui_model::session::Cancellation::Waiting,
+        runtime.state.run.state(),
+        RunState::Cancelling {
+            cancellation: umayado_ui_model::run::Cancellation::Waiting,
             ..
         }
     ));
 
     runtime.update(|state, _| {
         let _ = state
-            .session
+            .run
             .handle(UiAction::WorkerEvent(WorkerEvent::Cancelled));
-        let _ = state.session.handle(UiAction::WorkerExited {
+        let _ = state.run.handle(UiAction::WorkerExited {
             code: Some(0),
             journal_exists: true,
         });

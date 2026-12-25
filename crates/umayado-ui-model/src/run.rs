@@ -130,7 +130,7 @@ pub enum UiAction {
 
 /// What the shell must do, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionEffect {
+pub enum RunEffect {
     SpawnWorker(JobId),
     SendCommand(HostCommand),
     ForceKillWorker,
@@ -211,7 +211,7 @@ pub enum Failure {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum SessionState {
+pub enum RunState {
     #[default]
     Idle,
     Running(ActiveJob),
@@ -233,7 +233,7 @@ pub enum SessionState {
     },
 }
 
-impl SessionState {
+impl RunState {
     #[must_use]
     pub fn active_job(&self) -> Option<&ActiveJob> {
         match self {
@@ -272,7 +272,7 @@ impl SessionState {
         }
     }
 
-    fn after_exit(self, code: Option<i32>, journal_exists: bool) -> (Self, Vec<SessionEffect>) {
+    fn after_exit(self, code: Option<i32>, journal_exists: bool) -> (Self, Vec<RunEffect>) {
         let (job, cancelled) = match self {
             Self::Running(job) | Self::Pausing(job) => (job, false),
             Self::Cancelling { job, .. } => (job, true),
@@ -291,7 +291,7 @@ impl SessionState {
                     Vec::new(),
                 ),
                 _ => {
-                    let discard = SessionEffect::DiscardJournal(spec.clone());
+                    let discard = RunEffect::DiscardJournal(spec.clone());
                     (Self::Discarding(spec), vec![discard])
                 }
             };
@@ -300,7 +300,7 @@ impl SessionState {
             Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
             Some(Ending::Cancelled) if !journal_exists => (Self::Idle, Vec::new()),
             Some(Ending::Cancelled) => {
-                let discard = SessionEffect::DiscardJournal(spec.clone());
+                let discard = RunEffect::DiscardJournal(spec.clone());
                 (Self::Discarding(spec), vec![discard])
             }
             Some(Ending::Paused) => (Self::Paused(spec), Vec::new()),
@@ -331,22 +331,22 @@ struct ChosenPaths {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Session {
-    state: SessionState,
+pub struct Run {
+    state: RunState,
     next_job_id: u64,
     chosen: Option<ChosenPaths>,
     models: Option<ModelSelection>,
     banner: Option<Banner>,
 }
 
-impl Session {
+impl Run {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
     #[must_use]
-    pub fn state(&self) -> &SessionState {
+    pub fn state(&self) -> &RunState {
         &self.state
     }
 
@@ -360,14 +360,12 @@ impl Session {
         self.chosen.as_ref().map(|chosen| &chosen.output)
     }
 
-    /// The chosen recording when a job can be set up: the session is idle, or
+    /// The chosen recording when a job can be set up: the run is idle, or
     /// the last job failed and cannot simply go on.
     #[must_use]
     pub fn setup_input(&self) -> Option<&JobPath> {
         match &self.state {
-            SessionState::Idle | SessionState::Failed { .. }
-                if self.state.resumable_job().is_none() =>
-            {
+            RunState::Idle | RunState::Failed { .. } if self.state.resumable_job().is_none() => {
                 self.input()
             }
             _ => None,
@@ -392,24 +390,24 @@ impl Session {
 
     /// Takes one action and returns what the shell must do for it. An action
     /// that makes no sense in the current state changes nothing.
-    pub fn handle(&mut self, action: UiAction) -> Vec<SessionEffect> {
+    pub fn handle(&mut self, action: UiAction) -> Vec<RunEffect> {
         self.handle_with_acceptance(action).0
     }
 
     /// Like [`Self::handle`], and also says whether a `PickFile`, `DropFiles`
     /// or `OpenRecord` action replaced the chosen recording. Other actions
     /// report `false`.
-    pub fn handle_with_acceptance(&mut self, action: UiAction) -> (Vec<SessionEffect>, bool) {
+    pub fn handle_with_acceptance(&mut self, action: UiAction) -> (Vec<RunEffect>, bool) {
         let was_active = self.state.active_job().is_some();
         let (mut effects, accepted) = self.step(action);
         let is_active = self.state.active_job().is_some();
         if was_active != is_active {
-            effects.insert(0, SessionEffect::SetSleepInhibit(is_active));
+            effects.insert(0, RunEffect::SetSleepInhibit(is_active));
         }
         (effects, accepted)
     }
 
-    fn step(&mut self, action: UiAction) -> (Vec<SessionEffect>, bool) {
+    fn step(&mut self, action: UiAction) -> (Vec<RunEffect>, bool) {
         match action {
             UiAction::DropFiles(mut paths) => match (paths.pop(), paths.is_empty()) {
                 (None, _) => (Vec::new(), false),
@@ -437,9 +435,9 @@ impl Session {
                 None => (Vec::new(), false),
             },
             UiAction::Pause => match mem::take(&mut self.state) {
-                SessionState::Running(job) => {
-                    self.state = SessionState::Pausing(job);
-                    (vec![SessionEffect::SendCommand(HostCommand::Pause)], false)
+                RunState::Running(job) => {
+                    self.state = RunState::Pausing(job);
+                    (vec![RunEffect::SendCommand(HostCommand::Pause)], false)
                 }
                 other => (self.stay(other), false),
             },
@@ -464,16 +462,16 @@ impl Session {
                 (effects, false)
             }
             UiAction::JournalDiscarded(result) => match mem::take(&mut self.state) {
-                SessionState::Discarding(spec) => {
+                RunState::Discarding(spec) => {
                     if matches!(self.banner, Some(Banner::Busy | Banner::OpenBusy)) {
                         self.banner = None;
                     }
                     match result {
                         Ok(()) => {
-                            self.state = SessionState::Idle;
+                            self.state = RunState::Idle;
                         }
                         Err(reason) => {
-                            self.state = SessionState::Failed {
+                            self.state = RunState::Failed {
                                 spec,
                                 failure: Failure::Refused(reason),
                                 resumable: true,
@@ -491,23 +489,23 @@ impl Session {
         }
     }
 
-    fn refuse(&mut self, banner: Banner) -> Vec<SessionEffect> {
+    fn refuse(&mut self, banner: Banner) -> Vec<RunEffect> {
         self.banner = Some(banner);
         Vec::new()
     }
 
-    fn stay(&mut self, state: SessionState) -> Vec<SessionEffect> {
+    fn stay(&mut self, state: RunState) -> Vec<RunEffect> {
         self.state = state;
         Vec::new()
     }
 
-    /// Whether a job still holds the session, so a new file would be refused.
+    /// Whether a job still holds the run, so a new file would be refused.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        self.state.active_job().is_some() || matches!(self.state, SessionState::Discarding(_))
+        self.state.active_job().is_some() || matches!(self.state, RunState::Discarding(_))
     }
 
-    fn choose(&mut self, path: PathBuf) -> (Vec<SessionEffect>, bool) {
+    fn choose(&mut self, path: PathBuf) -> (Vec<RunEffect>, bool) {
         if self.is_busy() {
             return (self.refuse(Banner::Busy), false);
         }
@@ -517,12 +515,12 @@ impl Session {
                 let output = input.default_output();
                 self.chosen = Some(ChosenPaths { input, output });
                 self.banner = None;
-                (self.stay(SessionState::Idle), true)
+                (self.stay(RunState::Idle), true)
             }
         }
     }
 
-    fn set_output(&mut self, path: PathBuf) -> Vec<SessionEffect> {
+    fn set_output(&mut self, path: PathBuf) -> Vec<RunEffect> {
         if self.is_busy() {
             return self.refuse(Banner::Busy);
         }
@@ -541,7 +539,7 @@ impl Session {
         }
     }
 
-    fn start(&mut self, journal: JournalPlace) -> Vec<SessionEffect> {
+    fn start(&mut self, journal: JournalPlace) -> Vec<RunEffect> {
         if self.is_busy() {
             return Vec::new();
         }
@@ -564,7 +562,7 @@ impl Session {
         record: Box<Record>,
         journal: JobPath,
         journal_exists: bool,
-    ) -> (Vec<SessionEffect>, bool) {
+    ) -> (Vec<RunEffect>, bool) {
         if self.is_busy() {
             return (self.refuse(Banner::OpenBusy), false);
         }
@@ -588,8 +586,8 @@ impl Session {
         self.models = Some(models);
         self.banner = None;
         self.state = match status {
-            RecordStatus::Interrupted { .. } => SessionState::Paused(spec),
-            RecordStatus::Failed { failure, .. } => SessionState::Failed {
+            RecordStatus::Interrupted { .. } => RunState::Paused(spec),
+            RecordStatus::Failed { failure, .. } => RunState::Failed {
                 spec,
                 failure,
                 resumable: journal_exists,
@@ -598,7 +596,7 @@ impl Session {
                 lines,
                 length,
                 skipped,
-            } => SessionState::Completed {
+            } => RunState::Completed {
                 spec,
                 summary: Summary {
                     lines,
@@ -610,9 +608,9 @@ impl Session {
         (Vec::new(), true)
     }
 
-    fn setup_again(&mut self) -> Vec<SessionEffect> {
+    fn setup_again(&mut self) -> Vec<RunEffect> {
         match mem::take(&mut self.state) {
-            SessionState::Failed {
+            RunState::Failed {
                 spec,
                 resumable: true,
                 ..
@@ -623,7 +621,7 @@ impl Session {
                 });
                 self.models = Some(spec.models);
                 self.banner = None;
-                self.state = SessionState::Idle;
+                self.state = RunState::Idle;
                 Vec::new()
             }
             other => self.stay(other),
@@ -631,77 +629,77 @@ impl Session {
     }
 
     pub fn clear_setup(&mut self) {
-        if matches!(self.state, SessionState::Idle) {
+        if matches!(self.state, RunState::Idle) {
             self.chosen = None;
             self.banner = None;
         }
     }
 
-    fn close(&mut self) -> Vec<SessionEffect> {
+    fn close(&mut self) -> Vec<RunEffect> {
         if matches!(
             &self.state,
-            SessionState::Paused(_) | SessionState::Completed { .. } | SessionState::Failed { .. }
+            RunState::Paused(_) | RunState::Completed { .. } | RunState::Failed { .. }
         ) {
-            self.state = SessionState::Idle;
+            self.state = RunState::Idle;
             self.chosen = None;
             self.banner = None;
         }
         Vec::new()
     }
 
-    fn run(&mut self, spec: JobSpec) -> Vec<SessionEffect> {
+    fn run(&mut self, spec: JobSpec) -> Vec<RunEffect> {
         self.banner = None;
         self.next_job_id = self.next_job_id.saturating_add(1);
         let id = JobId(self.next_job_id);
-        self.state = SessionState::Running(ActiveJob {
+        self.state = RunState::Running(ActiveJob {
             id,
             spec: spec.clone(),
             stage: Stage::LoadingModels,
             ending: None,
         });
         vec![
-            SessionEffect::SpawnWorker(id),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec))),
+            RunEffect::SpawnWorker(id),
+            RunEffect::SendCommand(HostCommand::Start(Box::new(spec))),
         ]
     }
 
-    fn cancel(&mut self) -> Vec<SessionEffect> {
+    fn cancel(&mut self) -> Vec<RunEffect> {
         match mem::take(&mut self.state) {
-            SessionState::Running(job) | SessionState::Pausing(job) => {
-                self.state = SessionState::Cancelling {
+            RunState::Running(job) | RunState::Pausing(job) => {
+                self.state = RunState::Cancelling {
                     job,
                     cancellation: Cancellation::Waiting,
                 };
-                vec![SessionEffect::SendCommand(HostCommand::Cancel)]
+                vec![RunEffect::SendCommand(HostCommand::Cancel)]
             }
-            SessionState::Cancelling { job, cancellation } => self.kill(job, cancellation),
-            SessionState::Paused(spec) => {
-                self.state = SessionState::Discarding(spec.clone());
-                vec![SessionEffect::DiscardJournal(spec)]
+            RunState::Cancelling { job, cancellation } => self.kill(job, cancellation),
+            RunState::Paused(spec) => {
+                self.state = RunState::Discarding(spec.clone());
+                vec![RunEffect::DiscardJournal(spec)]
             }
             other => self.stay(other),
         }
     }
 
-    fn cancel_timed_out(&mut self, id: JobId) -> Vec<SessionEffect> {
+    fn cancel_timed_out(&mut self, id: JobId) -> Vec<RunEffect> {
         match mem::take(&mut self.state) {
-            SessionState::Cancelling { job, cancellation } if job.id == id => {
+            RunState::Cancelling { job, cancellation } if job.id == id => {
                 self.kill(job, cancellation)
             }
             other => self.stay(other),
         }
     }
 
-    fn kill(&mut self, job: ActiveJob, cancellation: Cancellation) -> Vec<SessionEffect> {
+    fn kill(&mut self, job: ActiveJob, cancellation: Cancellation) -> Vec<RunEffect> {
         match cancellation {
             Cancellation::Waiting => {
-                self.state = SessionState::Cancelling {
+                self.state = RunState::Cancelling {
                     job,
                     cancellation: Cancellation::Killing,
                 };
-                vec![SessionEffect::ForceKillWorker]
+                vec![RunEffect::ForceKillWorker]
             }
-            Cancellation::Killing => self.stay(SessionState::Cancelling { job, cancellation }),
+            Cancellation::Killing => self.stay(RunState::Cancelling { job, cancellation }),
         }
     }
 }
@@ -726,5 +724,5 @@ fn hear(job: &mut ActiveJob, event: WorkerEvent) {
 }
 
 #[cfg(test)]
-#[path = "session_tests.rs"]
+#[path = "run_tests.rs"]
 mod tests;

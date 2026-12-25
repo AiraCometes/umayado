@@ -12,7 +12,7 @@ use umayado_core::SamplePos;
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::projection::SettledTurns;
 use umayado_ui_model::protocol::{HostCommand, JobSpec, JournalPlace, Summary, WorkerEvent};
-use umayado_ui_model::session::{JobId, UiAction};
+use umayado_ui_model::run::{JobId, UiAction};
 
 use crate::demo_data;
 
@@ -468,7 +468,7 @@ mod tests {
     use std::sync::mpsc;
 
     use umayado_ui_model::protocol::{JobPath, JournalPlace, ModelChoice, ModelSelection};
-    use umayado_ui_model::session::{Failure, Session, SessionEffect, SessionState};
+    use umayado_ui_model::run::{Failure, Run, RunEffect, RunState};
 
     use super::*;
 
@@ -676,7 +676,7 @@ mod tests {
     }
 
     fn drain_queue(
-        session: &mut Session,
+        run: &mut Run,
         host: &mut ScriptedHost,
         sink: &ActionSink,
         queue: &Arc<Mutex<Vec<UiAction>>>,
@@ -690,23 +690,23 @@ mod tests {
                 return;
             }
             for action in actions {
-                let effects = session.handle(action);
-                apply_effects(session, host, sink, queue, effects);
+                let effects = run.handle(action);
+                apply_effects(run, host, sink, queue, effects);
             }
         }
     }
 
     fn apply_effects(
-        session: &mut Session,
+        run: &mut Run,
         host: &mut ScriptedHost,
         sink: &ActionSink,
         queue: &Arc<Mutex<Vec<UiAction>>>,
-        effects: Vec<SessionEffect>,
+        effects: Vec<RunEffect>,
     ) {
         for effect in effects {
             match effect {
-                SessionEffect::SpawnWorker(job_id) => {
-                    let journal = session
+                RunEffect::SpawnWorker(job_id) => {
+                    let journal = run
                         .state()
                         .active_job()
                         .map(|job| match &job.spec.journal {
@@ -718,32 +718,32 @@ mod tests {
                         .unwrap_or_else(|| PathBuf::from("output.txt.rsm"));
                     host.spawn(job_id, journal, Arc::clone(sink));
                 }
-                SessionEffect::SendCommand(command) => host.send(command),
-                SessionEffect::ForceKillWorker => host.force_kill(),
-                SessionEffect::DiscardJournal(spec) => {
+                RunEffect::SendCommand(command) => host.send(command),
+                RunEffect::ForceKillWorker => host.force_kill(),
+                RunEffect::DiscardJournal(spec) => {
                     host.discarded.push(spec);
                     sink(UiAction::JournalDiscarded(host.discard_result.clone()));
                 }
-                SessionEffect::SetSleepInhibit(_) => {}
+                RunEffect::SetSleepInhibit(_) => {}
             }
-            drain_queue(session, host, sink, queue);
+            drain_queue(run, host, sink, queue);
         }
     }
 
     fn apply_action(
-        session: &mut Session,
+        run: &mut Run,
         host: &mut ScriptedHost,
         sink: &ActionSink,
         queue: &Arc<Mutex<Vec<UiAction>>>,
         action: UiAction,
     ) {
-        let effects = session.handle(action);
-        apply_effects(session, host, sink, queue, effects);
+        let effects = run.handle(action);
+        apply_effects(run, host, sink, queue, effects);
     }
 
     fn started_session(
         host: &mut ScriptedHost,
-    ) -> (Session, ActionSink, Arc<Mutex<Vec<UiAction>>>) {
+    ) -> (Run, ActionSink, Arc<Mutex<Vec<UiAction>>>) {
         let queue = Arc::new(Mutex::new(Vec::new()));
         let sink: ActionSink = {
             let queue = Arc::clone(&queue);
@@ -753,18 +753,18 @@ mod tests {
                 }
             })
         };
-        let mut session = Session::new();
+        let mut run = Run::new();
         let path = |name: &str| JobPath::from(name.to_owned());
         let model = ModelChoice::File(path("model.gguf"));
         apply_action(
-            &mut session,
+            &mut run,
             host,
             &sink,
             &queue,
             UiAction::PickFile(PathBuf::from("会議.wav")),
         );
         apply_action(
-            &mut session,
+            &mut run,
             host,
             &sink,
             &queue,
@@ -775,28 +775,28 @@ mod tests {
             }),
         );
         apply_action(
-            &mut session,
+            &mut run,
             host,
             &sink,
             &queue,
             UiAction::Start(JournalPlace::Kept(path("会議.txt.rsm"))),
         );
-        (session, sink, queue)
+        (run, sink, queue)
     }
 
     #[test]
     fn gui_cancelling_a_paused_job_discards_its_journal_before_idle() {
         let mut host = ScriptedHost::new(Ok(()));
-        let (mut session, sink, queue) = started_session(&mut host);
+        let (mut run, sink, queue) = started_session(&mut host);
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
             UiAction::WorkerEvent(WorkerEvent::Paused),
         );
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
@@ -805,27 +805,27 @@ mod tests {
                 journal_exists: true,
             },
         );
-        assert!(matches!(session.state(), SessionState::Paused(_)));
-        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
-        assert_eq!(session.state(), &SessionState::Idle);
+        assert!(matches!(run.state(), RunState::Paused(_)));
+        apply_action(&mut run, &mut host, &sink, &queue, UiAction::Cancel);
+        assert_eq!(run.state(), &RunState::Idle);
         assert_eq!(host.discarded.len(), 1);
     }
 
     #[test]
     fn gui_pause_raced_with_cancel_discards_the_journal() {
         let mut host = ScriptedHost::new(Ok(()));
-        let (mut session, sink, queue) = started_session(&mut host);
-        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Pause);
-        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
+        let (mut run, sink, queue) = started_session(&mut host);
+        apply_action(&mut run, &mut host, &sink, &queue, UiAction::Pause);
+        apply_action(&mut run, &mut host, &sink, &queue, UiAction::Cancel);
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
             UiAction::WorkerEvent(WorkerEvent::Paused),
         );
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
@@ -834,25 +834,25 @@ mod tests {
                 journal_exists: true,
             },
         );
-        assert_eq!(session.state(), &SessionState::Idle);
+        assert_eq!(run.state(), &RunState::Idle);
         assert_eq!(host.discarded.len(), 1);
     }
 
     #[test]
     fn gui_force_kill_with_a_journal_discards_it() {
         let mut host = ScriptedHost::new(Ok(()));
-        let (mut session, sink, queue) = started_session(&mut host);
-        let id = session.state().active_job().map(|job| job.id()).unwrap();
-        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
+        let (mut run, sink, queue) = started_session(&mut host);
+        let id = run.state().active_job().map(|job| job.id()).unwrap();
+        apply_action(&mut run, &mut host, &sink, &queue, UiAction::Cancel);
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
             UiAction::CancelTimedOut(id),
         );
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
@@ -861,25 +861,25 @@ mod tests {
                 journal_exists: true,
             },
         );
-        assert_eq!(session.state(), &SessionState::Idle);
+        assert_eq!(run.state(), &RunState::Idle);
         assert_eq!(host.discarded.len(), 1);
     }
 
     #[test]
     fn gui_discard_failure_lets_the_job_be_set_up_again() {
         let mut host = ScriptedHost::new(Err("消せません".to_owned()));
-        let (mut session, sink, queue) = started_session(&mut host);
-        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Pause);
-        apply_action(&mut session, &mut host, &sink, &queue, UiAction::Cancel);
+        let (mut run, sink, queue) = started_session(&mut host);
+        apply_action(&mut run, &mut host, &sink, &queue, UiAction::Pause);
+        apply_action(&mut run, &mut host, &sink, &queue, UiAction::Cancel);
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
             UiAction::WorkerEvent(WorkerEvent::Paused),
         );
         apply_action(
-            &mut session,
+            &mut run,
             &mut host,
             &sink,
             &queue,
@@ -889,8 +889,8 @@ mod tests {
             },
         );
         assert_eq!(
-            session.state(),
-            &SessionState::Failed {
+            run.state(),
+            &RunState::Failed {
                 spec: JobSpec {
                     input: JobPath::from("会議.wav".to_owned()),
                     output: JobPath::from("会議.txt".to_owned()),
@@ -906,12 +906,12 @@ mod tests {
             }
         );
         assert!(
-            matches!(session.state(), SessionState::Failed { .. }),
+            matches!(run.state(), RunState::Failed { .. }),
             "discard failure kept a failed record"
         );
-        assert_eq!(session.setup_input(), None);
-        apply_action(&mut session, &mut host, &sink, &queue, UiAction::SetupAgain);
-        assert!(session.setup_input().is_some());
+        assert_eq!(run.setup_input(), None);
+        apply_action(&mut run, &mut host, &sink, &queue, UiAction::SetupAgain);
+        assert!(run.setup_input().is_some());
     }
 
     #[cfg(windows)]

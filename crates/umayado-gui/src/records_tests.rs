@@ -11,7 +11,7 @@ use umayado_ui_model::protocol::{
     HostCommand, JobPath, ModelChoice, ModelSelection, SkippedAudio, Summary, WorkerEvent,
 };
 use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus};
-use umayado_ui_model::session::{Failure, JobId, SessionState};
+use umayado_ui_model::run::{Failure, JobId, RunState};
 use umayado_ui_model::shelf::EmptyList;
 
 use super::*;
@@ -459,7 +459,7 @@ fn cancel_deletes_the_record_folder_even_with_models_and_recording_gone() {
         code: Some(0),
         journal_exists: false,
     });
-    assert_eq!(state.session.state(), &SessionState::Idle);
+    assert_eq!(state.run.state(), &RunState::Idle);
     assert!(!dir.exists(), "cancel kept the record folder");
     assert!(matches!(
         open_library(&root).load(&id),
@@ -532,7 +532,7 @@ fn open_paused_record_matches_live_rows_progress_and_last_row() {
 
     let mut reopened = state_at(&root);
     reopened.open_record(&id);
-    assert!(matches!(reopened.session.state(), SessionState::Paused(_)));
+    assert!(matches!(reopened.run.state(), RunState::Paused(_)));
     assert_eq!(reopened.projection.rows(), live_rows.as_slice());
     assert_eq!(reopened.selected, Some(last_row));
     assert_eq!(reopened.progress.decoded, SamplePos::new(32_000));
@@ -572,8 +572,8 @@ fn open_done_record_shows_finished_rows_and_progress() {
     let mut state = state_at(&root);
     state.open_record(&id);
     assert_eq!(
-        state.session.state(),
-        &SessionState::Completed {
+        state.run.state(),
+        &RunState::Completed {
             spec: JobSpec {
                 input: JobPath::try_from(audio.clone()).unwrap(),
                 output: JobPath::try_from(temp.path().join("out.txt")).unwrap(),
@@ -632,8 +632,8 @@ fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
     runtime.update(|state, _| state.open_record(&id));
     settle(&mut runtime, 4);
     assert!(matches!(
-        runtime.state.session.state(),
-        SessionState::Failed {
+        runtime.state.run.state(),
+        RunState::Failed {
             resumable: true,
             ..
         }
@@ -674,11 +674,11 @@ fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
 
     runtime.update(|state, _| state.dispatch(UiAction::SetupAgain));
     settle(&mut runtime, 4);
-    assert_eq!(runtime.state.session.state(), &SessionState::Idle);
+    assert_eq!(runtime.state.run.state(), &RunState::Idle);
     assert_eq!(
         runtime
             .state
-            .session
+            .run
             .setup_input()
             .map(|path| path.as_path().to_path_buf()),
         Some(audio)
@@ -708,8 +708,8 @@ fn opened_failed_record_without_journal_opens_setup_and_reuses_the_record() {
     state.install_demo_models(demo_data::demo_catalog());
     state.open_record(&id);
     assert!(matches!(
-        state.session.state(),
-        SessionState::Failed {
+        state.run.state(),
+        RunState::Failed {
             resumable: false,
             ..
         }
@@ -717,7 +717,7 @@ fn opened_failed_record_without_journal_opens_setup_and_reuses_the_record() {
     assert!(state.shows_workbench());
     assert_eq!(
         state
-            .session
+            .run
             .setup_input()
             .map(|path| path.as_path().to_path_buf()),
         Some(old_audio)
@@ -729,7 +729,7 @@ fn opened_failed_record_without_journal_opens_setup_and_reuses_the_record() {
     assert_eq!(state.open_record.as_ref(), Some(&id));
     assert_eq!(
         state
-            .session
+            .run
             .state()
             .active_job()
             .map(|job| job.spec.input.as_path().to_path_buf()),
@@ -831,7 +831,7 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
         &mut tx,
     );
     assert!(!pressed);
-    assert!(matches!(state.session.state(), SessionState::Paused(_)));
+    assert!(matches!(state.run.state(), RunState::Paused(_)));
 
     let before = load_record(&root, &id);
     let mut expected = before.clone();
@@ -1058,7 +1058,7 @@ fn an_unopenable_library_is_shown_in_the_notice_strip_and_refuses_start() {
     state.dispatch(UiAction::PickFile(audio));
     assert!(!state.start_ready());
     state.start_job();
-    assert!(matches!(state.session.state(), SessionState::Idle));
+    assert!(matches!(state.run.state(), RunState::Idle));
     assert!(state.open_record.is_none());
     assert!(shared.lock().unwrap().specs.is_empty());
     let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
@@ -1125,8 +1125,8 @@ fn closing_right_after_cancel_does_not_restore_the_record() {
     state.dispatch(progress(16_000, Some(32_000)));
     state.dispatch(UiAction::Cancel);
     assert!(matches!(
-        state.session.state(),
-        SessionState::Cancelling { .. }
+        state.run.state(),
+        RunState::Cancelling { .. }
     ));
     state.on_window_close();
     drop(state);
@@ -1245,8 +1245,8 @@ fn a_job_finished_before_cancel_is_kept_as_finished() {
     state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(summary)));
     state.dispatch(UiAction::Cancel);
     assert!(matches!(
-        state.session.state(),
-        SessionState::Cancelling { .. }
+        state.run.state(),
+        RunState::Cancelling { .. }
     ));
     state.on_window_close();
     drop(state);
@@ -1351,7 +1351,7 @@ fn unreadable_labels_keep_records_visible_and_show_a_notice() {
     let other_audio = write_audio(temp.path(), "新しい.wav");
     start_demo_job(&mut fresh, &other_audio);
     assert_eq!(fresh.records.records().len(), 2);
-    assert!(matches!(fresh.session.state(), SessionState::Running(_)));
+    assert!(matches!(fresh.run.state(), RunState::Running(_)));
 
     fs::remove_dir(&labels).unwrap();
     let restored = state_at(&root);
@@ -1393,8 +1393,8 @@ fn a_job_that_finishes_while_cancelling_is_kept_as_finished() {
         journal_exists: true,
     });
     assert!(matches!(
-        state.session.state(),
-        SessionState::Completed { .. }
+        state.run.state(),
+        RunState::Completed { .. }
     ));
     state.flush_records();
     drop(state);
@@ -1480,8 +1480,8 @@ fn refused_resume_keeps_rows_selection_and_saved_place() {
     );
     assert_eq!(texts(&state), ["前", "後"]);
     assert!(matches!(
-        state.session.state(),
-        SessionState::Failed {
+        state.run.state(),
+        RunState::Failed {
             resumable: true,
             ..
         }
@@ -1502,7 +1502,7 @@ fn paused_resume_before_replay_ends_keeps_rows_and_selection() {
     state.dispatch(UiAction::Resume);
     state.dispatch(UiAction::Pause);
     finish_worker(&mut state, WorkerEvent::Paused, true);
-    assert!(matches!(state.session.state(), SessionState::Paused(_)));
+    assert!(matches!(state.run.state(), RunState::Paused(_)));
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
     state.on_window_close();
@@ -1564,7 +1564,7 @@ fn back_from_setup_again_restores_the_failed_record() {
     runtime.click("workbench-back");
     settle(&mut runtime, 6);
     assert_eq!(texts(&runtime.state), ["途中"]);
-    assert!(runtime.state.session.state().resumable_job().is_some());
+    assert!(runtime.state.run.state().resumable_job().is_some());
     assert!(matches!(
         runtime.state.notice(),
         Some((Notice::Failure, ref message)) if message.contains("理由")
@@ -1703,8 +1703,8 @@ fn published_txt_with_its_journal_opens_and_stores_as_finished() {
     drop(view);
     state.open_record(&id);
     assert!(matches!(
-        state.session.state(),
-        SessionState::Completed { .. }
+        state.run.state(),
+        RunState::Completed { .. }
     ));
     assert_eq!(texts(&state), ["前", "後"]);
     assert!(state.projection.is_finished());
@@ -1750,8 +1750,8 @@ fn ending_frame_without_a_matching_txt_does_not_make_the_record_finished() {
         );
         drop(view);
         state.open_record(&id);
-        assert!(matches!(state.session.state(), SessionState::Paused(_)));
-        assert!(state.session.state().resumable_job().is_some());
+        assert!(matches!(state.run.state(), RunState::Paused(_)));
+        assert!(state.run.state().resumable_job().is_some());
     }
 }
 
@@ -1788,8 +1788,8 @@ fn published_speaker_output_with_its_journal_opens_as_finished() {
     let mut state = state_at(&root);
     state.open_record(&id);
     assert!(matches!(
-        state.session.state(),
-        SessionState::Completed { .. }
+        state.run.state(),
+        RunState::Completed { .. }
     ));
     assert_eq!(texts(&state), ["前", "後"]);
 }
@@ -1963,7 +1963,7 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
     assert!(state.poll(Instant::now(), &mut tx));
     assert_eq!(
         state
-            .session
+            .run
             .setup_output()
             .and_then(|output| output.as_path().file_name())
             .map(|name| name.to_string_lossy().into_owned()),

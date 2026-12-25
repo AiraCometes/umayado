@@ -6,7 +6,7 @@ use umayado_core::{RATE, SamplePos};
 use umayado_ui_model::eta::ProgressSnapshot;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
 use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus};
-use umayado_ui_model::session::Failure;
+use umayado_ui_model::run::Failure;
 use umayado_ui_model::settings::RunModels;
 use umayado_ui_model::shelf::{LocalTime, RecordState};
 
@@ -326,7 +326,7 @@ impl UiState {
     pub(crate) fn capture_load_records(&mut self) -> Vec<RecordId> {
         self.capture_close_overlays();
         self.undo_note = None;
-        self.session = Session::new();
+        self.run = Run::new();
         self.open_record = None;
         self.open_busy = false;
         self.recording_missing = false;
@@ -573,9 +573,9 @@ impl UiState {
         eta_s: u64,
     ) {
         self.open_record(id);
-        let _ = self.session.handle(UiAction::Resume);
+        let _ = self.run.handle(UiAction::Resume);
         let _ = self
-            .session
+            .run
             .handle(UiAction::WorkerEvent(WorkerEvent::Ready));
         let length = self
             .records
@@ -613,7 +613,7 @@ impl UiState {
         if let Some(id) = self.open_record.clone() {
             self.save_last_viewed_row(Some(&id));
         }
-        let _ = self.session.handle(UiAction::Close);
+        let _ = self.run.handle(UiAction::Close);
         self.open_record = None;
         self.recording_missing = false;
         self.record_notice = None;

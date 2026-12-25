@@ -6,7 +6,7 @@ use umayado_core::SamplePos;
 
 use crate::projection::RowKey;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
-use crate::session::Failure;
+use crate::run::Failure;
 use crate::settings::RunModels;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";

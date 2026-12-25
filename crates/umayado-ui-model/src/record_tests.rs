@@ -6,7 +6,7 @@ use super::{
     RecordStatus, RowKey, RunModels, SkippedAudio, escape, name_from_recording, unescape,
 };
 use crate::protocol::JobPath;
-use crate::session::Failure;
+use crate::run::Failure;
 use crate::test_config;
 
 fn path(text: &str) -> JobPath {

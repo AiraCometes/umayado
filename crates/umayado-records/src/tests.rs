@@ -12,7 +12,7 @@ use umayado_core::SamplePos;
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
 use umayado_ui_model::record::{LabelError, LabelId, Labels, Record, RecordId, RecordStatus};
-use umayado_ui_model::session::Failure;
+use umayado_ui_model::run::Failure;
 use umayado_ui_model::settings::RunModels;
 
 use crate::{Library, LibraryError, data_root_from};

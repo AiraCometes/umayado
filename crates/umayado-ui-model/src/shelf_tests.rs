@@ -6,7 +6,7 @@ use umayado_core::SamplePos;
 use super::*;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection};
 use crate::record::{LabelId, Labels, Record, RecordId, RecordStatus};
-use crate::session::Failure;
+use crate::run::Failure;
 use crate::settings::RunModels;
 use crate::test_config;
 

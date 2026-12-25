@@ -10,7 +10,7 @@ pub mod listen;
 pub mod projection;
 pub mod protocol;
 pub mod record;
-pub mod session;
+pub mod run;
 pub mod settings;
 pub mod shelf;
 pub mod shown;
