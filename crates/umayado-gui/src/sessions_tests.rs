@@ -4190,3 +4190,24 @@ fn setting_again_and_starting_another_session_stop_previous_playback() {
     assert!(!state.listening.is_playing());
     assert_eq!(state.listen_path, Some(audio));
 }
+
+#[test]
+fn a_row_chosen_during_replay_is_not_scrolled_away() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.open_session(&a);
+    state.pending_scroll = Some(PendingScroll::Top(SECOND_ROW));
+    state.open_session(&b);
+    state.resume_session(&a);
+    let job = job_of_session(&state, &a).unwrap();
+    state.open_session(&a);
+    state.worker_event(job, region_heard(0, 16_000, "前"));
+    let first = state.transcript().rows()[0].clone();
+    state.play_from_row(first.id, first.span.start());
+    state.pending_scroll = None;
+    state.worker_event(job, region_heard(16_000, 32_000, "後"));
+    assert_eq!(state.pending_scroll, None);
+}

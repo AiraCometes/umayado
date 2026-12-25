@@ -52,6 +52,12 @@ impl UiState {
             .map(|stored| &stored.session)
     }
 
+    pub(crate) fn forget_kept_place(&mut self) {
+        if let Some(id) = self.open_session_id().cloned() {
+            self.replay_place.remove(&id);
+        }
+    }
+
     pub(crate) fn remember_running_place(&mut self, id: &SessionId) {
         if !self.session_running(id) {
             return;

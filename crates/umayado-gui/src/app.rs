@@ -1800,11 +1800,13 @@ impl UiState {
         self.run_audio_commands(commands);
         if self.listening.is_playing() {
             self.following.start();
+            self.forget_kept_place();
         }
     }
 
     fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
         self.selected = Some(id);
+        self.forget_kept_place();
         if self.recording_missing {
             return;
         }
@@ -1824,6 +1826,7 @@ impl UiState {
         };
         let start = row.span.start();
         self.pressed = Some(id);
+        self.forget_kept_place();
         self.request_playback(Intent::PlayFrom(start));
         true
     }
@@ -2690,6 +2693,7 @@ impl UiState {
         };
         let id = rows[self.shown[next]].id;
         self.selected = Some(id);
+        self.forget_kept_place();
         tx.scroll_into_view(row_widget_key(id));
     }
 
@@ -3734,6 +3738,7 @@ fn transcript_el(
                 && (cfg!(not(target_os = "macos")) || !wheel.precise);
             if wheel.dy != 0.0 && !sideways {
                 state.following.stop();
+                state.forget_kept_place();
             }
             tx.live_only();
             false
@@ -3741,6 +3746,7 @@ fn transcript_el(
         .on_scroll_offset_state(|state: &mut UiState, pos: ScrollPos, tx: &mut Tx| {
             if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
                 state.following.stop();
+                state.forget_kept_place();
             }
             tx.live_only();
         })
