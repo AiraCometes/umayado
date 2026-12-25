@@ -1345,9 +1345,7 @@ impl UiState {
             tx.blur();
         }
         let previous = self.view_session().cloned();
-        if let Some(id) = previous.clone() {
-            self.save_last_viewed_row(Some(&id));
-        }
+        self.leave_open_session(None);
         self.view = InView::Setup {
             draft: Draft::new(),
             back: previous,
@@ -1563,11 +1561,7 @@ impl UiState {
         let mut draft = self.view.draft().cloned().unwrap_or_default();
         let accepted = choose(&mut draft);
         if accepted {
-            if let Some(id) = previous.as_ref()
-                && !self.is_reusable_failed(id)
-            {
-                self.save_last_viewed_row(Some(id));
-            }
+            self.leave_open_session(None);
             draft.set_redo(redo.clone());
             if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
                 let free = self.free_output_for(&output, redo.as_ref());
@@ -1819,6 +1813,14 @@ impl UiState {
         self.audio = self.new_audio(path);
         self.heard = None;
         self.pressed = None;
+    }
+
+    fn leave_open_session(&mut self, next_audio: Option<PathBuf>) {
+        if let Some(previous) = self.open_session_id().cloned() {
+            self.remember_running_place(&previous);
+            self.save_last_viewed_row(Some(&previous));
+        }
+        self.set_listening_path(next_audio);
     }
 
     fn restart_listening(&mut self) {
@@ -2231,17 +2233,15 @@ impl UiState {
         } else {
             Mode::Plain
         };
-        if self.open_session_id() != Some(id)
-            && let Some(previous) = self.open_session_id().cloned()
-        {
-            self.remember_running_place(&previous);
-            self.save_last_viewed_row(Some(&previous));
+        if self.open_session_id() != Some(id) {
+            self.leave_open_session(Some(PathBuf::from(&recording)));
+        } else {
+            self.set_listening_path(Some(PathBuf::from(&recording)));
         }
         if session.unseen {
             self.sessions.enqueue(id.clone(), SessionEdit::Seen(false));
         }
         self.recording_missing = self.missing_for(id, &recording);
-        self.set_listening_path(Some(PathBuf::from(&recording)));
         self.speaker_filter.clear();
         self.filter_menu_open = false;
         self.pending_scroll = None;

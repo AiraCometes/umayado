@@ -704,7 +704,7 @@ impl UiState {
         } else {
             Some(id.clone())
         };
-        self.save_last_viewed_row(Some(&id));
+        self.leave_open_session(Some(PathBuf::from(&session.recording)));
         let mut draft = Draft::from_job(&spec, redo.clone());
         if let Some(output) = draft.output().map(|output| output.as_path().to_path_buf()) {
             let free = self.free_output_for(&output, redo.as_ref());
@@ -877,6 +877,7 @@ impl UiState {
         self.view = InView::Session(id.clone());
         self.session_notice = None;
         self.recording_missing = false;
+        self.set_listening_path(Some(PathBuf::from(&saved.recording)));
         self.focus_session = Some(id.clone());
         self.pending_scroll = None;
         self.selected = None;

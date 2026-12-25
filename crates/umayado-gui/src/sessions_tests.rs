@@ -4154,3 +4154,39 @@ fn a_failed_session_with_a_journal_still_holds_its_txt_name_for_a_new_session() 
         .collect();
     assert_eq!(outputs, ["会議 (2).txt", "会議.txt"]);
 }
+
+#[test]
+fn setting_again_and_starting_another_session_stop_previous_playback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let failed = stored_session(
+        SessionStatus::Failed {
+            failure: Failure::Refused("理由".to_owned()),
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    let id_a = library.create(failed).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "途中");
+    fixture.write(&library.journal_path(&id_a));
+
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_session(&id_a);
+    state.request_playback(Intent::Toggle);
+    assert!(state.listening.is_playing());
+
+    state.setup_again();
+    assert!(!state.listening.is_playing());
+    state.start_job();
+    let id_b = state.open_session_id().unwrap().clone();
+    assert_ne!(id_b, id_a);
+    assert!(!state.listening.is_playing());
+    assert_eq!(state.listen_path, Some(audio));
+}
