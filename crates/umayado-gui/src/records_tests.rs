@@ -90,6 +90,10 @@ fn load_record(root: &Path, id: &RecordId) -> Record {
     open_library(root).load(id).unwrap()
 }
 
+fn record_file_path(root: &Path, id: &RecordId) -> PathBuf {
+    root.join("records").join(id.as_str()).join("record")
+}
+
 fn plain_models() -> (ModelSelection, RunModels) {
     let path = |name: &str| JobPath::from(name.to_owned());
     (
@@ -1108,4 +1112,600 @@ fn missing_recording_disables_playback_and_resume_in_the_view() {
         a11y_find(&tree, "primary-action").expect("primary action"),
         "disabled"
     ));
+}
+
+fn store_interrupted_with_two_rows(
+    temp: &Path,
+    root: &Path,
+) -> (RecordId, PathBuf, umayado_records::Library) {
+    let audio = write_audio(temp, "会議.wav");
+    let library = open_library(root);
+    let mut record = stored_record(
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp,
+        1_700_000_000_000,
+    );
+    record.length = Some(SamplePos::new(64_000));
+    record.last_viewed_row = Some(RowKey { region: 0, line: 0 });
+    record.last_top_row = Some(RowKey { region: 1, line: 0 });
+    let id = library.create(record).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.write(&library.journal_path(&id));
+    (id, audio, library)
+}
+
+fn with_speakers(mut record: Record) -> Record {
+    let path = |name: &str| JobPath::from(name.to_owned());
+    record.models.diarization = Some(ModelChoice::File(path("diar.gguf")));
+    record.model_ids.diarization = Some("diar".to_owned());
+    record
+}
+
+fn texts(state: &UiState) -> Vec<String> {
+    state
+        .projection
+        .rows()
+        .iter()
+        .map(|row| row.text.clone())
+        .collect()
+}
+
+fn finish_worker(state: &mut UiState, event: WorkerEvent, journal_exists: bool) {
+    state.dispatch(UiAction::WorkerEvent(event));
+    state.dispatch(UiAction::WorkerExited {
+        code: Some(0),
+        journal_exists,
+    });
+}
+
+#[test]
+fn refused_resume_keeps_rows_selection_and_saved_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    assert_eq!(texts(&state), ["前", "後"]);
+    state.dispatch(UiAction::Resume);
+    finish_worker(
+        &mut state,
+        WorkerEvent::Refused("前回の実行とプログラムが違います".to_owned()),
+        true,
+    );
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert!(matches!(
+        state.session.state(),
+        SessionState::Failed {
+            resumable: true,
+            ..
+        }
+    ));
+    state.on_window_close();
+    let saved = load_record(&root, &id);
+    assert_eq!(saved.last_viewed_row, Some(RowKey { region: 0, line: 0 }));
+    assert_eq!(saved.last_top_row, Some(RowKey { region: 1, line: 0 }));
+}
+
+#[test]
+fn paused_resume_before_replay_ends_keeps_rows_and_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    state.dispatch(UiAction::Resume);
+    state.dispatch(UiAction::Pause);
+    finish_worker(&mut state, WorkerEvent::Paused, true);
+    assert!(matches!(state.session.state(), SessionState::Paused(_)));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+    state.on_window_close();
+    let saved = load_record(&root, &id);
+    assert_eq!(saved.last_viewed_row, Some(RowKey { region: 0, line: 0 }));
+    assert_eq!(saved.last_top_row, Some(RowKey { region: 1, line: 0 }));
+}
+
+#[test]
+fn a_replayed_resume_does_not_show_rows_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    state.dispatch(UiAction::Resume);
+    state.dispatch(region_heard(0, 16_000, "前"));
+    state.dispatch(region_heard(16_000, 32_000, "後"));
+    finish_worker(&mut state, WorkerEvent::Paused, true);
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.projection.rows().len(), 2);
+    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+}
+
+#[test]
+fn back_from_setup_again_restores_the_failed_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let id = library
+        .create(stored_record(
+            RecordStatus::Failed {
+                failure: Failure::Refused("理由".to_owned()),
+                reached: SamplePos::new(16_000),
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        ))
+        .unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "途中");
+    fixture.write(&library.journal_path(&id));
+    let mut runtime = rune::Runtime::new(
+        state_at(&root),
+        view,
+        (1000.0, 700.0),
+        rune::Env::new(true, 1.0),
+    );
+    settle(&mut runtime, 4);
+    runtime.update(|state, _| state.open_record(&id));
+    settle(&mut runtime, 4);
+    assert_eq!(texts(&runtime.state), ["途中"]);
+    runtime.click("failure-setup-again");
+    settle(&mut runtime, 4);
+    runtime.click("workbench-back");
+    settle(&mut runtime, 6);
+    assert_eq!(texts(&runtime.state), ["途中"]);
+    assert!(runtime.state.session.state().resumable_job().is_some());
+    assert!(matches!(
+        runtime.state.notice(),
+        Some((Notice::Failure, ref message)) if message.contains("理由")
+    ));
+    assert!(element(&runtime, "failure-resume").is_some());
+    assert!(element(&runtime, "failure-setup-again").is_some());
+}
+
+#[test]
+fn failed_record_without_journal_reports_only_the_failure_and_reopens_setup_from_its_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let id = library
+        .create(stored_record(
+            RecordStatus::Failed {
+                failure: Failure::Refused("出力先に同じ名前のファイルがあります".to_owned()),
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        ))
+        .unwrap();
+    let mut runtime = rune::Runtime::new(
+        state_at(&root),
+        view,
+        (1000.0, 700.0),
+        rune::Env::new(true, 1.0),
+    );
+    settle(&mut runtime, 4);
+    let key = sidebar::record_widget_key(&id);
+    runtime.click(&key);
+    settle(&mut runtime, 4);
+    assert!(runtime.state.setup_open);
+    assert!(matches!(
+        runtime.state.notice(),
+        Some((Notice::Failure, ref message))
+            if message.contains("出力先に同じ名前のファイルがあります")
+                && !message.contains("書き起こし記録")
+    ));
+    runtime.click("workbench-back");
+    settle(&mut runtime, 6);
+    assert!(!runtime.state.setup_open);
+    assert!(element(&runtime, &key).is_some());
+    runtime.click(&key);
+    settle(&mut runtime, 6);
+    assert!(runtime.state.setup_open);
+}
+
+#[test]
+fn missing_journal_is_still_reported_for_paused_and_finished_records() {
+    for status in [
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        RecordStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        },
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let audio = write_audio(temp.path(), "会議.wav");
+        let library = open_library(&root);
+        let id = library
+            .create(stored_record(
+                status,
+                &audio,
+                temp.path(),
+                1_700_000_000_000,
+            ))
+            .unwrap();
+        let mut state = state_at(&root);
+        state.open_record(&id);
+        assert!(matches!(
+            state.notice(),
+            Some((Notice::Record, ref message)) if message.contains("書き起こし記録")
+        ));
+    }
+}
+
+#[test]
+fn published_txt_with_its_journal_opens_and_stores_as_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut record = stored_record(
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        1_700_000_000_000,
+    );
+    record.length = Some(SamplePos::new(32_000));
+    let output = PathBuf::from(&record.output);
+    let id = library.create(record).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.ending(2, 32_000);
+    fixture.write(&library.journal_path(&id));
+    fs::write(&output, "前\n後\n").unwrap();
+
+    let listing = open_library(&root).list().unwrap();
+    assert_eq!(
+        listing.records[0].record.status,
+        RecordStatus::Done {
+            lines: 2,
+            length: SamplePos::new(32_000),
+            skipped: None,
+        }
+    );
+    let raw = fs::read_to_string(record_file_path(&root, &id)).unwrap();
+    assert_eq!(
+        Record::decode(&raw).unwrap().status,
+        listing.records[0].record.status
+    );
+    assert_eq!(
+        load_record(&root, &id).status,
+        listing.records[0].record.status
+    );
+    let mut state = state_at(&root);
+    let view = state.shelf_view_cached();
+    assert_eq!(
+        view.main[0].state,
+        umayado_ui_model::shelf::RecordState::Done
+    );
+    drop(view);
+    state.open_record(&id);
+    assert!(matches!(
+        state.session.state(),
+        SessionState::Completed { .. }
+    ));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert!(state.projection.is_finished());
+    assert_eq!(state.notice(), None);
+}
+
+#[test]
+fn ending_frame_without_a_matching_txt_does_not_make_the_record_finished() {
+    for foreign_output in [None, Some("別のファイル\n")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let audio = write_audio(temp.path(), "会議.wav");
+        let library = open_library(&root);
+        let mut record = stored_record(
+            RecordStatus::Interrupted {
+                reached: SamplePos::new(16_000),
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        );
+        record.length = Some(SamplePos::new(16_000));
+        let output = PathBuf::from(&record.output);
+        let id = library.create(record).unwrap();
+        let mut fixture = JournalFixture::new();
+        fixture.region(0, 0, 16_000, "保存");
+        fixture.ending(1, 16_000);
+        fixture.write(&library.journal_path(&id));
+        if let Some(text) = foreign_output {
+            fs::write(&output, text).unwrap();
+        }
+        let listing = open_library(&root).list().unwrap();
+        assert!(matches!(
+            listing.records[0].record.status,
+            RecordStatus::Interrupted { .. }
+        ));
+        let mut state = state_at(&root);
+        let view = state.shelf_view_cached();
+        assert_eq!(
+            view.main[0].state,
+            umayado_ui_model::shelf::RecordState::Paused
+        );
+        drop(view);
+        state.open_record(&id);
+        assert!(matches!(state.session.state(), SessionState::Paused(_)));
+        assert!(state.session.state().resumable_job().is_some());
+    }
+}
+
+#[test]
+fn published_speaker_output_with_its_journal_opens_as_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut record = with_speakers(stored_record(
+        RecordStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        1_700_000_000_000,
+    ));
+    record.length = Some(SamplePos::new(32_000));
+    let output = PathBuf::from(&record.output);
+    let id = library.create(record).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.turns(&[(0, 16_000, 0), (16_000, 32_000, 1)]);
+    fixture.ending(2, 32_000);
+    fixture.write(&library.journal_path(&id));
+    fs::write(&output, "[話者1] 前\n[話者2] 後\n").unwrap();
+    let listing = open_library(&root).list().unwrap();
+    assert!(matches!(
+        listing.records[0].record.status,
+        RecordStatus::Done { lines: 2, .. }
+    ));
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    assert!(matches!(
+        state.session.state(),
+        SessionState::Completed { .. }
+    ));
+    assert_eq!(texts(&state), ["前", "後"]);
+}
+
+#[test]
+fn cut_finished_journal_shows_remaining_rows_and_says_some_are_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let id = library
+        .create(stored_record(
+            RecordStatus::Done {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        ))
+        .unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    let keep = fixture.bytes.len() + 30;
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.ending(2, 32_000);
+    fixture.bytes.truncate(keep);
+    fixture.write(&library.journal_path(&id));
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    assert_eq!(texts(&state), ["前"]);
+    assert!(state.projection.is_finished());
+    assert!(matches!(
+        state.notice(),
+        Some((Notice::Record, ref message)) if message.contains("欠け")
+    ));
+}
+
+#[test]
+fn finished_record_with_fewer_lines_than_recorded_says_some_are_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let id = library
+        .create(stored_record(
+            RecordStatus::Done {
+                lines: 2,
+                length: SamplePos::new(16_000),
+                skipped: None,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        ))
+        .unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.ending(1, 16_000);
+    fixture.write(&library.journal_path(&id));
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    assert_eq!(texts(&state), ["前"]);
+    assert!(matches!(
+        state.notice(),
+        Some((Notice::Record, ref message)) if message.contains("欠け")
+    ));
+}
+
+#[test]
+fn intact_finished_records_show_no_missing_notice_plain_or_with_speakers() {
+    for speakers in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let audio = write_audio(temp.path(), "会議.wav");
+        let library = open_library(&root);
+        let mut record = stored_record(
+            RecordStatus::Done {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        );
+        if speakers {
+            record = with_speakers(record);
+        }
+        let id = library.create(record).unwrap();
+        let mut fixture = JournalFixture::new();
+        fixture.region(0, 0, 16_000, "前");
+        fixture.region(1, 16_000, 32_000, "後");
+        if speakers {
+            fixture.turns(&[(0, 16_000, 0), (16_000, 32_000, 1)]);
+        }
+        fixture.ending(2, 32_000);
+        fixture.write(&library.journal_path(&id));
+        let mut state = state_at(&root);
+        state.open_record(&id);
+        assert_eq!(texts(&state), ["前", "後"]);
+        assert_eq!(state.notice(), None, "speakers={speakers}");
+    }
+}
+
+#[test]
+fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let mut records = Vec::new();
+    for output in ["一回目.txt", "二回目.txt"] {
+        let mut record = stored_record(
+            RecordStatus::Failed {
+                failure: Failure::Refused("理由".to_owned()),
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            1_700_000_000_000,
+        );
+        record.output = temp.path().join(output).to_string_lossy().into_owned();
+        records.push(library.create(record).unwrap());
+    }
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_record(&records[0]);
+    assert_eq!(state.output_name_edit.text, "一回目.txt");
+    state.leave_setup();
+    state.open_record(&records[1]);
+    assert_eq!(state.output_name_edit.text, "二回目.txt");
+    let shown = state.output_name_edit.text.clone();
+    let mut tx = Tx::default();
+    state.start_from_panel(&mut tx);
+    let sent = shared.lock().unwrap().specs[0]
+        .output
+        .as_path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(shown, sent);
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let library = open_library(&root);
+    let record = stored_record(
+        RecordStatus::Failed {
+            failure: Failure::Refused("理由".to_owned()),
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        1_700_000_000_000,
+    );
+    let id = library.create(record).unwrap();
+    let mut state = state_at(&root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state.open_record(&id);
+    let before = state.output_name_edit.text.clone();
+    state.output_name_edit.replace_text("入力中.txt");
+    state.dispatch(UiAction::DismissBanner);
+    assert_eq!(state.output_name_edit.text, "入力中.txt");
+    assert_ne!(state.output_name_edit.text, before);
+    assert!(state.poll(Instant::now(), &mut tx));
+    assert_eq!(
+        state
+            .session
+            .setup_output()
+            .and_then(|output| output.as_path().file_name())
+            .map(|name| name.to_string_lossy().into_owned()),
+        Some("入力中.txt".to_owned())
+    );
+}
+
+#[test]
+fn a_new_job_from_an_archived_failure_returns_the_record_to_the_main_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let old = write_audio(temp.path(), "古い.wav");
+    let new = write_audio(temp.path(), "新しい.wav");
+    let mut record = stored_record(
+        RecordStatus::Failed {
+            failure: Failure::Crashed { code: None },
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+        },
+        &old,
+        temp.path(),
+        1_700_000_000_000,
+    );
+    record.archived = true;
+    let id = open_library(&root).create(record).unwrap();
+    let mut state = state_at(&root);
+    state.open_record(&id);
+    start_demo_job(&mut state, &new);
+    finish_worker(
+        &mut state,
+        WorkerEvent::Finished(Summary {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }),
+        true,
+    );
+    state.flush_records();
+    let view = state.shelf_view_cached();
+    assert!(view.main.iter().any(|row| row.name == "新しい"));
+    assert_eq!(view.archive_count, 0);
+    drop(view);
+    let saved = load_record(&root, &id);
+    assert!(!saved.archived);
+    assert_eq!(saved.name, "新しい");
 }

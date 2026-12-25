@@ -147,6 +147,18 @@ enum PendingScroll {
     Reveal(RowKey),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ReadingPlace {
+    selected: Option<RowKey>,
+    scroll: Option<PendingScroll>,
+}
+
+struct LoadedTranscript {
+    projection: TranscriptProjection,
+    ending: Option<umayado::EndingSummary>,
+    notice: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Appearance,
@@ -571,6 +583,7 @@ pub(crate) struct UiState {
     sidebar_drag: Option<SidebarDrag>,
     setup_open: bool,
     setup_back_record: Option<RecordId>,
+    replay_place: Option<(RecordId, ReadingPlace)>,
     work_open: bool,
     pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
@@ -824,6 +837,7 @@ impl UiState {
             sidebar_drag: None,
             setup_open: false,
             setup_back_record: None,
+            replay_place: None,
             work_open: true,
             pending_scroll: None,
             pending_scroll_delay: 0,
@@ -1365,7 +1379,7 @@ impl UiState {
         if let Some(id) = back
             && self.records.records().iter().any(|stored| stored.id == id)
         {
-            self.open_record(&id);
+            self.show_record(&id, false);
         } else {
             self.bump_shelf();
             self.sync_shelf_focus();
@@ -1391,33 +1405,39 @@ impl UiState {
 
     fn sync_setup_panel(&mut self) {
         let shown = self.session.setup_input().cloned();
-        if shown == self.panel_input {
+        let input_changed = shown != self.panel_input;
+        if input_changed {
+            self.panel_input = shown;
+            self.output_name_error = None;
+        }
+        if self.panel_input.is_none() {
             return;
         }
-        self.panel_input = shown;
-        self.output_name_error = None;
-        if self.panel_input.is_some() {
+        if input_changed {
             self.rescan_models();
-            let name = self
-                .session
-                .setup_output()
-                .map_or_else(String::new, |output| display_file_name(output.as_path()));
-            self.set_output_name(name);
-            let output = self.session.setup_output().cloned();
-            let dir = output
-                .as_ref()
-                .and_then(|output| output.as_path().parent())
-                .map_or_else(PathBuf::new, Path::to_path_buf);
-            match compose_output_path(&dir, &self.output_name_edit.text) {
-                Ok(normalized) => {
-                    if output.as_ref().map(|output| output.as_path()) != Some(normalized.as_path())
-                    {
-                        let _ = self.session.handle(UiAction::SetOutput(normalized.clone()));
-                        self.set_output_name(display_file_name(&normalized));
-                    }
+        }
+        let Some(output) = self.session.setup_output().cloned() else {
+            return;
+        };
+        let name = display_file_name(output.as_path());
+        let editing = self.output_name_edit.text != self.output_name_synced
+            || self.output_name_error.is_some();
+        if !input_changed && (editing || self.output_name_edit.text == name) {
+            return;
+        }
+        self.set_output_name(name);
+        let dir = output
+            .as_path()
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        match compose_output_path(&dir, &self.output_name_edit.text) {
+            Ok(normalized) => {
+                if output.as_path() != normalized.as_path() {
+                    let _ = self.session.handle(UiAction::SetOutput(normalized.clone()));
+                    self.set_output_name(display_file_name(&normalized));
                 }
-                Err(error) => self.output_name_error = Some(error.japanese()),
             }
+            Err(error) => self.output_name_error = Some(error.japanese()),
         }
     }
 
@@ -2015,10 +2035,51 @@ impl UiState {
             self.setup_open = true;
             self.setup_back_record = self.open_record.clone();
         }
+        if is_exit {
+            self.restore_after_worker_exit();
+        }
         if !self.session.is_busy() {
             self.open_busy = false;
         }
         self.sync_setup_panel();
+    }
+
+    fn restore_after_worker_exit(&mut self) {
+        let Some((id, place)) = self.replay_place.take() else {
+            return;
+        };
+        if self.open_record.as_ref() != Some(&id) {
+            return;
+        }
+        let Some(record) = self
+            .records
+            .records()
+            .iter()
+            .find(|stored| stored.id == id)
+            .map(|stored| stored.record.clone())
+        else {
+            return;
+        };
+        let loaded = self.load_transcript(&id, &record);
+        self.projection = loaded.projection;
+        self.record_notice = loaded.notice;
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.visible = 0..0;
+        let rows = self.projection.rows();
+        let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
+        let selected = place.selected.filter(|row| has_row(row));
+        let scroll = match place.scroll {
+            Some(PendingScroll::Top(row)) if has_row(&row) => Some(PendingScroll::Top(row)),
+            Some(PendingScroll::Reveal(row)) if has_row(&row) => Some(PendingScroll::Reveal(row)),
+            Some(PendingScroll::Top(_)) | Some(PendingScroll::Reveal(_)) => {
+                selected.map(PendingScroll::Reveal)
+            }
+            None => None,
+        };
+        self.selected = selected;
+        self.pending_scroll = scroll;
+        self.pending_scroll_delay = u8::from(self.pending_scroll.is_some());
+        self.refresh_shown();
     }
 
     fn leave_record_for_new_input(&mut self) {
@@ -2162,6 +2223,16 @@ impl UiState {
                         ),
                         None => (Mode::Plain, PathBuf::new()),
                     };
+                    self.replay_place = None;
+                    if let Some(id) = self.open_record.clone()
+                        && !self.projection.rows().is_empty()
+                    {
+                        let place = ReadingPlace {
+                            selected: self.selected,
+                            scroll: self.current_scroll_place(),
+                        };
+                        self.replay_place = Some((id, place));
+                    }
                     self.restart_transcript(mode);
                     let sink = self.action_sink();
                     self.host.spawn(job_id, journal, sink);
@@ -2396,6 +2467,7 @@ impl UiState {
                     };
                     record.last_viewed_row = None;
                     record.last_top_row = None;
+                    record.archived = false;
                 });
                 match update {
                     Ok(_) => id,
@@ -2457,7 +2529,7 @@ impl UiState {
     }
 
     pub(crate) fn open_record(&mut self, id: &RecordId) {
-        if self.open_record.as_ref() == Some(id) {
+        if self.open_record.as_ref() == Some(id) && self.session.is_busy() {
             self.focus_record = Some(id.clone());
             return;
         }
@@ -2465,7 +2537,14 @@ impl UiState {
             self.open_busy = true;
             return;
         }
+        self.show_record(id, true);
+    }
+
+    fn show_record(&mut self, id: &RecordId, open_setup_for_failure: bool) {
         self.open_busy = false;
+        if self.open_record.as_ref() == Some(id) && !self.projection.rows().is_empty() {
+            self.save_last_viewed_row(Some(id));
+        }
         let record = match self.records.load(id) {
             Ok(record) => record,
             Err(error) => {
@@ -2486,35 +2565,10 @@ impl UiState {
             }
         };
         let journal_exists = self.records.journal_exists(id);
-        let (facts, ending, damage) = match umayado::read_recognition(&journal_path) {
-            Ok(recognised) => (recognised.facts, recognised.ending, None),
-            Err(umayado::ReadError::Damaged(damaged)) => (
-                damaged.read.facts,
-                damaged.read.ending,
-                Some(format!(
-                    "書き起こし記録の一部が壊れています: {}",
-                    damaged.reason
-                )),
-            ),
-            Err(error) => (Vec::new(), None, Some(error.to_string())),
-        };
-        let mode = if record.models.diarization.is_some() {
-            Mode::Diarized
-        } else {
-            Mode::Plain
-        };
-        let mut projection = TranscriptProjection::new(mode);
-        projection.ingest(facts);
+        let loaded = self.load_transcript(id, &record);
+        let ending = loaded.ending;
         let failed_without_journal =
             matches!(record.status, RecordStatus::Failed { .. }) && !journal_exists;
-        if let RecordStatus::Interrupted { settled, .. } | RecordStatus::Failed { settled, .. } =
-            &record.status
-        {
-            projection.ingest([Fact::TurnsSettled(SettledTurns {
-                turns: Vec::new(),
-                watermark: *settled,
-            })]);
-        }
         if self.open_record.as_ref() != Some(id)
             && let Some(previous) = self.open_record.clone()
         {
@@ -2554,7 +2608,7 @@ impl UiState {
         self.last_progress_save = Some(Instant::now());
         self.recording_missing = self.missing_for(id, &recording);
         self.set_listening_path(Some(PathBuf::from(&recording)));
-        self.projection = projection;
+        self.projection = loaded.projection;
         let has_row = |row: &RowKey| {
             self.projection
                 .rows()
@@ -2579,9 +2633,10 @@ impl UiState {
         self.failure_hidden = false;
         self.open_record = Some(id.clone());
         self.focus_record = Some(id.clone());
-        self.setup_open = failed_without_journal;
-        self.setup_back_record = failed_without_journal.then(|| id.clone());
-        if failed_without_journal {
+        self.replay_place = None;
+        self.setup_open = open_setup_for_failure && failed_without_journal;
+        self.setup_back_record = self.setup_open.then(|| id.clone());
+        if self.setup_open {
             self.flow.forget_records();
         }
         self.bump_shelf();
@@ -2591,11 +2646,75 @@ impl UiState {
             journal_exists,
         });
         self.apply_effects(effects);
-        self.record_notice = damage;
+        self.record_notice = loaded.notice;
         self.sync_setup_panel();
         self.set_screen(ActiveScreen::Workspace);
         self.sync_shelf_focus();
         self.request_presence_one(id, &recording);
+    }
+
+    fn load_transcript(&self, id: &RecordId, record: &Record) -> LoadedTranscript {
+        let journal_path = self.records.journal_path(id);
+        let journal_exists = self.records.journal_exists(id);
+        let failed_without_journal =
+            matches!(record.status, RecordStatus::Failed { .. }) && !journal_exists;
+        let (facts, ending, mut notice) = if failed_without_journal {
+            (Vec::new(), None, None)
+        } else {
+            match journal_path.as_deref() {
+                Some(path) => match umayado::read_recognition(path) {
+                    Ok(recognised) => (recognised.facts, recognised.ending, None),
+                    Err(umayado::ReadError::Damaged(damaged)) => (
+                        damaged.read.facts,
+                        damaged.read.ending,
+                        Some(format!(
+                            "書き起こし記録の一部が壊れています: {}",
+                            damaged.reason
+                        )),
+                    ),
+                    Err(error) => (Vec::new(), None, Some(error.to_string())),
+                },
+                None => (
+                    Vec::new(),
+                    None,
+                    Some("記録の保存先を開けません。".to_owned()),
+                ),
+            }
+        };
+        let mode = if record.models.diarization.is_some() {
+            Mode::Diarized
+        } else {
+            Mode::Plain
+        };
+        let mut projection = TranscriptProjection::new(mode);
+        projection.ingest(facts);
+        if matches!(record.status, RecordStatus::Done { .. }) && !projection.is_finished() {
+            projection.ingest([Fact::Finished]);
+        }
+        if let RecordStatus::Interrupted { settled, .. } | RecordStatus::Failed { settled, .. } =
+            &record.status
+        {
+            projection.ingest([Fact::TurnsSettled(SettledTurns {
+                turns: Vec::new(),
+                watermark: *settled,
+            })]);
+        }
+        if let RecordStatus::Done { lines, .. } = &record.status
+            && journal_exists
+            && (ending.is_none()
+                || u64::try_from(projection.rows().len()).is_ok_and(|shown| shown < *lines))
+        {
+            let missing = "書き起こし記録の一部が欠けています。";
+            notice = Some(match notice {
+                Some(existing) => format!("{existing}\n{missing}"),
+                None => missing.to_owned(),
+            });
+        }
+        LoadedTranscript {
+            projection,
+            ending,
+            notice,
+        }
     }
 
     pub(crate) fn relink_record(&mut self, id: &RecordId, path: PathBuf) {
@@ -2656,22 +2775,30 @@ impl UiState {
         let Some(id) = id else {
             return;
         };
-        let top = self.topmost_visible_row();
-        let selected_visible = self
+        let fallback = self
+            .replay_place
+            .as_ref()
+            .filter(|(replay_id, _)| replay_id == id)
+            .map(|(_, place)| *place);
+        let selected = self
             .selected
-            .is_some_and(|selected| self.row_is_visible(selected));
-        let top = if self.visible.is_empty() || selected_visible {
+            .or_else(|| fallback.and_then(|place| place.selected));
+        let selected_visible = selected.is_some_and(|selected| self.row_is_visible(selected));
+        let top = if self.visible.is_empty() {
+            match self.pending_scroll {
+                Some(PendingScroll::Top(row)) => Some(row),
+                _ => fallback.and_then(|place| match place.scroll {
+                    Some(PendingScroll::Top(row)) => Some(row),
+                    _ => None,
+                }),
+            }
+        } else if selected_visible {
             None
         } else {
-            top
+            self.topmost_visible_row()
         };
-        self.records.enqueue(
-            id.clone(),
-            RecordEdit::LastView {
-                selected: self.selected,
-                top,
-            },
-        );
+        self.records
+            .enqueue(id.clone(), RecordEdit::LastView { selected, top });
     }
 
     fn row_is_visible(&self, row: RowKey) -> bool {
@@ -2686,6 +2813,13 @@ impl UiState {
             return false;
         };
         self.visible.contains(&shown_index)
+    }
+
+    fn current_scroll_place(&self) -> Option<PendingScroll> {
+        if let Some(pending) = self.pending_scroll {
+            return Some(pending);
+        }
+        self.topmost_visible_row().map(PendingScroll::Top)
     }
 
     fn topmost_visible_row(&self) -> Option<RowKey> {
