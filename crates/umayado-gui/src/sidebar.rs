@@ -398,6 +398,16 @@ fn end_text(row: &Row, t: &SemanticTokens) -> Option<El> {
                 .font(TextStyle::new(12.0, 600.0).lh(18.0))
                 .color(color(t.accent_primary)),
         ),
+        RowEnd::Waiting { place } => Some(
+            text(format!("キュー {place}"))
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.accent_primary)),
+        ),
+        RowEnd::Done => Some(
+            text("文字起こし済み")
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.success)),
+        ),
     }
 }
 
@@ -826,8 +836,10 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let held = state.held_session().as_ref() == Some(&item.id) || state.flow.hovered(&key);
     let status = match &item.end {
         RowEnd::Running { percent } => format!("文字起こし中 {percent}%"),
+        RowEnd::Waiting { place } => format!("キュー {place}"),
         RowEnd::Paused => "一時停止".to_owned(),
         RowEnd::Failed => "失敗".to_owned(),
+        RowEnd::Done => "文字起こし済み".to_owned(),
         RowEnd::Time(_) => String::new(),
     };
     let eta = state.progress.eta_seconds.map(fmt_eta).unwrap_or_default();

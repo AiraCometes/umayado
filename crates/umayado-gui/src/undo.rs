@@ -164,6 +164,7 @@ impl UiState {
                     }
                 }
             }
+            UndoAction::TakeOut { .. } => {}
         }
         tx.instant();
     }

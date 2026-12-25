@@ -1,5 +1,5 @@
 use rune::{Align, Cursor, El, Side, Tx, col, el, row, text};
-use umayado_ui_model::session::{LabelId, SessionId};
+use umayado_ui_model::session::{LabelId, SessionId, SessionStatus};
 use umayado_ui_model::shelf::{RowMenu, SessionState};
 use umayado_ui_model::theme::{Interaction, ResolvedTheme};
 
@@ -33,6 +33,7 @@ fn session_filter_state_key(state: SessionState) -> String {
         "session-filter-state-{}",
         match state {
             SessionState::Running => "running",
+            SessionState::Waiting => "waiting",
             SessionState::Paused => "paused",
             SessionState::Failed => "failed",
             SessionState::Done => "done",
@@ -360,7 +361,13 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     };
     let (title, sealed, body): (&str, bool, El) = match &menu.kind {
         PopupKind::Row { id } => {
-            let menu = RowMenu::new(s.session_archived(id), s.session_running(id));
+            let menu = RowMenu::new(
+                s.session_state(id),
+                s.session_archived(id),
+                false,
+                false,
+                s.session_recording_missing(id),
+            );
             let open_id = id.clone();
             let archive_id = id.clone();
             let delete_id = id.clone();
@@ -615,6 +622,29 @@ impl UiState {
 
     pub(crate) fn session_running(&self, id: &SessionId) -> bool {
         self.shelf_running_id().as_ref() == Some(id)
+    }
+
+    fn session_state(&self, id: &SessionId) -> SessionState {
+        if self.session_running(id) {
+            return SessionState::Running;
+        }
+        self.sessions
+            .sessions()
+            .iter()
+            .find(|stored| &stored.id == id)
+            .map_or(SessionState::Done, |stored| match stored.session.status {
+                SessionStatus::Interrupted { .. } => SessionState::Paused,
+                SessionStatus::Failed { .. } => SessionState::Failed,
+                SessionStatus::Done { .. } => SessionState::Done,
+            })
+    }
+
+    fn session_recording_missing(&self, id: &SessionId) -> bool {
+        self.sessions
+            .sessions()
+            .iter()
+            .find(|stored| &stored.id == id)
+            .is_some_and(|stored| self.missing_for(id, &stored.session.recording))
     }
 
     fn open_popup(&mut self, menu: PopupMenuState, tx: &mut Tx) {

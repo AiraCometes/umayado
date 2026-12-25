@@ -36,9 +36,7 @@ use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
-use umayado_ui_model::shelf::{
-    LocalTime, RowEnd, Running, Shelf, ShelfData, ShelfSession, ShelfView,
-};
+use umayado_ui_model::shelf::{LocalTime, RowEnd, Shelf, ShelfData, ShelfSession, ShelfView, Work};
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
     Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
@@ -2950,16 +2948,21 @@ impl UiState {
                 session: &stored.session,
                 edited_local: umayado::app::local_time(stored.session.edited),
                 recording_missing: self.missing_for(&stored.id, &stored.session.recording),
+                unseen: false,
             })
             .collect();
         let percent = self.shelf_percent();
-        let running = self.shelf_running_id().map(|id| Running::new(id, percent));
+        let work: Vec<Work> = self
+            .shelf_running_id()
+            .map(|id| Work::Running { id, percent })
+            .into_iter()
+            .collect();
         let now = self.shelf_now();
         let data = ShelfData {
             sessions: &entries,
             labels: self.sessions.labels(),
             open: self.open_session.as_ref(),
-            running: running.as_ref(),
+            work: &work,
             now,
         };
         f(&data)

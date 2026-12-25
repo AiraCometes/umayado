@@ -112,6 +112,7 @@ fn entries(sessions: &[Stored]) -> Vec<ShelfSession<'_>> {
             session,
             edited_local: *edited_local,
             recording_missing: *missing,
+            unseen: false,
         })
         .collect()
 }
@@ -290,13 +291,16 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
     ];
     sessions[0].3 = true;
     let entries = entries(&sessions);
-    let running = Running::new(id(5), 41);
+    let work = [Work::Running {
+        id: id(5),
+        percent: 41,
+    }];
     let open = id(2);
     let data = ShelfData {
         sessions: &entries,
         labels: &labels,
         open: Some(&open),
-        running: Some(&running),
+        work: &work,
         now: local(2026, 12, 24, 15, 10),
     };
     let mut shelf = Shelf::new();
@@ -344,7 +348,7 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
         sessions: &entries,
         labels: &labels,
         open: Some(&open),
-        running: None,
+        work: &[],
         now: local(2026, 12, 24, 15, 10),
     };
     let idle = shelf.view(&data_without_run);
@@ -356,6 +360,249 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
     assert_eq!(idle.main[0].state, SessionState::Paused);
     assert_eq!(idle.main[0].end, RowEnd::Paused);
     assert_eq!(idle.main[0].end.japanese(), "一時停止");
+}
+
+#[test]
+fn waiting_rows_keep_their_place_in_the_whole_queue() {
+    let labels = Labels::default();
+    let sessions = vec![
+        stored(1, "走る", LabelId::new(1), 50, None, interrupted(), false),
+        stored(2, "待つ一", LabelId::new(1), 40, None, failed(), false),
+        stored(3, "待つ二", LabelId::new(2), 30, None, done(), true),
+        stored(4, "待つ三", LabelId::new(2), 20, None, interrupted(), false),
+        stored(5, "終わった", LabelId::new(1), 10, None, done(), false),
+    ];
+    let entries = entries(&sessions);
+    let work = [
+        Work::Running {
+            id: id(1),
+            percent: 130,
+        },
+        Work::Waiting { id: id(2) },
+        Work::Waiting { id: id(3) },
+        Work::Waiting { id: id(4) },
+    ];
+    let data = ShelfData {
+        sessions: &entries,
+        labels: &labels,
+        open: None,
+        work: &work,
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let shelf = Shelf::new();
+    let view = shelf.view(&data);
+    assert_eq!(ids(&view.main), vec![id(5)]);
+    assert_eq!(ids(&view.work), vec![id(1), id(2), id(3), id(4)]);
+    assert_eq!(view.work[0].state, SessionState::Running);
+    assert_eq!(view.work[0].end, RowEnd::Running { percent: 100 });
+    assert_eq!(view.work[1].state, SessionState::Waiting);
+    assert_eq!(view.work[1].end, RowEnd::Waiting { place: 1 });
+    assert_eq!(view.work[1].end.japanese(), "キュー 1");
+    assert_eq!(view.work[2].end, RowEnd::Waiting { place: 2 });
+    assert_eq!(view.work[3].end, RowEnd::Waiting { place: 3 });
+    assert_eq!(view.archive_count, 0);
+    assert_eq!(view.shown, vec![id(5), id(1), id(2), id(3), id(4)]);
+
+    let filtered = Shelf {
+        filter: Filter {
+            labels: [LabelId::new(2)].into_iter().collect(),
+            ..Filter::default()
+        },
+        archive_open: false,
+    };
+    let filtered_view = filtered.view(&data);
+    assert_eq!(ids(&filtered_view.main), vec![id(3), id(4)]);
+    assert!(filtered_view.work.is_empty());
+    assert_eq!(filtered_view.main[0].end, RowEnd::Waiting { place: 2 });
+    assert_eq!(filtered_view.main[1].end, RowEnd::Waiting { place: 3 });
+    assert_eq!(filtered_view.shown, vec![id(3), id(4)]);
+
+    let searched = Shelf {
+        filter: Filter {
+            search: "待つ".to_owned(),
+            ..Filter::default()
+        },
+        archive_open: false,
+    };
+    let searched_view = searched.view(&data);
+    assert_eq!(ids(&searched_view.main), vec![id(2), id(3), id(4)]);
+    assert!(searched_view.work.is_empty());
+    assert_eq!(searched_view.main[1].end, RowEnd::Waiting { place: 2 });
+}
+
+#[test]
+fn finished_sessions_show_done_until_opened() {
+    let labels = Labels::default();
+    let sessions = vec![
+        stored(1, "未読", LabelId::new(1), 30, None, done(), false),
+        stored(2, "開いた", LabelId::new(1), 20, None, done(), false),
+        stored(3, "閲覧済み", LabelId::new(1), 10, None, done(), false),
+    ];
+    let mut entries = entries(&sessions);
+    entries[0].unseen = true;
+    entries[1].unseen = true;
+    let open = id(2);
+    let data = ShelfData {
+        sessions: &entries,
+        labels: &labels,
+        open: Some(&open),
+        work: &[],
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let view = Shelf::new().view(&data);
+    assert_eq!(view.main[0].end, RowEnd::Done);
+    assert_eq!(view.main[0].end.japanese(), "文字起こし済み");
+    assert_eq!(view.main[1].end, RowEnd::Time("14:52".to_owned()));
+    assert_eq!(view.main[2].end, RowEnd::Time("14:52".to_owned()));
+
+    let open = id(1);
+    let data = ShelfData {
+        sessions: &entries,
+        labels: &labels,
+        open: Some(&open),
+        work: &[],
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let view = Shelf::new().view(&data);
+    assert_eq!(view.main[0].end, RowEnd::Time("14:52".to_owned()));
+    assert_eq!(view.main[1].end, RowEnd::Done);
+}
+
+#[test]
+fn work_line_recaps_running_and_waiting() {
+    assert_eq!(work_line(&[]), None);
+    assert_eq!(
+        work_line(&[Work::Waiting { id: id(1) }]),
+        Some("キュー 1".to_owned())
+    );
+    assert_eq!(
+        work_line(&[Work::Waiting { id: id(1) }, Work::Waiting { id: id(2) }]),
+        Some("キュー 2".to_owned())
+    );
+    assert_eq!(
+        work_line(&[Work::Running {
+            id: id(1),
+            percent: 42
+        }]),
+        Some("文字起こし中 42%".to_owned())
+    );
+    assert_eq!(
+        work_line(&[Work::Running {
+            id: id(1),
+            percent: 142
+        }]),
+        Some("文字起こし中 100%".to_owned())
+    );
+    assert_eq!(
+        work_line(&[
+            Work::Running {
+                id: id(1),
+                percent: 42
+            },
+            Work::Waiting { id: id(2) },
+            Work::Waiting { id: id(3) }
+        ]),
+        Some("文字起こし中 42%\u{3000}キュー 2".to_owned())
+    );
+    assert_eq!(
+        work_line(&[
+            Work::Running {
+                id: id(1),
+                percent: 42
+            },
+            Work::Running {
+                id: id(2),
+                percent: 10
+            },
+            Work::Waiting { id: id(3) },
+            Work::Waiting { id: id(4) }
+        ]),
+        Some("文字起こし中 2 件\u{3000}キュー 2".to_owned())
+    );
+    assert_eq!(
+        work_line(&[
+            Work::Running {
+                id: id(1),
+                percent: 42
+            },
+            Work::Running {
+                id: id(2),
+                percent: 10
+            }
+        ]),
+        Some("文字起こし中 2 件".to_owned())
+    );
+}
+
+#[test]
+fn ctrl_tab_order_covers_every_shown_row_once() {
+    let labels = Labels::default();
+    let sessions = vec![
+        stored(1, "main", LabelId::new(1), 30, None, done(), false),
+        stored(
+            2,
+            "waiting",
+            LabelId::new(1),
+            20,
+            None,
+            interrupted(),
+            false,
+        ),
+        stored(
+            3,
+            "running",
+            LabelId::new(1),
+            10,
+            None,
+            interrupted(),
+            false,
+        ),
+        stored(4, "archived", LabelId::new(1), 5, None, done(), true),
+    ];
+    let entries = entries(&sessions);
+    let work = [
+        Work::Running {
+            id: id(3),
+            percent: 50,
+        },
+        Work::Waiting { id: id(2) },
+    ];
+    let data = ShelfData {
+        sessions: &entries,
+        labels: &labels,
+        open: None,
+        work: &work,
+        now: local(2026, 12, 24, 15, 10),
+    };
+    let shelf = Shelf {
+        filter: Filter::default(),
+        archive_open: true,
+    };
+    let view = shelf.view(&data);
+    assert_eq!(view.shown, vec![id(1), id(3), id(2), id(4)]);
+    let mut seen = BTreeSet::new();
+    for id in &view.shown {
+        assert!(seen.insert(id.clone()));
+    }
+    assert_eq!(view.next_session(Some(&id(1))), Some(&id(3)));
+    assert_eq!(view.next_session(Some(&id(3))), Some(&id(2)));
+    assert_eq!(view.next_session(Some(&id(2))), Some(&id(4)));
+    assert_eq!(view.next_session(Some(&id(4))), Some(&id(1)));
+    assert_eq!(view.previous_session(Some(&id(3))), Some(&id(1)));
+
+    let filtered = Shelf {
+        filter: Filter {
+            labels: [LabelId::new(1)].into_iter().collect(),
+            ..Filter::default()
+        },
+        archive_open: true,
+    };
+    let filtered_view = filtered.view(&data);
+    assert_eq!(filtered_view.shown, vec![id(1), id(2), id(3), id(4)]);
+    let mut seen = BTreeSet::new();
+    for id in &filtered_view.shown {
+        assert!(seen.insert(id.clone()));
+    }
 }
 
 #[test]
@@ -427,18 +674,24 @@ fn search_and_filter_rules_match_the_mock() {
         ),
     ];
     let entries = entries(&sessions);
-    let running = Running::new(id(2), 41);
+    let work = [
+        Work::Running {
+            id: id(2),
+            percent: 41,
+        },
+        Work::Waiting { id: id(5) },
+    ];
     let data = ShelfData {
         sessions: &entries,
         labels: &labels,
         open: None,
-        running: Some(&running),
+        work: &work,
         now: local(2026, 12, 24, 15, 10),
     };
     let mut shelf = Shelf::new();
     let view = shelf.view(&data);
-    assert_eq!(ids(&view.main), vec![id(1), id(3), id(4), id(5)]);
-    assert_eq!(ids(&view.work), vec![id(2)]);
+    assert_eq!(ids(&view.main), vec![id(1), id(3), id(4)]);
+    assert_eq!(ids(&view.work), vec![id(2), id(5)]);
     assert_eq!(view.archive_count, 2);
 
     shelf.filter.toggle_label(LabelId::new(1));
@@ -456,7 +709,7 @@ fn search_and_filter_rules_match_the_mock() {
 
     shelf.filter.toggle_state(SessionState::Failed);
     let label_and_state = shelf.view(&data);
-    assert_eq!(ids(&label_and_state.main), vec![id(3), id(5)]);
+    assert_eq!(ids(&label_and_state.main), vec![id(3)]);
     assert_eq!(label_and_state.archive_count, 0);
 
     shelf.filter = Filter {
@@ -549,12 +802,18 @@ fn filter_counts_ignore_their_own_group_and_archived_sessions() {
         ),
     ];
     let entries = entries(&sessions);
-    let running = Running::new(id(2), 41);
+    let work = [
+        Work::Running {
+            id: id(2),
+            percent: 41,
+        },
+        Work::Waiting { id: id(5) },
+    ];
     let data = ShelfData {
         sessions: &entries,
         labels: &labels,
         open: None,
-        running: Some(&running),
+        work: &work,
         now: local(2026, 12, 24, 15, 10),
     };
     let shelf = Shelf {
@@ -570,6 +829,7 @@ fn filter_counts_ignore_their_own_group_and_archived_sessions() {
     assert_eq!(counts.label(&LabelId::new(2)), 1);
     assert_eq!(counts.label(&LabelId::new(3)), 0);
     assert_eq!(counts.state(SessionState::Running), 1);
+    assert_eq!(counts.state(SessionState::Waiting), 0);
     assert_eq!(counts.state(SessionState::Paused), 0);
     assert_eq!(counts.state(SessionState::Failed), 2);
     assert_eq!(counts.state(SessionState::Done), 1);
@@ -587,6 +847,7 @@ fn filter_counts_ignore_their_own_group_and_archived_sessions() {
     assert_eq!(searched_counts.label(&LabelId::new(2)), 1);
     assert_eq!(searched_counts.state(SessionState::Failed), 2);
     assert_eq!(searched_counts.state(SessionState::Running), 0);
+    assert_eq!(searched_counts.state(SessionState::Waiting), 0);
 
     let all = Shelf::new();
     let all_counts = all.counts(&data);
@@ -594,7 +855,8 @@ fn filter_counts_ignore_their_own_group_and_archived_sessions() {
     assert_eq!(all_counts.label(&LabelId::new(2)), 2);
     assert_eq!(all_counts.label(&LabelId::new(3)), 1);
     assert_eq!(all_counts.state(SessionState::Running), 1);
-    assert_eq!(all_counts.state(SessionState::Paused), 1);
+    assert_eq!(all_counts.state(SessionState::Waiting), 1);
+    assert_eq!(all_counts.state(SessionState::Paused), 0);
     assert_eq!(all_counts.state(SessionState::Failed), 2);
     assert_eq!(all_counts.state(SessionState::Done), 1);
 }
@@ -624,11 +886,19 @@ fn filter_toggles_and_clears_by_groups() {
         .collect();
     assert_eq!(
         names,
-        ["文字起こし中", "一時停止", "失敗", "文字起こし済み"]
+        [
+            "文字起こし中",
+            "キュー",
+            "一時停止",
+            "失敗",
+            "文字起こし済み"
+        ]
     );
     assert_eq!(RowEnd::Running { percent: 7 }.japanese(), "文字起こし中 7%");
+    assert_eq!(RowEnd::Waiting { place: 2 }.japanese(), "キュー 2");
     assert_eq!(RowEnd::Paused.japanese(), "一時停止");
     assert_eq!(RowEnd::Failed.japanese(), "失敗");
+    assert_eq!(RowEnd::Done.japanese(), "文字起こし済み");
     assert_eq!(RowEnd::Time("昨日".to_owned()).japanese(), "昨日");
 }
 
@@ -675,7 +945,7 @@ fn next_and_previous_wrap_in_the_shown_order() {
         sessions: &entries,
         labels: &labels,
         open: None,
-        running: None,
+        work: &[],
         now: local(2026, 12, 24, 15, 10),
     };
     let mut shelf = Shelf::new();
@@ -699,7 +969,7 @@ fn next_and_previous_wrap_in_the_shown_order() {
         sessions: &[],
         labels: &labels,
         open: None,
-        running: None,
+        work: &[],
         now: local(2026, 12, 24, 15, 10),
     };
     let empty = shelf.view(&empty_data);
@@ -743,14 +1013,14 @@ fn focus_moves_to_the_neighbour_when_the_focused_row_disappears() {
         sessions: &all_entries,
         labels: &labels,
         open: None,
-        running: None,
+        work: &[],
         now: local(2026, 12, 24, 15, 10),
     });
     let after_view = Shelf::new().view(&ShelfData {
         sessions: &remaining_entries,
         labels: &labels,
         open: None,
-        running: None,
+        work: &[],
         now: local(2026, 12, 24, 15, 10),
     });
     assert_eq!(
@@ -767,7 +1037,7 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
         sessions: &empty_entries,
         labels: &labels,
         open: None,
-        running: None,
+        work: &[],
         now: local(2026, 12, 24, 15, 10),
     };
     let shelf = Shelf::new();
@@ -790,7 +1060,7 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
         sessions: &archive_entries,
         labels: &labels,
         open: None,
-        running: None,
+        work: &[],
         now: local(2026, 12, 24, 15, 10),
     };
     let only_archive = shelf.view(&data);
@@ -816,12 +1086,15 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
         false,
     )];
     let running_entries = entries(&running_only);
-    let running = Running::new(id(2), 20);
+    let work = [Work::Running {
+        id: id(2),
+        percent: 20,
+    }];
     let data = ShelfData {
         sessions: &running_entries,
         labels: &labels,
         open: None,
-        running: Some(&running),
+        work: &work,
         now: local(2026, 12, 24, 15, 10),
     };
     let running_view = shelf.view(&data);
@@ -867,6 +1140,7 @@ struct Case {
     status: SessionStatus,
     archived: bool,
     missing: bool,
+    unseen: bool,
     edited_local: LocalTime,
 }
 
@@ -924,6 +1198,7 @@ fn case_strategy() -> impl Strategy<Value = Vec<Case>> {
             status_pick(),
             any::<bool>(),
             any::<bool>(),
+            any::<bool>(),
             local_pick(),
         ),
         0..=if cfg!(miri) { 3 } else { 7 },
@@ -933,7 +1208,10 @@ fn case_strategy() -> impl Strategy<Value = Vec<Case>> {
             .into_iter()
             .enumerate()
             .map(
-                |(index, (name, label, edited, length, status, archived, missing, local))| Case {
+                |(
+                    index,
+                    (name, label, edited, length, status, archived, missing, unseen, local),
+                )| Case {
                     id: id(index as u32 + 1),
                     name,
                     label,
@@ -942,6 +1220,7 @@ fn case_strategy() -> impl Strategy<Value = Vec<Case>> {
                     status,
                     archived,
                     missing,
+                    unseen,
                     edited_local: local,
                 },
             )
@@ -949,10 +1228,37 @@ fn case_strategy() -> impl Strategy<Value = Vec<Case>> {
     })
 }
 
+type WorkSpec = (usize, bool, u8);
+
+fn build_work(cases: &[Case], spec: &[WorkSpec]) -> Vec<Work> {
+    let mut seen = BTreeSet::new();
+    let mut running = Vec::new();
+    let mut waiting = Vec::new();
+    for &(index, is_waiting, percent) in spec {
+        let Some(case) = cases.get(index) else {
+            continue;
+        };
+        if !seen.insert(case.id.clone()) {
+            continue;
+        }
+        if is_waiting {
+            waiting.push(Work::Waiting {
+                id: case.id.clone(),
+            });
+        } else {
+            running.push(Work::Running {
+                id: case.id.clone(),
+                percent,
+            });
+        }
+    }
+    running.into_iter().chain(waiting).collect()
+}
+
 fn filter_strategy() -> impl Strategy<Value = Filter> {
     (
         proptest::collection::vec(any::<bool>(), 3),
-        proptest::collection::vec(any::<bool>(), 4),
+        proptest::collection::vec(any::<bool>(), SessionState::ALL.len()),
         name_text(),
     )
         .prop_map(|(labels, states, search)| Filter {
@@ -981,8 +1287,7 @@ proptest! {
         filter in filter_strategy(),
         archive_open in any::<bool>(),
         open_index in prop::option::of(0_usize..10),
-        running_index in prop::option::of(0_usize..10),
-        percent in 0_u8..=120,
+        work_spec in proptest::collection::vec((0_usize..10, any::<bool>(), 0_u8..=120), 0..=5),
     ) {
         let labels = Labels::default();
         let sessions: Vec<Stored> = cases
@@ -1006,17 +1311,16 @@ proptest! {
         let mut entries = entries(&sessions);
         for (entry, case) in entries.iter_mut().zip(&cases) {
             entry.recording_missing = case.missing;
+            entry.unseen = case.unseen;
         }
-        let running = running_index
-            .and_then(|index| cases.get(index))
-            .map(|case| Running::new(case.id.clone(), percent));
+        let work = build_work(&cases, &work_spec);
         let open = open_index.and_then(|index| cases.get(index)).map(|case| &case.id);
         let now = local(2026, 12, 24, 15, 10);
         let data = ShelfData {
             sessions: &entries,
             labels: &labels,
             open,
-            running: running.as_ref(),
+            work: &work,
             now,
         };
         let shelf = Shelf { filter: filter.clone(), archive_open };
@@ -1028,20 +1332,29 @@ proptest! {
         let filtered = !filter.labels.is_empty() || !filter.states.is_empty();
         let narrowed = filtered || search_active;
         let resolve = |label: &LabelId| labels.resolve(label);
-        let ref_state = |case: &Case| {
-            if running.as_ref().is_some_and(|running| running.id == case.id) {
-                SessionState::Running
-            } else {
-                match case.status {
-                    SessionStatus::Interrupted { .. } => SessionState::Paused,
-                    SessionStatus::Failed { .. } => SessionState::Failed,
-                    SessionStatus::Done { .. } => SessionState::Done,
+        let work_item = |case: &Case| work.iter().find(|item| item.id() == &case.id);
+        let waited_place = |case: &Case| {
+            let mut place = 0;
+            for item in &work {
+                if let Work::Waiting { id } = item {
+                    place += 1;
+                    if id == &case.id {
+                        return place;
+                    }
                 }
             }
+            0
         };
-        let effective_archived = |case: &Case| {
-            case.archived && !running.as_ref().is_some_and(|running| running.id == case.id)
+        let ref_state = |case: &Case| match work_item(case) {
+            Some(Work::Running { .. }) => SessionState::Running,
+            Some(Work::Waiting { .. }) => SessionState::Waiting,
+            None => match case.status {
+                SessionStatus::Interrupted { .. } => SessionState::Paused,
+                SessionStatus::Failed { .. } => SessionState::Failed,
+                SessionStatus::Done { .. } => SessionState::Done,
+            },
         };
+        let effective_archived = |case: &Case| case.archived && work_item(case).is_none();
         let folded = |case: &Case| fold_with_sources(&case.name).0;
         let matches_filter = |case: &Case| {
             let label = resolve(&case.label);
@@ -1083,12 +1396,11 @@ proptest! {
             expected_main = live
                 .iter()
                 .copied()
-                .filter(|case| !running.as_ref().is_some_and(|running| running.id == case.id))
+                .filter(|case| work_item(case).is_none())
                 .collect();
-            expected_work = running
-                .as_ref()
-                .and_then(|running| cases.iter().find(|case| case.id == running.id))
-                .into_iter()
+            expected_work = work
+                .iter()
+                .filter_map(|item| cases.iter().find(|case| &case.id == item.id()))
                 .collect();
             expected_archive_count = archived.len();
             expected_archive_open = archive_open;
@@ -1121,7 +1433,8 @@ proptest! {
                 prop_assert!(case.name.is_char_boundary(range.start));
                 prop_assert!(case.name.is_char_boundary(range.end));
             }
-            prop_assert_eq!(row.open, open.is_some_and(|id| *id == case.id));
+            let is_open = open.is_some_and(|id| *id == case.id);
+            prop_assert_eq!(row.open, is_open);
             prop_assert_eq!(row.label_id, resolve(&case.label));
             prop_assert_eq!(&row.label, labels.name_of(&row.label_id));
             prop_assert_eq!(row.length.clone(), case.length.map(duration_text));
@@ -1129,10 +1442,17 @@ proptest! {
             prop_assert_eq!(row.state, ref_state(case));
             let end = match ref_state(case) {
                 SessionState::Running => RowEnd::Running {
-                    percent: running.as_ref().map_or(0, |running| running.percent.min(100)),
+                    percent: match work_item(case) {
+                        Some(Work::Running { percent, .. }) => (*percent).min(100),
+                        _ => 0,
+                    },
+                },
+                SessionState::Waiting => RowEnd::Waiting {
+                    place: waited_place(case),
                 },
                 SessionState::Paused => RowEnd::Paused,
                 SessionState::Failed => RowEnd::Failed,
+                SessionState::Done if case.unseen && !is_open => RowEnd::Done,
                 SessionState::Done => RowEnd::Time(time_text(now, case.edited_local)),
             };
             prop_assert_eq!(row.end.clone(), end);
@@ -1207,8 +1527,7 @@ proptest! {
         cases in case_strategy(),
         filter in filter_strategy(),
         archive_open in any::<bool>(),
-        running_index in prop::option::of(0_usize..10),
-        percent in 0_u8..=100,
+        work_spec in proptest::collection::vec((0_usize..10, any::<bool>(), 0_u8..=100), 0..=5),
     ) {
         let labels = Labels::default();
         let sessions: Vec<Stored> = cases
@@ -1229,15 +1548,16 @@ proptest! {
                 )
             })
             .collect();
-        let entries = entries(&sessions);
-        let running = running_index
-            .and_then(|index| cases.get(index))
-            .map(|case| Running::new(case.id.clone(), percent));
+        let mut entries = entries(&sessions);
+        for (entry, case) in entries.iter_mut().zip(&cases) {
+            entry.unseen = case.unseen;
+        }
+        let work = build_work(&cases, &work_spec);
         let data = ShelfData {
             sessions: &entries,
             labels: &labels,
             open: None,
-            running: running.as_ref(),
+            work: &work,
             now: local(2026, 12, 24, 15, 10),
         };
         let shelf = Shelf { filter, archive_open };
@@ -1261,12 +1581,27 @@ proptest! {
             let mut shown_live = BTreeSet::new();
             for row in view.main.iter().chain(&view.work) {
                 let case = cases.iter().find(|case| case.id == row.id).expect("known");
-                let running_here = running.as_ref().is_some_and(|running| running.id == case.id);
-                prop_assert!(!case.archived || running_here);
+                let in_work = work.iter().any(|item| item.id() == &case.id);
+                prop_assert!(!case.archived || in_work);
                 prop_assert!(shown_live.insert(row.id.clone()));
             }
-            for case in cases.iter().filter(|case| !case.archived || running.as_ref().is_some_and(|r| r.id == case.id)) {
+            for case in cases.iter().filter(|case| !case.archived || work.iter().any(|item| item.id() == &case.id)) {
                 prop_assert!(shown_live.contains(&case.id));
+            }
+            let expected_work_ids: Vec<SessionId> = work
+                .iter()
+                .filter_map(|item| cases.iter().find(|case| &case.id == item.id()))
+                .map(|case| case.id.clone())
+                .collect();
+            prop_assert_eq!(ids(&view.work), expected_work_ids);
+            let mut queue_place = 0;
+            for item in &work {
+                if let Work::Waiting { id } = item {
+                    queue_place += 1;
+                    if let Some(row) = view.work.iter().find(|row| &row.id == id) {
+                        prop_assert_eq!(&row.end, &RowEnd::Waiting { place: queue_place });
+                    }
+                }
             }
         }
     }
@@ -1341,21 +1676,101 @@ fn undo_actions_name_the_session_and_previous_label_they_touch() {
     let mut without = labels.clone();
     without.remove(&LabelId::new(2), &LabelId::new(1)).unwrap();
     assert!(!label.applicable(&without));
+    let take_out = UndoAction::TakeOut {
+        id: session.clone(),
+    };
+    assert!(take_out.touches_session(&session));
+    assert!(!take_out.touches_session(&id(8)));
+    assert_eq!(take_out.previous_label(), None);
+    assert!(!take_out.uses_label(LabelId::new(2)));
+    assert!(take_out.applicable(&without));
 }
 
 #[test]
-fn row_menu_disables_what_the_running_session_cannot_do() {
-    let idle = RowMenu::new(false, false);
+fn row_menu_disables_what_the_running_and_waiting_sessions_cannot_do() {
+    let idle = RowMenu::new(SessionState::Done, false, false, false, false);
     assert!(!idle.archive_disabled());
     assert!(!idle.delete_disabled());
     assert_eq!(idle.archive_label(), "アーカイブ");
-    let running = RowMenu::new(false, true);
+    assert!(idle.pause_disabled());
+    assert!(idle.resume_disabled());
+    assert!(idle.cancel_disabled());
+    assert!(idle.move_up_disabled());
+    assert!(idle.move_down_disabled());
+    assert!(idle.take_out_disabled());
+
+    let running = RowMenu::new(SessionState::Running, false, false, false, false);
     assert!(running.archive_disabled());
     assert!(running.delete_disabled());
-    let archived = RowMenu::new(true, false);
+    assert!(!running.pause_disabled());
+    assert!(!running.cancel_disabled());
+    assert!(running.resume_disabled());
+    assert!(running.move_up_disabled());
+    assert!(running.move_down_disabled());
+    assert!(running.take_out_disabled());
+
+    let waiting_first = RowMenu::new(SessionState::Waiting, false, true, false, false);
+    assert!(waiting_first.archive_disabled());
+    assert!(!waiting_first.delete_disabled());
+    assert!(waiting_first.pause_disabled());
+    assert!(waiting_first.resume_disabled());
+    assert!(waiting_first.cancel_disabled());
+    assert!(waiting_first.move_up_disabled());
+    assert!(!waiting_first.move_down_disabled());
+    assert!(!waiting_first.take_out_disabled());
+    assert_eq!(waiting_first.move_up_label(), "順番を前へ");
+    assert_eq!(waiting_first.move_down_label(), "順番を後へ");
+    assert_eq!(waiting_first.take_out_label(), "キューから外す");
+
+    let waiting_last = RowMenu::new(SessionState::Waiting, false, false, true, false);
+    assert!(!waiting_last.move_up_disabled());
+    assert!(waiting_last.move_down_disabled());
+
+    let waiting_only = RowMenu::new(SessionState::Waiting, false, true, true, false);
+    assert!(waiting_only.move_up_disabled());
+    assert!(waiting_only.move_down_disabled());
+
+    let archived = RowMenu::new(SessionState::Done, true, false, false, false);
     assert!(!archived.archive_disabled());
     assert_eq!(archived.archive_label(), "アーカイブから戻す");
-    let archived_running = RowMenu::new(true, true);
+    let archived_running = RowMenu::new(SessionState::Running, true, false, false, false);
     assert!(!archived_running.archive_disabled());
     assert!(archived_running.delete_disabled());
+
+    let paused_missing = RowMenu::new(SessionState::Paused, false, false, false, true);
+    assert!(paused_missing.resume_disabled());
+    assert!(!paused_missing.archive_disabled());
+    assert!(!paused_missing.delete_disabled());
+    let paused = RowMenu::new(SessionState::Paused, false, false, false, false);
+    assert!(!paused.resume_disabled());
+    let failed_missing = RowMenu::new(SessionState::Failed, false, false, false, true);
+    assert!(failed_missing.resume_disabled());
+    let failed = RowMenu::new(SessionState::Failed, false, false, false, false);
+    assert!(!failed.resume_disabled());
+}
+
+#[test]
+fn space_pauses_only_a_running_session_and_asks_for_a_resumable_one() {
+    assert_eq!(
+        space_action(SessionState::Running, false),
+        Some(SpaceAction::Pause)
+    );
+    assert_eq!(
+        space_action(SessionState::Running, true),
+        Some(SpaceAction::Pause)
+    );
+    assert_eq!(
+        space_action(SessionState::Paused, false),
+        Some(SpaceAction::Ask)
+    );
+    assert_eq!(space_action(SessionState::Paused, true), None);
+    assert_eq!(
+        space_action(SessionState::Failed, false),
+        Some(SpaceAction::Ask)
+    );
+    assert_eq!(space_action(SessionState::Failed, true), None);
+    assert_eq!(space_action(SessionState::Waiting, false), None);
+    assert_eq!(space_action(SessionState::Waiting, true), None);
+    assert_eq!(space_action(SessionState::Done, false), None);
+    assert_eq!(space_action(SessionState::Done, true), None);
 }
