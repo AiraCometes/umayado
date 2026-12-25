@@ -987,7 +987,13 @@ impl UiState {
             cache.view = view;
             cache.key = Some(key);
         }
-        for row in &mut cache.view.work {
+        let view = &mut cache.view;
+        let (work, main, archive) = (&mut view.work, &mut view.main, &mut view.archive);
+        for row in work
+            .iter_mut()
+            .chain(main.iter_mut())
+            .chain(archive.iter_mut())
+        {
             if let Some(job) = self.jobs.running().iter().find(|job| job.session == row.id) {
                 row.end = RowEnd::Running {
                     percent: self.session_percent(&job.session),

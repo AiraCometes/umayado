@@ -4327,3 +4327,34 @@ fn a_refusal_during_cancel_is_kept_as_failed_when_the_app_closes_before_exit() {
         } if reason == "出力ファイルが既にあります。"
     ));
 }
+
+#[test]
+fn a_running_row_in_the_narrowed_list_shows_its_current_percent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().unwrap().clone();
+    let job = job_of_session(&state, &id).unwrap();
+
+    state.shelf.filter.search = "会議".to_owned();
+    let _ = state.shelf_view_cached();
+    let version = state.shelf_version;
+    state.worker_event(
+        job,
+        WorkerEvent::Progress(Progress {
+            decoded: SamplePos::new(80_000),
+            total: Some(SamplePos::new(160_000)),
+            replayed: false,
+        }),
+    );
+    let view = state.shelf_view_cached();
+    assert_eq!(
+        view.main[0].end,
+        umayado_ui_model::shelf::RowEnd::Running { percent: 50 }
+    );
+    drop(view);
+    assert_eq!(state.shelf_version, version);
+}
