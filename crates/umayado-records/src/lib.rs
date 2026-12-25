@@ -17,6 +17,7 @@ const LABELS_FILE: &str = "labels";
 const LABELS_LOCK: &str = "labels.lock";
 const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
 const TOMBSTONE_PREFIX: &str = ".deleting-";
+const CANCEL_FILE: &str = "cancel";
 
 #[derive(Debug)]
 pub enum LibraryError {
@@ -129,6 +130,13 @@ pub struct Listing {
     pub unreadable: Vec<UnreadableFolder>,
     pub labels: Labels,
     pub labels_rebuilt: bool,
+    pub labels_unreadable: bool,
+}
+
+struct LabelsView {
+    labels: Labels,
+    known: bool,
+    rebuilt: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +154,7 @@ impl Library {
             records,
         };
         library.clean_tombstones();
+        library.clean_cancelled();
         Ok(library)
     }
 
@@ -175,6 +184,40 @@ impl Library {
                     let _ = fs::remove_file(&path);
                 }
                 Err(_) => {}
+            }
+        }
+    }
+
+    fn clean_cancelled(&self) {
+        let Ok(entries) = fs::read_dir(&self.records) else {
+            return;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(TOMBSTONE_PREFIX) {
+                continue;
+            }
+            let Ok(id) = RecordId::parse(&name) else {
+                continue;
+            };
+            let dir = entry.path();
+            let is_dir = fs::symlink_metadata(&dir)
+                .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink());
+            if !is_dir || fs::symlink_metadata(dir.join(CANCEL_FILE)).is_err() {
+                continue;
+            }
+            let tombstone = self.records.join(format!(
+                "{}{}-{}",
+                TOMBSTONE_PREFIX,
+                id.as_str(),
+                std::process::id()
+            ));
+            if fs::rename(&dir, &tombstone).is_ok() {
+                let _ = sync_directory(&self.records);
+                let _ = fs::remove_dir_all(&tombstone);
             }
         }
     }
@@ -212,7 +255,7 @@ impl Library {
         }
     }
 
-    fn keep_damaged_labels(&self, bytes: &[u8]) -> Result<(), LibraryError> {
+    fn keep_damaged_labels(&self, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
         let mut serial = 1_u64;
         loop {
             let path = self.root.join(format!("{LABELS_DAMAGED_PREFIX}{serial}"));
@@ -220,7 +263,7 @@ impl Library {
                 Ok(mut file) => {
                     file.write_all(bytes)?;
                     file.sync_all()?;
-                    return Ok(());
+                    return Ok(path);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     serial = serial.checked_add(1).ok_or_else(|| {
@@ -260,37 +303,77 @@ impl Library {
         Ok(ids)
     }
 
-    fn read_labels_locked(&self) -> Result<(Labels, bool), LibraryError> {
+    fn repair_labels_locked(&self, bytes: &[u8]) -> Result<Labels, LibraryError> {
+        let ids = self.readable_record_label_ids()?;
+        let labels = Labels::rebuilt(ids);
+        let kept = self.keep_damaged_labels(bytes)?;
+        if let Err(error) = self.write_labels_file(&labels) {
+            let _ = fs::remove_file(&kept);
+            return Err(error);
+        }
+        Ok(labels)
+    }
+
+    fn fallback_labels(&self) -> Result<LabelsView, LibraryError> {
+        let ids = self.readable_record_label_ids().unwrap_or_default();
+        Ok(LabelsView {
+            labels: Labels::rebuilt(ids),
+            known: false,
+            rebuilt: false,
+        })
+    }
+
+    fn read_labels_for_change_locked(&self) -> Result<Labels, LibraryError> {
         match self.read_labels_raw()? {
-            LabelsRead::Present(labels) => Ok((labels, false)),
-            LabelsRead::Missing => Ok((Labels::default(), false)),
-            LabelsRead::Damaged(bytes) => {
-                let ids = self.readable_record_label_ids()?;
-                self.keep_damaged_labels(&bytes)?;
-                let labels = Labels::rebuilt(ids);
-                self.write_labels_file(&labels)?;
-                Ok((labels, true))
-            }
+            LabelsRead::Present(labels) => Ok(labels),
+            LabelsRead::Missing => Ok(Labels::default()),
+            LabelsRead::Damaged(bytes) => self.repair_labels_locked(&bytes),
         }
     }
 
-    fn read_labels(&self) -> Result<(Labels, bool), LibraryError> {
-        match self.read_labels_raw()? {
-            LabelsRead::Present(labels) => Ok((labels, false)),
-            LabelsRead::Missing => Ok((Labels::default(), false)),
-            LabelsRead::Damaged(_) => {
-                let _lock = ExclusiveLock::acquire(&self.root.join(LABELS_LOCK))?;
-                let (labels, _) = self.read_labels_locked()?;
-                Ok((labels, true))
+    fn read_labels_view(&self) -> Result<LabelsView, LibraryError> {
+        match self.read_labels_raw() {
+            Ok(LabelsRead::Present(labels)) => Ok(LabelsView {
+                labels,
+                known: true,
+                rebuilt: false,
+            }),
+            Ok(LabelsRead::Missing) => Ok(LabelsView {
+                labels: Labels::default(),
+                known: true,
+                rebuilt: false,
+            }),
+            Ok(LabelsRead::Damaged(_)) => {
+                let _lock = match ExclusiveLock::acquire(&self.root.join(LABELS_LOCK)) {
+                    Ok(lock) => lock,
+                    Err(_) => return self.fallback_labels(),
+                };
+                let raw = match self.read_labels_raw() {
+                    Ok(raw) => raw,
+                    Err(_) => return self.fallback_labels(),
+                };
+                match raw {
+                    LabelsRead::Present(labels) => Ok(LabelsView {
+                        labels,
+                        known: true,
+                        rebuilt: false,
+                    }),
+                    LabelsRead::Missing => Ok(LabelsView {
+                        labels: Labels::default(),
+                        known: true,
+                        rebuilt: false,
+                    }),
+                    LabelsRead::Damaged(bytes) => match self.repair_labels_locked(&bytes) {
+                        Ok(labels) => Ok(LabelsView {
+                            labels,
+                            known: true,
+                            rebuilt: true,
+                        }),
+                        Err(_) => self.fallback_labels(),
+                    },
+                }
             }
-        }
-    }
-
-    fn read_labels_plain(&self) -> Result<Option<Labels>, LibraryError> {
-        match self.read_labels_raw()? {
-            LabelsRead::Present(labels) => Ok(Some(labels)),
-            LabelsRead::Missing => Ok(Some(Labels::default())),
-            LabelsRead::Damaged(_) => Ok(None),
+            Err(_) => self.fallback_labels(),
         }
     }
 
@@ -300,7 +383,7 @@ impl Library {
     }
 
     pub fn labels(&self) -> Result<Labels, LibraryError> {
-        Ok(self.read_labels()?.0)
+        Ok(self.read_labels_view()?.labels)
     }
 
     fn change_labels<T, F>(&self, change: F) -> Result<(T, Labels), LibraryError>
@@ -308,7 +391,7 @@ impl Library {
         F: FnOnce(&mut Labels) -> Result<T, LabelError>,
     {
         let _lock = ExclusiveLock::acquire(&self.root.join(LABELS_LOCK))?;
-        let (mut labels, _) = self.read_labels_locked()?;
+        let mut labels = self.read_labels_for_change_locked()?;
         let value = change(&mut labels)?;
         self.write_labels_file(&labels)?;
         Ok((value, labels))
@@ -336,15 +419,20 @@ impl Library {
 
     pub fn remove_label(&self, id: &LabelId, to: &LabelId) -> Result<Labels, LibraryError> {
         let _lock = ExclusiveLock::acquire(&self.root.join(LABELS_LOCK))?;
-        let (labels, _) = self.read_labels_locked()?;
+        let labels = self.read_labels_for_change_locked()?;
         let mut after = labels.clone();
         after.remove(id, to)?;
-        self.move_records_to_label(id, to)?;
+        self.move_records_to_label(&labels, id, to)?;
         self.write_labels_file(&after)?;
         Ok(after)
     }
 
-    fn move_records_to_label(&self, from: &LabelId, to: &LabelId) -> Result<(), LibraryError> {
+    fn move_records_to_label(
+        &self,
+        labels: &Labels,
+        from: &LabelId,
+        to: &LabelId,
+    ) -> Result<(), LibraryError> {
         let entries = match fs::read_dir(&self.records) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -362,13 +450,14 @@ impl Library {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            self.relabel_record(&id, from, to)?;
+            self.relabel_record(labels, &id, from, to)?;
         }
         Ok(())
     }
 
     fn relabel_record(
         &self,
+        labels: &Labels,
         id: &RecordId,
         from: &LabelId,
         to: &LabelId,
@@ -386,7 +475,7 @@ impl Library {
             Err(ReadError::Io(error)) => return Err(error.into()),
             Err(ReadError::Record(_)) => return Ok(()),
         };
-        if record.label != *from {
+        if labels.resolve(&record.label) != *from {
             return Ok(());
         }
         let mut record = record;
@@ -423,7 +512,7 @@ impl Library {
 
     pub fn load(&self, id: &RecordId) -> Result<Record, LibraryError> {
         let mut record = self.load_record_raw(id)?;
-        let (labels, _) = self.read_labels()?;
+        let labels = self.read_labels_view()?.labels;
         record.label = labels.resolve(&record.label);
         Ok(record)
     }
@@ -443,7 +532,7 @@ impl Library {
         if !metadata.is_dir() {
             return Err(LibraryError::UnsafePath);
         }
-        let (healed_labels, _) = self.read_labels()?;
+        let labels = self.read_labels_view()?.labels;
         let lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK));
         let _lock = match lock {
             Ok(lock) => lock,
@@ -453,11 +542,31 @@ impl Library {
             Err(error) => return Err(error.into()),
         };
         let mut record = self.load_record_raw(id)?;
-        let labels = self.read_labels_plain()?.unwrap_or(healed_labels);
-        record.label = labels.resolve(&record.label);
         change(&mut record);
         write_atomic(&self.record_file(id), record.encode().as_bytes())?;
-        Ok(record)
+        let mut visible = record;
+        visible.label = labels.resolve(&visible.label);
+        Ok(visible)
+    }
+
+    pub fn mark_cancelled(&self, id: &RecordId) -> Result<(), LibraryError> {
+        let dir = self.record_dir(id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Err(LibraryError::UnsafePath),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        write_atomic(&dir.join(CANCEL_FILE), b"1")?;
+        Ok(())
+    }
+
+    pub fn clear_cancelled(&self, id: &RecordId) -> Result<(), LibraryError> {
+        match fs::remove_file(self.record_dir(id).join(CANCEL_FILE)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn delete(&self, id: &RecordId) -> Result<(), LibraryError> {
@@ -497,7 +606,10 @@ impl Library {
     }
 
     pub fn list(&self) -> Result<Listing, LibraryError> {
-        let (labels, labels_rebuilt) = self.read_labels()?;
+        let view = self.read_labels_view()?;
+        let labels = view.labels;
+        let labels_rebuilt = view.rebuilt;
+        let labels_unreadable = !view.known;
         let mut records = Vec::new();
         let mut unreadable = Vec::new();
         let entries = match fs::read_dir(&self.records) {
@@ -508,6 +620,7 @@ impl Library {
                     unreadable,
                     labels,
                     labels_rebuilt,
+                    labels_unreadable,
                 });
             }
             Err(error) => return Err(error.into()),
@@ -516,6 +629,9 @@ impl Library {
             let entry = entry?;
             let folder = entry.file_name().to_string_lossy().into_owned();
             if folder.starts_with(TOMBSTONE_PREFIX) {
+                continue;
+            }
+            if fs::symlink_metadata(entry.path().join(CANCEL_FILE)).is_ok() {
                 continue;
             }
             match entry.file_type() {
@@ -554,6 +670,7 @@ impl Library {
             unreadable,
             labels,
             labels_rebuilt,
+            labels_unreadable,
         })
     }
 }

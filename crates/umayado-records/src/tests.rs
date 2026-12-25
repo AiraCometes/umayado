@@ -690,36 +690,6 @@ fn each_entry_point_recovers_damaged_labels() {
 }
 
 #[test]
-fn labels_io_error_is_an_error_and_rebuilds_nothing() {
-    let (_temp, library) = open_temp();
-    let id = library
-        .create(sample_record("kept", LabelId::new(2)))
-        .expect("create");
-    let labels_path = library.root().join("labels");
-    fs::create_dir(&labels_path).expect("directory blocks labels");
-
-    assert!(matches!(library.list(), Err(LibraryError::Io(_))));
-    assert!(matches!(library.load(&id), Err(LibraryError::Io(_))));
-    assert!(matches!(
-        library.update(&id, |record| record.name = "changed".to_owned()),
-        Err(LibraryError::Io(_))
-    ));
-    assert!(matches!(
-        library.remove_label(&LabelId::new(2), &LabelId::new(1)),
-        Err(LibraryError::Io(_))
-    ));
-    assert!(damaged_label_files(library.root()).is_empty());
-    assert!(labels_path.is_dir());
-    assert_eq!(raw_record(&library, &id).name, "kept");
-
-    fs::remove_dir(&labels_path).expect("remove blocker");
-    let listing = library.list().expect("list after removing blocker");
-    assert!(!listing.labels_rebuilt);
-    assert_eq!(listing.records.len(), 1);
-    assert_eq!(listing.records[0].record.label, LabelId::new(2));
-}
-
-#[test]
 fn writes_replace_a_leftover_temporary_file() {
     let (_temp, library) = open_temp();
     let id = library
@@ -1224,4 +1194,153 @@ fn killed_child_keeps_every_acknowledged_update() {
             "trial {trial}: more than one temporary file in the data root"
         );
     }
+}
+
+#[test]
+fn labels_io_error_still_lists_records_and_preserves_their_labels() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_record("kept", LabelId::new(2)))
+        .expect("create");
+    let labels_path = library.root().join("labels");
+    fs::create_dir(&labels_path).expect("directory blocks labels");
+
+    let listing = library.list().expect("list with unreadable labels");
+    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.records[0].record.label, LabelId::new(2));
+    assert_eq!(
+        library
+            .load(&id)
+            .expect("load with unreadable labels")
+            .label,
+        LabelId::new(2)
+    );
+    let updated = library
+        .update(&id, |record| record.name = "changed".to_owned())
+        .expect("update with unreadable labels");
+    assert_eq!(updated.name, "changed");
+    assert_eq!(updated.label, LabelId::new(2));
+    let raw = raw_record(&library, &id);
+    assert_eq!(raw.name, "changed");
+    assert_eq!(raw.label, LabelId::new(2));
+    library
+        .create(sample_record("new", LabelId::new(1)))
+        .expect("create with unreadable labels");
+    assert!(matches!(
+        library.remove_label(&LabelId::new(2), &LabelId::new(1)),
+        Err(LibraryError::Io(_))
+    ));
+    assert!(damaged_label_files(library.root()).is_empty());
+    assert!(labels_path.is_dir());
+
+    fs::remove_dir(&labels_path).expect("remove blocker");
+    let listing = library.list().expect("list after removing blocker");
+    assert!(!listing.labels_rebuilt);
+    assert_eq!(listing.records.len(), 2);
+    assert_eq!(
+        library.load(&id).expect("load after").label,
+        LabelId::new(2)
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn labels_held_by_another_process_do_not_hide_records_and_return_afterwards() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_temp, library) = open_temp();
+    let (added, labels) = library.add_label("確認中").expect("add label");
+    let id = library
+        .create(sample_record("kept", added))
+        .expect("create record");
+    let labels_path = library.root().join("labels");
+    let before = fs::read(&labels_path).expect("labels before");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&labels_path)
+        .expect("hold labels");
+    let listing = library.list().expect("list while labels are held");
+    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.records[0].record.label, added);
+    let updated = library
+        .update(&id, |record| record.name = "changed".to_owned())
+        .expect("update while labels are held");
+    assert_eq!(updated.name, "changed");
+    assert_eq!(raw_record(&library, &id).label, added);
+    library
+        .create(sample_record("new", LabelId::new(1)))
+        .expect("create while labels are held");
+    drop(held);
+
+    let listing = library.list().expect("list after labels are released");
+    assert_eq!(listing.records.len(), 2);
+    assert_eq!(listing.labels, labels);
+    assert_eq!(listing.labels.name_of(&added), "確認中");
+    assert_eq!(fs::read(&labels_path).expect("labels unchanged"), before);
+}
+
+#[test]
+#[cfg(windows)]
+fn damaged_read_only_labels_are_not_overwritten_and_records_stay_visible() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_record("kept", LabelId::new(1)))
+        .expect("create");
+    let record_path = library
+        .root()
+        .join("records")
+        .join(id.as_str())
+        .join("record");
+    let before_record = fs::read(&record_path).expect("record before");
+    let labels = library.root().join("labels");
+    fs::write(&labels, [0xff]).expect("damage labels");
+    let permissions = fs::metadata(&labels)
+        .expect("labels metadata")
+        .permissions();
+    let mut read_only = permissions.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&labels, read_only).expect("make labels read only");
+
+    let result = library.list();
+    let after_labels = fs::read(&labels).expect("labels after");
+    fs::set_permissions(&labels, permissions).expect("restore labels permissions");
+    assert_eq!(after_labels, [0xff]);
+    assert_eq!(fs::read(&record_path).expect("record after"), before_record);
+    let listing = result.expect("list with damaged read-only labels");
+    assert_eq!(listing.records.len(), 1);
+    assert!(!listing.labels_rebuilt);
+    assert_eq!(listing.records[0].record.label, LabelId::new(1));
+    let updated = library
+        .update(&id, |record| record.name = "changed".to_owned())
+        .expect("update with damaged read-only labels");
+    assert_eq!(updated.name, "changed");
+    assert_eq!(raw_record(&library, &id).label, LabelId::new(1));
+    library
+        .create(sample_record("new", LabelId::new(1)))
+        .expect("create with damaged read-only labels");
+}
+
+#[test]
+fn deleting_the_first_label_moves_records_with_unknown_labels_to_the_chosen_target() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_record("orphan", LabelId::new(999)))
+        .expect("create");
+    assert_eq!(
+        library.list().expect("list before").records[0].record.label,
+        LabelId::new(1)
+    );
+    library
+        .remove_label(&LabelId::new(1), &LabelId::new(3))
+        .expect("remove first label");
+    assert_eq!(raw_record(&library, &id).label, LabelId::new(3));
+    assert_eq!(
+        library.load(&id).expect("load after").label,
+        LabelId::new(3)
+    );
+    assert_eq!(
+        library.list().expect("list after").records[0].record.label,
+        LabelId::new(3)
+    );
 }
