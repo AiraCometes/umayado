@@ -4299,3 +4299,31 @@ fn a_failed_end_holds_the_queue_once_and_release_starts_the_next_without_clearin
         SessionStatus::Done { .. }
     ));
 }
+
+#[test]
+fn a_refusal_during_cancel_is_kept_as_failed_when_the_app_closes_before_exit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "refused.wav");
+
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().unwrap().clone();
+    let job = job_of_session(&state, &id).unwrap();
+    state.cancel_session(&id);
+    state.worker_event(
+        job,
+        WorkerEvent::Refused("出力ファイルが既にあります。".to_owned()),
+    );
+    state.on_window_close();
+
+    let reopened = open_library(&root);
+    let kept = reopened.load(&id).expect("refused session was deleted");
+    assert!(matches!(
+        kept.status,
+        SessionStatus::Failed {
+            failure: Failure::Refused(ref reason),
+            ..
+        } if reason == "出力ファイルが既にあります。"
+    ));
+}

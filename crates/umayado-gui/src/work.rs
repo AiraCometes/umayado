@@ -363,7 +363,7 @@ impl UiState {
         self.sync_shelf_focus();
     }
 
-    fn save_final(
+    pub(crate) fn save_final(
         &mut self,
         session: &SessionId,
         outcome: &Outcome,

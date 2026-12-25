@@ -372,18 +372,35 @@ impl Jobs {
         job.ending.get_or_insert(ending);
     }
 
+    fn outcome_without_code(job: &Job) -> Option<Outcome> {
+        match &job.ending {
+            Some(Ending::Finished(summary)) => Some(Outcome::Done(*summary)),
+            Some(Ending::Refused(reason)) => {
+                Some(Outcome::Failed(Failure::Refused(reason.clone())))
+            }
+            _ if matches!(job.phase, Phase::Cancelling { .. }) => Some(Outcome::Discarded),
+            _ => None,
+        }
+    }
+
+    /// The outcome a worker exit would give this job now, when it does not
+    /// depend on the exit code. `None` means closing saves its progress.
+    #[must_use]
+    pub fn closing_outcome(&self, id: JobId) -> Option<Outcome> {
+        Self::outcome_without_code(self.job(id)?)
+    }
+
     pub fn exited(&mut self, id: JobId, code: Option<i32>) -> Vec<Effect> {
         let Some(at) = self.running.iter().position(|job| job.id == id) else {
             return Vec::new();
         };
         let job = self.running[at].clone();
-        let cancelled = matches!(job.phase, Phase::Cancelling { .. });
-        let outcome = match job.ending {
-            Some(Ending::Finished(summary)) => Outcome::Done(summary),
-            Some(Ending::Refused(reason)) => Outcome::Failed(Failure::Refused(reason)),
-            _ if cancelled => Outcome::Discarded,
-            Some(Ending::Paused) => Outcome::Paused,
-            Some(Ending::Cancelled) | None => Outcome::Failed(Failure::Crashed { code }),
+        let outcome = match Self::outcome_without_code(&job) {
+            Some(outcome) => outcome,
+            None => match job.ending {
+                Some(Ending::Paused) => Outcome::Paused,
+                _ => Outcome::Failed(Failure::Crashed { code }),
+            },
         };
         let end = Effect::SaveEnd {
             session: job.session,

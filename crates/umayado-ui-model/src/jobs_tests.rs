@@ -428,6 +428,26 @@ fn two_jobs_ending_together_start_two_and_save_each_first() {
 }
 
 #[test]
+fn closing_keeps_a_refusal_or_finish_over_cancel_and_discards_an_unfinished_cancel() {
+    let (one, two) = (sid(1), sid(2));
+    let mut jobs = Jobs::reopened(Limit::new(2).unwrap(), vec![one.clone(), two.clone()]);
+    jobs.release();
+    jobs.cancel(&one);
+    assert_eq!(jobs.closing_outcome(JobId(1)), Some(Outcome::Discarded));
+    jobs.hear(JobId(1), &WorkerEvent::Refused("理由".to_owned()));
+    assert_eq!(
+        jobs.closing_outcome(JobId(1)),
+        Some(Outcome::Failed(Failure::Refused("理由".to_owned())))
+    );
+    jobs.cancel(&two);
+    jobs.hear(JobId(2), &WorkerEvent::Finished(summary()));
+    assert_eq!(
+        jobs.closing_outcome(JobId(2)),
+        Some(Outcome::Done(summary()))
+    );
+}
+
+#[test]
 fn a_late_deadline_of_an_old_job_touches_nothing() {
     let (one, two) = (sid(1), sid(2));
     let mut jobs = Jobs::reopened(Limit::default(), vec![one.clone()]);

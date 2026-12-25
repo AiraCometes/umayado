@@ -17,9 +17,7 @@ use rune::{
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
 use umayado_ui_model::eta::ProgressSnapshot;
-use umayado_ui_model::jobs::{
-    Ending, Failure, JobId, Jobs, Outcome, Phase, Standing, Stop, restore,
-};
+use umayado_ui_model::jobs::{Failure, JobId, Jobs, Outcome, Phase, Standing, Stop, restore};
 use umayado_ui_model::layout::{
     FontConfig, FontMetricsKey, LabelStyle, LayoutMetrics, RowLook, STRIP_HEIGHT_PX, ViewPreset,
 };
@@ -2512,44 +2510,32 @@ impl UiState {
             return;
         }
         self.closed = true;
-        let running: Vec<(SessionId, Phase, Option<Ending>)> = self
+        let running: Vec<(SessionId, Option<Outcome>)> = self
             .jobs
             .running()
             .iter()
-            .map(|job| (job.session.clone(), job.phase, job.ending().cloned()))
+            .map(|job| (job.session.clone(), self.jobs.closing_outcome(job.id)))
             .collect();
         let now = Instant::now();
-        let now_ms_value = self.instant_ms(now);
         let open_id = self.open_session_id().cloned();
         let mut skip_reading_place = None;
-        for (session, phase, ending) in &running {
-            if let Some(Ending::Finished(summary)) = ending {
-                self.sessions.clear_cancelled(session);
-                if let Some(live) = self.live.get_mut(session) {
-                    let outcome = Outcome::Done(*summary);
-                    if let Some(status) = live.status_after(&outcome) {
-                        live.mark_saved(now_ms_value);
-                        self.sessions.enqueue(
-                            session.clone(),
-                            SessionEdit::Final {
-                                status,
-                                length: Some(summary.length),
-                                edited: now_ms(),
-                                unseen: Some(open_id.as_ref() != Some(session)),
-                            },
-                        );
+        for (session, outcome) in &running {
+            match outcome {
+                Some(Outcome::Done(_) | Outcome::Failed(_)) => {
+                    self.sessions.clear_cancelled(session);
+                    if let Some(outcome) = outcome {
+                        let view_matches = open_id.as_ref() == Some(session);
+                        self.save_final(session, outcome, now, view_matches);
                     }
                 }
-                continue;
-            }
-            if matches!(phase, Phase::Cancelling { .. }) {
-                self.sessions.mark_cancelled(session);
-                if open_id.as_ref() == Some(session) {
-                    skip_reading_place = Some(session.clone());
+                Some(Outcome::Discarded) => {
+                    self.sessions.mark_cancelled(session);
+                    if open_id.as_ref() == Some(session) {
+                        skip_reading_place = Some(session.clone());
+                    }
                 }
-                continue;
+                Some(Outcome::Paused) | None => self.save_progress_now(session, now),
             }
-            self.save_progress_now(session, now);
         }
         let id = self.open_session_id().cloned();
         if skip_reading_place.as_ref() != id.as_ref() {
