@@ -1,3 +1,5 @@
 # Keep TOML and gitattributes files LF across platforms so taplo fmt --check matches on Windows and Linux.
 *.toml text eol=lf
 .gitattributes text eol=lf
+# A library written by the shipped app. Its checksums cover the exact bytes.
+crates/umayado-sessions/tests/fixtures/shipped-library/** -text
