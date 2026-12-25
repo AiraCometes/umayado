@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::bridge::FromWorker;
+use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use umayado_core::SamplePos;
 use umayado_ui_model::eta::Progress;
@@ -5216,4 +5217,384 @@ fn redoing_a_session_does_not_number_it_against_itself() {
     assert_eq!(state.open_session_id(), Some(&id));
     state.flush_sessions();
     assert_eq!(load_session(&root, &id).name, "会議");
+}
+
+#[derive(Clone, Debug)]
+enum GuiAction {
+    Open(usize),
+    Resume(usize),
+    ReplayStart(usize),
+    HearRow(usize, u64),
+    EndReplay(usize),
+    Pause(usize),
+    Cancel(usize),
+    Finish(usize),
+    Play,
+    StartNew,
+}
+
+fn any_gui_actions() -> impl Strategy<Value = (u8, Vec<GuiAction>)> {
+    let action = prop_oneof![
+        4 => (0..5_usize).prop_map(GuiAction::Open),
+        3 => (0..5_usize).prop_map(GuiAction::Resume),
+        2 => (0..5_usize).prop_map(GuiAction::ReplayStart),
+        4 => ((0..5_usize), (0..2_u64)).prop_map(|(slot, row)| GuiAction::HearRow(slot, row)),
+        2 => (0..5_usize).prop_map(GuiAction::EndReplay),
+        3 => (0..5_usize).prop_map(GuiAction::Pause),
+        2 => (0..5_usize).prop_map(GuiAction::Cancel),
+        3 => (0..5_usize).prop_map(GuiAction::Finish),
+        2 => Just(GuiAction::Play),
+        2 => Just(GuiAction::StartNew),
+    ];
+    (1..=2_u8, prop::collection::vec(action, 0..=16))
+}
+
+struct ProptestSlot {
+    id: SessionId,
+    rows: Vec<(u64, u64, String)>,
+    job: Option<JobId>,
+    replay_started: bool,
+    replay_ended: bool,
+    heard_rows: Vec<u64>,
+}
+
+fn seed_proptest_sessions(root: &Path, dir: &Path) -> Vec<Option<ProptestSlot>> {
+    let library = open_library(root);
+    let seeds: [(&str, SessionStatus, [&str; 2], u64); 3] = [
+        (
+            "A",
+            SessionStatus::Interrupted {
+                reached: SamplePos::new(32_000),
+                settled: SamplePos::ZERO,
+            },
+            ["A前", "A後"],
+            10,
+        ),
+        (
+            "B",
+            SessionStatus::Interrupted {
+                reached: SamplePos::new(32_000),
+                settled: SamplePos::ZERO,
+            },
+            ["B前", "B後"],
+            20,
+        ),
+        (
+            "C",
+            SessionStatus::Done {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            },
+            ["C前", "C後"],
+            30,
+        ),
+    ];
+    let mut slots = Vec::new();
+    for (name, status, texts, edited) in seeds {
+        let audio = write_audio(dir, &format!("{name}.wav"));
+        let mut session = stored_session(status, &audio, dir, edited);
+        session.output = dir
+            .join(format!("{name}.txt"))
+            .to_string_lossy()
+            .into_owned();
+        session.length = Some(SamplePos::new(64_000));
+        let id = library.create(session).unwrap();
+        let mut fixture = JournalFixture::new();
+        fixture.region(0, 0, 16_000, texts[0]);
+        fixture.region(1, 16_000, 32_000, texts[1]);
+        fixture.ending(2, 32_000);
+        fixture.write(&library.journal_path(&id));
+        let rows = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let start = index as u64 * 16_000;
+                (start, start + 16_000, (*text).to_owned())
+            })
+            .collect();
+        slots.push(Some(ProptestSlot {
+            id,
+            rows,
+            job: None,
+            replay_started: false,
+            replay_ended: false,
+            heard_rows: Vec::new(),
+        }));
+    }
+    slots.push(None);
+    slots.push(None);
+    slots
+}
+
+fn sync_slot_job(slot: &mut ProptestSlot, state: &UiState) {
+    let job = job_of_session(state, &slot.id);
+    if slot.job != job {
+        slot.job = job;
+        slot.replay_started = false;
+        slot.replay_ended = false;
+        slot.heard_rows.clear();
+    }
+}
+
+fn check_queue_invariants(state: &UiState, at_once: u8) {
+    let running: Vec<SessionId> = state
+        .jobs
+        .running()
+        .iter()
+        .map(|job| job.session.clone())
+        .collect();
+    let waiting = state.jobs.waiting().to_vec();
+    let mut seen: Vec<SessionId> = Vec::new();
+    for id in running.iter().chain(waiting.iter()) {
+        assert!(!seen.contains(id), "session appears twice: {id:?}");
+        seen.push(id.clone());
+    }
+    assert!(
+        running.len() <= usize::from(at_once),
+        "running {} exceeds at_once {at_once}",
+        running.len()
+    );
+    assert!(running.len() <= state.settings.job.at_once.get());
+}
+
+fn check_open_rows(state: &UiState, slots: &[Option<ProptestSlot>]) {
+    let Some(open) = state.open_session_id() else {
+        return;
+    };
+    let Some(slot) = slots.iter().flatten().find(|slot| &slot.id == open) else {
+        return;
+    };
+    assert!(
+        state.transcript().rows().len() >= slot.rows.len(),
+        "open session shows {} rows, saved {}",
+        state.transcript().rows().len(),
+        slot.rows.len()
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn gui_action_sequences_preserve_rows_playback_and_queue_rules(
+        (at_once, actions) in any_gui_actions()
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let mut state = state_at(&root);
+        let _fake = state.enable_fake_audio();
+        state.install_demo_models(demo_data::demo_catalog());
+        state.set_at_once(Limit::new(at_once).unwrap());
+        let mut slots = seed_proptest_sessions(&root, temp.path());
+        let new_audios: Vec<PathBuf> = (0..4)
+            .map(|index| write_audio(temp.path(), &format!("new{index}.wav")))
+            .collect();
+        let mut next_new_audio = 0_usize;
+
+        for action in actions {
+            let before_open = state.open_session_id().cloned();
+            let before_running: Vec<SessionId> = state
+                .jobs
+                .running()
+                .iter()
+                .map(|job| job.session.clone())
+                .collect();
+            let before_waiting = state.jobs.waiting().to_vec();
+            match action {
+                GuiAction::Open(index) => {
+                    if let Some(slot) = slots.get(index).and_then(|slot| slot.as_ref()) {
+                        let id = slot.id.clone();
+                        let switching = before_open.as_ref() != Some(&id);
+                        state.open_session(&id);
+                        assert_eq!(state.open_session_id(), Some(&id));
+                        if switching {
+                            assert!(
+                                !state.listening.is_playing(),
+                                "switching away from a session kept playback running"
+                            );
+                        }
+                    }
+                }
+                GuiAction::Resume(index) => {
+                    if let Some(slot) = slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                        state.resume_session(&slot.id);
+                        sync_slot_job(slot, &state);
+                    }
+                }
+                GuiAction::ReplayStart(index) => {
+                    if let Some(slot) = slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                        sync_slot_job(slot, &state);
+                        if let Some(job) = slot.job {
+                            state.worker_event(
+                                job,
+                                WorkerEvent::Progress(Progress {
+                                    decoded: SamplePos::ZERO,
+                                    total: Some(SamplePos::new(64_000)),
+                                    replayed: true,
+                                }),
+                            );
+                            slot.replay_started = true;
+                        }
+                    }
+                }
+                GuiAction::HearRow(index, row) => {
+                    if let Some(slot) = slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                        sync_slot_job(slot, &state);
+                        let row_index = usize::try_from(row).unwrap_or(usize::MAX);
+                        if let Some(job) = slot.job
+                            && row_index < slot.rows.len()
+                            && !slot.heard_rows.contains(&row)
+                        {
+                            let (start, end, text) = slot.rows[row_index].clone();
+                            state.worker_event(job, region_heard(start, end, &text));
+                            slot.heard_rows.push(row);
+                        }
+                    }
+                }
+                GuiAction::EndReplay(index) => {
+                    if let Some(slot) = slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                        sync_slot_job(slot, &state);
+                        if let Some(job) = slot.job
+                            && slot.heard_rows.len() == slot.rows.len()
+                        {
+                            state.worker_event(
+                                job,
+                                WorkerEvent::Progress(Progress {
+                                    decoded: SamplePos::new(32_000),
+                                    total: Some(SamplePos::new(64_000)),
+                                    replayed: false,
+                                }),
+                            );
+                            slot.replay_ended = true;
+                        }
+                    }
+                }
+                GuiAction::Pause(index) => {
+                    let next_waiting = before_waiting.first().cloned();
+                    let was_running = slots
+                        .get(index)
+                        .and_then(|slot| slot.as_ref())
+                        .is_some_and(|slot| before_running.contains(&slot.id));
+                    if let Some(slot) = slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                        sync_slot_job(slot, &state);
+                        if let Some(job) = slot.job {
+                            let id = slot.id.clone();
+                            state.pause_session(&id);
+                            state.worker_event(job, WorkerEvent::Paused);
+                            state.worker_exited(job, Some(0));
+                            slot.job = None;
+                            slot.heard_rows.clear();
+                            slot.replay_started = false;
+                            slot.replay_ended = false;
+                            if was_running {
+                                assert!(
+                                    !state.jobs.running().iter().any(|job| job.session == id),
+                                    "a paused session stayed running"
+                                );
+                                assert!(
+                                    !state.jobs.waiting().contains(&id),
+                                    "a paused session stayed queued"
+                                );
+                                if let Some(next) = next_waiting {
+                                    assert!(
+                                        state.jobs.running().iter().any(|job| job.session == next),
+                                        "the next waiting session did not start after pause"
+                                    );
+                                    assert!(!state.jobs.waiting().contains(&next));
+                                }
+                            }
+                        }
+                    }
+                }
+                GuiAction::Cancel(index) => {
+                    let next_waiting = before_waiting.first().cloned();
+                    let running_before = slots
+                        .get(index)
+                        .and_then(|slot| slot.as_ref())
+                        .is_some_and(|slot| before_running.contains(&slot.id));
+                    if let Some(slot) = slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                        sync_slot_job(slot, &state);
+                        if let Some(job) = slot.job {
+                            let id = slot.id.clone();
+                            state.cancel_session(&id);
+                            state.worker_event(job, WorkerEvent::Cancelled);
+                            state.worker_exited(job, Some(0));
+                            slots[index] = None;
+                            if running_before && let Some(next) = next_waiting {
+                                assert!(
+                                    state.jobs.running().iter().any(|job| job.session == next),
+                                    "the next waiting session did not start after cancel"
+                                );
+                            }
+                        }
+                    }
+                }
+                GuiAction::Finish(index) => {
+                    let next_waiting = before_waiting.first().cloned();
+                    let was_running = slots
+                        .get(index)
+                        .and_then(|slot| slot.as_ref())
+                        .is_some_and(|slot| before_running.contains(&slot.id));
+                    if let Some(slot) = slots.get_mut(index).and_then(|slot| slot.as_mut()) {
+                        sync_slot_job(slot, &state);
+                        if let Some(job) = slot.job
+                            && (slot.rows.is_empty()
+                                || slot.heard_rows.len() == slot.rows.len())
+                        {
+                            let lines = slot.rows.len() as u64;
+                            state.worker_event(
+                                job,
+                                WorkerEvent::Finished(Summary {
+                                    lines,
+                                    length: SamplePos::new(lines * 16_000),
+                                    skipped: None,
+                                }),
+                            );
+                            state.worker_exited(job, Some(0));
+                            slot.job = None;
+                            slot.heard_rows.clear();
+                            slot.replay_started = false;
+                            slot.replay_ended = false;
+                            if was_running && let Some(next) = next_waiting {
+                                assert!(
+                                    state.jobs.running().iter().any(|job| job.session == next),
+                                    "the next waiting session did not start after finish"
+                                );
+                            }
+                        }
+                    }
+                }
+                GuiAction::Play => {
+                    if let Some(row) = state.transcript().rows().first().cloned() {
+                        state.play_from_row(row.id, row.span.start());
+                        assert!(state.listening.is_playing(), "playing an open row did not start");
+                    }
+                }
+                GuiAction::StartNew => {
+                    if let Some(index) = slots.iter().position(Option::is_none) {
+                        let audio = new_audios[next_new_audio % new_audios.len()].clone();
+                        next_new_audio += 1;
+                        start_demo_job(&mut state, &audio);
+                        assert!(!state.listening.is_playing());
+                        let id = state.open_session_id().cloned().unwrap();
+                        slots[index] = Some(ProptestSlot {
+                            id,
+                            rows: Vec::new(),
+                            job: None,
+                            replay_started: false,
+                            replay_ended: false,
+                            heard_rows: Vec::new(),
+                        });
+                    }
+                }
+            }
+            check_queue_invariants(&state, at_once);
+            check_open_rows(&state, &slots);
+        }
+    }
 }

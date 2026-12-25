@@ -303,6 +303,184 @@ fn any_split_of_the_same_events_gives_the_same_rows() {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ReplayOp {
+    ReplayProgress,
+    Heard(usize),
+    TurnsSettled,
+    Paused,
+    Cancelled,
+    Refused,
+}
+
+fn replay_op(total: usize) -> impl Strategy<Value = ReplayOp> {
+    prop_oneof![
+        4 => (0..total).prop_map(ReplayOp::Heard),
+        1 => Just(ReplayOp::ReplayProgress),
+        1 => Just(ReplayOp::TurnsSettled),
+        1 => Just(ReplayOp::Paused),
+        1 => Just(ReplayOp::Cancelled),
+        1 => Just(ReplayOp::Refused),
+    ]
+}
+
+fn replay_tail_op(total: usize) -> impl Strategy<Value = ReplayOp> {
+    prop_oneof![
+        4 => (0..total).prop_map(ReplayOp::Heard),
+        1 => Just(ReplayOp::TurnsSettled),
+    ]
+}
+
+fn any_replay_script() -> impl Strategy<Value = (usize, usize, Vec<ReplayOp>, u8, Vec<ReplayOp>)> {
+    (1..=4_usize, 0..=3_usize).prop_flat_map(|(saved_count, new_count)| {
+        let total = saved_count + new_count;
+        (
+            prop::collection::vec(replay_op(total), 0..=10),
+            0..6_u8,
+            prop::collection::vec(replay_tail_op(total), 0..=5),
+        )
+            .prop_map(move |(pre, ending, after)| (saved_count, new_count, pre, ending, after))
+    })
+}
+
+fn replay_event(op: &ReplayOp) -> WorkerEvent {
+    match op {
+        ReplayOp::ReplayProgress => progress(true),
+        ReplayOp::Heard(index) => heard(u64::try_from(*index).expect("small row index")),
+        ReplayOp::TurnsSettled => WorkerEvent::TurnsSettled(SettledTurns {
+            turns: Vec::new(),
+            watermark: SamplePos::ZERO,
+        }),
+        ReplayOp::Paused => WorkerEvent::Paused,
+        ReplayOp::Cancelled => WorkerEvent::Cancelled,
+        ReplayOp::Refused => WorkerEvent::Refused("理由".to_owned()),
+    }
+}
+
+fn expected_heard_rows(heard: &[usize]) -> Vec<String> {
+    heard.iter().map(|index| format!("発話{index}")).collect()
+}
+
+fn row_texts(projection: &TranscriptProjection) -> Vec<String> {
+    projection
+        .rows()
+        .iter()
+        .map(|row| row.text.clone())
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn replay_scripts_keep_saved_rows_and_never_duplicate_heard_rows(
+        script in any_replay_script()
+    ) {
+        let (saved_count, _new_count, raw_pre, ending, raw_after) = script;
+        let saved = session(SessionStatus::Interrupted {
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+        });
+        let mut saved_projection = TranscriptProjection::new(Mode::Plain);
+        saved_projection.ingest(
+            (0..saved_count)
+                .map(|index| {
+                    heard(u64::try_from(index).expect("small row index"))
+                        .into_fact()
+                        .expect("heard event is a fact")
+                })
+                .collect::<Vec<Fact>>(),
+        );
+        let saved_rows = saved_projection.rows().to_vec();
+        let mut live = Live::start(&saved, saved_projection, 0);
+        let mut heard_indices: Vec<usize> = Vec::new();
+        let mut seen = Vec::new();
+        let mut now = 0_u64;
+        let mut pre = Vec::new();
+        for op in raw_pre {
+            if let ReplayOp::Heard(index) = op {
+                if seen.contains(&index) {
+                    continue;
+                }
+                seen.push(index);
+            }
+            pre.push(op);
+        }
+        for index in 0..saved_count {
+            if !seen.contains(&index) {
+                seen.push(index);
+                pre.push(ReplayOp::Heard(index));
+            }
+        }
+        for op in pre {
+            if let ReplayOp::Heard(index) = op {
+                heard_indices.push(index);
+            }
+            live.hear(vec![replay_event(&op)], now);
+            now += 10;
+            prop_assert_eq!(live.transcript().rows(), saved_rows.as_slice());
+        }
+        match ending {
+            0 => {
+                live.hear(vec![progress(false)], now);
+                prop_assert_eq!(row_texts(live.transcript()), expected_heard_rows(&heard_indices));
+                for op in raw_after {
+                    if let ReplayOp::Heard(index) = op {
+                        if seen.contains(&index) {
+                            continue;
+                        }
+                        seen.push(index);
+                        heard_indices.push(index);
+                    }
+                    live.hear(vec![replay_event(&op)], now);
+                    now += 10;
+                    prop_assert_eq!(
+                        row_texts(live.transcript()),
+                        expected_heard_rows(&heard_indices)
+                    );
+                }
+                let transcript = live
+                    .into_transcript()
+                    .expect("a finished replay hands its rows out");
+                prop_assert_eq!(row_texts(&transcript), expected_heard_rows(&heard_indices));
+            }
+            1 => {
+                live.hear(
+                    vec![WorkerEvent::Finished(Summary {
+                        lines: u64::try_from(heard_indices.len()).expect("small count"),
+                        length: SamplePos::new(32_000),
+                        skipped: None,
+                    })],
+                    now,
+                );
+                prop_assert_eq!(row_texts(live.transcript()), expected_heard_rows(&heard_indices));
+                let transcript = live
+                    .into_transcript()
+                    .expect("a finished replay hands its rows out");
+                prop_assert_eq!(row_texts(&transcript), expected_heard_rows(&heard_indices));
+            }
+            2..=4 => {
+                let stop = match ending {
+                    2 => WorkerEvent::Paused,
+                    3 => WorkerEvent::Cancelled,
+                    _ => WorkerEvent::Refused("理由".to_owned()),
+                };
+                live.hear(vec![stop], now);
+                prop_assert_eq!(live.transcript().rows(), saved_rows.as_slice());
+                prop_assert!(live.into_transcript().is_none());
+            }
+            _ => {
+                prop_assert_eq!(live.transcript().rows(), saved_rows.as_slice());
+                prop_assert!(live.into_transcript().is_none());
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(crate::test_config())]
 
