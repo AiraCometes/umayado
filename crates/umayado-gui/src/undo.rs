@@ -1,0 +1,204 @@
+use rune::{Color, Cursor, El, TextStyle, Tx, el, row, text};
+use umayado_ui_model::shelf::UndoAction;
+use umayado_ui_model::theme::ResolvedTheme;
+
+use super::*;
+
+pub(crate) struct UndoNote {
+    pub(crate) message: String,
+    pub(crate) action: UndoAction,
+    pub(crate) deadline: Instant,
+}
+
+pub(crate) fn note_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
+    let note = s.undo_note.as_ref()?;
+    let t = resolved.tokens;
+    Some(
+        row()
+            .key("undo-note")
+            .role("status")
+            .pin(Some(8.0), None, Some(8.0), Some(8.0))
+            .max_w(330.0)
+            .h(34.0)
+            .pl(11.0)
+            .pr(5.0)
+            .gap(8.0)
+            .items_center()
+            .fill(color(t.bg_elevated))
+            .border(1.0, color(t.border_strong))
+            .radius(4.0)
+            .child(
+                text(note.message.clone())
+                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                    .color(color(t.ink_primary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_fade(),
+            )
+            .child(
+                el().key("undo-action")
+                    .role("button")
+                    .label("元に戻す")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .h(24.0)
+                    .px(7.0)
+                    .center()
+                    .radius(3.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(color(t.hover_surface()))
+                    .press_fill(color(t.press_surface()))
+                    .focus_ring(2.0, -2.0, color(t.focus_ring))
+                    .on_press(|state: &mut UiState, tx: &mut Tx| state.apply_undo(tx))
+                    .child(
+                        text("元に戻す")
+                            .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                            .color(color(t.accent_primary)),
+                    ),
+            ),
+    )
+}
+
+impl UiState {
+    fn set_undo_note(&mut self, message: &str, action: UndoAction) {
+        self.undo_note = Some(UndoNote {
+            message: message.to_owned(),
+            action,
+            deadline: Instant::now() + Duration::from_secs(8),
+        });
+    }
+
+    pub(crate) fn archive_record(&mut self, id: &RecordId) {
+        if self.record_running(id) {
+            return;
+        }
+        match self.records.update_now(id, |record| record.archived = true) {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                self.set_undo_note(
+                    "アーカイブしました",
+                    UndoAction::Archive {
+                        id: id.clone(),
+                        archived: false,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn unarchive_record(&mut self, id: &RecordId) {
+        match self
+            .records
+            .update_now(id, |record| record.archived = false)
+        {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                self.set_undo_note(
+                    "アーカイブから戻しました",
+                    UndoAction::Archive {
+                        id: id.clone(),
+                        archived: true,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn apply_undo(&mut self, tx: &mut Tx) {
+        let Some(note) = self.undo_note.take() else {
+            return;
+        };
+        match note.action {
+            UndoAction::Archive { id, archived } => {
+                match self
+                    .records
+                    .update_now(&id, |record| record.archived = archived)
+                {
+                    Err(error) => self.transient_error = Some(error),
+                    Ok(_) => {
+                        self.bump_shelf();
+                        self.flow.invalidate_rest();
+                        self.sync_shelf_focus();
+                        self.focus_record_list(tx);
+                    }
+                }
+            }
+            UndoAction::Label { id, previous } => {
+                if self.records.labels().contains(&previous) {
+                    match self
+                        .records
+                        .update_now(&id, |record| record.label = previous)
+                    {
+                        Err(error) => self.transient_error = Some(error),
+                        Ok(_) => {
+                            self.bump_shelf();
+                            self.flow.invalidate_rest();
+                            self.sync_shelf_focus();
+                            self.focus_record_list(tx);
+                        }
+                    }
+                }
+            }
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn set_record_label(&mut self, id: &RecordId, label: LabelId) {
+        let old = self
+            .records
+            .records()
+            .iter()
+            .find(|stored| &stored.id == id)
+            .map(|stored| stored.record.label);
+        if old == Some(label) {
+            return;
+        }
+        let was_visible = self.shelf_view_cached().shown.contains(id);
+        let old_exists = old.is_some_and(|old| self.records.labels().contains(&old));
+        let new_name = self.records.labels().name_of(&label).to_owned();
+        match self.records.update_now(id, |record| record.label = label) {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                let still_visible = self.shelf_view_cached().shown.contains(id);
+                if was_visible
+                    && !still_visible
+                    && let Some(previous) = old
+                    && old_exists
+                {
+                    self.set_undo_note(
+                        &format!("ラベルを「{new_name}」にしました"),
+                        UndoAction::Label {
+                            id: id.clone(),
+                            previous,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn poll_undo_note(&mut self, tx: &mut Tx) -> bool {
+        if let Some(note) = &self.undo_note {
+            let wall_now = Instant::now();
+            let remaining = note.deadline.saturating_duration_since(wall_now);
+            if remaining.is_zero() {
+                self.undo_note = None;
+                true
+            } else {
+                tx.wake_after(remaining);
+                false
+            }
+        } else {
+            false
+        }
+    }
+}
