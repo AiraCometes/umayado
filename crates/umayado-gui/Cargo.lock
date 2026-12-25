@@ -1525,6 +1525,7 @@ name = "umayado-records"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "umayado",
  "umayado-ui-model",
 ]
 
