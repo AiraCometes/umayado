@@ -39,8 +39,8 @@ pub enum Refusal {
     /// A record's kept journal belongs to different input, model, or run
     /// conditions.
     RecordConditionsChanged,
-    /// A record's kept journal is damaged or does not match the replay, with the
-    /// existing reason.
+    /// A record's kept journal is damaged or does not match the replay. The
+    /// message leaves the reason out.
     RecordUnusable { reason: String },
     /// The transcript could not be written or moved into place.
     OutputFailed { path: PathBuf, detail: String },
@@ -257,15 +257,15 @@ impl fmt::Display for Refusal {
             ),
             Self::RecordBusy => write!(
                 formatter,
-                "続きからは再開できません。\nこの記録は別の umayado が処理中です。それが終わってから、もう一度お試しください。"
+                "別の umayado がこの記録を処理中です。終わってから再開してください。"
             ),
             Self::RecordConditionsChanged => write!(
                 formatter,
-                "続きからは再開できません。\nアプリが更新されたか、録音やモデルのファイルが変わっています。ここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
+                "続きから再開できません。アプリ、録音、モデルのどれかが変わっています。"
             ),
-            Self::RecordUnusable { reason } => write!(
+            Self::RecordUnusable { .. } => write!(
                 formatter,
-                "続きからは再開できません。\n保存された進捗を使えません。理由: {reason}\nここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
+                "続きから再開できません。保存された進捗を使えません。"
             ),
             Self::OutputFailed { path, detail } => write!(
                 formatter,

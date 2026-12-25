@@ -3915,35 +3915,15 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .child(options)
 }
 
-fn danger_strip_action(key: &str, label: &str, t: &SemanticTokens) -> El {
-    el().key(key)
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(8.0)
-        .py(3.0)
-        .radius(3.0)
-        .fill(color(t.danger_surface))
-        .hover_fill(color(t.danger_surface.mix(t.bg_base, 45)))
-        .press_fill(color(t.danger_surface.mix(t.bg_base, 75)))
-        .focus_ring(2.0, 1.0, color(t.focus_ring))
-        .child(
-            text(label.to_owned())
-                .font(text_style(CONTROL_FONT))
-                .color(color(t.danger)),
-        )
-}
-
 fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) -> El {
     let message: Vec<&str> = message.lines().map(str::trim).collect();
-    let mut strip = row()
+    let strip = row()
         .key(key)
         .w_full()
         .min_h(STRIP_HEIGHT_PX as f32)
         .px(12.0)
         .py(4.0)
-        .gap(10.0)
+        .gap(16.0)
         .items_center()
         .fill(color(t.danger_surface))
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
@@ -3955,29 +3935,31 @@ fn danger_strip(key: &str, message: &str, t: &SemanticTokens, actions: Vec<El>) 
                 .min_w(0.0)
                 .wrap(),
         );
+    let mut buttons = row().gap(6.0).items_center();
     for action in actions {
-        strip = strip.child(action);
+        buttons = buttons.child(action);
     }
-    strip
+    strip.child(buttons)
 }
 
 fn notice_strip_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let t = resolved.tokens;
     let (notice, message) = s.notice()?;
+    let button = |key, label| secondary_button(key, label, &t, resolved, text_style(CONTROL_FONT));
     let mut actions = Vec::new();
     if notice == Notice::Failure {
         if s.session.state().resumable_job().is_some() && !s.recording_missing {
-            let resume = danger_strip_action("failure-resume", "再開", &t)
+            let resume = button("failure-resume", "再開")
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::Resume));
             actions.push(resume);
         }
         if s.session.state().resumable_job().is_some() {
-            let setup = danger_strip_action("failure-setup-again", "設定し直す", &t)
+            let setup = button("failure-setup-again", "設定し直す")
                 .on_press(|state: &mut UiState| state.dispatch(UiAction::SetupAgain));
             actions.push(setup);
         }
     }
-    let close = danger_strip_action("notice-dismiss", "閉じる", &t)
+    let close = button("notice-dismiss", "閉じる")
         .on_press(move |state: &mut UiState| state.dismiss(notice));
     actions.push(close);
     Some(danger_strip("strip-notice", &message, &t, actions))

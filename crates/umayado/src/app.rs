@@ -980,7 +980,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_with_changed_conditions_explains_that_the_text_is_kept() {
+    fn a_kept_record_with_changed_conditions_says_what_changed_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -992,7 +992,7 @@ mod state_tests {
         let text = refusal.to_string();
         assert_eq!(
             text,
-            "続きからは再開できません。\nアプリが更新されたか、録音やモデルのファイルが変わっています。ここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
+            "続きから再開できません。アプリ、録音、モデルのどれかが変わっています。"
         );
         assert_eq!(refusal.exit_code(), 2);
         let kept_name = kept.to_string_lossy();
@@ -1003,7 +1003,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_with_damaged_progress_gives_the_reason_and_keeps_the_text() {
+    fn a_kept_record_with_damaged_progress_says_so_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1013,10 +1013,7 @@ mod state_tests {
         let refusal = refused_kept_job(&input, models, &output, &place, &dll)
             .expect_err("a kept journal was accepted");
         let text = refusal.to_string();
-        assert_eq!(
-            text,
-            "続きからは再開できません。\n保存された進捗を使えません。理由: 再開用ファイルのヘッダーが途中で切れています（このプログラムが作ったものではない可能性があります）\nここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
-        );
+        assert_eq!(text, "続きから再開できません。保存された進捗を使えません。");
         assert_eq!(refusal.exit_code(), 2);
         let kept_name = kept.to_string_lossy();
         assert!(!text.contains(kept_name.as_ref()), "{text}");
@@ -1026,7 +1023,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_whose_replay_differs_gives_the_reason_and_keeps_the_text() {
+    fn a_kept_record_whose_replay_differs_says_so_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1041,10 +1038,7 @@ mod state_tests {
         let refusal = refused_kept_job(&input, models, &output, &place, &dll)
             .expect_err("a kept journal was accepted");
         let text = refusal.to_string();
-        assert_eq!(
-            text,
-            "続きからは再開できません。\n保存された進捗を使えません。理由: 復旧ファイルのレコード長が不正です\nここまでの文字起こしは残っています。最初からやり直すには「設定し直す」を押してください。"
-        );
+        assert_eq!(text, "続きから再開できません。保存された進捗を使えません。");
         assert_eq!(refusal.exit_code(), 2);
         let kept_name = kept.to_string_lossy();
         assert!(!text.contains(kept_name.as_ref()), "{text}");
@@ -1067,7 +1061,7 @@ mod state_tests {
         let text = refusal.to_string();
         assert_eq!(
             text,
-            "続きからは再開できません。\nこの記録は別の umayado が処理中です。それが終わってから、もう一度お試しください。"
+            "別の umayado がこの記録を処理中です。終わってから再開してください。"
         );
         assert_eq!(refusal.exit_code(), 2);
         let kept_name = kept.to_string_lossy();
