@@ -15,7 +15,7 @@ use umayado_ui_model::run::Failure;
 use umayado_ui_model::session::{LabelError, LabelId, Labels, Session, SessionId, SessionStatus};
 use umayado_ui_model::settings::RunModels;
 
-use crate::{Library, LibraryError, data_root_from};
+use crate::{Library, LibraryError, QueueRead, data_root_from};
 
 const CHILD_MODE: &str = "UMAYADO_TEST_CHILD_MODE";
 const CHILD_ROOT: &str = "UMAYADO_TEST_CHILD_ROOT";
@@ -114,15 +114,18 @@ fn temp_files(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn damaged_label_files(root: &Path) -> Vec<PathBuf> {
+    damaged_files(root, "labels.damaged-")
+}
+
+fn damaged_queue_files(root: &Path) -> Vec<PathBuf> {
+    damaged_files(root, "queue.damaged-")
+}
+
+fn damaged_files(root: &Path, prefix: &str) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(root)
         .expect("read data root")
         .map(|entry| entry.expect("data root entry"))
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("labels.damaged-")
-        })
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
         .map(|entry| entry.path())
         .collect();
     found.sort();
@@ -687,6 +690,86 @@ fn each_entry_point_recovers_damaged_labels() {
         assert!(Labels::decode(&text).is_ok(), "{entry}");
         assert_eq!(damaged_label_files(library.root()).len(), 1, "{entry}");
     }
+}
+
+#[test]
+fn the_queue_file_saves_reads_and_replaces_the_whole_order() {
+    let (temp, library) = open_temp();
+    assert_eq!(library.queue(), QueueRead::Missing);
+    let one = library
+        .create(sample_session("one", LabelId::new(1)))
+        .expect("create one");
+    let two = library
+        .create(sample_session("two", LabelId::new(1)))
+        .expect("create two");
+    let three = library
+        .create(sample_session("three", LabelId::new(1)))
+        .expect("create three");
+    library
+        .save_queue(&[two.clone(), one.clone(), three.clone()])
+        .expect("save queue");
+    assert_eq!(
+        library.queue(),
+        QueueRead::Order(vec![two.clone(), one.clone(), three.clone()])
+    );
+    let queue_path = library.root().join("queue");
+    let saved = fs::read_to_string(&queue_path).expect("queue text");
+    assert_eq!(
+        umayado_ui_model::session::decode_queue(&saved).expect("queue decodes"),
+        vec![two.clone(), one.clone(), three.clone()]
+    );
+    library
+        .save_queue(&[three.clone(), two.clone()])
+        .expect("replace queue");
+    assert_eq!(
+        library.queue(),
+        QueueRead::Order(vec![three.clone(), two.clone()])
+    );
+    library.save_queue(&[]).expect("save empty queue");
+    assert_eq!(library.queue(), QueueRead::Order(Vec::new()));
+    let leftover = library.root().join("queue.tmp");
+    fs::write(&leftover, b"leftover queue temp").expect("leftover queue temp");
+    library
+        .save_queue(std::slice::from_ref(&one))
+        .expect("replace leftover");
+    assert!(!leftover.exists());
+    assert_eq!(library.queue(), QueueRead::Order(vec![one.clone()]));
+    drop(library);
+    let reopened = Library::open(&temp.path().join("data")).expect("reopen");
+    assert_eq!(reopened.queue(), QueueRead::Order(vec![one]));
+}
+
+#[test]
+fn a_damaged_or_unreadable_queue_is_kept_and_reported() {
+    let (_temp, library) = open_temp();
+    let queue_path = library.root().join("queue");
+    let first = b"damaged queue \xff".to_vec();
+    fs::write(&queue_path, &first).expect("damage queue");
+    assert_eq!(library.queue(), QueueRead::Unreadable);
+    let kept = damaged_queue_files(library.root());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).expect("kept damaged queue"), first);
+    assert!(!queue_path.exists(), "damaged queue stayed in place");
+    assert_eq!(library.queue(), QueueRead::Missing);
+
+    let second = b"newer queue version".to_vec();
+    fs::write(&queue_path, &second).expect("damage queue again");
+    assert_eq!(library.queue(), QueueRead::Unreadable);
+    let kept = damaged_queue_files(library.root());
+    assert_eq!(kept.len(), 2);
+    let kept_bytes: Vec<Vec<u8>> = kept
+        .iter()
+        .map(|path| fs::read(path).expect("kept damaged queue"))
+        .collect();
+    assert!(kept_bytes.contains(&first));
+    assert!(kept_bytes.contains(&second));
+
+    let blocker = library.root().join("queue");
+    fs::create_dir(&blocker).expect("directory blocks queue");
+    assert_eq!(library.queue(), QueueRead::Unreadable);
+    assert!(blocker.is_dir());
+    assert!(library.save_queue(&[]).is_err());
+    assert!(blocker.is_dir());
 }
 
 #[test]
@@ -1457,9 +1540,12 @@ fn a_library_written_by_the_shipped_app_lists_and_opens_the_same_sessions() {
     assert_eq!(archived.last_top_row, Some(RowKey { region: 0, line: 0 }));
 
     for stored in &listing.sessions {
+        assert_eq!(stored.session.threads, None);
+        assert!(!stored.session.unseen);
         assert_eq!(
             library.load(&stored.id).expect("open fixture"),
             stored.session
         );
     }
+    assert_eq!(library.queue(), QueueRead::Missing);
 }
