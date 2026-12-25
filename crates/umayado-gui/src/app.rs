@@ -788,7 +788,7 @@ impl UiState {
         let mut state = Self {
             handle,
             host,
-            run: Run::new(),
+            run: Run::new().with_threads(umayado::app::worker_threads()),
             projection: TranscriptProjection::new(Mode::Diarized),
             speaker_filter: SpeakerFilter::default(),
             filter_menu_open: false,

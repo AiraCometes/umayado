@@ -23,6 +23,7 @@ fn spec() -> JobSpec {
         input: path("会議.wav"),
         output: path("会議.txt"),
         models: models(),
+        threads: NonZeroU32::MIN,
         journal: JournalPlace::BesideOutput,
     }
 }
@@ -46,6 +47,7 @@ fn kept_spec() -> JobSpec {
         input: path("会議.wav"),
         output: path("会議.txt"),
         models: models(),
+        threads: NonZeroU32::MIN,
         journal: JournalPlace::Kept(path("records/meeting/recognition.rsm")),
     }
 }
@@ -76,6 +78,7 @@ fn saved_spec() -> JobSpec {
         input: path("保存.wav"),
         output: path("保存.txt"),
         models: models(),
+        threads: NonZeroU32::MIN,
         journal: JournalPlace::Kept(saved_journal()),
     }
 }
@@ -575,7 +578,7 @@ fn a_killed_cancel_with_a_journal_discards_it_before_returning_idle() {
     run.handle(UiAction::Cancel);
     assert_eq!(
         run.handle(exited(0)),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -632,7 +635,7 @@ fn a_cancel_is_asked_for_once_and_then_forced_once() {
         assert_eq!(run.handle(UiAction::Cancel), []);
         assert_eq!(
             run.handle(exited(code)),
-            [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+            [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
         );
         assert_eq!(run.state(), &RunState::Discarding(spec()));
         assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -657,7 +660,7 @@ fn a_cancel_timeout_force_kills_once_and_its_exit_discards_the_journal() {
         assert_eq!(run.handle(UiAction::Cancel), []);
         assert_eq!(
             run.handle(exited(code)),
-            [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+            [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
         );
         assert_eq!(run.state(), &RunState::Discarding(spec()));
         assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -674,7 +677,7 @@ fn a_cancel_whose_worker_exits_without_a_journal_still_discards() {
             code: Some(0),
             journal_exists: false,
         }),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -765,7 +768,7 @@ fn a_cancel_wins_over_a_pause_already_under_way() {
     run.handle(says(WorkerEvent::Paused));
     assert_eq!(
         run.handle(exited(0)),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -779,7 +782,7 @@ fn a_paused_job_can_be_given_up_without_a_worker() {
     run.handle(exited(0));
     assert_eq!(
         run.handle(UiAction::Cancel),
-        [RunEffect::DiscardJournal(spec())]
+        [RunEffect::DiscardJournal(Box::new(spec()))]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
     assert_eq!(run.handle(UiAction::JournalDiscarded(Ok(()))), []);
@@ -1117,7 +1120,7 @@ fn only_cancel_discards_a_journal_from_an_open_saved_session() {
     let mut cancelled = run.clone();
     assert_eq!(
         cancelled.handle(UiAction::Cancel),
-        [RunEffect::DiscardJournal(saved_spec())]
+        [RunEffect::DiscardJournal(Box::new(saved_spec()))]
     );
     assert_eq!(cancelled.state(), &RunState::Discarding(saved_spec()));
 }
@@ -1142,7 +1145,7 @@ fn unexpected_cancelled_event_while_running_respects_journal_presence() {
             code: Some(0),
             journal_exists: true,
         }),
-        [MAY_SLEEP, RunEffect::DiscardJournal(spec())]
+        [MAY_SLEEP, RunEffect::DiscardJournal(Box::new(spec()))]
     );
     assert_eq!(run.state(), &RunState::Discarding(spec()));
 }

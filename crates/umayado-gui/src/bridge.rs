@@ -582,6 +582,7 @@ mod tests {
                 vad: model.clone(),
                 diarization: Some(model),
             },
+            threads: std::num::NonZeroU32::MIN,
             journal: JournalPlace::Kept(JobPath::from("output.txt.rsm".to_owned())),
         };
         host.send(HostCommand::Start(Box::new(spec)));
@@ -721,7 +722,7 @@ mod tests {
                 RunEffect::SendCommand(command) => host.send(command),
                 RunEffect::ForceKillWorker => host.force_kill(),
                 RunEffect::DiscardJournal(spec) => {
-                    host.discarded.push(spec);
+                    host.discarded.push(*spec);
                     sink(UiAction::JournalDiscarded(host.discard_result.clone()));
                 }
                 RunEffect::SetSleepInhibit(_) => {}
@@ -897,6 +898,7 @@ mod tests {
                         vad: ModelChoice::File(JobPath::from("model.gguf".to_owned())),
                         diarization: None,
                     },
+                    threads: std::num::NonZeroU32::MIN,
                     journal: JournalPlace::Kept(JobPath::from("会議.txt.rsm".to_owned())),
                 },
                 failure: Failure::Refused("消せません".to_owned()),

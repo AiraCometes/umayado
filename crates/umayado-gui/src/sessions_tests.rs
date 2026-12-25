@@ -584,6 +584,7 @@ fn open_done_session_shows_finished_rows_and_progress() {
                 input: JobPath::try_from(audio.clone()).unwrap(),
                 output: JobPath::try_from(temp.path().join("out.txt")).unwrap(),
                 models: plain_models().0,
+                threads: umayado::app::worker_threads(),
                 journal: JournalPlace::Kept(JobPath::try_from(library.journal_path(&id)).unwrap()),
             },
             summary: Summary {

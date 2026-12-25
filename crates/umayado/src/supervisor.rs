@@ -904,6 +904,7 @@ mod win {
                     vad: model.clone(),
                     diarization: Some(model),
                 },
+                threads: std::num::NonZeroU32::MIN,
                 journal: JournalPlace::BesideOutput,
             };
             let started = Instant::now();

@@ -5,6 +5,7 @@
 //! second worker can start while the first still holds the journal.
 
 use std::mem;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::protocol::{
@@ -134,7 +135,7 @@ pub enum RunEffect {
     SpawnWorker(JobId),
     SendCommand(HostCommand),
     ForceKillWorker,
-    DiscardJournal(JobSpec),
+    DiscardJournal(Box<JobSpec>),
     SetSleepInhibit(bool),
 }
 
@@ -291,7 +292,7 @@ impl RunState {
                     Vec::new(),
                 ),
                 _ => {
-                    let discard = RunEffect::DiscardJournal(spec.clone());
+                    let discard = RunEffect::DiscardJournal(Box::new(spec.clone()));
                     (Self::Discarding(spec), vec![discard])
                 }
             };
@@ -300,7 +301,7 @@ impl RunState {
             Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
             Some(Ending::Cancelled) if !journal_exists => (Self::Idle, Vec::new()),
             Some(Ending::Cancelled) => {
-                let discard = RunEffect::DiscardJournal(spec.clone());
+                let discard = RunEffect::DiscardJournal(Box::new(spec.clone()));
                 (Self::Discarding(spec), vec![discard])
             }
             Some(Ending::Paused) => (Self::Paused(spec), Vec::new()),
@@ -330,19 +331,39 @@ struct ChosenPaths {
     output: JobPath,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     state: RunState,
     next_job_id: u64,
     chosen: Option<ChosenPaths>,
     models: Option<ModelSelection>,
     banner: Option<Banner>,
+    threads: NonZeroU32,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self {
+            state: RunState::default(),
+            next_job_id: 0,
+            chosen: None,
+            models: None,
+            banner: None,
+            threads: NonZeroU32::MIN,
+        }
+    }
 }
 
 impl Run {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_threads(mut self, threads: NonZeroU32) -> Self {
+        self.threads = threads;
+        self
     }
 
     #[must_use]
@@ -553,6 +574,7 @@ impl Run {
             input: chosen.input,
             output: chosen.output,
             models,
+            threads: self.threads,
             journal,
         })
     }
@@ -577,6 +599,7 @@ impl Run {
             input: JobPath::from(recording),
             output: JobPath::from(output),
             models: models.clone(),
+            threads: self.threads,
             journal: JournalPlace::Kept(journal),
         };
         self.chosen = Some(ChosenPaths {
@@ -675,7 +698,7 @@ impl Run {
             RunState::Cancelling { job, cancellation } => self.kill(job, cancellation),
             RunState::Paused(spec) => {
                 self.state = RunState::Discarding(spec.clone());
-                vec![RunEffect::DiscardJournal(spec)]
+                vec![RunEffect::DiscardJournal(Box::new(spec))]
             }
             other => self.stay(other),
         }
