@@ -1827,7 +1827,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         || !s.speaker_filter.is_all();
     let waiting = s.view_waiting_place().is_some();
     if controls {
-        if !waiting {
+        if !waiting || !s.transcript().rows().is_empty() {
             let playing = s.listening.is_playing();
             let play_label = if playing {
                 "⏸ 止める"

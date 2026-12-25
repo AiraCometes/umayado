@@ -3195,3 +3195,19 @@ fn a_job_that_ends_leaves_focus_on_another_control() {
     end_first_job(&mut runtime);
     assert_eq!(focused_key(&runtime).as_deref(), Some("work-toggle"));
 }
+
+#[test]
+fn a_waiting_session_with_rows_can_be_played_from_its_header() {
+    let mut runtime = sessions_state();
+    runtime.update(|state, _| state.capture_queue_waiting_open());
+    settle(&mut runtime, 6);
+    assert!(!runtime.state.transcript().rows().is_empty());
+    assert_eq!(
+        element(&runtime, "play-button-label").and_then(|e| e.text),
+        Some("▶ 再生".to_owned())
+    );
+    assert_eq!(
+        element(&runtime, "primary-action").and_then(|e| e.label),
+        Some("キューから外す".to_owned())
+    );
+}
