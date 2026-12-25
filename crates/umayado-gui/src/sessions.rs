@@ -43,13 +43,6 @@ pub(crate) enum SessionEdit {
 }
 
 impl SessionEdit {
-    fn needed_for_start(&self) -> bool {
-        matches!(
-            self,
-            Self::Asked | Self::Progress { .. } | Self::Final { .. }
-        )
-    }
-
     fn apply(self, session: &mut Session) {
         match self {
             Self::Asked => {
@@ -122,19 +115,12 @@ impl SaveOp {
             Self::Queue(_) => SaveTarget::Queue,
         }
     }
-
-    fn needed_for_start(&self) -> bool {
-        match self {
-            Self::Edit(job) => job.edit.needed_for_start(),
-            Self::Queue(_) => true,
-        }
-    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum BarrierScope {
     All,
-    BeforeStart,
+    BeforeStart(HashSet<SaveTarget>),
 }
 
 enum SaveCommand {
@@ -450,8 +436,10 @@ impl SessionStore {
         self.barrier(BarrierScope::All)
     }
 
-    pub(crate) fn flush_before_start(&mut self) -> Result<(), String> {
-        self.barrier(BarrierScope::BeforeStart)
+    pub(crate) fn flush_before_start(&mut self, sessions: &[SessionId]) -> Result<(), String> {
+        let mut needed = HashSet::from([SaveTarget::Queue]);
+        needed.extend(sessions.iter().cloned().map(SaveTarget::Session));
+        self.barrier(BarrierScope::BeforeStart(needed))
     }
 
     fn barrier(&mut self, scope: BarrierScope) -> Result<(), String> {
@@ -637,7 +625,7 @@ fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
                     SaveCommand::Barrier { reply, scope } => {
                         drain_saves(&library, &mut pending, &mut failures);
                         publish_save_errors(&errors, &failures);
-                        let _ = reply.send(barrier_result(&pending, &failures, scope));
+                        let _ = reply.send(barrier_result(&failures, scope));
                     }
                 }
             }
@@ -720,24 +708,13 @@ fn publish_save_errors(errors: &Arc<Mutex<Option<String>>>, failures: &[(SaveTar
     }
 }
 
-fn barrier_result(
-    pending: &VecDeque<SaveOp>,
-    failures: &[(SaveTarget, String)],
-    scope: BarrierScope,
-) -> Result<(), String> {
+fn barrier_result(failures: &[(SaveTarget, String)], scope: BarrierScope) -> Result<(), String> {
     let error = match scope {
         BarrierScope::All => failures.first().map(|(_, error)| error.clone()),
-        BarrierScope::BeforeStart => {
-            let needed: HashSet<SaveTarget> = pending
-                .iter()
-                .filter(|op| op.needed_for_start())
-                .map(SaveOp::target)
-                .collect();
-            failures
-                .iter()
-                .find(|(target, _)| needed.contains(target))
-                .map(|(_, error)| error.clone())
-        }
+        BarrierScope::BeforeStart(needed) => failures
+            .iter()
+            .find(|(target, _)| needed.contains(target))
+            .map(|(_, error)| error.clone()),
     };
     match error {
         Some(error) => Err(error),

@@ -129,7 +129,9 @@ pub enum Effect {
         outcome: Outcome,
     },
     SaveOrder(Vec<SessionId>),
-    Flush,
+    Flush {
+        sessions: Vec<SessionId>,
+    },
     KeepAwake(bool),
     Spawn {
         job: JobId,
@@ -415,7 +417,21 @@ impl Jobs {
         }
         let busy = !self.running.is_empty();
         if !started.is_empty() {
-            effects.push(Effect::Flush);
+            let mut sessions: Vec<SessionId> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::SaveAsked(session) | Effect::SaveEnd { session, .. } => {
+                        Some(session.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (_, session) in &started {
+                if !sessions.contains(session) {
+                    sessions.push(session.clone());
+                }
+            }
+            effects.push(Effect::Flush { sessions });
         }
         if busy != awake {
             effects.push(Effect::KeepAwake(busy));

@@ -401,7 +401,11 @@ fn two_jobs_ending_together_start_two_and_save_each_first() {
         &effects[1],
         Effect::SaveOrder(order) if *order == vec![sessions[3].clone()]
     ));
-    assert!(matches!(&effects[2], Effect::Flush));
+    assert!(matches!(
+        &effects[2],
+        Effect::Flush { sessions: named }
+            if named.as_slice() == [sessions[0].clone(), sessions[2].clone()]
+    ));
     assert!(matches!(
         &effects[3],
         Effect::Spawn { job: JobId(3), session, together: 2 } if *session == sessions[2]
@@ -412,7 +416,11 @@ fn two_jobs_ending_together_start_two_and_save_each_first() {
             if *session == sessions[1]
     ));
     assert!(matches!(&effects[5], Effect::SaveOrder(order) if order.is_empty()));
-    assert!(matches!(&effects[6], Effect::Flush));
+    assert!(matches!(
+        &effects[6],
+        Effect::Flush { sessions: named }
+            if named.as_slice() == [sessions[1].clone(), sessions[3].clone()]
+    ));
     assert!(matches!(
         &effects[7],
         Effect::Spawn { job: JobId(4), session, together: 2 } if *session == sessions[3]

@@ -4230,3 +4230,72 @@ fn a_session_taken_out_before_its_first_run_opens_without_an_error() {
     assert_eq!(state.notice().map(|(_, message)| message), None);
     assert!(state.transcript().rows().is_empty());
 }
+
+#[test]
+fn a_session_that_cannot_be_saved_does_not_stop_an_unrelated_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let c = paused_with_two_rows(&root, temp.path(), "C", 20);
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.set_at_once(Limit::new(2).unwrap());
+    state.resume_session(&a);
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    fs::write(session_file_path(&root, &a), b"damaged").unwrap();
+    let job = job_of_session(&state, &a).unwrap();
+    state.worker_event(job, WorkerEvent::Ready);
+    state.resume_session(&c);
+    state.release_queue();
+    state.release_queue();
+    assert!(state.session_running(&c));
+}
+
+#[test]
+fn a_failed_end_holds_the_queue_once_and_release_starts_the_next_without_clearing_its_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio_a = write_audio(temp.path(), "A.wav");
+    let audio_b = write_audio(temp.path(), "B.wav");
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    start_demo_job(&mut state, &audio_a);
+    let id_a = state.open_session_id().cloned().unwrap();
+    let job_a = job_of_session(&state, &id_a).unwrap();
+    start_demo_job(&mut state, &audio_b);
+    let id_b = state.open_session_id().cloned().unwrap();
+    state.flush_sessions();
+    state.open_session(&id_a);
+    state.worker_event(job_a, region_heard(0, 16_000, "残る"));
+    let record_a = session_file_path(&root, &id_a);
+    let backup = record_a.with_extension("bak");
+    fs::rename(&record_a, &backup).unwrap();
+    state.worker_event(
+        job_a,
+        WorkerEvent::Finished(Summary {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }),
+    );
+    state.worker_exited(job_a, Some(0));
+    assert_eq!(shared.lock().unwrap().specs.len(), 1);
+    assert!(state.jobs.is_held());
+    assert!(matches!(state.notice(), Some((Notice::QueueStopped, _))));
+
+    state.release_queue();
+    assert_eq!(shared.lock().unwrap().specs.len(), 2);
+    assert_eq!(state.jobs.running()[0].session, id_b);
+    assert!(!state.jobs.is_held());
+    assert!(state.sessions.error().is_some());
+    assert!(state.notice().is_some());
+    assert_eq!(texts(&state), ["残る"]);
+
+    fs::rename(&backup, &record_a).unwrap();
+    state.flush_sessions();
+    assert!(state.sessions.error().is_none());
+    assert!(matches!(
+        load_session(&root, &id_a).status,
+        SessionStatus::Done { .. }
+    ));
+}

@@ -200,8 +200,8 @@ impl UiState {
                 Effect::SaveOrder(order) => {
                     self.sessions.save_queue(&order);
                 }
-                Effect::Flush => {
-                    if self.sessions.flush_before_start().is_err() {
+                Effect::Flush { sessions } => {
+                    if self.sessions.flush_before_start(&sessions).is_err() {
                         let ids: Vec<JobId> = effects[index..]
                             .iter()
                             .filter_map(|effect| match effect {
