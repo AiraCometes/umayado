@@ -998,6 +998,18 @@ fn settle(runtime: &mut rune::Runtime<UiState>, frames: usize) {
     }
 }
 
+fn transcript_scroll(runtime: &rune::Runtime<UiState>) -> (f64, f64) {
+    let index = runtime
+        .tree
+        .nodes
+        .iter()
+        .position(|node| node.named("transcript"))
+        .unwrap();
+    let id = runtime.tree.nodes[index].id;
+    let scroll = runtime.scroll.scrolls.get(&id).unwrap();
+    (scroll.offset, scroll.max)
+}
+
 fn element(runtime: &rune::Runtime<UiState>, key: &str) -> Option<rune::ElementInfo> {
     runtime
         .elements()
@@ -3998,6 +4010,39 @@ fn paused_with_two_rows(root: &Path, dir: &Path, name: &str, edited: u64) -> Ses
 
 const SECOND_ROW: RowKey = RowKey { region: 1, line: 0 };
 
+fn paused_with_many_rows(
+    root: &Path,
+    dir: &Path,
+    name: &str,
+    edited: u64,
+    count: u64,
+) -> SessionId {
+    let library = open_library(root);
+    let audio = write_audio(dir, &format!("{name}.wav"));
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(count * 16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        dir,
+        edited,
+    );
+    session.length = Some(SamplePos::new((count + 10) * 16_000));
+    session.output = dir
+        .join(format!("{name}.txt"))
+        .to_string_lossy()
+        .into_owned();
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    for index in 0..count {
+        let start = index * 16_000;
+        fixture.region(index, start, start + 16_000, &format!("行{}", index + 1));
+    }
+    fixture.write(&library.journal_path(&id));
+    id
+}
+
 #[test]
 fn starting_a_new_recording_keeps_the_place_of_the_session_left() {
     let temp = tempfile::tempdir().unwrap();
@@ -4381,6 +4426,458 @@ fn a_new_session_whose_name_is_taken_gets_a_number() {
     state.flush_sessions();
     assert!(load_session(&root, &ids[1]).archived);
     assert_eq!(load_session(&root, &fourth).name, "会議 (4)");
+}
+
+const MANY_ROWS: u64 = 90;
+const ROW_CHUNK: u64 = 15;
+
+fn replay_row_chunk(runtime: &mut rune::Runtime<UiState>, job: JobId, first: u64, skew_ms: u64) {
+    runtime.update(move |state, _| {
+        for index in first..first + ROW_CHUNK {
+            let start = index * 16_000;
+            state.worker_event(
+                job,
+                region_heard(start, start + 16_000, &format!("行{}", index + 1)),
+            );
+        }
+    });
+    runtime.update(move |state, _| {
+        state.clock = Instant::now() - Duration::from_millis(skew_ms);
+        state.flush_replay_if_due(Instant::now());
+    });
+    settle(runtime, 2);
+}
+
+fn append_replay_rows(runtime: &mut rune::Runtime<UiState>, job: JobId, first: u64, count: u64) {
+    runtime.update(move |state, _| {
+        for index in first..first + count {
+            let start = index * 16_000;
+            state.worker_event(
+                job,
+                region_heard(start, start + 16_000, &format!("行{}", index + 1)),
+            );
+        }
+    });
+    settle(runtime, 3);
+}
+
+fn replay_all_rows_in_chunks(runtime: &mut rune::Runtime<UiState>, job: JobId) {
+    runtime.update(move |state, _| {
+        state.worker_event(
+            job,
+            WorkerEvent::Progress(Progress {
+                decoded: SamplePos::ZERO,
+                total: Some(SamplePos::new((MANY_ROWS + 10) * 16_000)),
+                replayed: true,
+            }),
+        );
+    });
+    for (chunk, first) in (0..MANY_ROWS).step_by(ROW_CHUNK as usize).enumerate() {
+        replay_row_chunk(runtime, job, first, 200 * (chunk as u64 + 1));
+    }
+}
+
+fn finish_replay(runtime: &mut rune::Runtime<UiState>, job: JobId) {
+    runtime.update(move |state, _| {
+        state.worker_event(
+            job,
+            WorkerEvent::Progress(Progress {
+                decoded: SamplePos::new(MANY_ROWS * 16_000),
+                total: Some(SamplePos::new((MANY_ROWS + 10) * 16_000)),
+                replayed: false,
+            }),
+        );
+    });
+    settle(runtime, 3);
+}
+
+fn scroll_transcript(
+    runtime: &mut rune::Runtime<UiState>,
+    top: bool,
+    label: &str,
+) -> std::ops::Range<usize> {
+    let (_, max) = transcript_scroll(runtime);
+    assert!(
+        max > 100.0,
+        "{label}: the fixture must overflow, max={max} rows={} shown={} visible={:?}",
+        runtime.state.transcript().rows().len(),
+        runtime.state.shown.len(),
+        runtime.state.visible
+    );
+    if top {
+        runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
+    } else {
+        let middle = RowKey {
+            region: 35,
+            line: 0,
+        };
+        runtime.update(move |_, tx| tx.scroll_key_to(row_widget_key(middle), 0.0));
+    }
+    settle(runtime, 6);
+    let visible = runtime.state.visible.clone();
+    assert!(!visible.is_empty(), "no rows are visible");
+    if top {
+        assert_eq!(visible.start, 0);
+    } else {
+        assert!(visible.start > 0, "the view is not scrolled: {visible:?}");
+    }
+    assert!(
+        visible.end < MANY_ROWS as usize,
+        "the view is not above the end: {visible:?}"
+    );
+    visible
+}
+
+#[test]
+fn replaying_in_view_keeps_the_visible_rows_still_by_resume_and_by_turn() {
+    for by_turn in [false, true] {
+        for top in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("data");
+            let id_b = paused_with_many_rows(&root, temp.path(), "B", 20, MANY_ROWS);
+            let id_a = if by_turn {
+                Some(paused_with_two_rows(&root, temp.path(), "A", 10))
+            } else {
+                None
+            };
+            let mut state = state_at(&root);
+            if let Some(id_a) = &id_a {
+                state.open_session(&id_b);
+                state.resume_session(id_a);
+                state.resume_session(&id_b);
+            } else {
+                state.open_session(&id_b);
+            }
+            let mut runtime =
+                rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+            runtime.poll = Some(poll);
+            settle(&mut runtime, 6);
+            let label = format!("by_turn={by_turn} top={top}");
+            let before = scroll_transcript(&mut runtime, top, &label);
+            if let Some(id_a) = id_a {
+                let job_a = job_of_session(&runtime.state, &id_a).unwrap();
+                runtime.update(move |state, _| {
+                    state.worker_event(job_a, WorkerEvent::Paused);
+                    state.worker_exited(job_a, Some(0));
+                });
+                settle(&mut runtime, 3);
+            } else {
+                runtime.update(|state, _| state.resume_session(&id_b));
+                settle(&mut runtime, 3);
+            }
+            let job_b = job_of_session(&runtime.state, &id_b).expect("B starts");
+            assert_eq!(runtime.state.visible, before, "{label} after start");
+            replay_all_rows_in_chunks(&mut runtime, job_b);
+            assert_eq!(runtime.state.visible, before, "{label} during replay");
+            finish_replay(&mut runtime, job_b);
+            assert_eq!(runtime.state.visible, before, "{label} after replay");
+            append_replay_rows(&mut runtime, job_b, MANY_ROWS, 4);
+            assert_eq!(runtime.state.visible, before, "{label} after new rows");
+        }
+    }
+}
+
+#[test]
+fn a_bottom_view_follows_new_rows_after_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id_b = paused_with_many_rows(&root, temp.path(), "B", 20, MANY_ROWS);
+    let mut state = state_at(&root);
+    state.open_session(&id_b);
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    runtime.poll = Some(poll);
+    settle(&mut runtime, 6);
+    runtime.update(|_, tx| tx.scroll_to_bottom_instant("transcript"));
+    settle(&mut runtime, 6);
+    assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+    let before = runtime.state.visible.clone();
+    runtime.update(|state, _| state.resume_session(&id_b));
+    settle(&mut runtime, 3);
+    let job_b = job_of_session(&runtime.state, &id_b).unwrap();
+    replay_all_rows_in_chunks(&mut runtime, job_b);
+    finish_replay(&mut runtime, job_b);
+    assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+    append_replay_rows(&mut runtime, job_b, MANY_ROWS, 4);
+    assert_eq!(runtime.scroll_pinned("transcript"), Some(true));
+    assert!(
+        runtime.state.visible.end > before.end,
+        "following stopped: before={before:?} after={:?}",
+        runtime.state.visible
+    );
+    let (offset, max) = transcript_scroll(&runtime);
+    assert!(
+        (offset - max).abs() <= 1.0,
+        "not at the tail: {offset}/{max}"
+    );
+}
+
+#[test]
+fn leaving_and_returning_during_replay_keeps_the_visible_rows_still() {
+    for by_turn in [false, true] {
+        for top in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("data");
+            let id_b = paused_with_many_rows(&root, temp.path(), "B", 20, MANY_ROWS);
+            let id_c = paused_with_two_rows(&root, temp.path(), "C", 30);
+            let id_a = if by_turn {
+                Some(paused_with_two_rows(&root, temp.path(), "A", 10))
+            } else {
+                None
+            };
+            let mut state = state_at(&root);
+            if let Some(id_a) = &id_a {
+                state.open_session(&id_b);
+                state.resume_session(id_a);
+                state.resume_session(&id_b);
+            } else {
+                state.open_session(&id_b);
+            }
+            let mut runtime =
+                rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+            runtime.poll = Some(poll);
+            settle(&mut runtime, 6);
+            let label = format!("by_turn={by_turn} top={top}");
+            let before = scroll_transcript(&mut runtime, top, &label);
+            if let Some(id_a) = id_a {
+                let job_a = job_of_session(&runtime.state, &id_a).unwrap();
+                runtime.update(move |state, _| {
+                    state.worker_event(job_a, WorkerEvent::Paused);
+                    state.worker_exited(job_a, Some(0));
+                });
+                settle(&mut runtime, 3);
+            } else {
+                runtime.update(|state, _| state.resume_session(&id_b));
+                settle(&mut runtime, 3);
+            }
+            let job_b = job_of_session(&runtime.state, &id_b).expect("B starts");
+            replay_all_rows_in_chunks(&mut runtime, job_b);
+            assert_eq!(runtime.state.visible, before, "{label} before leaving");
+            assert_eq!(
+                runtime
+                    .state
+                    .live
+                    .get(&id_b)
+                    .unwrap()
+                    .transcript()
+                    .rows()
+                    .len(),
+                MANY_ROWS as usize
+            );
+            runtime.update(|state, _| state.open_session(&id_c));
+            settle(&mut runtime, 4);
+            runtime.update(|state, _| state.open_session(&id_b));
+            settle(&mut runtime, 8);
+            assert_eq!(
+                runtime.state.visible,
+                before,
+                "{label} after returning pinned={:?} pending={:?} scroll={:?} selected={:?}",
+                runtime.scroll_pinned("transcript"),
+                runtime.state.pending_scroll,
+                transcript_scroll(&runtime),
+                runtime.state.selected
+            );
+            assert_eq!(runtime.state.transcript().rows().len(), MANY_ROWS as usize);
+            finish_replay(&mut runtime, job_b);
+            assert_eq!(runtime.state.visible, before, "{label} after replay");
+            append_replay_rows(&mut runtime, job_b, MANY_ROWS, 4);
+            assert_eq!(runtime.state.visible, before, "{label} after new rows");
+        }
+    }
+}
+
+#[test]
+fn text_stays_on_screen_while_a_session_starts_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.enable_fake_audio();
+    state.resume_session(&a);
+    state.resume_session(&b);
+    state.open_session(&b);
+    state.selected = Some(SECOND_ROW);
+    state.request_playback(Intent::Toggle);
+    let before = (texts(&state), state.selected, state.listening.is_playing());
+    assert_eq!(
+        before,
+        (
+            vec!["前".to_owned(), "後".to_owned()],
+            Some(SECOND_ROW),
+            true
+        )
+    );
+    let job_a = job_of_session(&state, &a).unwrap();
+    state.worker_event(job_a, WorkerEvent::Paused);
+    state.worker_exited(job_a, Some(0));
+    assert!(job_of_session(&state, &b).is_some());
+    let after = (texts(&state), state.selected, state.listening.is_playing());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn every_ending_during_replay_keeps_the_rows_chosen_row_scroll_filter_and_playback() {
+    let endings: [(&str, Option<WorkerEvent>, Option<i32>); 3] = [
+        ("pause", Some(WorkerEvent::Paused), Some(0)),
+        (
+            "refusal",
+            Some(WorkerEvent::Refused("理由".to_owned())),
+            Some(0),
+        ),
+        ("crash", None, Some(7)),
+    ];
+    for (label, event, code) in endings {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let id = paused_with_two_rows(&root, temp.path(), "A", 10);
+        let mut state = state_at(&root);
+        state.enable_fake_audio();
+        state.open_session(&id);
+        state.selected = Some(SECOND_ROW);
+        state.pending_scroll = Some(PendingScroll::Top(RowKey { region: 0, line: 0 }));
+        state.toggle_speaker(0);
+        state.request_playback(Intent::Toggle);
+        assert!(state.listening.is_playing(), "{label}");
+        state.resume_session(&id);
+        let job = job_of_session(&state, &id).unwrap();
+        assert_eq!(texts(&state), ["前", "後"], "{label}");
+        assert_eq!(state.selected, Some(SECOND_ROW), "{label}");
+        assert_eq!(
+            state.pending_scroll,
+            Some(PendingScroll::Top(RowKey { region: 0, line: 0 })),
+            "{label}"
+        );
+        assert!(!state.speaker_filter.is_all(), "{label}");
+        assert!(state.listening.is_playing(), "{label}");
+        if let Some(event) = event {
+            state.worker_event(job, event);
+        }
+        state.worker_exited(job, code);
+        assert_eq!(texts(&state), ["前", "後"], "{label}");
+        assert_eq!(state.selected, Some(SECOND_ROW), "{label}");
+        assert!(!state.speaker_filter.is_all(), "{label}");
+        assert!(state.listening.is_playing(), "{label}");
+    }
+}
+
+#[test]
+fn cancelling_during_replay_keeps_the_rows_until_the_folder_is_deleted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let _b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.enable_fake_audio();
+    state.open_session(&a);
+    state.selected = Some(SECOND_ROW);
+    state.request_playback(Intent::Toggle);
+    state.resume_session(&a);
+    let job = job_of_session(&state, &a).unwrap();
+    state.cancel_session(&a);
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert!(state.listening.is_playing());
+    state.worker_event(job, WorkerEvent::Cancelled);
+    state.worker_exited(job, Some(0));
+    assert!(!root.join("records").join(a.as_str()).exists());
+}
+
+#[test]
+fn leaving_and_coming_back_during_replay_shows_live_rows_without_duplicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.open_session(&a);
+    state.selected = Some(SECOND_ROW);
+    state.pending_scroll = Some(PendingScroll::Top(SECOND_ROW));
+    state.resume_session(&a);
+    let job = job_of_session(&state, &a).unwrap();
+    state.worker_event(job, region_heard(0, 16_000, "前"));
+    let journal = state.sessions.journal_path(&a).unwrap();
+    fs::write(&journal, b"not a journal").unwrap();
+    state.open_session(&b);
+    state.open_session(&a);
+    assert_eq!(texts(&state), ["前"]);
+    state.worker_event(job, region_heard(16_000, 32_000, "後"));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.transcript().rows().len(), 2);
+    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(SECOND_ROW)));
+}
+
+#[test]
+fn finishing_straight_after_replay_keeps_the_rows_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    state.selected = Some(SECOND_ROW);
+    state.resume_session(&id);
+    let job = job_of_session(&state, &id).unwrap();
+    state.worker_event(
+        job,
+        WorkerEvent::Progress(Progress {
+            decoded: SamplePos::new(32_000),
+            total: Some(SamplePos::new(64_000)),
+            replayed: true,
+        }),
+    );
+    state.worker_event(job, region_heard(0, 16_000, "前"));
+    state.worker_event(job, region_heard(16_000, 32_000, "後"));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(SECOND_ROW));
+    state.worker_event(
+        job,
+        WorkerEvent::Progress(Progress {
+            decoded: SamplePos::new(32_000),
+            total: Some(SamplePos::new(64_000)),
+            replayed: false,
+        }),
+    );
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, Some(SECOND_ROW));
+    state.worker_event(
+        job,
+        WorkerEvent::Finished(Summary {
+            lines: 2,
+            length: SamplePos::new(32_000),
+            skipped: None,
+        }),
+    );
+    state.worker_exited(job, Some(0));
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.transcript().rows().len(), 2);
+    assert_eq!(state.selected, Some(SECOND_ROW));
+}
+
+#[test]
+fn a_session_with_no_rows_yet_shows_live_rows_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "空.wav");
+    let library = open_library(&root);
+    let id = library
+        .create(stored_session(
+            SessionStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            },
+            &audio,
+            temp.path(),
+            10,
+        ))
+        .unwrap();
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    assert!(state.transcript().rows().is_empty());
+    state.resume_session(&id);
+    let job = job_of_session(&state, &id).unwrap();
+    state.worker_event(job, progress(8_000, Some(16_000)));
+    state.worker_event(job, region_heard(0, 8_000, "新"));
+    assert_eq!(texts(&state), ["新"]);
 }
 
 #[test]

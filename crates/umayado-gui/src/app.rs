@@ -879,9 +879,14 @@ impl UiState {
             .unwrap_or_else(|| umayado::app::local_time(now_ms()))
     }
 
+    fn read_rows_shown(&self, id: &SessionId) -> bool {
+        self.live.get(id).is_some_and(Live::replaying) && !self.read.rows().is_empty()
+    }
+
     pub(crate) fn transcript(&self) -> &TranscriptProjection {
         if let Some(id) = self.open_session_id()
             && let Some(live) = self.live.get(id)
+            && !self.read_rows_shown(id)
         {
             return live.transcript();
         }
@@ -7692,6 +7697,8 @@ mod tests {
         );
         assert_eq!(filter_label_text(&runtime), "話者2");
         assert!(element(&runtime, "filter-trigger").is_some());
+        let shown_before = runtime.state.shown.clone();
+        let rows_before = runtime.state.transcript().rows().len();
 
         runtime.update(|state, _| {
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
@@ -7705,7 +7712,8 @@ mod tests {
             state.rows_version = state.rows_version.wrapping_add(1);
         });
         settle_frames(&mut runtime, 4);
-        assert!(runtime.state.shown.is_empty());
+        assert_eq!(runtime.state.transcript().rows().len(), rows_before + 1);
+        assert_eq!(runtime.state.shown, shown_before);
     }
 
     #[test]
@@ -7741,9 +7749,10 @@ mod tests {
             pause_fixture_recording(state);
             state.toggle_speaker(2);
         });
+        let rows_before = runtime.state.transcript().rows().len();
         runtime.update(|state, _| state.resume_view());
         assert!(runtime.state.view_job().is_some());
-        assert!(runtime.state.transcript().rows().is_empty());
+        assert_eq!(runtime.state.transcript().rows().len(), rows_before);
         assert!(!runtime.state.speaker_filter.is_all());
 
         runtime.update(|state, _| state.cancel_view());
@@ -7780,6 +7789,9 @@ mod tests {
         runtime.update(|state, _| {
             pause_fixture_recording(state);
             state.toggle_speaker(2);
+            state.read = TranscriptProjection::new(Mode::Diarized);
+            state.rows_version = state.rows_version.wrapping_add(1);
+            state.refresh_shown();
         });
         runtime.update(|state, _| state.resume_view());
         assert!(runtime.state.view_job().is_some());

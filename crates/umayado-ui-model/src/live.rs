@@ -181,6 +181,11 @@ impl Live {
     }
 
     #[must_use]
+    pub fn replaying(&self) -> bool {
+        self.replay.replaying || (self.replay_expected && !self.replay_complete)
+    }
+
+    #[must_use]
     pub fn transcript(&self) -> &TranscriptProjection {
         &self.transcript
     }
@@ -219,6 +224,7 @@ impl Live {
     }
 
     pub fn hear(&mut self, events: Vec<WorkerEvent>, now_ms: u64) -> Change {
+        let was_replaying = self.replaying();
         let mut facts = Vec::new();
         let mut relayout = false;
         for event in events {
@@ -239,7 +245,7 @@ impl Live {
                     self.replay_complete = true;
                 }
                 WorkerEvent::Paused | WorkerEvent::Cancelled | WorkerEvent::Refused(_) => {
-                    if self.replay.replaying || (self.replay_expected && !self.replay_complete) {
+                    if self.replaying() {
                         self.stopped_during_replay = true;
                     }
                 }
@@ -253,14 +259,15 @@ impl Live {
                 }
             }
         }
-        let rows = !facts.is_empty();
-        if rows {
+        let handoff = was_replaying && !self.replaying();
+        let rows = !facts.is_empty() || handoff;
+        if !facts.is_empty() {
             self.transcript.ingest(facts);
             self.settled = self.settled.max(self.transcript.diar_watermark());
         }
         Change {
             rows,
-            relayout,
+            relayout: relayout || handoff,
             save: self.save_due(now_ms),
         }
     }
@@ -330,10 +337,7 @@ impl Live {
 
     #[must_use]
     pub fn into_transcript(self) -> Option<TranscriptProjection> {
-        if self.stopped_during_replay
-            || self.replay.replaying
-            || (self.replay_expected && !self.replay_complete)
-        {
+        if self.stopped_during_replay || self.replaying() {
             None
         } else {
             Some(self.transcript)

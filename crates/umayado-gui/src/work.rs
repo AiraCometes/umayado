@@ -77,7 +77,7 @@ impl UiState {
 
     /// Applies each part of the kept place once, when its row has arrived.
     pub(crate) fn restore_running_place_ready(&mut self, id: &SessionId) {
-        if self.open_session_id() != Some(id) {
+        if self.open_session_id() != Some(id) || self.read_rows_shown(id) {
             return;
         }
         let Some(mut place) = self.replay_place.remove(id) else {
@@ -292,15 +292,7 @@ impl UiState {
         let now_ms = self.clock_ms();
         let view_matches = self.open_session_id() == Some(&session);
         let mut live = Live::start(&saved, now_ms);
-        if view_matches {
-            if !self.transcript().rows().is_empty() {
-                let place = ReadingPlace {
-                    selected: self.selected,
-                    scroll: self.current_scroll_place(),
-                };
-                self.replay_place.insert(session.clone(), place);
-                live.expect_replay();
-            }
+        if view_matches && self.transcript().rows().is_empty() {
             self.live.insert(session.clone(), live);
             self.read = TranscriptProjection::new(mode);
             self.rows_version = self.rows_version.wrapping_add(1);
@@ -309,6 +301,9 @@ impl UiState {
             self.filter_menu_open = false;
             self.refresh_shown();
         } else {
+            if view_matches {
+                live.expect_replay();
+            }
             self.live.insert(session.clone(), live);
         }
         let sink = self.worker_sink();
@@ -407,6 +402,8 @@ impl UiState {
             self.replay_place.remove(session_id);
             return;
         }
+        let live_rows: HashSet<RowKey> =
+            live.transcript().rows().iter().map(|row| row.id).collect();
         let rows_before = live.transcript().clone();
         let place = self.replay_place.remove(session_id);
         match live.into_transcript() {
@@ -435,33 +432,41 @@ impl UiState {
                 if let Some(place) = place {
                     self.replay_place.insert(session_id.clone(), place);
                 }
-                self.restore_after_worker_exit_for(session_id);
+                self.restore_after_worker_exit_for(session_id, &live_rows);
             }
         }
     }
 
-    fn restore_after_worker_exit_for(&mut self, session_id: &SessionId) {
+    fn restore_after_worker_exit_for(
+        &mut self,
+        session_id: &SessionId,
+        live_rows: &HashSet<RowKey>,
+    ) {
         if self.open_session_id() != Some(session_id) {
             self.replay_place.remove(session_id);
             return;
         }
         let kept = self.replay_place.remove(session_id);
+        let session = self.saved_session(session_id).cloned();
+        let saved_place = session.as_ref().and_then(ReadingPlace::from_saved);
         let place = ReadingPlace {
-            selected: kept.and_then(|place| place.selected),
+            selected: kept
+                .and_then(|place| place.selected)
+                .or_else(|| saved_place.and_then(|place| place.selected)),
             scroll: kept
                 .and_then(|place| place.scroll)
-                .or_else(|| self.current_scroll_place()),
+                .or_else(|| self.current_scroll_place())
+                .or_else(|| saved_place.and_then(|place| place.scroll)),
         };
-        let Some(session) = self.saved_session(session_id).cloned() else {
+        let Some(session) = session else {
             return;
         };
         let loaded = self.load_transcript(session_id, &session);
-        let shown: HashSet<RowKey> = self.transcript().rows().iter().map(|row| row.id).collect();
         let rows_missing = loaded
             .projection
             .rows()
             .iter()
-            .any(|row| !shown.contains(&row.id));
+            .any(|row| !live_rows.contains(&row.id));
         let has_row = |row: &RowKey| {
             loaded
                 .projection
