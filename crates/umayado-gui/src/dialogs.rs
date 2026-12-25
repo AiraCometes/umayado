@@ -925,13 +925,7 @@ impl UiState {
             Ok(_) => {
                 self.shelf.filter.labels.remove(&id);
                 self.label_edits.retain(|(label, _)| *label != id);
-                if self
-                    .undo_note
-                    .as_ref()
-                    .is_some_and(|note| note.action.uses_label(id))
-                {
-                    self.undo_note = None;
-                }
+                self.drop_stale_undo_note();
                 if let Some(DialogState {
                     kind: DialogKind::Labels(dialog),
                     ..
@@ -966,13 +960,7 @@ impl UiState {
             self.transient_error = Some(error);
             return;
         }
-        if self
-            .undo_note
-            .as_ref()
-            .is_some_and(|note| note.action.touches_record(id))
-        {
-            self.undo_note = None;
-        }
+        self.drop_stale_undo_note();
         if was_open {
             self.dispatch(UiAction::Close);
             self.open_record = None;

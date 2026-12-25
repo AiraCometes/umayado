@@ -68,13 +68,32 @@ impl UiState {
         });
     }
 
-    pub(crate) fn archive_record(&mut self, id: &RecordId) {
-        if self.record_running(id) {
-            return;
+    fn undo_note_holds(&self, note: &UndoNote) -> bool {
+        if !note.action.applicable(self.records.labels()) {
+            return false;
         }
-        match self.records.update_now(id, |record| record.archived = true) {
+        let id = note.action.record_id();
+        if !self.records.records().iter().any(|stored| &stored.id == id) {
+            return false;
+        }
+        !matches!(&note.action, UndoAction::Archive { archived: true, .. })
+            || !self.record_running(id)
+    }
+
+    fn set_archived(&mut self, id: &RecordId, archived: bool) -> Result<bool, String> {
+        if archived && self.record_running(id) {
+            return Ok(false);
+        }
+        self.records
+            .update_now(id, |record| record.archived = archived)?;
+        Ok(true)
+    }
+
+    pub(crate) fn archive_record(&mut self, id: &RecordId) {
+        match self.set_archived(id, true) {
             Err(error) => self.transient_error = Some(error),
-            Ok(_) => {
+            Ok(false) => {}
+            Ok(true) => {
                 self.bump_shelf();
                 self.flow.invalidate_rest();
                 self.sync_shelf_focus();
@@ -90,10 +109,7 @@ impl UiState {
     }
 
     pub(crate) fn unarchive_record(&mut self, id: &RecordId) {
-        match self
-            .records
-            .update_now(id, |record| record.archived = false)
-        {
+        match self.set_archived(id, false) {
             Err(error) => self.transient_error = Some(error),
             Ok(_) => {
                 self.bump_shelf();
@@ -114,12 +130,25 @@ impl UiState {
         let Some(note) = self.undo_note.take() else {
             return;
         };
-        let label_applicable = note.action.applicable(self.records.labels());
+        if !self.undo_note_holds(&note) {
+            tx.instant();
+            return;
+        }
         match note.action {
-            UndoAction::Archive { id, archived } => {
+            UndoAction::Archive { id, archived } => match self.set_archived(&id, archived) {
+                Err(error) => self.transient_error = Some(error),
+                Ok(false) => {}
+                Ok(true) => {
+                    self.bump_shelf();
+                    self.flow.invalidate_rest();
+                    self.sync_shelf_focus();
+                    self.focus_record_list(tx);
+                }
+            },
+            UndoAction::Label { id, previous } => {
                 match self
                     .records
-                    .update_now(&id, |record| record.archived = archived)
+                    .update_now(&id, |record| record.label = previous)
                 {
                     Err(error) => self.transient_error = Some(error),
                     Ok(_) => {
@@ -130,27 +159,16 @@ impl UiState {
                     }
                 }
             }
-            UndoAction::Label { id, previous } => {
-                if label_applicable {
-                    match self
-                        .records
-                        .update_now(&id, |record| record.label = previous)
-                    {
-                        Err(error) => self.transient_error = Some(error),
-                        Ok(_) => {
-                            self.bump_shelf();
-                            self.flow.invalidate_rest();
-                            self.sync_shelf_focus();
-                            self.focus_record_list(tx);
-                        }
-                    }
-                }
-            }
         }
         tx.instant();
     }
 
     pub(crate) fn set_record_label(&mut self, id: &RecordId, label: LabelId) {
+        if self.records.labels_are_unreadable() {
+            self.transient_error =
+                Some("ラベルを読み込めませんでした。ラベルは変更できません。".to_owned());
+            return;
+        }
         let old = self
             .records
             .records()
@@ -187,7 +205,22 @@ impl UiState {
         }
     }
 
+    pub(super) fn drop_stale_undo_note(&mut self) -> bool {
+        let holds = self
+            .undo_note
+            .as_ref()
+            .is_some_and(|note| self.undo_note_holds(note));
+        if holds {
+            false
+        } else {
+            self.undo_note.take().is_some()
+        }
+    }
+
     pub(super) fn poll_undo_note(&mut self, tx: &mut Tx) -> bool {
+        if self.drop_stale_undo_note() {
+            return true;
+        }
         if let Some(note) = &self.undo_note {
             let wall_now = Instant::now();
             let remaining = note.deadline.saturating_duration_since(wall_now);

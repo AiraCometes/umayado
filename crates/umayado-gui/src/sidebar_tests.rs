@@ -2757,3 +2757,93 @@ fn row_label_and_more_buttons_are_named_buttons_in_the_accessibility_tree() {
     assert_eq!(more["role"], "button");
     assert_eq!(more["name"], "この記録の操作");
 }
+
+#[test]
+fn undo_note_leaves_when_its_archive_target_starts_running() {
+    let mut runtime = records_state();
+    let paused = id_named(&runtime, "2026-12-23_編集会議");
+    runtime.update(|state, _| {
+        state.archive_record(&paused);
+        state.unarchive_record(&paused);
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    assert!(runtime.state.record_running(&paused));
+    assert!(!runtime.state.record_archived(&paused));
+    assert!(element(&runtime, "undo-action").is_none());
+    assert!(runtime.state.undo_note.is_none());
+}
+
+#[test]
+fn undo_never_archives_a_running_record() {
+    let mut runtime = records_state();
+    let paused = id_named(&runtime, "2026-12-23_編集会議");
+    runtime.update(|state, _| {
+        state.archive_record(&paused);
+        state.unarchive_record(&paused);
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    runtime.update(|state, tx| state.apply_undo(tx));
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.record_archived(&paused));
+    let stored = runtime.state.records.load(&paused).expect("load record");
+    assert!(!stored.archived);
+}
+
+#[test]
+fn undo_note_leaves_when_cancel_throws_its_record_away() {
+    let mut runtime = records_state();
+    runtime.update(|state, _| {
+        state.capture_running_named("2026-12-23_編集会議", 41, 3_092, 540);
+    });
+    settle(&mut runtime, 4);
+    let running = id_named(&runtime, "2026-12-23_編集会議");
+    let current_label = runtime
+        .state
+        .records
+        .records()
+        .iter()
+        .find(|stored| stored.id == running)
+        .expect("running record")
+        .record
+        .label;
+    let other_label = runtime
+        .state
+        .records
+        .labels()
+        .entries()
+        .iter()
+        .find(|label| label.id != current_label)
+        .expect("another label")
+        .id;
+    runtime.update(|state, _| state.toggle_record_label_filter(current_label));
+    settle(&mut runtime, 4);
+    runtime.update(|state, _| state.set_record_label(&running, other_label));
+    settle(&mut runtime, 4);
+    assert!(
+        element(&runtime, "undo-note").is_some(),
+        "expected undo-note after label change hid the filtered row"
+    );
+    runtime.update(|state, _| {
+        state.dispatch(UiAction::Cancel);
+        state.dispatch(UiAction::WorkerEvent(WorkerEvent::Cancelled));
+        state.dispatch(UiAction::WorkerExited {
+            code: Some(0),
+            journal_exists: false,
+        });
+    });
+    settle(&mut runtime, 4);
+    assert!(
+        runtime
+            .state
+            .records
+            .records()
+            .iter()
+            .all(|stored| stored.id != running)
+    );
+    assert!(
+        element(&runtime, "undo-note").is_none(),
+        "undo-note stayed visible after 中止 threw the record away"
+    );
+}
