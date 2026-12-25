@@ -5,7 +5,7 @@ members = [
   "crates/umayado-decode",
   "crates/umayado-engine",
   "crates/umayado-models",
-  "crates/umayado-records",
+  "crates/umayado-sessions",
   "crates/umayado-ui-model",
   "crates/umayado",
 ]

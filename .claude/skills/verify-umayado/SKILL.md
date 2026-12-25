@@ -66,7 +66,7 @@ It synthesizes the recordings into `work\media`:
 - `not-audio.wav`: text with a `.wav` name.
 
 `launch` prints `ready pid=<n>` once the start screen's open button is in the UI tree.
-There is nothing to migrate. Settings start empty, in `work\settings.txt`, and records
+There is nothing to migrate. Settings start empty, in `work\settings.txt`, and sessions
 start empty, in `work\library\records`.
 
 These are not in git. `prepare` stops with a message when one is missing:
@@ -116,7 +116,7 @@ action with its time, so labels only need to name the state.
 A proof has all of these:
 
 - The action and the state after it: `tree -Label` and `shot -Label` on both sides.
-- The side effect, read from disk: the `.txt` contents, the record folder under
+- The side effect, read from disk: the `.txt` contents, the session folder under
   `work\library\records` (its `record` and `recognition.rsm`), `settings.txt`. Copy the files that
   prove it into `evidence`, because `cleanup` deletes `work`.
 - The real path: the open dialog, buttons and keys a user has. No edits to `settings.txt`,

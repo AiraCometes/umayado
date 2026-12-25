@@ -5,8 +5,8 @@ use umayado_core::SamplePos;
 
 use super::*;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection};
-use crate::record::{LabelId, Labels, Record, RecordId, RecordStatus};
 use crate::run::Failure;
+use crate::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 use crate::settings::RunModels;
 use crate::test_config;
 
@@ -30,46 +30,46 @@ fn run_models() -> RunModels {
     }
 }
 
-fn id(value: u32) -> RecordId {
-    RecordId::parse(&format!("{value:032x}")).expect("record id")
+fn id(value: u32) -> SessionId {
+    SessionId::parse(&format!("{value:032x}")).expect("session id")
 }
 
 fn local(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> LocalTime {
     LocalTime::new(year, month, day, hour, minute, 0)
 }
 
-fn interrupted() -> RecordStatus {
-    RecordStatus::Interrupted {
+fn interrupted() -> SessionStatus {
+    SessionStatus::Interrupted {
         reached: SamplePos::ZERO,
         settled: SamplePos::ZERO,
     }
 }
 
-fn failed() -> RecordStatus {
-    RecordStatus::Failed {
+fn failed() -> SessionStatus {
+    SessionStatus::Failed {
         failure: Failure::Refused("理由".to_owned()),
         reached: SamplePos::ZERO,
         settled: SamplePos::ZERO,
     }
 }
 
-fn done() -> RecordStatus {
-    RecordStatus::Done {
+fn done() -> SessionStatus {
+    SessionStatus::Done {
         lines: 3,
         length: SamplePos::new(16_000),
         skipped: None,
     }
 }
 
-fn make_record(
+fn make_session(
     name: &str,
     label: LabelId,
     edited: u64,
     length: Option<SamplePos>,
-    status: RecordStatus,
+    status: SessionStatus,
     archived: bool,
-) -> Record {
-    let mut record = Record::new(
+) -> Session {
+    let mut session = Session::new(
         format!("/audio/{name}.wav"),
         format!("/out/{name}.txt"),
         models(),
@@ -77,15 +77,15 @@ fn make_record(
         label,
         0,
     );
-    record.name = name.to_owned();
-    record.edited = edited;
-    record.length = length;
-    record.status = status;
-    record.archived = archived;
-    record
+    session.name = name.to_owned();
+    session.edited = edited;
+    session.length = length;
+    session.status = status;
+    session.archived = archived;
+    session
 }
 
-type Stored = (RecordId, Record, LocalTime, bool);
+type Stored = (SessionId, Session, LocalTime, bool);
 
 fn stored(
     value: u32,
@@ -93,30 +93,30 @@ fn stored(
     label: LabelId,
     edited: u64,
     length: Option<SamplePos>,
-    status: RecordStatus,
+    status: SessionStatus,
     archived: bool,
 ) -> Stored {
     (
         id(value),
-        make_record(name, label, edited, length, status, archived),
+        make_session(name, label, edited, length, status, archived),
         local(2026, 12, 24, 14, 52),
         false,
     )
 }
 
-fn entries(records: &[Stored]) -> Vec<ShelfRecord<'_>> {
-    records
+fn entries(sessions: &[Stored]) -> Vec<ShelfSession<'_>> {
+    sessions
         .iter()
-        .map(|(id, record, edited_local, missing)| ShelfRecord {
+        .map(|(id, session, edited_local, missing)| ShelfSession {
             id,
-            record,
+            session,
             edited_local: *edited_local,
             recording_missing: *missing,
         })
         .collect()
 }
 
-fn ids(rows: &[Row]) -> Vec<RecordId> {
+fn ids(rows: &[Row]) -> Vec<SessionId> {
     rows.iter().map(|row| row.id.clone()).collect()
 }
 
@@ -263,7 +263,7 @@ fn duration_text_pads_minutes_and_seconds() {
 #[test]
 fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
     let labels = Labels::default();
-    let mut records = vec![
+    let mut sessions = vec![
         stored(
             1,
             "古い",
@@ -288,12 +288,12 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
         stored(6, "止まる", LabelId::new(2), 20, None, failed(), false),
         stored(8, "アーカイブ", LabelId::new(3), 50, None, done(), true),
     ];
-    records[0].3 = true;
-    let entries = entries(&records);
+    sessions[0].3 = true;
+    let entries = entries(&sessions);
     let running = Running::new(id(5), 41);
     let open = id(2);
     let data = ShelfData {
-        records: &entries,
+        sessions: &entries,
         labels: &labels,
         open: Some(&open),
         running: Some(&running),
@@ -314,7 +314,7 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
     assert_eq!(first.label, "修正中");
     assert_eq!(first.length.as_deref(), Some("2:00:00"));
     assert_eq!(first.end, RowEnd::Time("14:52".to_owned()));
-    assert_eq!(first.state, RecordState::Done);
+    assert_eq!(first.state, SessionState::Done);
     assert!(!first.recording_missing);
     assert!(view.main[1].length.is_none());
 
@@ -325,12 +325,12 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
     assert!(old.recording_missing);
 
     let paused = &view.main[3];
-    assert_eq!(paused.state, RecordState::Failed);
+    assert_eq!(paused.state, SessionState::Failed);
     assert_eq!(paused.end, RowEnd::Failed);
     assert_eq!(paused.end.japanese(), "失敗");
 
     let work = &view.work[0];
-    assert_eq!(work.state, RecordState::Running);
+    assert_eq!(work.state, SessionState::Running);
     assert_eq!(work.end, RowEnd::Running { percent: 41 });
     assert_eq!(work.end.japanese(), "文字起こし中 41%");
 
@@ -341,7 +341,7 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
     assert_eq!(opened.shown.last(), Some(&id(8)));
 
     let data_without_run = ShelfData {
-        records: &entries,
+        sessions: &entries,
         labels: &labels,
         open: Some(&open),
         running: None,
@@ -353,7 +353,7 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
         ids(&idle.main),
         vec![id(5), id(2), id(3), id(4), id(6), id(1)]
     );
-    assert_eq!(idle.main[0].state, RecordState::Paused);
+    assert_eq!(idle.main[0].state, SessionState::Paused);
     assert_eq!(idle.main[0].end, RowEnd::Paused);
     assert_eq!(idle.main[0].end.japanese(), "一時停止");
 }
@@ -361,7 +361,7 @@ fn rows_are_newest_edited_first_and_the_running_one_has_its_section() {
 #[test]
 fn search_and_filter_rules_match_the_mock() {
     let labels = Labels::default();
-    let records = vec![
+    let sessions = vec![
         stored(
             1,
             "2026-12-08_座談会_街の本屋",
@@ -426,10 +426,10 @@ fn search_and_filter_rules_match_the_mock() {
             true,
         ),
     ];
-    let entries = entries(&records);
+    let entries = entries(&sessions);
     let running = Running::new(id(2), 41);
     let data = ShelfData {
-        records: &entries,
+        sessions: &entries,
         labels: &labels,
         open: None,
         running: Some(&running),
@@ -454,7 +454,7 @@ fn search_and_filter_rules_match_the_mock() {
     assert_eq!(ids(&two_labels.main), vec![id(1), id(2), id(3), id(5)]);
     assert_eq!(two_labels.archive_count, 0);
 
-    shelf.filter.toggle_state(RecordState::Failed);
+    shelf.filter.toggle_state(SessionState::Failed);
     let label_and_state = shelf.view(&data);
     assert_eq!(ids(&label_and_state.main), vec![id(3), id(5)]);
     assert_eq!(label_and_state.archive_count, 0);
@@ -522,9 +522,9 @@ fn search_and_filter_rules_match_the_mock() {
 }
 
 #[test]
-fn filter_counts_ignore_their_own_group_and_archived_records() {
+fn filter_counts_ignore_their_own_group_and_archived_sessions() {
     let labels = Labels::default();
-    let records = vec![
+    let sessions = vec![
         stored(1, "a done", LabelId::new(2), 9, None, done(), false),
         stored(2, "b running", LabelId::new(1), 8, None, done(), false),
         stored(3, "c failed", LabelId::new(2), 7, None, failed(), false),
@@ -548,10 +548,10 @@ fn filter_counts_ignore_their_own_group_and_archived_records() {
             true,
         ),
     ];
-    let entries = entries(&records);
+    let entries = entries(&sessions);
     let running = Running::new(id(2), 41);
     let data = ShelfData {
-        records: &entries,
+        sessions: &entries,
         labels: &labels,
         open: None,
         running: Some(&running),
@@ -560,7 +560,7 @@ fn filter_counts_ignore_their_own_group_and_archived_records() {
     let shelf = Shelf {
         filter: Filter {
             labels: [LabelId::new(1), LabelId::new(2)].into_iter().collect(),
-            states: [RecordState::Failed].into_iter().collect(),
+            states: [SessionState::Failed].into_iter().collect(),
             search: String::new(),
         },
         archive_open: false,
@@ -569,15 +569,15 @@ fn filter_counts_ignore_their_own_group_and_archived_records() {
     assert_eq!(counts.label(&LabelId::new(1)), 1);
     assert_eq!(counts.label(&LabelId::new(2)), 1);
     assert_eq!(counts.label(&LabelId::new(3)), 0);
-    assert_eq!(counts.state(RecordState::Running), 1);
-    assert_eq!(counts.state(RecordState::Paused), 0);
-    assert_eq!(counts.state(RecordState::Failed), 2);
-    assert_eq!(counts.state(RecordState::Done), 1);
+    assert_eq!(counts.state(SessionState::Running), 1);
+    assert_eq!(counts.state(SessionState::Paused), 0);
+    assert_eq!(counts.state(SessionState::Failed), 2);
+    assert_eq!(counts.state(SessionState::Done), 1);
 
     let searched = Shelf {
         filter: Filter {
             labels: [LabelId::new(1), LabelId::new(2)].into_iter().collect(),
-            states: [RecordState::Failed].into_iter().collect(),
+            states: [SessionState::Failed].into_iter().collect(),
             search: "failed".to_owned(),
         },
         archive_open: false,
@@ -585,18 +585,18 @@ fn filter_counts_ignore_their_own_group_and_archived_records() {
     let searched_counts = searched.counts(&data);
     assert_eq!(searched_counts.label(&LabelId::new(1)), 1);
     assert_eq!(searched_counts.label(&LabelId::new(2)), 1);
-    assert_eq!(searched_counts.state(RecordState::Failed), 2);
-    assert_eq!(searched_counts.state(RecordState::Running), 0);
+    assert_eq!(searched_counts.state(SessionState::Failed), 2);
+    assert_eq!(searched_counts.state(SessionState::Running), 0);
 
     let all = Shelf::new();
     let all_counts = all.counts(&data);
     assert_eq!(all_counts.label(&LabelId::new(1)), 2);
     assert_eq!(all_counts.label(&LabelId::new(2)), 2);
     assert_eq!(all_counts.label(&LabelId::new(3)), 1);
-    assert_eq!(all_counts.state(RecordState::Running), 1);
-    assert_eq!(all_counts.state(RecordState::Paused), 1);
-    assert_eq!(all_counts.state(RecordState::Failed), 2);
-    assert_eq!(all_counts.state(RecordState::Done), 1);
+    assert_eq!(all_counts.state(SessionState::Running), 1);
+    assert_eq!(all_counts.state(SessionState::Paused), 1);
+    assert_eq!(all_counts.state(SessionState::Failed), 2);
+    assert_eq!(all_counts.state(SessionState::Done), 1);
 }
 
 #[test]
@@ -612,13 +612,13 @@ fn filter_toggles_and_clears_by_groups() {
     );
     filter.toggle_label(LabelId::new(1));
     assert_eq!(filter.labels, [LabelId::new(2)].into_iter().collect());
-    filter.toggle_state(RecordState::Paused);
-    filter.toggle_state(RecordState::Done);
-    filter.toggle_state(RecordState::Paused);
-    assert_eq!(filter.states, [RecordState::Done].into_iter().collect());
+    filter.toggle_state(SessionState::Paused);
+    filter.toggle_state(SessionState::Done);
+    filter.toggle_state(SessionState::Paused);
+    assert_eq!(filter.states, [SessionState::Done].into_iter().collect());
     assert!(filter.is_filtered());
     assert!(filter.is_narrowed());
-    let names: Vec<&str> = RecordState::ALL
+    let names: Vec<&str> = SessionState::ALL
         .iter()
         .map(|state| state.japanese())
         .collect();
@@ -664,15 +664,15 @@ fn marks_are_byte_ranges_on_character_borders_covering_found_words() {
 #[test]
 fn next_and_previous_wrap_in_the_shown_order() {
     let labels = Labels::default();
-    let records = vec![
+    let sessions = vec![
         stored(1, "one", LabelId::new(1), 3, None, done(), false),
         stored(2, "two", LabelId::new(1), 2, None, done(), false),
         stored(3, "three", LabelId::new(1), 1, None, done(), false),
         stored(4, "archived", LabelId::new(1), 4, None, done(), true),
     ];
-    let entries = entries(&records);
+    let entries = entries(&sessions);
     let data = ShelfData {
-        records: &entries,
+        sessions: &entries,
         labels: &labels,
         open: None,
         running: None,
@@ -681,30 +681,30 @@ fn next_and_previous_wrap_in_the_shown_order() {
     let mut shelf = Shelf::new();
     let view = shelf.view(&data);
     assert_eq!(view.shown, vec![id(1), id(2), id(3)]);
-    assert_eq!(view.next_record(Some(&id(1))), Some(&id(2)));
-    assert_eq!(view.next_record(Some(&id(3))), Some(&id(1)));
-    assert_eq!(view.previous_record(Some(&id(1))), Some(&id(3)));
-    assert_eq!(view.previous_record(Some(&id(2))), Some(&id(1)));
-    assert_eq!(view.next_record(None), Some(&id(1)));
-    assert_eq!(view.previous_record(None), Some(&id(3)));
-    assert_eq!(view.next_record(Some(&id(99))), Some(&id(1)));
-    assert_eq!(view.previous_record(Some(&id(99))), Some(&id(3)));
+    assert_eq!(view.next_session(Some(&id(1))), Some(&id(2)));
+    assert_eq!(view.next_session(Some(&id(3))), Some(&id(1)));
+    assert_eq!(view.previous_session(Some(&id(1))), Some(&id(3)));
+    assert_eq!(view.previous_session(Some(&id(2))), Some(&id(1)));
+    assert_eq!(view.next_session(None), Some(&id(1)));
+    assert_eq!(view.previous_session(None), Some(&id(3)));
+    assert_eq!(view.next_session(Some(&id(99))), Some(&id(1)));
+    assert_eq!(view.previous_session(Some(&id(99))), Some(&id(3)));
 
     shelf.archive_open = true;
     let opened = shelf.view(&data);
     assert_eq!(opened.shown, vec![id(1), id(2), id(3), id(4)]);
-    assert_eq!(opened.next_record(Some(&id(3))), Some(&id(4)));
+    assert_eq!(opened.next_session(Some(&id(3))), Some(&id(4)));
 
     let empty_data = ShelfData {
-        records: &[],
+        sessions: &[],
         labels: &labels,
         open: None,
         running: None,
         now: local(2026, 12, 24, 15, 10),
     };
     let empty = shelf.view(&empty_data);
-    assert_eq!(empty.next_record(None), None);
-    assert_eq!(empty.previous_record(None), None);
+    assert_eq!(empty.next_session(None), None);
+    assert_eq!(empty.previous_session(None), None);
 }
 
 #[test]
@@ -740,14 +740,14 @@ fn focus_moves_to_the_neighbour_when_the_focused_row_disappears() {
     let all_entries = entries(&all);
     let remaining_entries = entries(&remaining);
     let before_view = Shelf::new().view(&ShelfData {
-        records: &all_entries,
+        sessions: &all_entries,
         labels: &labels,
         open: None,
         running: None,
         now: local(2026, 12, 24, 15, 10),
     });
     let after_view = Shelf::new().view(&ShelfData {
-        records: &remaining_entries,
+        sessions: &remaining_entries,
         labels: &labels,
         open: None,
         running: None,
@@ -762,9 +762,9 @@ fn focus_moves_to_the_neighbour_when_the_focused_row_disappears() {
 #[test]
 fn empty_lists_say_which_kind_of_empty_they_are() {
     let labels = Labels::default();
-    let empty_entries: Vec<ShelfRecord<'_>> = Vec::new();
+    let empty_entries: Vec<ShelfSession<'_>> = Vec::new();
     let data = ShelfData {
-        records: &empty_entries,
+        sessions: &empty_entries,
         labels: &labels,
         open: None,
         running: None,
@@ -772,11 +772,11 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
     };
     let shelf = Shelf::new();
     let view = shelf.view(&data);
-    assert_eq!(view.empty, EmptyList::NoRecords);
+    assert_eq!(view.empty, EmptyList::NoSessions);
     assert!(view.main.is_empty());
     assert_eq!(view.archive_count, 0);
 
-    let records = vec![stored(
+    let sessions = vec![stored(
         1,
         "archived",
         LabelId::new(1),
@@ -785,16 +785,16 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
         done(),
         true,
     )];
-    let archive_entries = entries(&records);
+    let archive_entries = entries(&sessions);
     let data = ShelfData {
-        records: &archive_entries,
+        sessions: &archive_entries,
         labels: &labels,
         open: None,
         running: None,
         now: local(2026, 12, 24, 15, 10),
     };
     let only_archive = shelf.view(&data);
-    assert_eq!(only_archive.empty, EmptyList::NoRecords);
+    assert_eq!(only_archive.empty, EmptyList::NoSessions);
     assert_eq!(only_archive.archive_count, 1);
 
     let filtered = Shelf {
@@ -818,7 +818,7 @@ fn empty_lists_say_which_kind_of_empty_they_are() {
     let running_entries = entries(&running_only);
     let running = Running::new(id(2), 20);
     let data = ShelfData {
-        records: &running_entries,
+        sessions: &running_entries,
         labels: &labels,
         open: None,
         running: Some(&running),
@@ -859,12 +859,12 @@ fn reference_marks(name: &str, search: &str) -> Vec<Range<usize>> {
 
 #[derive(Clone, Debug)]
 struct Case {
-    id: RecordId,
+    id: SessionId,
     name: String,
     label: LabelId,
     edited: u64,
     length: Option<SamplePos>,
-    status: RecordStatus,
+    status: SessionStatus,
     archived: bool,
     missing: bool,
     edited_local: LocalTime,
@@ -904,7 +904,7 @@ fn label_pick() -> impl Strategy<Value = LabelId> {
     ]
 }
 
-fn status_pick() -> impl Strategy<Value = RecordStatus> {
+fn status_pick() -> impl Strategy<Value = SessionStatus> {
     prop_oneof![Just(interrupted()), Just(failed()), Just(done()),]
 }
 
@@ -966,7 +966,7 @@ fn filter_strategy() -> impl Strategy<Value = Filter> {
                 .into_iter()
                 .enumerate()
                 .filter(|(_, chosen)| *chosen)
-                .map(|(index, _)| RecordState::ALL[index])
+                .map(|(index, _)| SessionState::ALL[index])
                 .collect(),
             search,
         })
@@ -985,12 +985,12 @@ proptest! {
         percent in 0_u8..=120,
     ) {
         let labels = Labels::default();
-        let records: Vec<Stored> = cases
+        let sessions: Vec<Stored> = cases
             .iter()
             .map(|case| {
                 (
                     case.id.clone(),
-                    make_record(
+                    make_session(
                         &case.name,
                         case.label,
                         case.edited,
@@ -1003,7 +1003,7 @@ proptest! {
                 )
             })
             .collect();
-        let mut entries = entries(&records);
+        let mut entries = entries(&sessions);
         for (entry, case) in entries.iter_mut().zip(&cases) {
             entry.recording_missing = case.missing;
         }
@@ -1013,7 +1013,7 @@ proptest! {
         let open = open_index.and_then(|index| cases.get(index)).map(|case| &case.id);
         let now = local(2026, 12, 24, 15, 10);
         let data = ShelfData {
-            records: &entries,
+            sessions: &entries,
             labels: &labels,
             open,
             running: running.as_ref(),
@@ -1030,12 +1030,12 @@ proptest! {
         let resolve = |label: &LabelId| labels.resolve(label);
         let ref_state = |case: &Case| {
             if running.as_ref().is_some_and(|running| running.id == case.id) {
-                RecordState::Running
+                SessionState::Running
             } else {
                 match case.status {
-                    RecordStatus::Interrupted { .. } => RecordState::Paused,
-                    RecordStatus::Failed { .. } => RecordState::Failed,
-                    RecordStatus::Done { .. } => RecordState::Done,
+                    SessionStatus::Interrupted { .. } => SessionState::Paused,
+                    SessionStatus::Failed { .. } => SessionState::Failed,
+                    SessionStatus::Done { .. } => SessionState::Done,
                 }
             }
         };
@@ -1094,12 +1094,12 @@ proptest! {
             expected_archive_open = archive_open;
             expected_archive = if archive_open { archived } else { Vec::new() };
             expected_empty = if expected_main.is_empty() && expected_work.is_empty() {
-                EmptyList::NoRecords
+                EmptyList::NoSessions
             } else {
                 EmptyList::None
             };
         }
-        let id_list = |cases: &[&Case]| -> Vec<RecordId> {
+        let id_list = |cases: &[&Case]| -> Vec<SessionId> {
             cases.iter().map(|case| case.id.clone()).collect()
         };
         prop_assert_eq!(ids(&view.main), id_list(&expected_main));
@@ -1113,7 +1113,7 @@ proptest! {
 
         let mut seen = BTreeSet::new();
         for row in view.main.iter().chain(&view.work).chain(&view.archive) {
-            prop_assert!(seen.insert(row.id.clone()), "a record appeared twice");
+            prop_assert!(seen.insert(row.id.clone()), "a session appeared twice");
             let case = cases.iter().find(|case| case.id == row.id).expect("known row");
             prop_assert_eq!(&row.name, &case.name);
             prop_assert_eq!(row.marks.clone(), reference_marks(&case.name, &filter.search));
@@ -1128,12 +1128,12 @@ proptest! {
             prop_assert_eq!(row.recording_missing, case.missing);
             prop_assert_eq!(row.state, ref_state(case));
             let end = match ref_state(case) {
-                RecordState::Running => RowEnd::Running {
+                SessionState::Running => RowEnd::Running {
                     percent: running.as_ref().map_or(0, |running| running.percent.min(100)),
                 },
-                RecordState::Paused => RowEnd::Paused,
-                RecordState::Failed => RowEnd::Failed,
-                RecordState::Done => RowEnd::Time(time_text(now, case.edited_local)),
+                SessionState::Paused => RowEnd::Paused,
+                SessionState::Failed => RowEnd::Failed,
+                SessionState::Done => RowEnd::Time(time_text(now, case.edited_local)),
             };
             prop_assert_eq!(row.end.clone(), end);
         }
@@ -1157,7 +1157,7 @@ proptest! {
                 .count();
             prop_assert_eq!(counts.label(&label.id), expected);
         }
-        for state in RecordState::ALL {
+        for state in SessionState::ALL {
             let expected = cases
                 .iter()
                 .filter(|case| {
@@ -1203,7 +1203,7 @@ proptest! {
     }
 
     #[test]
-    fn every_record_is_in_exactly_one_place(
+    fn every_session_is_in_exactly_one_place(
         cases in case_strategy(),
         filter in filter_strategy(),
         archive_open in any::<bool>(),
@@ -1211,12 +1211,12 @@ proptest! {
         percent in 0_u8..=100,
     ) {
         let labels = Labels::default();
-        let records: Vec<Stored> = cases
+        let sessions: Vec<Stored> = cases
             .iter()
             .map(|case| {
                 (
                     case.id.clone(),
-                    make_record(
+                    make_session(
                         &case.name,
                         case.label,
                         case.edited,
@@ -1229,12 +1229,12 @@ proptest! {
                 )
             })
             .collect();
-        let entries = entries(&records);
+        let entries = entries(&sessions);
         let running = running_index
             .and_then(|index| cases.get(index))
             .map(|case| Running::new(case.id.clone(), percent));
         let data = ShelfData {
-            records: &entries,
+            sessions: &entries,
             labels: &labels,
             open: None,
             running: running.as_ref(),
@@ -1244,7 +1244,7 @@ proptest! {
         let view = shelf.view(&data);
         let mut seen = BTreeSet::new();
         for row in view.main.iter().chain(&view.work).chain(&view.archive) {
-            prop_assert!(seen.insert(row.id.clone()), "the same record appeared twice");
+            prop_assert!(seen.insert(row.id.clone()), "the same session appeared twice");
             prop_assert!(cases.iter().any(|case| case.id == row.id));
         }
         for case in &cases {
@@ -1318,23 +1318,23 @@ fn label_dialog_remembers_a_move_target_only_while_it_exists() {
 }
 
 #[test]
-fn undo_actions_name_the_record_and_previous_label_they_touch() {
-    let record = id(7);
+fn undo_actions_name_the_session_and_previous_label_they_touch() {
+    let session = id(7);
     let archive = UndoAction::Archive {
-        id: record.clone(),
+        id: session.clone(),
         archived: false,
     };
-    assert!(archive.touches_record(&record));
-    assert!(!archive.touches_record(&id(8)));
+    assert!(archive.touches_session(&session));
+    assert!(!archive.touches_session(&id(8)));
     assert_eq!(archive.previous_label(), None);
     assert!(!archive.uses_label(LabelId::new(2)));
     let labels = Labels::default();
     assert!(archive.applicable(&labels));
     let label = UndoAction::Label {
-        id: record.clone(),
+        id: session.clone(),
         previous: LabelId::new(2),
     };
-    assert!(label.touches_record(&record));
+    assert!(label.touches_session(&session));
     assert!(label.uses_label(LabelId::new(2)));
     assert!(!label.uses_label(LabelId::new(1)));
     assert!(label.applicable(&labels));
@@ -1344,7 +1344,7 @@ fn undo_actions_name_the_record_and_previous_label_they_touch() {
 }
 
 #[test]
-fn row_menu_disables_what_the_running_record_cannot_do() {
+fn row_menu_disables_what_the_running_session_cannot_do() {
     let idle = RowMenu::new(false, false);
     assert!(!idle.archive_disabled());
     assert!(!idle.delete_disabled());

@@ -12,34 +12,34 @@ use crate::settings::RunModels;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecordIdError {
+pub enum SessionIdError {
     Invalid,
     Random,
 }
 
-impl RecordIdError {
+impl SessionIdError {
     #[must_use]
     pub const fn japanese(&self) -> &'static str {
         match self {
-            Self::Invalid => "記録 ID の形式が正しくありません。",
-            Self::Random => "記録 ID を作れませんでした。",
+            Self::Invalid => "セッション ID の形式が正しくありません。",
+            Self::Random => "セッション ID を作れませんでした。",
         }
     }
 }
 
-impl fmt::Display for RecordIdError {
+impl fmt::Display for SessionIdError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.japanese())
     }
 }
 
-impl std::error::Error for RecordIdError {}
+impl std::error::Error for SessionIdError {}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RecordId(String);
+pub struct SessionId(String);
 
-impl RecordId {
-    pub fn parse(text: &str) -> Result<Self, RecordIdError> {
+impl SessionId {
+    pub fn parse(text: &str) -> Result<Self, SessionIdError> {
         if text.len() == 32
             && text
                 .bytes()
@@ -47,12 +47,12 @@ impl RecordId {
         {
             return Ok(Self(text.to_owned()));
         }
-        Err(RecordIdError::Invalid)
+        Err(SessionIdError::Invalid)
     }
 
-    pub fn generate() -> Result<Self, RecordIdError> {
+    pub fn generate() -> Result<Self, SessionIdError> {
         let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).map_err(|_| RecordIdError::Random)?;
+        getrandom::fill(&mut bytes).map_err(|_| SessionIdError::Random)?;
         let mut text = String::with_capacity(32);
         for byte in bytes {
             text.push(HEX[usize::from(byte >> 4)] as char);
@@ -67,16 +67,16 @@ impl RecordId {
     }
 }
 
-impl fmt::Display for RecordId {
+impl fmt::Display for SessionId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
-impl FromStr for RecordId {
-    type Err = RecordIdError;
+impl FromStr for SessionId {
+    type Err = SessionIdError;
 
-    fn from_str(text: &str) -> Result<Self, RecordIdError> {
+    fn from_str(text: &str) -> Result<Self, SessionIdError> {
         Self::parse(text)
     }
 }
@@ -390,7 +390,7 @@ impl Labels {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RecordStatus {
+pub enum SessionStatus {
     Interrupted {
         reached: SamplePos,
         settled: SamplePos,
@@ -408,7 +408,7 @@ pub enum RecordStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Record {
+pub struct Session {
     pub name: String,
     pub recording: String,
     pub output: String,
@@ -421,10 +421,10 @@ pub struct Record {
     pub archived: bool,
     pub last_viewed_row: Option<RowKey>,
     pub last_top_row: Option<RowKey>,
-    pub status: RecordStatus,
+    pub status: SessionStatus,
 }
 
-impl Record {
+impl Session {
     #[must_use]
     pub fn new(
         recording: impl Into<String>,
@@ -449,7 +449,7 @@ impl Record {
             archived: false,
             last_viewed_row: None,
             last_top_row: None,
-            status: RecordStatus::Interrupted {
+            status: SessionStatus::Interrupted {
                 reached: SamplePos::ZERO,
                 settled: SamplePos::ZERO,
             },
@@ -502,7 +502,7 @@ impl Record {
         push_line(&mut body, "last_top.region", &top_region);
         push_line(&mut body, "last_top.line", &top_line);
         match &self.status {
-            RecordStatus::Interrupted { reached, settled } => {
+            SessionStatus::Interrupted { reached, settled } => {
                 push_line(&mut body, "status", "interrupted");
                 push_line(
                     &mut body,
@@ -515,7 +515,7 @@ impl Record {
                     &settled.index().to_string(),
                 );
             }
-            RecordStatus::Failed {
+            SessionStatus::Failed {
                 failure,
                 reached,
                 settled,
@@ -539,7 +539,7 @@ impl Record {
                 push_line(&mut body, "failed.reached", &reached.index().to_string());
                 push_line(&mut body, "failed.settled", &settled.index().to_string());
             }
-            RecordStatus::Done {
+            SessionStatus::Done {
                 lines,
                 length,
                 skipped,
@@ -565,25 +565,25 @@ impl Record {
         sign(body)
     }
 
-    pub fn decode(text: &str) -> Result<Self, RecordError> {
-        let (body, _) = split_signed(text).map_err(|()| RecordError::Damaged)?;
-        let mut fields = parse_fields(body).map_err(|()| RecordError::Damaged)?;
+    pub fn decode(text: &str) -> Result<Self, SessionError> {
+        let (body, _) = split_signed(text).map_err(|()| SessionError::Damaged)?;
+        let mut fields = parse_fields(body).map_err(|()| SessionError::Damaged)?;
         match take(&mut fields, "version")? {
             "1" => {}
-            _ => return Err(RecordError::UnsupportedVersion),
+            _ => return Err(SessionError::UnsupportedVersion),
         }
         let name = take_string(&mut fields, "name")?;
         let recording = take_string(&mut fields, "recording")?;
         let output = take_string(&mut fields, "output")?;
-        let asr = decode_choice(&mut fields, "models.asr", false)?.ok_or(RecordError::Damaged)?;
-        let vad = decode_choice(&mut fields, "models.vad", false)?.ok_or(RecordError::Damaged)?;
+        let asr = decode_choice(&mut fields, "models.asr", false)?.ok_or(SessionError::Damaged)?;
+        let vad = decode_choice(&mut fields, "models.vad", false)?.ok_or(SessionError::Damaged)?;
         let diarization = decode_choice(&mut fields, "models.diarization", true)?;
         let asr_id = take_string(&mut fields, "model.asr")?;
         let vad_id = take_string(&mut fields, "model.vad")?;
         let diarization_present = take_bool(&mut fields, "model.diarization.present")?;
         let diarization_value = take_string(&mut fields, "model.diarization")?;
         if !diarization_present && !diarization_value.is_empty() {
-            return Err(RecordError::Damaged);
+            return Err(SessionError::Damaged);
         }
         let diarization_id = if diarization_present {
             Some(diarization_value)
@@ -596,11 +596,11 @@ impl Record {
         let length_text = take(&mut fields, "length")?;
         let length = if length_present {
             Some(SamplePos::new(
-                parse_u64(length_text).ok_or(RecordError::Damaged)?,
+                parse_u64(length_text).ok_or(SessionError::Damaged)?,
             ))
         } else {
             if !length_text.is_empty() {
-                return Err(RecordError::Damaged);
+                return Err(SessionError::Damaged);
             }
             None
         };
@@ -611,12 +611,12 @@ impl Record {
         let line_text = take(&mut fields, "last_row.line")?;
         let last_viewed_row = if row_present {
             Some(RowKey {
-                region: parse_usize(region_text).ok_or(RecordError::Damaged)?,
-                line: parse_usize(line_text).ok_or(RecordError::Damaged)?,
+                region: parse_usize(region_text).ok_or(SessionError::Damaged)?,
+                line: parse_usize(line_text).ok_or(SessionError::Damaged)?,
             })
         } else {
             if !region_text.is_empty() || !line_text.is_empty() {
-                return Err(RecordError::Damaged);
+                return Err(SessionError::Damaged);
             }
             None
         };
@@ -625,17 +625,17 @@ impl Record {
         let top_line_text = take(&mut fields, "last_top.line")?;
         let last_top_row = if top_present {
             Some(RowKey {
-                region: parse_usize(top_region_text).ok_or(RecordError::Damaged)?,
-                line: parse_usize(top_line_text).ok_or(RecordError::Damaged)?,
+                region: parse_usize(top_region_text).ok_or(SessionError::Damaged)?,
+                line: parse_usize(top_line_text).ok_or(SessionError::Damaged)?,
             })
         } else {
             if !top_region_text.is_empty() || !top_line_text.is_empty() {
-                return Err(RecordError::Damaged);
+                return Err(SessionError::Damaged);
             }
             None
         };
         let status = match take(&mut fields, "status")? {
-            "interrupted" => RecordStatus::Interrupted {
+            "interrupted" => SessionStatus::Interrupted {
                 reached: SamplePos::new(take_number(&mut fields, "interrupted.reached")?),
                 settled: SamplePos::new(take_number(&mut fields, "interrupted.settled")?),
             },
@@ -646,20 +646,20 @@ impl Record {
                         let present = take_bool(&mut fields, "failed.code.present")?;
                         let code_text = take(&mut fields, "failed.code")?;
                         let code = if present {
-                            Some(parse_i32(code_text).ok_or(RecordError::Damaged)?)
+                            Some(parse_i32(code_text).ok_or(SessionError::Damaged)?)
                         } else {
                             if !code_text.is_empty() {
-                                return Err(RecordError::Damaged);
+                                return Err(SessionError::Damaged);
                             }
                             None
                         };
                         Failure::Crashed { code }
                     }
-                    _ => return Err(RecordError::Damaged),
+                    _ => return Err(SessionError::Damaged),
                 };
                 let reached = SamplePos::new(take_number(&mut fields, "failed.reached")?);
                 let settled = SamplePos::new(take_number(&mut fields, "failed.settled")?);
-                RecordStatus::Failed {
+                SessionStatus::Failed {
                     failure,
                     reached,
                     settled,
@@ -680,13 +680,13 @@ impl Record {
                 } else {
                     None
                 };
-                RecordStatus::Done {
+                SessionStatus::Done {
                     lines,
                     length,
                     skipped,
                 }
             }
-            _ => return Err(RecordError::Damaged),
+            _ => return Err(SessionError::Damaged),
         };
         Ok(Self {
             name,
@@ -715,28 +715,28 @@ impl Record {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecordError {
+pub enum SessionError {
     Damaged,
     UnsupportedVersion,
 }
 
-impl RecordError {
+impl SessionError {
     #[must_use]
     pub const fn japanese(&self) -> &'static str {
         match self {
-            Self::Damaged => "記録ファイルの内容を読み取れません。",
-            Self::UnsupportedVersion => "記録ファイルの形式に対応していません。",
+            Self::Damaged => "セッションファイルの内容を読み取れません。",
+            Self::UnsupportedVersion => "セッションファイルの形式に対応していません。",
         }
     }
 }
 
-impl fmt::Display for RecordError {
+impl fmt::Display for SessionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.japanese())
     }
 }
 
-impl std::error::Error for RecordError {}
+impl std::error::Error for SessionError {}
 
 #[must_use]
 pub fn name_from_recording(recording: &str) -> String {
@@ -781,14 +781,14 @@ fn decode_choice<'a>(
     fields: &mut BTreeMap<&'a str, &'a str>,
     prefix: &str,
     allow_none: bool,
-) -> Result<Option<ModelChoice>, RecordError> {
+) -> Result<Option<ModelChoice>, SessionError> {
     let kind_key = format!("{prefix}.kind");
     let kind = take(fields, &kind_key)?;
     if kind == "none" {
         return if allow_none {
             Ok(None)
         } else {
-            Err(RecordError::Damaged)
+            Err(SessionError::Damaged)
         };
     }
     let path_key = format!("{prefix}.path");
@@ -803,7 +803,7 @@ fn decode_choice<'a>(
                 selector,
             }))
         }
-        _ => Err(RecordError::Damaged),
+        _ => Err(SessionError::Damaged),
     }
 }
 
@@ -938,29 +938,32 @@ fn parse_usize(text: &str) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
-fn take<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<&'a str, RecordError> {
-    fields.remove(key).ok_or(RecordError::Damaged)
+fn take<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<&'a str, SessionError> {
+    fields.remove(key).ok_or(SessionError::Damaged)
 }
 
 fn take_string<'a>(
     fields: &mut BTreeMap<&'a str, &'a str>,
     key: &str,
-) -> Result<String, RecordError> {
-    unescape(take(fields, key)?).map_err(|()| RecordError::Damaged)
+) -> Result<String, SessionError> {
+    unescape(take(fields, key)?).map_err(|()| SessionError::Damaged)
 }
 
-fn take_number<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<u64, RecordError> {
-    parse_u64(take(fields, key)?).ok_or(RecordError::Damaged)
+fn take_number<'a>(
+    fields: &mut BTreeMap<&'a str, &'a str>,
+    key: &str,
+) -> Result<u64, SessionError> {
+    parse_u64(take(fields, key)?).ok_or(SessionError::Damaged)
 }
 
-fn take_bool<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<bool, RecordError> {
+fn take_bool<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<bool, SessionError> {
     match take(fields, key)? {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(RecordError::Damaged),
+        _ => Err(SessionError::Damaged),
     }
 }
 
 #[cfg(test)]
-#[path = "record_tests.rs"]
+#[path = "session_tests.rs"]
 mod tests;

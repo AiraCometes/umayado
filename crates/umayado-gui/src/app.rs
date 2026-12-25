@@ -29,16 +29,15 @@ use umayado_ui_model::projection::{
 use umayado_ui_model::protocol::{
     JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
 };
-use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus, name_from_recording};
 use umayado_ui_model::run::{
-    Banner, Ending, Failure, Run, RunEffect, RunState, Stage, UiAction,
-    compose_output_path,
+    Banner, Ending, Failure, Run, RunEffect, RunState, Stage, UiAction, compose_output_path,
 };
+use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name_from_recording};
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
 };
 use umayado_ui_model::shelf::{
-    LocalTime, RowEnd, Running, Shelf, ShelfData, ShelfRecord, ShelfView,
+    LocalTime, RowEnd, Running, Shelf, ShelfData, ShelfSession, ShelfView,
 };
 use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
 use umayado_ui_model::theme::{
@@ -49,7 +48,7 @@ use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_
 use crate::bridge::{ActionSink, DemoWorkerHost, ProcessWorkerHost, WorkerHost};
 use crate::demo_data;
 use crate::flow::FlowState;
-use crate::records::{RecordEdit, RecordStore, RecordingPresence, RecordsOrigin, now_ms};
+use crate::sessions::{RecordingPresence, SessionEdit, SessionStore, SessionsOrigin, now_ms};
 use crate::settings_file;
 
 #[path = "dialogs.rs"]
@@ -103,8 +102,8 @@ const PLAYBACK_WAKE: Duration = Duration::from_millis(16);
 #[derive(Clone, PartialEq, Eq)]
 struct ShelfKey {
     version: u64,
-    open: Option<RecordId>,
-    running: Option<RecordId>,
+    open: Option<SessionId>,
+    running: Option<SessionId>,
     now: (i32, u8, u8, u8, u8),
     shelf: Shelf,
 }
@@ -177,7 +176,7 @@ pub(crate) enum ActiveScreen {
 enum Notice {
     Banner,
     Failure,
-    Record,
+    Session,
     Library,
     Unreadable,
     LabelsRebuilt,
@@ -561,13 +560,13 @@ pub(crate) struct UiState {
     output_name_edit: TextEdit,
     output_name_synced: String,
     output_name_error: Option<&'static str>,
-    records: RecordStore,
-    open_record: Option<RecordId>,
+    sessions: SessionStore,
+    open_session: Option<SessionId>,
     shelf: Shelf,
     shelf_version: u64,
     shelf_cache: RefCell<ShelfCache>,
-    shelf_shown: Vec<RecordId>,
-    focus_record: Option<RecordId>,
+    shelf_shown: Vec<SessionId>,
+    focus_session: Option<SessionId>,
     popup_menu: Option<PopupMenuState>,
     dialog: Option<DialogState>,
     label_edits: Vec<(LabelId, TextEdit)>,
@@ -579,13 +578,13 @@ pub(crate) struct UiState {
     flow_now_override: Option<Instant>,
     search_edit: TextEdit,
     search_focused: bool,
-    record_filter_menu_open: bool,
+    session_filter_menu_open: bool,
     folded: bool,
     grip_hovered: bool,
     sidebar_drag: Option<SidebarDrag>,
     setup_open: bool,
-    setup_back_record: Option<RecordId>,
-    replay_place: Option<(RecordId, ReadingPlace)>,
+    setup_back_session: Option<SessionId>,
+    replay_place: Option<(SessionId, ReadingPlace)>,
     work_open: bool,
     pending_scroll: Option<PendingScroll>,
     pending_scroll_delay: u8,
@@ -594,13 +593,13 @@ pub(crate) struct UiState {
     list_focus_active: bool,
     shelf_now_override: Option<LocalTime>,
     presence: RecordingPresence,
-    known_presence: HashMap<RecordId, (String, bool)>,
+    known_presence: HashMap<SessionId, (String, bool)>,
     presence_generation: usize,
     reached: SamplePos,
     settled: SamplePos,
     length: Option<SamplePos>,
     last_progress_save: Option<Instant>,
-    record_notice: Option<String>,
+    session_notice: Option<String>,
     recording_missing: bool,
     closed: bool,
     settings_path: Option<PathBuf>,
@@ -743,23 +742,23 @@ impl UiState {
         prepare_demo: bool,
         settings_path: Option<PathBuf>,
     ) -> Self {
-        Self::with_records(
+        Self::with_sessions(
             handle,
             host,
             env_models,
             prepare_demo,
             settings_path,
-            RecordsOrigin::Temporary,
+            SessionsOrigin::Temporary,
         )
     }
 
-    pub(crate) fn with_records(
+    pub(crate) fn with_sessions(
         handle: AppHandle<UiState>,
         host: Box<dyn WorkerHost>,
         env_models: Option<PathBuf>,
         prepare_demo: bool,
         settings_path: Option<PathBuf>,
-        records_origin: RecordsOrigin,
+        sessions_origin: SessionsOrigin,
     ) -> Self {
         let (settings, load_error) = match &settings_path {
             Some(path) => match settings_file::load(path) {
@@ -815,13 +814,13 @@ impl UiState {
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
             output_name_error: None,
-            records: RecordStore::open(records_origin),
-            open_record: None,
+            sessions: SessionStore::open(sessions_origin),
+            open_session: None,
             shelf: Shelf::new(),
             shelf_version: 0,
             shelf_cache: RefCell::new(ShelfCache::default()),
             shelf_shown: Vec::new(),
-            focus_record: None,
+            focus_session: None,
             popup_menu: None,
             dialog: None,
             label_edits: Vec::new(),
@@ -833,12 +832,12 @@ impl UiState {
             flow_now_override: None,
             search_edit: TextEdit::new(""),
             search_focused: false,
-            record_filter_menu_open: false,
+            session_filter_menu_open: false,
             folded: sidebar_folded,
             grip_hovered: false,
             sidebar_drag: None,
             setup_open: false,
-            setup_back_record: None,
+            setup_back_session: None,
             replay_place: None,
             work_open: true,
             pending_scroll: None,
@@ -854,7 +853,7 @@ impl UiState {
             settled: SamplePos::ZERO,
             length: None,
             last_progress_save: None,
-            record_notice: None,
+            session_notice: None,
             recording_missing: false,
             closed: false,
             settings_path,
@@ -879,7 +878,7 @@ impl UiState {
         if prepare_demo {
             state.prepare_demo_inputs();
         }
-        state.setup_open = state.records.records().is_empty();
+        state.setup_open = state.sessions.sessions().is_empty();
         state.request_presence_all();
         state
     }
@@ -889,9 +888,9 @@ impl UiState {
             .unwrap_or_else(|| umayado::app::local_time(now_ms()))
     }
 
-    fn shelf_running_id(&self) -> Option<RecordId> {
+    fn shelf_running_id(&self) -> Option<SessionId> {
         if self.run.state().active_job().is_some() {
-            self.open_record.clone()
+            self.open_session.clone()
         } else {
             None
         }
@@ -909,20 +908,20 @@ impl UiState {
     }
 
     fn request_presence_all(&mut self) {
-        let items: Vec<(RecordId, String)> = self
-            .records
-            .records()
+        let items: Vec<(SessionId, String)> = self
+            .sessions
+            .sessions()
             .iter()
-            .map(|stored| (stored.id.clone(), stored.record.recording.clone()))
+            .map(|stored| (stored.id.clone(), stored.session.recording.clone()))
             .collect();
         self.presence.request(items);
     }
 
-    fn request_presence_one(&mut self, id: &RecordId, path: &str) {
+    fn request_presence_one(&mut self, id: &SessionId, path: &str) {
         self.presence.request(vec![(id.clone(), path.to_owned())]);
     }
 
-    fn missing_for(&self, id: &RecordId, recording: &str) -> bool {
+    fn missing_for(&self, id: &SessionId, recording: &str) -> bool {
         self.known_presence
             .get(id)
             .filter(|(path, _)| path == recording)
@@ -930,16 +929,16 @@ impl UiState {
     }
 
     fn update_open_missing(&mut self) {
-        let Some(id) = self.open_record.clone() else {
+        let Some(id) = self.open_session.clone() else {
             self.recording_missing = false;
             return;
         };
         let recording = self
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| stored.id == id)
-            .map(|stored| stored.record.recording.clone());
+            .map(|stored| stored.session.recording.clone());
         self.recording_missing = recording
             .as_deref()
             .is_some_and(|recording| self.missing_for(&id, recording));
@@ -953,14 +952,14 @@ impl UiState {
         self.presence_generation = generation;
         let snapshot = self.presence.snapshot();
         let mut changed = false;
-        for stored in self.records.records() {
+        for stored in self.sessions.sessions() {
             let before = self.known_presence.get(&stored.id);
             let after = snapshot.get(&stored.id);
             let before_missing = before
-                .filter(|(path, _)| path == &stored.record.recording)
+                .filter(|(path, _)| path == &stored.session.recording)
                 .map(|(_, exists)| !exists);
             let after_missing = after
-                .filter(|(path, _)| path == &stored.record.recording)
+                .filter(|(path, _)| path == &stored.session.recording)
                 .map(|(_, exists)| !exists);
             if before_missing != after_missing {
                 changed = true;
@@ -987,7 +986,7 @@ impl UiState {
         let now = self.shelf_now();
         let key = ShelfKey {
             version: self.shelf_version,
-            open: self.open_record.clone(),
+            open: self.open_session.clone(),
             running: self.shelf_running_id(),
             now: (now.year, now.month, now.day, now.hour, now.minute),
             shelf: self.shelf.clone(),
@@ -1009,29 +1008,29 @@ impl UiState {
     pub(crate) fn sync_shelf_focus(&mut self) {
         let shown = self.shelf_view_cached().shown.clone();
         let order_changed = self.shelf_shown != shown;
-        if let Some(focus) = self.focus_record.clone()
+        if let Some(focus) = self.focus_session.clone()
             && !shown.contains(&focus)
         {
-            self.focus_record =
+            self.focus_session =
                 umayado_ui_model::shelf::focus_after_leaving(&self.shelf_shown, &focus, &shown);
             if self.list_focus_active
-                && let Some(next) = &self.focus_record
+                && let Some(next) = &self.focus_session
             {
-                self.pending_focus = Some(sidebar::record_widget_key(next));
+                self.pending_focus = Some(sidebar::session_widget_key(next));
             }
         } else if order_changed
             && self.list_focus_active
-            && let Some(focus) = self.focus_record.clone()
+            && let Some(focus) = self.focus_session.clone()
         {
-            self.pending_focus = Some(sidebar::record_widget_key(&focus));
+            self.pending_focus = Some(sidebar::session_widget_key(&focus));
         }
         if self
-            .focus_record
+            .focus_session
             .as_ref()
             .is_none_or(|id| !shown.contains(id))
         {
-            self.focus_record = self
-                .open_record
+            self.focus_session = self
+                .open_session
                 .clone()
                 .filter(|id| shown.contains(id))
                 .or_else(|| shown.first().cloned());
@@ -1052,12 +1051,12 @@ impl UiState {
         self.folded = folded;
         self.settings.sidebar.folded = folded;
         if folded {
-            self.record_filter_menu_open = false;
-            self.flow.forget_records();
+            self.session_filter_menu_open = false;
+            self.flow.forget_sessions();
         }
         if !folded {
-            if let Some(open) = self.open_record.clone() {
-                self.focus_record = Some(open);
+            if let Some(open) = self.open_session.clone() {
+                self.focus_session = Some(open);
             }
             self.sync_shelf_focus();
         }
@@ -1184,7 +1183,7 @@ impl UiState {
         self.bump_shelf();
         self.sync_shelf_focus();
         self.flow.invalidate_rest();
-        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+        tx.scroll_to_instant("session-list-scroll", 0.0, 0.0);
     }
 
     fn clear_search(&mut self, tx: &mut Tx) {
@@ -1198,11 +1197,11 @@ impl UiState {
         self.bump_shelf();
         self.sync_shelf_focus();
         self.flow.invalidate_rest();
-        tx.scroll_to_instant("record-list-scroll", 0.0, 0.0);
+        tx.scroll_to_instant("session-list-scroll", 0.0, 0.0);
     }
 
     pub(crate) fn focus_search(&mut self, tx: &mut Tx) {
-        self.record_filter_menu_open = false;
+        self.session_filter_menu_open = false;
         self.search_edit
             .set_selection(0, self.search_edit.text.len());
         if self.folded {
@@ -1218,20 +1217,20 @@ impl UiState {
     fn leave_search_field(&mut self, tx: &mut Tx) {
         let target = {
             let view = self.shelf_view_cached();
-            self.focus_record
+            self.focus_session
                 .clone()
                 .filter(|id| view.shown.contains(id))
                 .or_else(|| {
-                    self.open_record
+                    self.open_session
                         .clone()
                         .filter(|id| view.shown.contains(id))
                 })
                 .or_else(|| view.shown.first().cloned())
         };
         if let Some(id) = target {
-            self.focus_record = Some(id.clone());
+            self.focus_session = Some(id.clone());
             self.list_focus_active = true;
-            let key = sidebar::record_widget_key(&id);
+            let key = sidebar::session_widget_key(&id);
             tx.focus(key.clone(), true);
             tx.scroll_into_view(key);
         } else {
@@ -1265,16 +1264,16 @@ impl UiState {
                         .flatten()
                 };
                 if let Some(id) = first {
-                    self.open_record(&id);
+                    self.open_session(&id);
                 }
                 true
             }
             Key::Down => {
                 let first = self.shelf_view_cached().shown.first().cloned();
                 if let Some(id) = first {
-                    self.focus_record = Some(id.clone());
+                    self.focus_session = Some(id.clone());
                     self.list_focus_active = true;
-                    let key = sidebar::record_widget_key(&id);
+                    let key = sidebar::session_widget_key(&id);
                     tx.focus(key.clone(), true);
                     tx.scroll_into_view(key);
                 }
@@ -1299,20 +1298,20 @@ impl UiState {
         if !folded {
             let target = {
                 let view = self.shelf_view_cached();
-                self.open_record
+                self.open_session
                     .clone()
                     .filter(|id| view.shown.contains(id))
                     .or_else(|| {
-                        self.focus_record
+                        self.focus_session
                             .clone()
                             .filter(|id| view.shown.contains(id))
                     })
                     .or_else(|| view.shown.first().cloned())
             };
             if let Some(id) = target {
-                self.focus_record = Some(id.clone());
+                self.focus_session = Some(id.clone());
                 self.list_focus_active = true;
-                let key = sidebar::record_widget_key(&id);
+                let key = sidebar::session_widget_key(&id);
                 self.pending_focus = Some(key.clone());
                 self.pending_focus_delay = 2;
                 tx.scroll_into_view(key);
@@ -1325,13 +1324,13 @@ impl UiState {
         let next = {
             let view = self.shelf_view_cached();
             if delta >= 0 {
-                view.next_record(self.open_record.as_ref()).cloned()
+                view.next_session(self.open_session.as_ref()).cloned()
             } else {
-                view.previous_record(self.open_record.as_ref()).cloned()
+                view.previous_session(self.open_session.as_ref()).cloned()
             }
         };
         if let Some(id) = next {
-            self.open_record(&id);
+            self.open_session(&id);
         }
     }
 
@@ -1344,23 +1343,23 @@ impl UiState {
             self.search_focused = false;
             tx.blur();
         }
-        let previous = self.open_record.clone();
+        let previous = self.open_session.clone();
         if let Some(id) = previous.clone() {
             self.save_last_viewed_row(Some(&id));
             self.dispatch(UiAction::Close);
         }
-        self.open_record = None;
+        self.open_session = None;
         self.recording_missing = false;
-        self.record_notice = None;
+        self.session_notice = None;
         self.selected = None;
         self.reached = SamplePos::ZERO;
         self.settled = SamplePos::ZERO;
         self.length = None;
         self.reset_transcript(Mode::Plain);
         self.run.clear_setup();
-        self.setup_back_record = previous;
+        self.setup_back_session = previous;
         self.setup_open = true;
-        self.flow.forget_records();
+        self.flow.forget_sessions();
         self.panel_input = None;
         self.output_name_error = None;
         self.sync_setup_panel();
@@ -1369,19 +1368,23 @@ impl UiState {
     }
 
     pub(crate) fn leave_setup(&mut self) {
-        if self.run.is_busy() || self.records.records().is_empty() {
+        if self.run.is_busy() || self.sessions.sessions().is_empty() {
             return;
         }
         self.setup_open = false;
         self.panel_input = None;
         self.output_name_error = None;
-        let back = self.setup_back_record.take();
+        let back = self.setup_back_session.take();
         self.run.clear_setup();
         self.sync_setup_panel();
         if let Some(id) = back
-            && self.records.records().iter().any(|stored| stored.id == id)
+            && self
+                .sessions
+                .sessions()
+                .iter()
+                .any(|stored| stored.id == id)
         {
-            self.show_record(&id, false);
+            self.show_session(&id, false);
         } else {
             self.bump_shelf();
             self.sync_shelf_focus();
@@ -1776,10 +1779,7 @@ impl UiState {
     }
 
     fn restart_listening(&mut self) {
-        let path = self
-            .run
-            .input()
-            .map(|input| input.as_path().to_path_buf());
+        let path = self.run.input().map(|input| input.as_path().to_path_buf());
         self.set_listening_path(path);
     }
 
@@ -1869,15 +1869,15 @@ impl UiState {
     }
 
     fn save_progress_now(&mut self, now: Instant) {
-        let Some(id) = self.open_record.clone() else {
+        let Some(id) = self.open_session.clone() else {
             return;
         };
         if self.run.state().active_job().is_none() {
             return;
         }
-        self.records.enqueue(
+        self.sessions.enqueue(
             id,
-            RecordEdit::Progress {
+            SessionEdit::Progress {
                 reached: self.reached,
                 settled: self.settled,
                 length: self.length,
@@ -1900,12 +1900,12 @@ impl UiState {
     }
 
     fn save_final_for_state(&mut self, state: &RunState) {
-        let Some(id) = self.open_record.clone() else {
+        let Some(id) = self.open_session.clone() else {
             return;
         };
         let (status, length) = match state {
             RunState::Completed { summary, .. } => (
-                RecordStatus::Done {
+                SessionStatus::Done {
                     lines: summary.lines,
                     length: summary.length,
                     skipped: summary.skipped,
@@ -1913,14 +1913,14 @@ impl UiState {
                 Some(summary.length),
             ),
             RunState::Paused(_) => (
-                RecordStatus::Interrupted {
+                SessionStatus::Interrupted {
                     reached: self.reached,
                     settled: self.settled,
                 },
                 self.length,
             ),
             RunState::Failed { failure, .. } => (
-                RecordStatus::Failed {
+                SessionStatus::Failed {
                     failure: failure.clone(),
                     reached: self.reached,
                     settled: self.settled,
@@ -1929,9 +1929,9 @@ impl UiState {
             ),
             _ => return,
         };
-        self.records.enqueue(
+        self.sessions.enqueue(
             id,
-            RecordEdit::Final {
+            SessionEdit::Final {
                 status,
                 length,
                 edited: now_ms(),
@@ -1989,21 +1989,21 @@ impl UiState {
         }
         self.apply_effects(effects);
         if is_selection && selection_accepted {
-            let previous = self.open_record.clone();
-            self.leave_record_for_new_input();
+            let previous = self.open_session.clone();
+            self.leave_session_for_new_input();
             if let Some(previous) = previous {
-                self.setup_back_record = Some(previous);
+                self.setup_back_session = Some(previous);
             }
             self.setup_open = true;
         }
         let state = self.run.state().clone();
         if is_cancel_action
             && matches!(state, RunState::Cancelling { .. })
-            && let Some(id) = self.open_record.clone()
+            && let Some(id) = self.open_session.clone()
         {
-            self.records.mark_cancelled(&id);
+            self.sessions.mark_cancelled(&id);
         }
-        if is_setup_again && let Some(id) = self.open_record.clone() {
+        if is_setup_again && let Some(id) = self.open_session.clone() {
             self.save_last_viewed_row(Some(&id));
         }
         let discarded = (!was_idle && matches!(state, RunState::Idle))
@@ -2024,9 +2024,9 @@ impl UiState {
             }
         } else if before_state != state {
             match &state {
-                RunState::Running(_)
-                | RunState::Pausing(_)
-                | RunState::Cancelling { .. } => self.save_progress_now(Instant::now()),
+                RunState::Running(_) | RunState::Pausing(_) | RunState::Cancelling { .. } => {
+                    self.save_progress_now(Instant::now())
+                }
                 RunState::Paused(_) | RunState::Failed { .. } => {
                     self.save_final_for_state(&state);
                 }
@@ -2037,24 +2037,22 @@ impl UiState {
             && is_exit
             && matches!(
                 state,
-                RunState::Completed { .. }
-                    | RunState::Paused(_)
-                    | RunState::Failed { .. }
+                RunState::Completed { .. } | RunState::Paused(_) | RunState::Failed { .. }
             )
-            && let Some(id) = self.open_record.clone()
+            && let Some(id) = self.open_session.clone()
         {
-            self.records.clear_cancelled(&id);
+            self.sessions.clear_cancelled(&id);
         }
         if was_active
             && matches!(&state, RunState::Failed { .. })
             && state.resumable_job().is_none()
         {
             self.setup_open = true;
-            self.setup_back_record = self.open_record.clone();
+            self.setup_back_session = self.open_session.clone();
         }
         if is_setup_again && matches!(&state, RunState::Idle) {
             self.setup_open = true;
-            self.setup_back_record = self.open_record.clone();
+            self.setup_back_session = self.open_session.clone();
         }
         if is_exit {
             self.restore_after_worker_exit();
@@ -2069,19 +2067,19 @@ impl UiState {
         let Some((id, place)) = self.replay_place.take() else {
             return;
         };
-        if self.open_record.as_ref() != Some(&id) {
+        if self.open_session.as_ref() != Some(&id) {
             return;
         }
-        let Some(record) = self
-            .records
-            .records()
+        let Some(session) = self
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| stored.id == id)
-            .map(|stored| stored.record.clone())
+            .map(|stored| stored.session.clone())
         else {
             return;
         };
-        let loaded = self.load_transcript(&id, &record);
+        let loaded = self.load_transcript(&id, &session);
         let shown: HashSet<RowKey> = self.projection.rows().iter().map(|row| row.id).collect();
         let rows_missing = loaded
             .projection
@@ -2114,7 +2112,7 @@ impl UiState {
             None
         };
         self.projection = loaded.projection;
-        self.record_notice = loaded.notice;
+        self.session_notice = loaded.notice;
         self.rows_version = self.rows_version.wrapping_add(1);
         self.visible = 0..0;
         self.selected = selected;
@@ -2123,24 +2121,24 @@ impl UiState {
         self.refresh_shown();
     }
 
-    fn leave_record_for_new_input(&mut self) {
-        let Some(id) = self.open_record.clone() else {
+    fn leave_session_for_new_input(&mut self) {
+        let Some(id) = self.open_session.clone() else {
             return;
         };
         if self.is_reusable_failed(&id) {
             return;
         }
         self.save_last_viewed_row(Some(&id));
-        self.open_record = None;
+        self.open_session = None;
         self.recording_missing = false;
-        self.record_notice = None;
+        self.session_notice = None;
     }
 
-    fn is_reusable_failed(&mut self, id: &RecordId) -> bool {
-        let Ok(record) = self.records.load(id) else {
+    fn is_reusable_failed(&mut self, id: &SessionId) -> bool {
+        let Ok(session) = self.sessions.load(id) else {
             return false;
         };
-        matches!(record.status, RecordStatus::Failed { .. }) && !self.records.journal_exists(id)
+        matches!(session.status, SessionStatus::Failed { .. }) && !self.sessions.journal_exists(id)
     }
 
     fn reset_transcript(&mut self, mode: Mode) {
@@ -2265,7 +2263,7 @@ impl UiState {
                         None => (Mode::Plain, PathBuf::new()),
                     };
                     self.replay_place = None;
-                    if let Some(id) = self.open_record.clone()
+                    if let Some(id) = self.open_session.clone()
                         && !self.projection.rows().is_empty()
                     {
                         let place = ReadingPlace {
@@ -2281,8 +2279,8 @@ impl UiState {
                 RunEffect::SendCommand(command) => self.host.send(command),
                 RunEffect::ForceKillWorker => self.host.force_kill(),
                 RunEffect::DiscardJournal(_spec) => {
-                    let result = if self.open_record.is_some() {
-                        self.discard_current_record()
+                    let result = if self.open_session.is_some() {
+                        self.discard_current_session()
                     } else {
                         Ok(())
                     };
@@ -2293,22 +2291,22 @@ impl UiState {
         }
     }
 
-    fn discard_current_record(&mut self) -> Result<(), String> {
-        let Some(id) = self.open_record.clone() else {
+    fn discard_current_session(&mut self) -> Result<(), String> {
+        let Some(id) = self.open_session.clone() else {
             return Ok(());
         };
-        let result = self.records.delete(&id);
+        let result = self.sessions.delete(&id);
         if result.is_ok() {
-            self.open_record = None;
+            self.open_session = None;
             self.recording_missing = false;
-            self.record_notice = None;
+            self.session_notice = None;
             self.selected = None;
             self.reached = SamplePos::ZERO;
             self.settled = SamplePos::ZERO;
             self.length = None;
             self.drop_stale_undo_note();
             self.bump_shelf();
-            self.setup_open = self.records.records().is_empty();
+            self.setup_open = self.sessions.sessions().is_empty();
             self.sync_shelf_focus();
         }
         result
@@ -2380,7 +2378,7 @@ impl UiState {
                 }
                 Failure::Crashed { code: None } => "処理が中断されました。".to_owned(),
             };
-            if let Some(extra) = &self.record_notice {
+            if let Some(extra) = &self.session_notice {
                 message.push('\n');
                 message.push_str(extra);
             }
@@ -2389,34 +2387,34 @@ impl UiState {
             }
             return Some((Notice::Failure, message));
         }
-        if let Some(error) = self.records.error() {
+        if let Some(error) = self.sessions.error() {
             return Some((Notice::Library, error));
         }
-        if self.records.unreadable_count() > 0 && !self.records.unreadable_hidden() {
+        if self.sessions.unreadable_count() > 0 && !self.sessions.unreadable_hidden() {
             return Some((
                 Notice::Unreadable,
                 format!(
-                    "読めない記録フォルダーが {} 件あります。",
-                    self.records.unreadable_count()
+                    "読めないセッションフォルダーが {} 件あります。",
+                    self.sessions.unreadable_count()
                 ),
             ));
         }
-        if self.records.labels_rebuilt() {
+        if self.sessions.labels_rebuilt() {
             return Some((
                 Notice::LabelsRebuilt,
                 "ラベルファイルが壊れていたため、ラベルを作り直しました。以前の内容は保存しています。"
                     .to_owned(),
             ));
         }
-        if self.records.labels_unreadable() {
+        if self.sessions.labels_unreadable() {
             return Some((
                 Notice::LabelsUnreadable,
-                "ラベルを読み込めませんでした。記録は表示していますが、ラベルの変更は保存できません。"
+                "ラベルを読み込めませんでした。セッションは表示していますが、ラベルの変更は保存できません。"
                     .to_owned(),
             ));
         }
-        if let Some(error) = &self.record_notice {
-            return Some((Notice::Record, error.clone()));
+        if let Some(error) = &self.session_notice {
+            return Some((Notice::Session, error.clone()));
         }
         if let Some(error) = &self.persistent_settings_error {
             return Some((Notice::Settings, error.clone()));
@@ -2433,11 +2431,11 @@ impl UiState {
         match notice {
             Notice::Banner => self.dispatch(UiAction::DismissBanner),
             Notice::Failure => self.failure_hidden = true,
-            Notice::Record => self.record_notice = None,
-            Notice::Library => self.records.dismiss_error(),
-            Notice::Unreadable => self.records.dismiss_unreadable(),
-            Notice::LabelsRebuilt => self.records.dismiss_labels_rebuilt(),
-            Notice::LabelsUnreadable => self.records.dismiss_labels_unreadable(),
+            Notice::Session => self.session_notice = None,
+            Notice::Library => self.sessions.dismiss_error(),
+            Notice::Unreadable => self.sessions.dismiss_unreadable(),
+            Notice::LabelsRebuilt => self.sessions.dismiss_labels_rebuilt(),
+            Notice::LabelsUnreadable => self.sessions.dismiss_labels_unreadable(),
             Notice::Settings => self.persistent_settings_error = None,
             Notice::Local => {
                 self.transient_error = None;
@@ -2483,7 +2481,7 @@ impl UiState {
     }
 
     fn start_job(&mut self) {
-        if self.run.is_busy() || !self.records.usable() {
+        if self.run.is_busy() || !self.sessions.usable() {
             return;
         }
         let Some(input) = self.run.setup_input().cloned() else {
@@ -2499,25 +2497,25 @@ impl UiState {
         let recording = input.as_path().to_string_lossy().into_owned();
         let output_text = output.as_path().to_string_lossy().into_owned();
         let reuse = self
-            .open_record
+            .open_session
             .clone()
             .filter(|id| self.is_reusable_failed(id));
         let id = match reuse {
             Some(id) => {
-                let update = self.records.update_now(&id, |record| {
-                    record.name = name_from_recording(&recording);
-                    record.recording = recording.clone();
-                    record.output = output_text.clone();
-                    record.models = models.clone();
-                    record.model_ids = model_ids.clone();
-                    record.length = None;
-                    record.status = RecordStatus::Interrupted {
+                let update = self.sessions.update_now(&id, |session| {
+                    session.name = name_from_recording(&recording);
+                    session.recording = recording.clone();
+                    session.output = output_text.clone();
+                    session.models = models.clone();
+                    session.model_ids = model_ids.clone();
+                    session.length = None;
+                    session.status = SessionStatus::Interrupted {
                         reached: SamplePos::ZERO,
                         settled: SamplePos::ZERO,
                     };
-                    record.last_viewed_row = None;
-                    record.last_top_row = None;
-                    record.archived = false;
+                    session.last_viewed_row = None;
+                    session.last_top_row = None;
+                    session.archived = false;
                 });
                 match update {
                     Ok(_) => id,
@@ -2528,21 +2526,21 @@ impl UiState {
                 }
             }
             None => {
-                if let Some(previous) = self.open_record.clone() {
+                if let Some(previous) = self.open_session.clone() {
                     self.save_last_viewed_row(Some(&previous));
-                    self.open_record = None;
+                    self.open_session = None;
                     self.recording_missing = false;
-                    self.record_notice = None;
+                    self.session_notice = None;
                 }
-                let record = Record::new(
+                let session = Session::new(
                     recording,
                     output_text,
                     models,
                     model_ids,
-                    self.records.default_label(),
+                    self.sessions.default_label(),
                     now_ms(),
                 );
-                match self.records.create(record) {
+                match self.sessions.create(session) {
                     Ok(id) => id,
                     Err(error) => {
                         self.transient_error = Some(error);
@@ -2551,107 +2549,107 @@ impl UiState {
                 }
             }
         };
-        let Some(journal_path) = self.records.journal_path(&id) else {
-            self.transient_error = Some("記録の保存先を開けません。".to_owned());
+        let Some(journal_path) = self.sessions.journal_path(&id) else {
+            self.transient_error = Some("セッションの保存先を開けません。".to_owned());
             return;
         };
         let journal = match JobPath::try_from(journal_path) {
             Ok(path) => path,
             Err(_) => {
-                self.transient_error = Some("記録の保存先のパスを使えません。".to_owned());
+                self.transient_error = Some("セッションの保存先のパスを使えません。".to_owned());
                 return;
             }
         };
-        self.open_record = Some(id.clone());
+        self.open_session = Some(id.clone());
         self.reached = SamplePos::ZERO;
         self.settled = SamplePos::ZERO;
         self.length = None;
         self.last_progress_save = Some(now);
-        self.record_notice = None;
+        self.session_notice = None;
         self.recording_missing = false;
         self.setup_open = false;
-        self.setup_back_record = None;
-        self.focus_record = Some(id.clone());
+        self.setup_back_session = None;
+        self.focus_session = Some(id.clone());
         self.pending_scroll = None;
         self.bump_shelf();
         self.sync_shelf_focus();
         self.dispatch(UiAction::Start(JournalPlace::Kept(journal)));
     }
 
-    pub(crate) fn open_record(&mut self, id: &RecordId) {
-        if self.open_record.as_ref() == Some(id)
+    pub(crate) fn open_session(&mut self, id: &SessionId) {
+        if self.open_session.as_ref() == Some(id)
             && (self.run.is_busy() || !self.is_failed_without_journal(id))
         {
-            self.focus_record = Some(id.clone());
+            self.focus_session = Some(id.clone());
             return;
         }
         if self.run.is_busy() {
             self.open_busy = true;
             return;
         }
-        self.show_record(id, true);
+        self.show_session(id, true);
     }
 
-    fn is_failed_without_journal(&self, id: &RecordId) -> bool {
-        self.records
-            .records()
+    fn is_failed_without_journal(&self, id: &SessionId) -> bool {
+        self.sessions
+            .sessions()
             .iter()
             .find(|stored| stored.id == *id)
             .is_some_and(|stored| {
-                matches!(stored.record.status, RecordStatus::Failed { .. })
-                    && !self.records.journal_exists(id)
+                matches!(stored.session.status, SessionStatus::Failed { .. })
+                    && !self.sessions.journal_exists(id)
             })
     }
 
-    fn show_record(&mut self, id: &RecordId, open_setup_for_failure: bool) {
+    fn show_session(&mut self, id: &SessionId, open_setup_for_failure: bool) {
         self.open_busy = false;
-        if self.open_record.as_ref() == Some(id) && !self.projection.rows().is_empty() {
+        if self.open_session.as_ref() == Some(id) && !self.projection.rows().is_empty() {
             self.save_last_viewed_row(Some(id));
         }
-        let record = match self.records.load(id) {
-            Ok(record) => record,
+        let session = match self.sessions.load(id) {
+            Ok(session) => session,
             Err(error) => {
                 self.transient_error = Some(error);
                 return;
             }
         };
-        let recording = record.recording.clone();
-        let Some(journal_path) = self.records.journal_path(id) else {
-            self.transient_error = Some("記録の保存先を開けません。".to_owned());
+        let recording = session.recording.clone();
+        let Some(journal_path) = self.sessions.journal_path(id) else {
+            self.transient_error = Some("セッションの保存先を開けません。".to_owned());
             return;
         };
         let journal = match JobPath::try_from(journal_path.clone()) {
             Ok(journal) => journal,
             Err(_) => {
-                self.transient_error = Some("記録の保存先のパスを使えません。".to_owned());
+                self.transient_error = Some("セッションの保存先のパスを使えません。".to_owned());
                 return;
             }
         };
-        let journal_exists = self.records.journal_exists(id);
-        let loaded = self.load_transcript(id, &record);
+        let journal_exists = self.sessions.journal_exists(id);
+        let loaded = self.load_transcript(id, &session);
         let ending = loaded.ending;
         let failed_without_journal =
-            matches!(record.status, RecordStatus::Failed { .. }) && !journal_exists;
-        if self.open_record.as_ref() != Some(id)
-            && let Some(previous) = self.open_record.clone()
+            matches!(session.status, SessionStatus::Failed { .. }) && !journal_exists;
+        if self.open_session.as_ref() != Some(id)
+            && let Some(previous) = self.open_session.clone()
         {
             self.save_last_viewed_row(Some(&previous));
         }
-        let (reached, settled, length) = match &record.status {
-            RecordStatus::Interrupted { reached, settled } => (
+        let (reached, settled, length) = match &session.status {
+            SessionStatus::Interrupted { reached, settled } => (
                 *reached,
                 *settled,
-                record.length.or(ending.map(|ending| ending.length)),
+                session.length.or(ending.map(|ending| ending.length)),
             ),
-            RecordStatus::Failed {
+            SessionStatus::Failed {
                 reached, settled, ..
             } => (
                 *reached,
                 *settled,
-                record.length.or(ending.map(|ending| ending.length)),
+                session.length.or(ending.map(|ending| ending.length)),
             ),
-            RecordStatus::Done { length, .. } => {
-                (*length, SamplePos::ZERO, record.length.or(Some(*length)))
+            SessionStatus::Done { length, .. } => {
+                (*length, SamplePos::ZERO, session.length.or(Some(*length)))
             }
         };
         let mut eta = EtaEstimator::new();
@@ -2678,11 +2676,11 @@ impl UiState {
                 .iter()
                 .any(|candidate| candidate.id == *row)
         };
-        self.selected = record.last_viewed_row.filter(|row| has_row(row));
-        let top_row = record.last_top_row.filter(|row| has_row(row));
+        self.selected = session.last_viewed_row.filter(|row| has_row(row));
+        let top_row = session.last_top_row.filter(|row| has_row(row));
         self.pending_scroll = match top_row {
             Some(row) => Some(PendingScroll::Top(row)),
-            None => record
+            None => session
                 .last_viewed_row
                 .filter(|row| has_row(row))
                 .map(PendingScroll::Reveal),
@@ -2694,33 +2692,33 @@ impl UiState {
         self.filter_menu_open = false;
         self.refresh_shown();
         self.failure_hidden = false;
-        self.open_record = Some(id.clone());
-        self.focus_record = Some(id.clone());
+        self.open_session = Some(id.clone());
+        self.focus_session = Some(id.clone());
         self.replay_place = None;
         self.setup_open = open_setup_for_failure && failed_without_journal;
-        self.setup_back_record = self.setup_open.then(|| id.clone());
+        self.setup_back_session = self.setup_open.then(|| id.clone());
         if self.setup_open {
-            self.flow.forget_records();
+            self.flow.forget_sessions();
         }
         self.bump_shelf();
-        let effects = self.run.handle(UiAction::OpenRecord {
-            record: Box::new(record),
+        let effects = self.run.handle(UiAction::OpenSession {
+            session: Box::new(session),
             journal,
             journal_exists,
         });
         self.apply_effects(effects);
-        self.record_notice = loaded.notice;
+        self.session_notice = loaded.notice;
         self.sync_setup_panel();
         self.set_screen(ActiveScreen::Workspace);
         self.sync_shelf_focus();
         self.request_presence_one(id, &recording);
     }
 
-    fn load_transcript(&self, id: &RecordId, record: &Record) -> LoadedTranscript {
-        let journal_path = self.records.journal_path(id);
-        let journal_exists = self.records.journal_exists(id);
+    fn load_transcript(&self, id: &SessionId, session: &Session) -> LoadedTranscript {
+        let journal_path = self.sessions.journal_path(id);
+        let journal_exists = self.sessions.journal_exists(id);
         let failed_without_journal =
-            matches!(record.status, RecordStatus::Failed { .. }) && !journal_exists;
+            matches!(session.status, SessionStatus::Failed { .. }) && !journal_exists;
         let (facts, ending, mut notice) = if failed_without_journal {
             (Vec::new(), None, None)
         } else {
@@ -2731,7 +2729,7 @@ impl UiState {
                         damaged.read.facts,
                         damaged.read.ending,
                         Some(format!(
-                            "書き起こし記録の一部が壊れています: {}",
+                            "文字起こしの一部が壊れています: {}",
                             damaged.reason
                         )),
                     ),
@@ -2740,34 +2738,34 @@ impl UiState {
                 None => (
                     Vec::new(),
                     None,
-                    Some("記録の保存先を開けません。".to_owned()),
+                    Some("セッションの保存先を開けません。".to_owned()),
                 ),
             }
         };
-        let mode = if record.models.diarization.is_some() {
+        let mode = if session.models.diarization.is_some() {
             Mode::Diarized
         } else {
             Mode::Plain
         };
         let mut projection = TranscriptProjection::new(mode);
         projection.ingest(facts);
-        if matches!(record.status, RecordStatus::Done { .. }) && !projection.is_finished() {
+        if matches!(session.status, SessionStatus::Done { .. }) && !projection.is_finished() {
             projection.ingest([Fact::Finished]);
         }
-        if let RecordStatus::Interrupted { settled, .. } | RecordStatus::Failed { settled, .. } =
-            &record.status
+        if let SessionStatus::Interrupted { settled, .. } | SessionStatus::Failed { settled, .. } =
+            &session.status
         {
             projection.ingest([Fact::TurnsSettled(SettledTurns {
                 turns: Vec::new(),
                 watermark: *settled,
             })]);
         }
-        if let RecordStatus::Done { lines, .. } = &record.status
+        if let SessionStatus::Done { lines, .. } = &session.status
             && journal_exists
             && (ending.is_none()
                 || u64::try_from(projection.rows().len()).is_ok_and(|shown| shown < *lines))
         {
-            let missing = "書き起こし記録の一部が欠けています。";
+            let missing = "文字起こしの一部が欠けています。";
             notice = Some(match notice {
                 Some(existing) => format!("{existing}\n{missing}"),
                 None => missing.to_owned(),
@@ -2780,9 +2778,9 @@ impl UiState {
         }
     }
 
-    pub(crate) fn relink_record(&mut self, id: &RecordId, path: PathBuf) {
-        if self.open_record.as_ref() == Some(id) && self.run.state().active_job().is_some() {
-            self.transient_error = Some("処理中の記録の録音は変更できません。".to_owned());
+    pub(crate) fn relink_session(&mut self, id: &SessionId, path: PathBuf) {
+        if self.open_session.as_ref() == Some(id) && self.run.state().active_job().is_some() {
+            self.transient_error = Some("処理中のセッションの録音は変更できません。".to_owned());
             return;
         }
         let path = match JobPath::try_from(path) {
@@ -2794,8 +2792,8 @@ impl UiState {
         };
         let recording = path.as_path().to_string_lossy().into_owned();
         let updated = match self
-            .records
-            .update_now(id, |record| record.recording = recording.clone())
+            .sessions
+            .update_now(id, |session| session.recording = recording.clone())
         {
             Ok(updated) => updated,
             Err(error) => {
@@ -2803,7 +2801,7 @@ impl UiState {
                 return;
             }
         };
-        if self.open_record.as_ref() != Some(id) {
+        if self.open_session.as_ref() != Some(id) {
             return;
         }
         let actual = path.as_path().to_path_buf();
@@ -2811,15 +2809,15 @@ impl UiState {
         self.request_presence_one(id, &recording);
         self.bump_shelf();
         self.set_listening_path(Some(actual));
-        let Some(journal_path) = self.records.journal_path(id) else {
+        let Some(journal_path) = self.sessions.journal_path(id) else {
             return;
         };
         let Ok(journal) = JobPath::try_from(journal_path) else {
             return;
         };
-        let journal_exists = self.records.journal_exists(id);
-        let effects = self.run.handle(UiAction::OpenRecord {
-            record: Box::new(updated),
+        let journal_exists = self.sessions.journal_exists(id);
+        let effects = self.run.handle(UiAction::OpenSession {
+            session: Box::new(updated),
             journal,
             journal_exists,
         });
@@ -2827,14 +2825,14 @@ impl UiState {
         self.sync_setup_panel();
     }
 
-    pub(crate) fn relink_open_record(&mut self, path: PathBuf) {
-        let Some(id) = self.open_record.clone() else {
+    pub(crate) fn relink_open_session(&mut self, path: PathBuf) {
+        let Some(id) = self.open_session.clone() else {
             return;
         };
-        self.relink_record(&id, path);
+        self.relink_session(&id, path);
     }
 
-    pub(crate) fn save_last_viewed_row(&mut self, id: Option<&RecordId>) {
+    pub(crate) fn save_last_viewed_row(&mut self, id: Option<&SessionId>) {
         let Some(id) = id else {
             return;
         };
@@ -2860,8 +2858,8 @@ impl UiState {
         } else {
             self.topmost_visible_row()
         };
-        self.records
-            .enqueue(id.clone(), RecordEdit::LastView { selected, top });
+        self.sessions
+            .enqueue(id.clone(), SessionEdit::LastView { selected, top });
     }
 
     fn row_is_visible(&self, row: RowKey) -> bool {
@@ -2902,12 +2900,12 @@ impl UiState {
             _ => None,
         };
         if let Some(ending) = cancelling {
-            if let Some(id) = self.open_record.clone() {
+            if let Some(id) = self.open_session.clone() {
                 if let Some(Ending::Finished(summary)) = ending {
-                    self.records.enqueue(
+                    self.sessions.enqueue(
                         id.clone(),
-                        RecordEdit::Final {
-                            status: RecordStatus::Done {
+                        SessionEdit::Final {
+                            status: SessionStatus::Done {
                                 lines: summary.lines,
                                 length: summary.length,
                                 skipped: summary.skipped,
@@ -2916,51 +2914,51 @@ impl UiState {
                             edited: now_ms(),
                         },
                     );
-                    self.records.clear_cancelled(&id);
+                    self.sessions.clear_cancelled(&id);
                     self.save_last_viewed_row(Some(&id));
-                    self.records.finish();
+                    self.sessions.finish();
                 } else {
-                    self.records.mark_cancelled(&id);
-                    self.records.finish();
-                    let _ = self.records.delete(&id);
+                    self.sessions.mark_cancelled(&id);
+                    self.sessions.finish();
+                    let _ = self.sessions.delete(&id);
                 }
             } else {
-                self.records.finish();
+                self.sessions.finish();
             }
             return;
         }
         if self.run.state().active_job().is_some() {
             self.save_progress_now(Instant::now());
         }
-        let id = self.open_record.clone();
+        let id = self.open_session.clone();
         self.save_last_viewed_row(id.as_ref());
-        self.records.finish();
+        self.sessions.finish();
     }
 
     #[cfg(test)]
-    pub(crate) fn flush_records(&mut self) {
-        self.records.flush();
+    pub(crate) fn flush_sessions(&mut self) {
+        self.sessions.flush();
     }
 
     pub(crate) fn with_shelf_data<R>(&self, f: impl FnOnce(&ShelfData<'_>) -> R) -> R {
-        let entries: Vec<ShelfRecord<'_>> = self
-            .records
-            .records()
+        let entries: Vec<ShelfSession<'_>> = self
+            .sessions
+            .sessions()
             .iter()
-            .map(|stored| ShelfRecord {
+            .map(|stored| ShelfSession {
                 id: &stored.id,
-                record: &stored.record,
-                edited_local: umayado::app::local_time(stored.record.edited),
-                recording_missing: self.missing_for(&stored.id, &stored.record.recording),
+                session: &stored.session,
+                edited_local: umayado::app::local_time(stored.session.edited),
+                recording_missing: self.missing_for(&stored.id, &stored.session.recording),
             })
             .collect();
         let percent = self.shelf_percent();
         let running = self.shelf_running_id().map(|id| Running::new(id, percent));
         let now = self.shelf_now();
         let data = ShelfData {
-            records: &entries,
-            labels: self.records.labels(),
-            open: self.open_record.as_ref(),
+            sessions: &entries,
+            labels: self.sessions.labels(),
+            open: self.open_session.as_ref(),
             running: running.as_ref(),
             now,
         };
@@ -3084,7 +3082,7 @@ impl UiState {
 
     fn can_start(&self, has_input: bool, plan: &ModelPlan) -> bool {
         has_input
-            && self.records.usable()
+            && self.sessions.usable()
             && self.output_name_error.is_none()
             && matches!(plan, ModelPlan::Ready(_))
     }
@@ -3129,8 +3127,8 @@ impl UiState {
     pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
         if screen != ActiveScreen::Workspace {
             self.filter_menu_open = false;
-            self.record_filter_menu_open = false;
-            self.flow.forget_records();
+            self.session_filter_menu_open = false;
+            self.flow.forget_sessions();
         }
         self.screen = screen;
     }
@@ -3503,15 +3501,14 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .child(sidebar::header_el(s, &resolved, main_width));
         if let Some(notice) = notice_strip_el(s, &resolved) {
             main = main.child(notice);
-        } else if let Some(id) = &s.open_record {
+        } else if let Some(id) = &s.open_session {
             if let Some(strip) = sidebar::strip_row_el(s, &resolved, id, main_width) {
                 main = main.child(strip);
             }
         } else if !s.projection.rows().is_empty() {
             main = main.child(strip_el(s, &resolved));
         }
-        if s.open_record.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty()
-        {
+        if s.open_session.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty() {
             let central = transcript_el(s, &resolved, &metrics, main_width, !s.folded);
             main = main.child(central);
         } else {
@@ -3536,10 +3533,10 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .child(filter_scrim_el())
             .child(filter_panel_el(s, &resolved));
     }
-    if s.record_filter_menu_shown() {
+    if s.session_filter_menu_shown() {
         root = root
-            .child(menus::record_filter_scrim_el())
-            .child(menus::record_filter_panel_el(s, &resolved));
+            .child(menus::session_filter_scrim_el())
+            .child(menus::session_filter_panel_el(s, &resolved));
     }
     if s.popup_menu.is_some() {
         root = root
@@ -3666,7 +3663,7 @@ fn open_relink_dialog(state: &mut UiState, tx: &mut Tx) {
     tx.open_file(options, |state: &mut UiState, result, _tx: &mut Tx| {
         state.file_dialog_open = false;
         match result {
-            Ok(Some(path)) => state.relink_open_record(path),
+            Ok(Some(path)) => state.relink_open_session(path),
             Ok(None) => {}
             Err(error) => {
                 state.transient_error = Some(format!("ファイル選択を開けませんでした: {error}"));
@@ -3707,9 +3704,9 @@ fn fixture_start_action() -> UiAction {
 
 fn state_spec(state: &RunState) -> Option<&JobSpec> {
     match state {
-        RunState::Running(job)
-        | RunState::Pausing(job)
-        | RunState::Cancelling { job, .. } => Some(&job.spec),
+        RunState::Running(job) | RunState::Pausing(job) | RunState::Cancelling { job, .. } => {
+            Some(&job.spec)
+        }
         RunState::Paused(spec)
         | RunState::Discarding(spec)
         | RunState::Completed { spec, .. }
@@ -5446,7 +5443,7 @@ fn workbench_header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .items_center()
         .fill(color(t.bg_chrome))
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle));
-    if !s.records.records().is_empty() {
+    if !s.sessions.sessions().is_empty() {
         let back = flat_button(
             "workbench-back",
             "← 戻る",
@@ -5924,7 +5921,7 @@ fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let installed = s.installed_models();
     let plan = s.settings.job.settle(&installed);
     let ready = s.can_start(has_input, &plan);
-    let (message, message_color) = if let Some(error) = s.records.error() {
+    let (message, message_color) = if let Some(error) = s.sessions.error() {
         (error, t.danger)
     } else if let Some(error) = s.output_name_error {
         (error.to_owned(), t.danger)
@@ -6237,9 +6234,9 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if s.record_filter_menu_shown() {
+    if s.session_filter_menu_shown() {
         if matches!(ev.key, Key::Escape) {
-            s.dismiss_record_filter_menu(tx);
+            s.dismiss_session_filter_menu(tx);
             return true;
         }
         return false;
@@ -6258,7 +6255,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.setup_open {
-        if matches!(ev.key, Key::Escape) && !s.records.records().is_empty() {
+        if matches!(ev.key, Key::Escape) && !s.sessions.sessions().is_empty() {
             s.leave_setup();
             return true;
         }
@@ -6287,7 +6284,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("f")) && !s.folded {
-        s.toggle_record_filter_menu(tx);
+        s.toggle_session_filter_menu(tx);
         return true;
     }
     match &ev.key {
@@ -6401,8 +6398,8 @@ pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
 }
 
 #[cfg(test)]
-#[path = "records_tests.rs"]
-mod records_tests;
+#[path = "sessions_tests.rs"]
+mod sessions_tests;
 
 #[cfg(test)]
 #[path = "sidebar_tests.rs"]
@@ -7520,10 +7517,7 @@ mod tests {
         assert_eq!(filter_label_text(&runtime), "話者10, 話者11, 他");
         runtime.set_viewport((640.0, 700.0), 1.0);
         settle_frames(&mut runtime, 4);
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
         let trigger = element(&runtime, "filter-trigger").expect("trigger");
         assert!(trigger.rect[2] <= 160.0);
         assert!(trigger.rect[0] + trigger.rect[2] <= 640.0);
@@ -7745,10 +7739,7 @@ mod tests {
             runtime_press(&mut runtime, Key::Tab);
         }
         assert!(element(&runtime, "filter-list").is_none());
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
         assert_eq!(focused_key(&runtime).as_deref(), Some("cancel-button"));
     }
 
@@ -8028,10 +8019,7 @@ mod tests {
 
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         settle_frames(&mut runtime, 4);
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
         assert!(
             !runtime.state.speaker_filter.is_all(),
             "resuming the same recording dropped the filter"
@@ -8083,10 +8071,7 @@ mod tests {
             state.toggle_speaker(2);
         });
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
         assert!(runtime.state.projection.rows().is_empty());
         assert!(!runtime.state.speaker_filter.is_all());
 
@@ -8106,10 +8091,7 @@ mod tests {
 
         runtime.update(|state, _| state.start_job());
         settle_frames(&mut runtime, 4);
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
         assert!(
             runtime.state.speaker_filter.is_all(),
             "new run of the same recording kept the old filter"
@@ -8125,10 +8107,7 @@ mod tests {
             state.toggle_speaker(2);
         });
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
         runtime.update(|state, _| {
             let span = Span::new(SamplePos::ZERO, SamplePos::new(16_000)).unwrap();
             state.projection.apply(Fact::RegionHeard(
@@ -8187,10 +8166,7 @@ mod tests {
         settle_frames(&mut runtime, 4);
         runtime.update(|state, _| state.dispatch(UiAction::Resume));
         settle_frames(&mut runtime, 4);
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
         runtime.update(|_, tx| tx.focus("filter-trigger", true));
         settle_frames(&mut runtime, 4);
         runtime_press(&mut runtime, Key::Enter);
@@ -8251,7 +8227,7 @@ mod tests {
                     && element.rect[1] < sidebar::RECORD_HEADER_HEIGHT
             })
             .count();
-        assert_eq!(separators, 0, "the record header has no separator");
+        assert_eq!(separators, 0, "the session header has no separator");
     }
 
     #[test]
@@ -9419,10 +9395,7 @@ mod tests {
         assert!(runtime.state.listening.is_playing());
         take_commands(&fake);
         runtime_press(&mut runtime, Key::Text(" ".into()));
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Pausing(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Pausing(_)));
         assert!(runtime.state.listening.is_playing());
         assert!(take_commands(&fake).is_empty());
     }
@@ -9944,10 +9917,7 @@ mod tests {
         runtime_press(&mut runtime, Key::Text("p".into()));
         settle_frames(&mut runtime, 4);
         assert!(runtime.state.listening.is_playing());
-        assert!(matches!(
-            runtime.state.run.state(),
-            RunState::Running(_)
-        ));
+        assert!(matches!(runtime.state.run.state(), RunState::Running(_)));
 
         let play = element(&runtime, "play-button").expect("play button");
         let primary = element(&runtime, "primary-action").expect("primary action");

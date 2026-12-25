@@ -11,8 +11,8 @@ use tempfile::TempDir;
 use umayado_core::SamplePos;
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
-use umayado_ui_model::record::{LabelError, LabelId, Labels, Record, RecordId, RecordStatus};
 use umayado_ui_model::run::Failure;
+use umayado_ui_model::session::{LabelError, LabelId, Labels, Session, SessionId, SessionStatus};
 use umayado_ui_model::settings::RunModels;
 
 use crate::{Library, LibraryError, data_root_from};
@@ -49,8 +49,8 @@ fn run_models() -> RunModels {
     }
 }
 
-fn sample_record(name: &str, label: LabelId) -> Record {
-    let mut record = Record::new(
+fn sample_session(name: &str, label: LabelId) -> Session {
+    let mut session = Session::new(
         format!("/audio/{name}.wav"),
         format!("/out/{name}.txt"),
         selection(),
@@ -58,12 +58,12 @@ fn sample_record(name: &str, label: LabelId) -> Record {
         label,
         1_700_000_000_000,
     );
-    record.name = name.to_owned();
-    record.edited = 1_700_000_000_001;
-    record.length = Some(SamplePos::new(16_000));
-    record.last_viewed_row = Some(RowKey { region: 2, line: 1 });
-    record.archived = true;
-    record.status = RecordStatus::Done {
+    session.name = name.to_owned();
+    session.edited = 1_700_000_000_001;
+    session.length = Some(SamplePos::new(16_000));
+    session.last_viewed_row = Some(RowKey { region: 2, line: 1 });
+    session.archived = true;
+    session.status = SessionStatus::Done {
         lines: 12,
         length: SamplePos::new(16_000),
         skipped: Some(SkippedAudio {
@@ -71,7 +71,7 @@ fn sample_record(name: &str, label: LabelId) -> Record {
             first_at: SamplePos::new(400),
         }),
     };
-    record
+    session
 }
 
 fn open_temp() -> (TempDir, Library) {
@@ -88,14 +88,14 @@ fn env_text(key: &str) -> String {
     std::env::var(key).expect("child env text")
 }
 
-fn raw_record(library: &Library, id: &RecordId) -> Record {
+fn raw_session(library: &Library, id: &SessionId) -> Session {
     let path = library
         .root()
         .join("records")
         .join(id.as_str())
         .join("record");
-    let text = fs::read_to_string(path).expect("raw record");
-    Record::decode(&text).expect("raw record decodes")
+    let text = fs::read_to_string(path).expect("raw session");
+    Session::decode(&text).expect("raw session decodes")
 }
 
 fn temp_files(folder: &Path) -> Vec<PathBuf> {
@@ -190,10 +190,10 @@ fn data_root_prefers_override_then_local_app_data() {
 fn create_load_update_and_list_round_trip() {
     let (temp, library) = open_temp();
     let first = library
-        .create(sample_record("first", LabelId::new(2)))
+        .create(sample_session("first", LabelId::new(2)))
         .expect("create first");
     let second = library
-        .create(sample_record("second", LabelId::new(3)))
+        .create(sample_session("second", LabelId::new(3)))
         .expect("create second");
     assert_ne!(first, second);
 
@@ -210,15 +210,15 @@ fn create_load_update_and_list_round_trip() {
     );
 
     let updated = library
-        .update(&second, |record| {
-            record.name = "renamed".to_owned();
-            record.archived = false;
-            record.status = RecordStatus::Failed {
+        .update(&second, |session| {
+            session.name = "renamed".to_owned();
+            session.archived = false;
+            session.status = SessionStatus::Failed {
                 failure: Failure::Refused("理由\n".to_owned()),
                 reached: SamplePos::new(160),
                 settled: SamplePos::new(80),
             };
-            record.edited = 99;
+            session.edited = 99;
         })
         .expect("update second");
     assert_eq!(updated.name, "renamed");
@@ -229,22 +229,22 @@ fn create_load_update_and_list_round_trip() {
     let listing = library.list().expect("list");
     assert!(listing.unreadable.is_empty());
     let mut names: Vec<&str> = listing
-        .records
+        .sessions
         .iter()
-        .map(|item| item.record.name.as_str())
+        .map(|item| item.session.name.as_str())
         .collect();
     names.sort();
     assert_eq!(names, ["first", "renamed"]);
-    assert!(listing.records.iter().any(|item| item.id == first));
-    assert!(listing.records.iter().any(|item| item.id == second));
+    assert!(listing.sessions.iter().any(|item| item.id == first));
+    assert!(listing.sessions.iter().any(|item| item.id == second));
 
     assert!(matches!(
-        library.load(&RecordId::parse("00000000000000000000000000000000").expect("id")),
+        library.load(&SessionId::parse("00000000000000000000000000000000").expect("id")),
         Err(LibraryError::NotFound(_))
     ));
     assert!(matches!(
         library.update(
-            &RecordId::parse("00000000000000000000000000000000").expect("id"),
+            &SessionId::parse("00000000000000000000000000000000").expect("id"),
             |_| {}
         ),
         Err(LibraryError::NotFound(_))
@@ -252,22 +252,22 @@ fn create_load_update_and_list_round_trip() {
 }
 
 #[test]
-fn list_ignores_damaged_records_and_reports_them_separately() {
+fn list_ignores_damaged_sessions_and_reports_them_separately() {
     let (_temp, library) = open_temp();
     let good = library
-        .create(sample_record("good", LabelId::new(1)))
+        .create(sample_session("good", LabelId::new(1)))
         .expect("create good");
-    let bad_id = RecordId::parse("ffffffffffffffffffffffffffffffff").expect("id");
+    let bad_id = SessionId::parse("ffffffffffffffffffffffffffffffff").expect("id");
     let bad_dir = library.root().join("records").join(bad_id.as_str());
     fs::create_dir_all(&bad_dir).expect("bad dir");
-    fs::write(bad_dir.join("record"), b"not a record").expect("bad record");
-    let invalid_dir = library.root().join("records").join("not-a-record-id");
+    fs::write(bad_dir.join("record"), b"not a session").expect("bad session");
+    let invalid_dir = library.root().join("records").join("not-a-session-id");
     fs::create_dir_all(&invalid_dir).expect("invalid dir");
-    fs::write(invalid_dir.join("record"), b"whatever").expect("invalid record");
+    fs::write(invalid_dir.join("record"), b"whatever").expect("invalid session");
 
     let listing = library.list().expect("list");
-    assert_eq!(listing.records.len(), 1);
-    assert_eq!(listing.records[0].id, good);
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].id, good);
     assert!(
         listing
             .unreadable
@@ -278,70 +278,70 @@ fn list_ignores_damaged_records_and_reports_them_separately() {
         listing
             .unreadable
             .iter()
-            .any(|item| item.folder == "not-a-record-id")
+            .any(|item| item.folder == "not-a-session-id")
     );
     assert!(matches!(
         library.load(&bad_id),
-        Err(LibraryError::Record(_))
+        Err(LibraryError::Session(_))
     ));
     assert_eq!(library.load(&good).expect("good loads").name, "good");
 }
 
 #[test]
-fn cut_or_altered_record_file_never_loads_a_wrong_record() {
+fn cut_or_altered_session_file_never_loads_a_wrong_session() {
     let (_temp, library) = open_temp();
-    let record = sample_record("damaged", LabelId::new(1));
-    let id = library.create(record.clone()).expect("create");
+    let session = sample_session("damaged", LabelId::new(1));
+    let id = library.create(session.clone()).expect("create");
     let path = library
         .root()
         .join("records")
         .join(id.as_str())
         .join("record");
-    let original = fs::read(&path).expect("original record");
+    let original = fs::read(&path).expect("original session");
     for cut in 0..original.len() {
-        fs::write(&path, &original[..cut]).expect("cut record");
+        fs::write(&path, &original[..cut]).expect("cut session");
         if let Ok(decoded) = library.load(&id) {
-            assert_eq!(decoded, record, "cut at {cut} loaded a different record");
+            assert_eq!(decoded, session, "cut at {cut} loaded a different session");
         }
     }
-    fs::write(&path, &original).expect("restore record");
-    assert_eq!(library.load(&id).expect("load restored"), record);
+    fs::write(&path, &original).expect("restore session");
+    assert_eq!(library.load(&id).expect("load restored"), session);
     for index in 0..original.len() {
         let mut altered = original.clone();
         altered[index] ^= 0xff;
-        fs::write(&path, &altered).expect("alter record");
+        fs::write(&path, &altered).expect("alter session");
         assert!(library.load(&id).is_err(), "altering byte {index} loaded");
     }
     fs::write(&path, &original).expect("restore original");
-    assert_eq!(library.load(&id).expect("load original"), record);
+    assert_eq!(library.load(&id).expect("load original"), session);
 }
 
 #[test]
-fn list_reads_only_the_small_record_file() {
+fn list_reads_only_the_small_session_file() {
     let (_temp, library) = open_temp();
     let id = library
-        .create(sample_record("only-record", LabelId::new(1)))
+        .create(sample_session("only-session", LabelId::new(1)))
         .expect("create");
     let dir = library.root().join("records").join(id.as_str());
     fs::create_dir_all(dir.join("recognition.rsm")).expect("journal placeholder");
     fs::write(dir.join("recognition.rsm").join("junk"), vec![0_u8; 1024]).expect("junk");
     let listing = library.list().expect("list");
-    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.sessions.len(), 1);
     assert!(listing.unreadable.is_empty());
-    assert_eq!(listing.records[0].record.name, "only-record");
+    assert_eq!(listing.sessions[0].session.name, "only-session");
 }
 
 #[test]
 fn unknown_label_ids_read_as_the_first_label() {
     let (_temp, library) = open_temp();
     let id = library
-        .create(sample_record("orphan", LabelId::new(999)))
+        .create(sample_session("orphan", LabelId::new(999)))
         .expect("create");
     assert_eq!(library.load(&id).expect("load").label, LabelId::new(1));
     let listing = library.list().expect("list");
-    assert_eq!(listing.records[0].record.label, LabelId::new(1));
+    assert_eq!(listing.sessions[0].session.label, LabelId::new(1));
     let updated = library
-        .update(&id, |record| record.edited = 5)
+        .update(&id, |session| session.edited = 5)
         .expect("update");
     assert_eq!(updated.label, LabelId::new(1));
     assert_eq!(library.load(&id).expect("load").label, LabelId::new(1));
@@ -362,9 +362,9 @@ fn labels_are_loaded_and_changed_atomically() {
     assert_eq!(moved.entries()[0].id, added);
     assert_eq!(library.labels().expect("reload moved"), moved);
 
-    let mut record = sample_record("labelled", added);
-    record.name = "labelled".to_owned();
-    let id = library.create(record).expect("create");
+    let mut session = sample_session("labelled", added);
+    session.name = "labelled".to_owned();
+    let id = library.create(session).expect("create");
     let after_remove = library
         .remove_label(&added, &LabelId::new(1))
         .expect("remove");
@@ -378,13 +378,13 @@ fn labels_are_loaded_and_changed_atomically() {
 }
 
 #[test]
-fn removing_the_second_label_moves_its_records_to_the_first() {
+fn removing_the_second_label_moves_its_sessions_to_the_first() {
     let (_temp, library) = open_temp();
     let first = library
-        .create(sample_record("one", LabelId::new(2)))
+        .create(sample_session("one", LabelId::new(2)))
         .expect("create");
     let second = library
-        .create(sample_record("two", LabelId::new(3)))
+        .create(sample_session("two", LabelId::new(3)))
         .expect("create");
     let labels = library
         .remove_label(&LabelId::new(2), &LabelId::new(1))
@@ -398,13 +398,13 @@ fn removing_the_second_label_moves_its_records_to_the_first() {
 fn removing_a_label_uses_the_chosen_takeover_and_validates_first() {
     let (_temp, library) = open_temp();
     let moving = library
-        .create(sample_record("moving", LabelId::new(2)))
+        .create(sample_session("moving", LabelId::new(2)))
         .expect("create moving");
     let other = library
-        .create(sample_record("other", LabelId::new(3)))
+        .create(sample_session("other", LabelId::new(3)))
         .expect("create other");
     let labels_before = library.labels().expect("labels before");
-    let raw_before = raw_record(&library, &moving);
+    let raw_before = raw_session(&library, &moving);
 
     assert!(matches!(
         library.remove_label(&LabelId::new(2), &LabelId::new(2)),
@@ -414,15 +414,15 @@ fn removing_a_label_uses_the_chosen_takeover_and_validates_first() {
         library.remove_label(&LabelId::new(2), &LabelId::new(99)),
         Err(LibraryError::Labels(LabelError::UnknownLabel))
     ));
-    assert_eq!(raw_record(&library, &moving), raw_before);
+    assert_eq!(raw_session(&library, &moving), raw_before);
     assert_eq!(library.labels().expect("labels unchanged"), labels_before);
 
     let labels = library
         .remove_label(&LabelId::new(2), &LabelId::new(3))
         .expect("remove to chosen");
     assert!(!labels.contains(&LabelId::new(2)));
-    assert_eq!(raw_record(&library, &moving).label, LabelId::new(3));
-    assert_eq!(raw_record(&library, &other).label, LabelId::new(3));
+    assert_eq!(raw_session(&library, &moving).label, LabelId::new(3));
+    assert_eq!(raw_session(&library, &other).label, LabelId::new(3));
 }
 
 #[test]
@@ -443,33 +443,33 @@ fn removing_the_last_label_is_refused_and_changes_nothing() {
 }
 
 #[test]
-fn label_removal_recovers_from_every_interrupted_record_move() {
+fn label_removal_recovers_from_every_interrupted_session_move() {
     for moved in 0..=3 {
         let (_temp, library) = open_temp();
-        let moving: Vec<RecordId> = (0..3)
+        let moving: Vec<SessionId> = (0..3)
             .map(|index| {
                 library
-                    .create(sample_record(&format!("moving-{index}"), LabelId::new(2)))
+                    .create(sample_session(&format!("moving-{index}"), LabelId::new(2)))
                     .expect("create")
             })
             .collect();
         let kept = library
-            .create(sample_record("kept", LabelId::new(3)))
+            .create(sample_session("kept", LabelId::new(3)))
             .expect("create kept");
         for id in moving.iter().take(moved) {
             library
-                .update(id, |record| record.label = LabelId::new(1))
+                .update(id, |session| session.label = LabelId::new(1))
                 .expect("simulate step");
         }
         let before = library.labels().expect("labels before");
         assert!(before.contains(&LabelId::new(2)));
         let listing = library.list().expect("list before");
-        assert_eq!(listing.records.len(), 4);
+        assert_eq!(listing.sessions.len(), 4);
         assert!(
             listing
-                .records
+                .sessions
                 .iter()
-                .all(|item| before.contains(&item.record.label))
+                .all(|item| before.contains(&item.session.label))
         );
 
         let labels = library
@@ -477,32 +477,32 @@ fn label_removal_recovers_from_every_interrupted_record_move() {
             .expect("finish removal");
         assert!(!labels.contains(&LabelId::new(2)));
         for id in moving.iter().chain(std::iter::once(&kept)) {
-            let record = library.load(id).expect("load");
-            assert!(labels.contains(&record.label), "record lost its label");
+            let session = library.load(id).expect("load");
+            assert!(labels.contains(&session.label), "session lost its label");
         }
         for id in &moving {
-            assert_eq!(raw_record(&library, id).label, LabelId::new(1));
+            assert_eq!(raw_session(&library, id).label, LabelId::new(1));
         }
-        assert_eq!(raw_record(&library, &kept).label, LabelId::new(3));
+        assert_eq!(raw_session(&library, &kept).label, LabelId::new(3));
     }
 }
 
 #[test]
 fn label_removal_finishes_with_another_takeover_after_interruption() {
     let (_temp, library) = open_temp();
-    let moving: Vec<RecordId> = (0..3)
+    let moving: Vec<SessionId> = (0..3)
         .map(|index| {
             library
-                .create(sample_record(&format!("moving-{index}"), LabelId::new(2)))
+                .create(sample_session(&format!("moving-{index}"), LabelId::new(2)))
                 .expect("create")
         })
         .collect();
     let kept = library
-        .create(sample_record("kept", LabelId::new(3)))
+        .create(sample_session("kept", LabelId::new(3)))
         .expect("create kept");
     for id in moving.iter().take(2) {
         library
-            .update(id, |record| record.label = LabelId::new(1))
+            .update(id, |session| session.label = LabelId::new(1))
             .expect("simulate step");
     }
 
@@ -511,13 +511,13 @@ fn label_removal_finishes_with_another_takeover_after_interruption() {
         .expect("finish with another takeover");
     assert!(!labels.contains(&LabelId::new(2)));
     for id in moving.iter().take(2) {
-        assert_eq!(raw_record(&library, id).label, LabelId::new(1));
+        assert_eq!(raw_session(&library, id).label, LabelId::new(1));
     }
-    assert_eq!(raw_record(&library, &moving[2]).label, LabelId::new(3));
-    assert_eq!(raw_record(&library, &kept).label, LabelId::new(3));
+    assert_eq!(raw_session(&library, &moving[2]).label, LabelId::new(3));
+    assert_eq!(raw_session(&library, &kept).label, LabelId::new(3));
     for id in moving.iter().chain(std::iter::once(&kept)) {
-        let record = library.load(id).expect("load");
-        assert!(labels.contains(&record.label), "record lost its label");
+        let session = library.load(id).expect("load");
+        assert!(labels.contains(&session.label), "session lost its label");
     }
 }
 
@@ -542,26 +542,26 @@ fn label_ids_are_not_reused_after_removal_and_reopen() {
 }
 
 #[test]
-fn damaged_labels_are_kept_and_rebuilt_from_readable_records() {
+fn damaged_labels_are_kept_and_rebuilt_from_readable_sessions() {
     let (_temp, library) = open_temp();
     let two = library
-        .create(sample_record("two", LabelId::new(2)))
+        .create(sample_session("two", LabelId::new(2)))
         .expect("create two");
     let four = library
-        .create(sample_record("four", LabelId::new(4)))
+        .create(sample_session("four", LabelId::new(4)))
         .expect("create four");
     let seven = library
-        .create(sample_record("seven", LabelId::new(7)))
+        .create(sample_session("seven", LabelId::new(7)))
         .expect("create seven");
-    let bad_id = RecordId::parse("ffffffffffffffffffffffffffffffff").expect("id");
+    let bad_id = SessionId::parse("ffffffffffffffffffffffffffffffff").expect("id");
     let bad_dir = library.root().join("records").join(bad_id.as_str());
     fs::create_dir_all(&bad_dir).expect("bad dir");
-    fs::write(bad_dir.join("record"), b"not a record").expect("bad record");
+    fs::write(bad_dir.join("record"), b"not a session").expect("bad session");
     let damaged = b"labels damaged \xff".to_vec();
     let labels_path = library.root().join("labels");
     fs::write(&labels_path, &damaged).expect("damage labels");
 
-    let listing = library.list().expect("list does not hide records");
+    let listing = library.list().expect("list does not hide sessions");
     assert!(listing.labels_rebuilt);
     let names: Vec<(u64, &str)> = listing
         .labels
@@ -579,7 +579,7 @@ fn damaged_labels_are_kept_and_rebuilt_from_readable_records() {
             (7, "ラベル 7"),
         ]
     );
-    assert_eq!(listing.records.len(), 3);
+    assert_eq!(listing.sessions.len(), 3);
     assert!(
         listing
             .unreadable
@@ -588,11 +588,11 @@ fn damaged_labels_are_kept_and_rebuilt_from_readable_records() {
     );
     for (id, expected) in [(&two, 2), (&four, 4), (&seven, 7)] {
         let item = listing
-            .records
+            .sessions
             .iter()
             .find(|item| item.id == *id)
-            .expect("record listed");
-        assert_eq!(item.record.label, LabelId::new(expected));
+            .expect("session listed");
+        assert_eq!(item.session.label, LabelId::new(expected));
     }
     let kept = damaged_label_files(library.root());
     assert_eq!(kept.len(), 1);
@@ -604,7 +604,7 @@ fn damaged_labels_are_kept_and_rebuilt_from_readable_records() {
         LabelId::new(4)
     );
     let updated = library
-        .update(&two, |record| record.name = "updated".to_owned())
+        .update(&two, |session| session.name = "updated".to_owned())
         .expect("update after rebuild");
     assert_eq!(updated.name, "updated");
     assert_eq!(updated.label, LabelId::new(2));
@@ -650,7 +650,7 @@ fn each_entry_point_recovers_damaged_labels() {
     for entry in ["list", "load", "update", "labels", "rename"] {
         let (_temp, library) = open_temp();
         let id = library
-            .create(sample_record("entry", LabelId::new(2)))
+            .create(sample_session("entry", LabelId::new(2)))
             .expect("create");
         let labels_path = library.root().join("labels");
         fs::write(&labels_path, b"damaged labels").expect("damage labels");
@@ -658,7 +658,7 @@ fn each_entry_point_recovers_damaged_labels() {
             "list" => {
                 let listing = library.list().expect("list recovers");
                 assert!(listing.labels_rebuilt);
-                assert_eq!(listing.records[0].record.label, LabelId::new(2));
+                assert_eq!(listing.sessions[0].session.label, LabelId::new(2));
             }
             "load" => {
                 assert_eq!(
@@ -668,7 +668,7 @@ fn each_entry_point_recovers_damaged_labels() {
             }
             "update" => {
                 let updated = library
-                    .update(&id, |record| record.edited = 99)
+                    .update(&id, |session| session.edited = 99)
                     .expect("update recovers");
                 assert_eq!(updated.label, LabelId::new(2));
             }
@@ -693,16 +693,16 @@ fn each_entry_point_recovers_damaged_labels() {
 fn writes_replace_a_leftover_temporary_file() {
     let (_temp, library) = open_temp();
     let id = library
-        .create(sample_record("temp", LabelId::new(1)))
+        .create(sample_session("temp", LabelId::new(1)))
         .expect("create");
     let dir = library.root().join("records").join(id.as_str());
-    let record_temp = dir.join("record.tmp");
-    fs::write(&record_temp, b"leftover record temp").expect("leftover record temp");
+    let session_temp = dir.join("record.tmp");
+    fs::write(&session_temp, b"leftover session temp").expect("leftover session temp");
     let updated = library
-        .update(&id, |record| record.edited = 42)
+        .update(&id, |session| session.edited = 42)
         .expect("update replaces temp");
     assert_eq!(updated.edited, 42);
-    assert!(!record_temp.exists());
+    assert!(!session_temp.exists());
     assert!(temp_files(&dir).is_empty());
 
     let labels_temp = library.root().join("labels.tmp");
@@ -713,18 +713,18 @@ fn writes_replace_a_leftover_temporary_file() {
 }
 
 #[test]
-fn delete_refuses_while_the_journal_is_locked_and_leaves_the_record_usable() {
+fn delete_refuses_while_the_journal_is_locked_and_leaves_the_session_usable() {
     let (temp, library) = open_temp();
     let media = temp.path().join("audio.wav");
     let output = temp.path().join("output.txt");
     fs::write(&media, b"audio bytes").expect("media");
     fs::write(&output, b"transcript bytes").expect("output");
-    let mut record = sample_record("busy", LabelId::new(1));
-    record.recording = media.to_string_lossy().into_owned();
-    record.output = output.to_string_lossy().into_owned();
-    let id = library.create(record).expect("create");
+    let mut session = sample_session("busy", LabelId::new(1));
+    session.recording = media.to_string_lossy().into_owned();
+    session.output = output.to_string_lossy().into_owned();
+    let id = library.create(session).expect("create");
     let other = library
-        .create(sample_record("other", LabelId::new(1)))
+        .create(sample_session("other", LabelId::new(1)))
         .expect("create other");
 
     let journal_path = library.journal_path(&id);
@@ -740,8 +740,11 @@ fn delete_refuses_while_the_journal_is_locked_and_leaves_the_record_usable() {
         library.delete(&id),
         Err(LibraryError::JournalBusy)
     ));
-    assert_eq!(library.load(&id).expect("record still usable").name, "busy");
-    assert_eq!(library.list().expect("list").records.len(), 2);
+    assert_eq!(
+        library.load(&id).expect("session still usable").name,
+        "busy"
+    );
+    assert_eq!(library.list().expect("list").sessions.len(), 2);
 
     fs2::FileExt::unlock(&journal).expect("unlock journal");
     drop(journal);
@@ -753,15 +756,15 @@ fn delete_refuses_while_the_journal_is_locked_and_leaves_the_record_usable() {
         b"transcript bytes"
     );
     assert_eq!(library.load(&other).expect("other intact").name, "other");
-    assert_eq!(library.list().expect("list").records.len(), 1);
+    assert_eq!(library.list().expect("list").sessions.len(), 1);
     library.delete(&id).expect("delete is idempotent");
     assert!(matches!(library.load(&id), Err(LibraryError::NotFound(_))));
 }
 
 #[test]
-fn delete_rejects_a_non_folder_at_the_record_path() {
+fn delete_rejects_a_non_folder_at_the_session_path() {
     let (_temp, library) = open_temp();
-    let id = RecordId::parse("0123456789abcdef0123456789abcdef").expect("id");
+    let id = SessionId::parse("0123456789abcdef0123456789abcdef").expect("id");
     let path = library.root().join("records").join(id.as_str());
     fs::write(&path, b"not a folder").expect("file");
     assert!(matches!(library.delete(&id), Err(LibraryError::UnsafePath)));
@@ -774,20 +777,20 @@ fn open_removes_leftover_tombstones_and_list_ignores_them() {
     let root = temp.path().join("data");
     let library = Library::open(&root).expect("open");
     let id = library
-        .create(sample_record("kept", LabelId::new(1)))
+        .create(sample_session("kept", LabelId::new(1)))
         .expect("create");
     let leftover = root
         .join("records")
         .join(format!(".deleting-{}-0-0", id.as_str()));
     fs::create_dir_all(leftover.join("nested")).expect("leftover");
     fs::write(leftover.join("nested").join("file"), b"left").expect("leftover file");
-    assert_eq!(library.list().expect("list").records.len(), 1);
+    assert_eq!(library.list().expect("list").sessions.len(), 1);
     assert!(library.list().expect("list").unreadable.is_empty());
     drop(library);
 
     let reopened = Library::open(&root).expect("reopen");
     assert!(!leftover.exists());
-    assert_eq!(reopened.list().expect("list").records.len(), 1);
+    assert_eq!(reopened.list().expect("list").sessions.len(), 1);
 }
 
 #[cfg(unix)]
@@ -799,7 +802,7 @@ fn delete_is_done_once_renamed_even_when_removal_fails() {
     let root = temp.path().join("data");
     let library = Library::open(&root).expect("open");
     let id = library
-        .create(sample_record("locked", LabelId::new(1)))
+        .create(sample_session("locked", LabelId::new(1)))
         .expect("create");
     let dir = root.join("records").join(id.as_str());
     let nested = dir.join("nested");
@@ -812,7 +815,7 @@ fn delete_is_done_once_renamed_even_when_removal_fails() {
     library.delete(&id).expect("delete returns after rename");
     assert!(!dir.exists());
     let mut leftovers: Vec<PathBuf> = fs::read_dir(root.join("records"))
-        .expect("records")
+        .expect("sessions root")
         .map(|entry| entry.expect("entry").path())
         .filter(|path| {
             path.file_name()
@@ -831,7 +834,7 @@ fn delete_is_done_once_renamed_even_when_removal_fails() {
     for leftover in leftovers.drain(..) {
         assert!(!leftover.exists());
     }
-    assert!(reopened.list().expect("list").records.is_empty());
+    assert!(reopened.list().expect("list").sessions.is_empty());
 }
 
 #[test]
@@ -840,7 +843,7 @@ fn open_survives_a_leftover_it_cannot_remove_and_retries() {
     let root = temp.path().join("data");
     let library = Library::open(&root).expect("open");
     library
-        .create(sample_record("kept", LabelId::new(1)))
+        .create(sample_session("kept", LabelId::new(1)))
         .expect("create kept");
     let leftover = root.join("records").join(".deleting-leftover-held");
     let nested = leftover.join("nested");
@@ -859,7 +862,7 @@ fn open_survives_a_leftover_it_cannot_remove_and_retries() {
 
     let reopened = Library::open(&root).expect("open with held leftover");
     let listing = reopened.list().expect("list with held leftover");
-    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.sessions.len(), 1);
     assert!(listing.unreadable.is_empty());
     #[cfg(windows)]
     assert!(leftover.exists());
@@ -873,19 +876,19 @@ fn open_survives_a_leftover_it_cannot_remove_and_retries() {
         reopened_again
             .list()
             .expect("list after release")
-            .records
+            .sessions
             .len(),
         1
     );
 }
 
 #[test]
-fn list_500_records_within_the_budget() {
+fn list_500_sessions_within_the_budget() {
     let (_temp, library) = open_temp();
     for index in 0..500 {
-        let mut record = sample_record(&format!("record-{index:03}"), LabelId::new(1));
-        record.created = index;
-        library.create(record).expect("create record");
+        let mut session = sample_session(&format!("session-{index:03}"), LabelId::new(1));
+        session.created = index;
+        library.create(session).expect("create session");
     }
     let mut times = Vec::new();
     let mut listing = None;
@@ -895,10 +898,10 @@ fn list_500_records_within_the_budget() {
         times.push(started.elapsed());
     }
     let listing = listing.expect("listed");
-    assert_eq!(listing.records.len(), 500);
+    assert_eq!(listing.sessions.len(), 500);
     assert!(listing.unreadable.is_empty());
     eprintln!(
-        "listing 500 records took {:?} ms",
+        "listing 500 sessions took {:?} ms",
         times
             .iter()
             .map(|time| time.as_secs_f64() * 1000.0)
@@ -909,7 +912,7 @@ fn list_500_records_within_the_budget() {
     if !cfg!(debug_assertions) {
         assert!(
             elapsed < Duration::from_millis(200),
-            "listing 500 records took {:?}",
+            "listing 500 sessions took {:?}",
             elapsed
         );
     }
@@ -930,7 +933,7 @@ fn child_helper() {
 
 fn child_update() {
     let root = env_path(CHILD_ROOT);
-    let id = RecordId::parse(&env_text(CHILD_ID)).expect("id");
+    let id = SessionId::parse(&env_text(CHILD_ID)).expect("id");
     let ack = env_path(CHILD_ACK);
     let library = Library::open(&root).expect("open");
     let mut file = OpenOptions::new()
@@ -941,15 +944,15 @@ fn child_update() {
     loop {
         let mut acked = 0_u64;
         library
-            .update(&id, |record| {
-                let next = record
+            .update(&id, |session| {
+                let next = session
                     .last_viewed_row
                     .map_or(1, |row| row.region.saturating_add(1));
-                record.last_viewed_row = Some(RowKey {
+                session.last_viewed_row = Some(RowKey {
                     region: next,
                     line: 0,
                 });
-                record.edited = record.edited.saturating_add(1);
+                session.edited = session.edited.saturating_add(1);
                 acked = u64::try_from(next).unwrap_or(u64::MAX);
             })
             .expect("update");
@@ -960,7 +963,7 @@ fn child_update() {
 
 fn child_field(side: &str) {
     let root = env_path(CHILD_ROOT);
-    let id = RecordId::parse(&env_text(CHILD_ID)).expect("id");
+    let id = SessionId::parse(&env_text(CHILD_ID)).expect("id");
     let ready = env_path(CHILD_READY);
     let go = env_path(CHILD_GO);
     let done = env_path(CHILD_DONE);
@@ -970,16 +973,16 @@ fn child_field(side: &str) {
     for step in 1..=80_u64 {
         if side == "a" {
             library
-                .update(&id, |record| {
-                    record.edited = step;
-                    record.name = format!("A-{step}");
+                .update(&id, |session| {
+                    session.edited = step;
+                    session.name = format!("A-{step}");
                 })
                 .expect("field a");
         } else {
             library
-                .update(&id, |record| {
-                    record.length = Some(SamplePos::new(step));
-                    record.archived = step % 2 == 0;
+                .update(&id, |session| {
+                    session.length = Some(SamplePos::new(step));
+                    session.archived = step % 2 == 0;
                 })
                 .expect("field b");
         }
@@ -1024,13 +1027,13 @@ fn two_processes_update_different_fields_without_loss() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("data");
     let library = Library::open(&root).expect("open");
-    let mut record = sample_record("shared", LabelId::new(1));
-    record.name = "start".to_owned();
-    record.edited = 0;
-    record.length = None;
-    record.archived = false;
-    record.last_viewed_row = None;
-    let id = library.create(record).expect("create");
+    let mut session = sample_session("shared", LabelId::new(1));
+    session.name = "start".to_owned();
+    session.edited = 0;
+    session.length = None;
+    session.archived = false;
+    session.last_viewed_row = None;
+    let id = library.create(session).expect("create");
     let go = temp.path().join("go");
     let ready_a = temp.path().join("ready-a");
     let ready_b = temp.path().join("ready-b");
@@ -1137,14 +1140,14 @@ fn killed_child_keeps_every_acknowledged_update() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("data");
     let library = Library::open(&root).expect("open");
-    let mut record = sample_record("killed", LabelId::new(1));
-    record.edited = 0;
-    record.last_viewed_row = None;
-    record.status = RecordStatus::Interrupted {
+    let mut session = sample_session("killed", LabelId::new(1));
+    session.edited = 0;
+    session.last_viewed_row = None;
+    session.status = SessionStatus::Interrupted {
         reached: SamplePos::ZERO,
         settled: SamplePos::ZERO,
     };
-    let id = library.create(record).expect("create");
+    let id = library.create(session).expect("create");
     let ack = temp.path().join("acks");
     let mut seed = 0x5eed_1234_u64;
 
@@ -1171,7 +1174,7 @@ fn killed_child_keeps_every_acknowledged_update() {
             .filter_map(|line| line.parse::<u64>().ok())
             .max()
             .unwrap_or(0);
-        let stored = library.load(&id).expect("stored record decodes");
+        let stored = library.load(&id).expect("stored session decodes");
         assert!(last_ack > 0, "trial {trial}: no update was acknowledged");
         let stored_region = stored
             .last_viewed_row
@@ -1184,10 +1187,10 @@ fn killed_child_keeps_every_acknowledged_update() {
             stored.edited, stored_region,
             "trial {trial}: fields were not updated together"
         );
-        let record_dir = root.join("records").join(id.as_str());
+        let session_dir = root.join("records").join(id.as_str());
         assert!(
-            temp_files(&record_dir).len() <= 1,
-            "trial {trial}: more than one temporary file in the record folder"
+            temp_files(&session_dir).len() <= 1,
+            "trial {trial}: more than one temporary file in the session folder"
         );
         assert!(
             temp_files(&root).len() <= 1,
@@ -1197,17 +1200,17 @@ fn killed_child_keeps_every_acknowledged_update() {
 }
 
 #[test]
-fn labels_io_error_still_lists_records_and_preserves_their_labels() {
+fn labels_io_error_still_lists_sessions_and_preserves_their_labels() {
     let (_temp, library) = open_temp();
     let id = library
-        .create(sample_record("kept", LabelId::new(2)))
+        .create(sample_session("kept", LabelId::new(2)))
         .expect("create");
     let labels_path = library.root().join("labels");
     fs::create_dir(&labels_path).expect("directory blocks labels");
 
     let listing = library.list().expect("list with unreadable labels");
-    assert_eq!(listing.records.len(), 1);
-    assert_eq!(listing.records[0].record.label, LabelId::new(2));
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].session.label, LabelId::new(2));
     assert_eq!(
         library
             .load(&id)
@@ -1216,15 +1219,15 @@ fn labels_io_error_still_lists_records_and_preserves_their_labels() {
         LabelId::new(2)
     );
     let updated = library
-        .update(&id, |record| record.name = "changed".to_owned())
+        .update(&id, |session| session.name = "changed".to_owned())
         .expect("update with unreadable labels");
     assert_eq!(updated.name, "changed");
     assert_eq!(updated.label, LabelId::new(2));
-    let raw = raw_record(&library, &id);
+    let raw = raw_session(&library, &id);
     assert_eq!(raw.name, "changed");
     assert_eq!(raw.label, LabelId::new(2));
     library
-        .create(sample_record("new", LabelId::new(1)))
+        .create(sample_session("new", LabelId::new(1)))
         .expect("create with unreadable labels");
     assert!(matches!(
         library.remove_label(&LabelId::new(2), &LabelId::new(1)),
@@ -1236,7 +1239,7 @@ fn labels_io_error_still_lists_records_and_preserves_their_labels() {
     fs::remove_dir(&labels_path).expect("remove blocker");
     let listing = library.list().expect("list after removing blocker");
     assert!(!listing.labels_rebuilt);
-    assert_eq!(listing.records.len(), 2);
+    assert_eq!(listing.sessions.len(), 2);
     assert_eq!(
         library.load(&id).expect("load after").label,
         LabelId::new(2)
@@ -1245,14 +1248,14 @@ fn labels_io_error_still_lists_records_and_preserves_their_labels() {
 
 #[test]
 #[cfg(windows)]
-fn labels_held_by_another_process_do_not_hide_records_and_return_afterwards() {
+fn labels_held_by_another_process_do_not_hide_sessions_and_return_afterwards() {
     use std::os::windows::fs::OpenOptionsExt;
 
     let (_temp, library) = open_temp();
     let (added, labels) = library.add_label("確認中").expect("add label");
     let id = library
-        .create(sample_record("kept", added))
-        .expect("create record");
+        .create(sample_session("kept", added))
+        .expect("create session");
     let labels_path = library.root().join("labels");
     let before = fs::read(&labels_path).expect("labels before");
     let held = fs::OpenOptions::new()
@@ -1261,20 +1264,20 @@ fn labels_held_by_another_process_do_not_hide_records_and_return_afterwards() {
         .open(&labels_path)
         .expect("hold labels");
     let listing = library.list().expect("list while labels are held");
-    assert_eq!(listing.records.len(), 1);
-    assert_eq!(listing.records[0].record.label, added);
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].session.label, added);
     let updated = library
-        .update(&id, |record| record.name = "changed".to_owned())
+        .update(&id, |session| session.name = "changed".to_owned())
         .expect("update while labels are held");
     assert_eq!(updated.name, "changed");
-    assert_eq!(raw_record(&library, &id).label, added);
+    assert_eq!(raw_session(&library, &id).label, added);
     library
-        .create(sample_record("new", LabelId::new(1)))
+        .create(sample_session("new", LabelId::new(1)))
         .expect("create while labels are held");
     drop(held);
 
     let listing = library.list().expect("list after labels are released");
-    assert_eq!(listing.records.len(), 2);
+    assert_eq!(listing.sessions.len(), 2);
     assert_eq!(listing.labels, labels);
     assert_eq!(listing.labels.name_of(&added), "確認中");
     assert_eq!(fs::read(&labels_path).expect("labels unchanged"), before);
@@ -1282,17 +1285,17 @@ fn labels_held_by_another_process_do_not_hide_records_and_return_afterwards() {
 
 #[test]
 #[cfg(windows)]
-fn damaged_read_only_labels_are_not_overwritten_and_records_stay_visible() {
+fn damaged_read_only_labels_are_not_overwritten_and_sessions_stay_visible() {
     let (_temp, library) = open_temp();
     let id = library
-        .create(sample_record("kept", LabelId::new(1)))
+        .create(sample_session("kept", LabelId::new(1)))
         .expect("create");
-    let record_path = library
+    let session_path = library
         .root()
         .join("records")
         .join(id.as_str())
         .join("record");
-    let before_record = fs::read(&record_path).expect("record before");
+    let before_session = fs::read(&session_path).expect("session before");
     let labels = library.root().join("labels");
     fs::write(&labels, [0xff]).expect("damage labels");
     let permissions = fs::metadata(&labels)
@@ -1306,41 +1309,157 @@ fn damaged_read_only_labels_are_not_overwritten_and_records_stay_visible() {
     let after_labels = fs::read(&labels).expect("labels after");
     fs::set_permissions(&labels, permissions).expect("restore labels permissions");
     assert_eq!(after_labels, [0xff]);
-    assert_eq!(fs::read(&record_path).expect("record after"), before_record);
+    assert_eq!(
+        fs::read(&session_path).expect("session after"),
+        before_session
+    );
     let listing = result.expect("list with damaged read-only labels");
-    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.sessions.len(), 1);
     assert!(!listing.labels_rebuilt);
-    assert_eq!(listing.records[0].record.label, LabelId::new(1));
+    assert_eq!(listing.sessions[0].session.label, LabelId::new(1));
     let updated = library
-        .update(&id, |record| record.name = "changed".to_owned())
+        .update(&id, |session| session.name = "changed".to_owned())
         .expect("update with damaged read-only labels");
     assert_eq!(updated.name, "changed");
-    assert_eq!(raw_record(&library, &id).label, LabelId::new(1));
+    assert_eq!(raw_session(&library, &id).label, LabelId::new(1));
     library
-        .create(sample_record("new", LabelId::new(1)))
+        .create(sample_session("new", LabelId::new(1)))
         .expect("create with damaged read-only labels");
 }
 
 #[test]
-fn deleting_the_first_label_moves_records_with_unknown_labels_to_the_chosen_target() {
+fn deleting_the_first_label_moves_sessions_with_unknown_labels_to_the_chosen_target() {
     let (_temp, library) = open_temp();
     let id = library
-        .create(sample_record("orphan", LabelId::new(999)))
+        .create(sample_session("orphan", LabelId::new(999)))
         .expect("create");
     assert_eq!(
-        library.list().expect("list before").records[0].record.label,
+        library.list().expect("list before").sessions[0]
+            .session
+            .label,
         LabelId::new(1)
     );
     library
         .remove_label(&LabelId::new(1), &LabelId::new(3))
         .expect("remove first label");
-    assert_eq!(raw_record(&library, &id).label, LabelId::new(3));
+    assert_eq!(raw_session(&library, &id).label, LabelId::new(3));
     assert_eq!(
         library.load(&id).expect("load after").label,
         LabelId::new(3)
     );
     assert_eq!(
-        library.list().expect("list after").records[0].record.label,
+        library.list().expect("list after").sessions[0]
+            .session
+            .label,
         LabelId::new(3)
     );
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create fixture copy");
+    for entry in fs::read_dir(from).expect("read fixture source") {
+        let entry = entry.expect("fixture entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("fixture entry type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("copy fixture file");
+        }
+    }
+}
+
+#[test]
+fn a_library_written_by_the_shipped_app_lists_and_opens_the_same_sessions() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("shipped-library");
+    let temp = tempfile::tempdir().expect("temp dir");
+    copy_tree(&fixture, temp.path());
+    let library = Library::open(temp.path()).expect("open fixture");
+    let listing = library.list().expect("list fixture");
+    assert!(listing.unreadable.is_empty());
+    assert_eq!(listing.sessions.len(), 4);
+    assert_eq!(listing.labels.entries().len(), 5);
+    assert_eq!(listing.labels.name_of(&LabelId::new(4)), "顧客");
+    assert_eq!(listing.labels.name_of(&LabelId::new(5)), "復習");
+
+    let mut sessions = listing.sessions.clone();
+    sessions.sort_by(|left, right| left.session.name.cmp(&right.session.name));
+    let names: Vec<&str> = sessions
+        .iter()
+        .map(|stored| stored.session.name.as_str())
+        .collect();
+    assert_eq!(names, ["会議A", "会議B", "会議C", "会議D"]);
+
+    let done = &sessions[0].session;
+    assert_eq!(done.label, LabelId::new(4));
+    assert!(!done.archived);
+    assert_eq!(
+        done.status,
+        SessionStatus::Done {
+            lines: 3,
+            length: SamplePos::new(192_000),
+            skipped: Some(SkippedAudio {
+                count: 1,
+                first_at: SamplePos::new(400),
+            }),
+        }
+    );
+    assert_eq!(done.last_viewed_row, Some(RowKey { region: 2, line: 3 }));
+    assert_eq!(done.last_top_row, Some(RowKey { region: 1, line: 1 }));
+
+    let interrupted = &sessions[1].session;
+    assert_eq!(interrupted.label, LabelId::new(5));
+    assert!(!interrupted.archived);
+    assert_eq!(
+        interrupted.status,
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(80_000),
+            settled: SamplePos::new(64_000),
+        }
+    );
+    assert_eq!(
+        interrupted.last_viewed_row,
+        Some(RowKey { region: 1, line: 2 })
+    );
+    assert_eq!(interrupted.last_top_row, None);
+
+    let failed = &sessions[2].session;
+    assert_eq!(failed.label, LabelId::new(2));
+    assert!(!failed.archived);
+    assert_eq!(
+        failed.status,
+        SessionStatus::Failed {
+            failure: Failure::Refused("モデルのファイルが見つかりません".to_owned()),
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::new(16_000),
+        }
+    );
+    assert_eq!(failed.last_viewed_row, None);
+    assert_eq!(failed.last_top_row, Some(RowKey { region: 0, line: 1 }));
+
+    let archived = &sessions[3].session;
+    assert_eq!(archived.label, LabelId::new(4));
+    assert!(archived.archived);
+    assert_eq!(
+        archived.status,
+        SessionStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }
+    );
+    assert_eq!(
+        archived.last_viewed_row,
+        Some(RowKey { region: 0, line: 0 })
+    );
+    assert_eq!(archived.last_top_row, Some(RowKey { region: 0, line: 0 }));
+
+    for stored in &listing.sessions {
+        assert_eq!(
+            library.load(&stored.id).expect("open fixture"),
+            stored.session
+        );
+    }
 }

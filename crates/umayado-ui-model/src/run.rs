@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::protocol::{
     HostCommand, JobPath, JobSpec, JournalPlace, ModelSelection, Summary, WorkerEvent,
 };
-use crate::record::{Record, RecordStatus};
+use crate::session::{Session, SessionStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobId(pub u64);
@@ -100,8 +100,8 @@ pub enum UiAction {
     SelectModels(ModelSelection),
     Start(JournalPlace),
     /// Opens a saved job without starting a worker.
-    OpenRecord {
-        record: Box<Record>,
+    OpenSession {
+        session: Box<Session>,
         journal: JobPath,
         journal_exists: bool,
     },
@@ -155,7 +155,7 @@ impl Banner {
             Self::Busy => {
                 "処理中のためファイルを読み込めません。実行中の文字起こし処理は継続しています。"
             }
-            Self::OpenBusy => "文字起こしが終わるか一時停止すると、別の記録を開けます。",
+            Self::OpenBusy => "文字起こしが終わるか一時停止すると、別のセッションを開けます。",
             Self::ManyFiles => "ファイルは 1 つずつ指定してください。",
             Self::PathNotUnicode => {
                 "ファイル名が扱えない文字を含んでいます。名前を変えてからもう一度指定してください。"
@@ -395,7 +395,7 @@ impl Run {
     }
 
     /// Like [`Self::handle`], and also says whether a `PickFile`, `DropFiles`
-    /// or `OpenRecord` action replaced the chosen recording. Other actions
+    /// or `OpenSession` action replaced the chosen recording. Other actions
     /// report `false`.
     pub fn handle_with_acceptance(&mut self, action: UiAction) -> (Vec<RunEffect>, bool) {
         let was_active = self.state.active_job().is_some();
@@ -423,11 +423,11 @@ impl Run {
                 (Vec::new(), false)
             }
             UiAction::Start(journal) => (self.start(journal), false),
-            UiAction::OpenRecord {
-                record,
+            UiAction::OpenSession {
+                session,
                 journal,
                 journal_exists,
-            } => self.open_record(record, journal, journal_exists),
+            } => self.open_session(session, journal, journal_exists),
             UiAction::SetupAgain => (self.setup_again(), false),
             UiAction::Close => (self.close(), false),
             UiAction::Resume => match self.state.resumable_job().cloned() {
@@ -557,22 +557,22 @@ impl Run {
         })
     }
 
-    fn open_record(
+    fn open_session(
         &mut self,
-        record: Box<Record>,
+        session: Box<Session>,
         journal: JobPath,
         journal_exists: bool,
     ) -> (Vec<RunEffect>, bool) {
         if self.is_busy() {
             return (self.refuse(Banner::OpenBusy), false);
         }
-        let Record {
+        let Session {
             recording,
             output,
             models,
             status,
             ..
-        } = *record;
+        } = *session;
         let spec = JobSpec {
             input: JobPath::from(recording),
             output: JobPath::from(output),
@@ -586,13 +586,13 @@ impl Run {
         self.models = Some(models);
         self.banner = None;
         self.state = match status {
-            RecordStatus::Interrupted { .. } => RunState::Paused(spec),
-            RecordStatus::Failed { failure, .. } => RunState::Failed {
+            SessionStatus::Interrupted { .. } => RunState::Paused(spec),
+            SessionStatus::Failed { failure, .. } => RunState::Failed {
                 spec,
                 failure,
                 resumable: journal_exists,
             },
-            RecordStatus::Done {
+            SessionStatus::Done {
                 lines,
                 length,
                 skipped,

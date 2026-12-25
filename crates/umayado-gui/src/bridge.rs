@@ -80,7 +80,7 @@ fn journal_exists(journal: &Mutex<Option<PathBuf>>) -> bool {
         .lock()
         .ok()
         .and_then(|path| path.clone())
-        .is_some_and(|path| crate::records::is_regular_file(&path))
+        .is_some_and(|path| crate::sessions::is_regular_file(&path))
 }
 
 fn report_spawn_failure(actions: &ActionSink, error: &io::Error, journal_exists: bool) {
@@ -741,9 +741,7 @@ mod tests {
         apply_effects(run, host, sink, queue, effects);
     }
 
-    fn started_session(
-        host: &mut ScriptedHost,
-    ) -> (Run, ActionSink, Arc<Mutex<Vec<UiAction>>>) {
+    fn started_session(host: &mut ScriptedHost) -> (Run, ActionSink, Arc<Mutex<Vec<UiAction>>>) {
         let queue = Arc::new(Mutex::new(Vec::new()));
         let sink: ActionSink = {
             let queue = Arc::clone(&queue);
@@ -907,7 +905,7 @@ mod tests {
         );
         assert!(
             matches!(run.state(), RunState::Failed { .. }),
-            "discard failure kept a failed record"
+            "discard failure kept a failed session"
         );
         assert_eq!(run.setup_input(), None);
         apply_action(&mut run, &mut host, &sink, &queue, UiAction::SetupAgain);

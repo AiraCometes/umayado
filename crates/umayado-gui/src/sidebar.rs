@@ -2,8 +2,8 @@ use rune::{
     Color, Cursor, El, FocusGroupMove, GridTrack, GrowthSpec, HasPopup, JustifyItems, JustifySelf,
     LineCap, ScrollSpec, Shape, TextHighlight, Tx, canvas, col, el, row, spacer, text, text_input,
 };
-use umayado_ui_model::record::RecordId;
-use umayado_ui_model::shelf::{EmptyList, RecordState, Row, RowEnd};
+use umayado_ui_model::session::SessionId;
+use umayado_ui_model::shelf::{EmptyList, Row, RowEnd, SessionState};
 use umayado_ui_model::theme::{Interaction, ResolvedTheme};
 
 use super::*;
@@ -69,16 +69,16 @@ pub(crate) fn grip_el(s: &UiState, resolved: &ResolvedTheme, window_width: f32) 
         .child(el().w(1.0).h_full().ml(3.0).fill(line).a11y_hidden())
 }
 
-pub(crate) fn record_widget_key(id: &RecordId) -> String {
-    format!("record-{}", id.as_str())
+pub(crate) fn session_widget_key(id: &SessionId) -> String {
+    format!("session-{}", id.as_str())
 }
 
-pub(crate) fn row_more_key(id: &RecordId) -> String {
-    format!("record-more-{}", id.as_str())
+pub(crate) fn row_more_key(id: &SessionId) -> String {
+    format!("session-more-{}", id.as_str())
 }
 
-pub(crate) fn row_label_key(id: &RecordId) -> String {
-    format!("record-label-{}", id.as_str())
+pub(crate) fn row_label_key(id: &SessionId) -> String {
+    format!("session-label-{}", id.as_str())
 }
 
 fn icon_button(key: &str, label: &str, icon: El, t: &SemanticTokens) -> El {
@@ -231,11 +231,11 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     );
     let filter_on = s.shelf.filter.is_filtered();
     let filter_button = el()
-        .key("record-filter-trigger")
+        .key("session-filter-trigger")
         .role("button")
         .label("絞り込み")
         .has_popup(HasPopup::Menu)
-        .expanded(s.record_filter_menu_shown())
+        .expanded(s.session_filter_menu_shown())
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w(28.0)
@@ -246,7 +246,7 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .press_fill(color(t.press_surface()))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
         .help("絞り込み（F）")
-        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_record_filter_menu(tx))
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_session_filter_menu(tx))
         .child(filter_icon(filter_on, &t));
     let mut new_button = icon_button("new-recording", "新しい録音", plus_icon(&t), &t);
     if busy {
@@ -280,14 +280,14 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     }
     let t = resolved.tokens;
     let names: Vec<String> = s
-        .records
+        .sessions
         .labels()
         .entries()
         .iter()
         .filter(|label| s.shelf.filter.labels.contains(&label.id))
         .map(|label| label.name.clone())
         .chain(
-            RecordState::ALL
+            SessionState::ALL
                 .iter()
                 .filter(|state| s.shelf.filter.states.contains(state))
                 .map(|state| state.japanese().to_owned()),
@@ -296,7 +296,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let names = names.join("、");
     let count = s.shelf_view_cached().main.len();
     let clear = el()
-        .key("record-filter-clear")
+        .key("session-filter-clear")
         .role("button")
         .label("解除")
         .focusable(true)
@@ -309,8 +309,8 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
         .press_fill(color(t.press_surface()))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
         .on_press(|state: &mut UiState, tx: &mut Tx| {
-            state.clear_record_filter();
-            tx.focus("record-filter-trigger", false);
+            state.clear_session_filter();
+            tx.focus("session-filter-trigger", false);
         })
         .child(
             text("解除")
@@ -318,7 +318,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                 .color(color(t.accent_primary)),
         );
     Some(
-        col().key("record-filter-line").w_full().shrink().child(
+        col().key("session-filter-line").w_full().shrink().child(
             row().w_full().h(26.0).px(8.0).items_center().child(
                 row()
                     .w_full()
@@ -329,7 +329,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                     .items_center()
                     .child(
                         text(names)
-                            .key("record-filter-names")
+                            .key("session-filter-names")
                             .font(TextStyle::new(12.0, 400.0).lh(18.0))
                             .color(color(t.ink_primary))
                             .min_w(0.0)
@@ -338,7 +338,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                     )
                     .child(
                         text(format!("{count} 件"))
-                            .key("record-filter-count")
+                            .key("session-filter-count")
                             .font(TextStyle::new(12.0, 400.0).lh(18.0))
                             .color(color(t.ink_secondary)),
                     )
@@ -509,38 +509,38 @@ fn flow_name_el(
     viewport.child(content).child(left).child(right)
 }
 
-fn row_key_action(state: &mut UiState, id: &RecordId, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn row_key_action(state: &mut UiState, id: &SessionId, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
         return false;
     }
     match &ev.key {
         Key::Enter => {
-            state.focus_record = Some(id.clone());
-            state.open_record(id);
+            state.focus_session = Some(id.clone());
+            state.open_session(id);
             true
         }
         Key::Text(label) if label.eq_ignore_ascii_case("l") => {
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
-            let row_key = record_widget_key(id);
+            let row_key = session_widget_key(id);
             state.open_label_menu(id, MenuAnchor::Key(row_key.clone()), row_key, tx);
             true
         }
         Key::Text(label) if label.eq_ignore_ascii_case("a") => {
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
-            if state.record_archived(id) {
-                state.unarchive_record(id);
+            if state.session_archived(id) {
+                state.unarchive_session(id);
             } else {
-                state.archive_record(id);
+                state.archive_session(id);
             }
             true
         }
         Key::Delete => {
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
-            if !state.record_running(id) {
-                state.open_delete_dialog(id, record_widget_key(id), tx);
+            if !state.session_running(id) {
+                state.open_delete_dialog(id, session_widget_key(id), tx);
             }
             true
         }
@@ -548,13 +548,13 @@ fn row_key_action(state: &mut UiState, id: &RecordId, ev: &KeyEvent, tx: &mut Tx
     }
 }
 
-fn row_more_button(id: &RecordId, t: &SemanticTokens) -> El {
+fn row_more_button(id: &SessionId, t: &SemanticTokens) -> El {
     let key = row_more_key(id);
     let id = id.clone();
     let anchor = key.clone();
     el().key(key)
         .role("button")
-        .label("この記録の操作")
+        .label("このセッションの操作")
         .focusable(false)
         .cursor(Cursor::Pointer)
         .h(20.0)
@@ -567,7 +567,7 @@ fn row_more_button(id: &RecordId, t: &SemanticTokens) -> El {
         .press_fill(color(t.press_surface()))
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
             state.open_row_menu(&id, MenuAnchor::Key(anchor.clone()), tx);
         })
@@ -600,12 +600,12 @@ fn row_label_button(item: &Row, t: &SemanticTokens) -> El {
         .press_fill(color(t.press_surface()))
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
             state.open_label_menu(
                 &id,
                 MenuAnchor::Key(anchor.clone()),
-                record_widget_key(&id),
+                session_widget_key(&id),
                 tx,
             );
         })
@@ -664,10 +664,10 @@ fn list_row_el(
     narrow: bool,
 ) -> El {
     let t = resolved.tokens;
-    let key = record_widget_key(&item.id);
+    let key = session_widget_key(&item.id);
     let (_, hover, press) = row_surface(item.open, &t);
     let background = row_background(state, &key, item.open, &t);
-    let held = state.held_record().as_ref() == Some(&item.id) || state.flow.hovered(&key);
+    let held = state.held_session().as_ref() == Some(&item.id) || state.flow.hovered(&key);
     let name = flow_name_el(
         state,
         resolved,
@@ -765,18 +765,18 @@ fn list_row_el(
             state.flow.forget(&unmount_key);
         })
         .on_secondary_press(move |state: &mut UiState, point, tx: &mut Tx| {
-            state.focus_record = Some(context_id.clone());
+            state.focus_session = Some(context_id.clone());
             state.list_focus_active = true;
             state.open_row_menu(&context_id, MenuAnchor::Point(point.x, point.y), tx);
         })
         .on_focus_change(move |state: &mut UiState, focused, tx: &mut Tx| {
             if focused {
-                state.focus_record = Some(focus_id.clone());
+                state.focus_session = Some(focus_id.clone());
                 state.list_focus_active = true;
                 let visible = tx.focus_visible();
                 state.flow_focus(&focus_flow, visible, tx);
             } else {
-                if state.focus_record.as_ref() == Some(&blur_id) {
+                if state.focus_session.as_ref() == Some(&blur_id) {
                     state.list_focus_active = false;
                 }
                 state.flow_focus(&focus_flow, false, tx);
@@ -784,8 +784,8 @@ fn list_row_el(
         })
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(press_id.clone());
-            state.open_record(&press_id);
+            state.focus_session = Some(press_id.clone());
+            state.open_session(&press_id);
             tx.focus(press_key.clone(), false);
         })
         .on_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
@@ -810,7 +810,7 @@ enum ListSection {
 
 fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let t = resolved.tokens;
-    let key = record_widget_key(&item.id);
+    let key = session_widget_key(&item.id);
     let (_, hover, press) = row_surface(item.open, &t);
     let id = item.id.clone();
     let focus_id = id.clone();
@@ -823,7 +823,7 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let unmount_key = key.clone();
     let context_id = id.clone();
     let background = row_background(state, &key, item.open, &t);
-    let held = state.held_record().as_ref() == Some(&item.id) || state.flow.hovered(&key);
+    let held = state.held_session().as_ref() == Some(&item.id) || state.flow.hovered(&key);
     let status = match &item.end {
         RowEnd::Running { percent } => format!("文字起こし中 {percent}%"),
         RowEnd::Paused => "一時停止".to_owned(),
@@ -985,18 +985,18 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
             state.flow.forget(&unmount_key);
         })
         .on_secondary_press(move |state: &mut UiState, point, tx: &mut Tx| {
-            state.focus_record = Some(context_id.clone());
+            state.focus_session = Some(context_id.clone());
             state.list_focus_active = true;
             state.open_row_menu(&context_id, MenuAnchor::Point(point.x, point.y), tx);
         })
         .on_focus_change(move |state: &mut UiState, focused, tx: &mut Tx| {
             if focused {
-                state.focus_record = Some(focus_id.clone());
+                state.focus_session = Some(focus_id.clone());
                 state.list_focus_active = true;
                 let visible = tx.focus_visible();
                 state.flow_focus(&focus_flow, visible, tx);
             } else {
-                if state.focus_record.as_ref() == Some(&blur_id) {
+                if state.focus_session.as_ref() == Some(&blur_id) {
                     state.list_focus_active = false;
                 }
                 state.flow_focus(&focus_flow, false, tx);
@@ -1004,8 +1004,8 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         })
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(press_id.clone());
-            state.open_record(&press_id);
+            state.focus_session = Some(press_id.clone());
+            state.open_session(&press_id);
             tx.focus(press_key.clone(), false);
         })
         .on_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
@@ -1030,18 +1030,18 @@ fn section_header(label: String, count: Option<usize>, open: bool, t: &SemanticT
     content.child(chevron(open, t))
 }
 
-fn active_key(s: &UiState, ids: &[RecordId]) -> String {
-    if let Some(focus) = &s.focus_record
+fn active_key(s: &UiState, ids: &[SessionId]) -> String {
+    if let Some(focus) = &s.focus_session
         && ids.contains(focus)
     {
-        return record_widget_key(focus);
+        return session_widget_key(focus);
     }
-    if let Some(open) = &s.open_record
+    if let Some(open) = &s.open_session
         && ids.contains(open)
     {
-        return record_widget_key(open);
+        return session_widget_key(open);
     }
-    ids.first().map(record_widget_key).unwrap_or_default()
+    ids.first().map(session_widget_key).unwrap_or_default()
 }
 
 fn list_focus_handler(
@@ -1056,8 +1056,8 @@ fn list_focus_handler(
         };
         drop(view);
         if let Some(id) = id {
-            state.focus_record = Some(id.clone());
-            tx.scroll_into_view(record_widget_key(&id));
+            state.focus_session = Some(id.clone());
+            tx.scroll_into_view(session_widget_key(&id));
         }
     }
 }
@@ -1071,8 +1071,8 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     let archive_open = view.archive_open;
     let search_active = view.search_active;
     let empty = view.empty;
-    let ids: Vec<RecordId> = view.main.iter().map(|row| row.id.clone()).collect();
-    let archive_ids: Vec<RecordId> = if archive_in_main && archive_open {
+    let ids: Vec<SessionId> = view.main.iter().map(|row| row.id.clone()).collect();
+    let archive_ids: Vec<SessionId> = if archive_in_main && archive_open {
         view.archive.iter().map(|row| row.id.clone()).collect()
     } else {
         Vec::new()
@@ -1080,13 +1080,13 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     drop(view);
     if count == 0 && !archive_in_main {
         let message = match empty {
-            EmptyList::NoMatches => "当てはまる記録はありません",
-            EmptyList::NoRecords | EmptyList::None => "記録はありません",
+            EmptyList::NoMatches => "当てはまるセッションはありません",
+            EmptyList::NoSessions | EmptyList::None => "セッションはありません",
         };
         let mut empty_el = col()
-            .key("record-list")
+            .key("session-list")
             .role("listbox")
-            .label("記録")
+            .label("セッション")
             .focusable(true)
             .w_full()
             .px(18.0)
@@ -1101,7 +1101,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
             );
         if empty == EmptyList::NoMatches && search_active && s.shelf.filter.is_filtered() {
             empty_el = empty_el.child(
-                el().key("record-filter-reset")
+                el().key("session-filter-reset")
                     .role("button")
                     .label("検索と絞り込みを解除")
                     .focusable(true)
@@ -1129,12 +1129,12 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     }
     let active = active_key(s, &ids);
     let resolved = *resolved;
-    let mut scroll_content = col().key("record-list-content").w_full().shrink();
+    let mut scroll_content = col().key("session-list-content").w_full().shrink();
     if count > 0 {
         let rows = col()
-            .key("record-list")
+            .key("session-list")
             .role("listbox")
-            .label("記録")
+            .label("セッション")
             .focus_group()
             .focus_group_active(active)
             .focus_group_wrap(false)
@@ -1147,8 +1147,8 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
                 ROW_STEP,
                 |state: &UiState, index| {
                     state.shelf_view_cached().main.get(index).map_or_else(
-                        || Cow::Borrowed("record-missing"),
-                        |row| Cow::Owned(record_widget_key(&row.id)),
+                        || Cow::Borrowed("session-missing"),
+                        |row| Cow::Owned(session_widget_key(&row.id)),
                     )
                 },
                 move |state: &UiState, index| {
@@ -1237,7 +1237,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
         scroll_content = scroll_content.child(archive);
     }
     col()
-        .key("record-list-scroll")
+        .key("session-list-scroll")
         .w_full()
         .grow(1.0)
         .min_h(90.0)
@@ -1278,7 +1278,7 @@ fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     if view.work.is_empty() {
         return None;
     }
-    let ids: Vec<RecordId> = view.work.iter().map(|row| row.id.clone()).collect();
+    let ids: Vec<SessionId> = view.work.iter().map(|row| row.id.clone()).collect();
     let count = view.work.len();
     let status_text = view
         .work
@@ -1373,7 +1373,7 @@ fn archive_section_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El
     let view = s.shelf_view_cached();
     let count = view.archive_count;
     let open = view.archive_open;
-    let ids: Vec<RecordId> = view.archive.iter().map(|row| row.id.clone()).collect();
+    let ids: Vec<SessionId> = view.archive.iter().map(|row| row.id.clone()).collect();
     drop(view);
     let header = el()
         .key("archive-toggle")
@@ -1481,7 +1481,7 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
     let mut sidebar = col()
         .key("sidebar")
         .role("region")
-        .label("記録の一覧")
+        .label("セッションの一覧")
         .w(width)
         .h_full()
         .min_h(0.0)
@@ -1493,7 +1493,7 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
         sidebar = sidebar.child(line);
     }
     let mut list_area = col()
-        .key("record-list-area")
+        .key("session-list-area")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1570,16 +1570,16 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx)),
         );
     }
-    let open_id = s.open_record.clone();
+    let open_id = s.open_session.clone();
     if let Some(id) = &open_id
-        && let Some(record) = s.records.records().iter().find(|stored| &stored.id == id)
+        && let Some(session) = s.sessions.sessions().iter().find(|stored| &stored.id == id)
     {
         bar = bar.child(
             flow_name_el(
                 s,
                 resolved,
                 "header-title",
-                &record.record.name,
+                &session.session.name,
                 TextStyle::new(14.0, 600.0).lh(19.0),
                 color(t.ink_primary),
                 color(t.bg_base),
@@ -1612,8 +1612,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     } else {
         bar = bar.child(spacer());
     }
-    let controls =
-        open_id.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty();
+    let controls = open_id.is_some() || s.run.input().is_some() || !s.projection.rows().is_empty();
     if controls {
         let playing = s.listening.is_playing();
         let play_label = if playing {
@@ -1827,7 +1826,7 @@ fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, small: bool) -> El 
         )
 }
 
-pub(crate) fn record_in_list(s: &UiState, id: &RecordId) -> bool {
+pub(crate) fn session_in_list(s: &UiState, id: &SessionId) -> bool {
     if s.folded || s.setup_open {
         return false;
     }
@@ -1839,12 +1838,16 @@ pub(crate) fn record_in_list(s: &UiState, id: &RecordId) -> bool {
 pub(crate) fn strip_row_el(
     s: &UiState,
     resolved: &ResolvedTheme,
-    id: &RecordId,
+    id: &SessionId,
     main_width: f32,
 ) -> Option<El> {
     let t = resolved.tokens;
     let small = main_width < 480.0;
-    let record = s.records.records().iter().find(|stored| &stored.id == id)?;
+    let session = s
+        .sessions
+        .sessions()
+        .iter()
+        .find(|stored| &stored.id == id)?;
     let state = s.run.state();
     let (label, label_color) = match state {
         RunState::Running(job) => (
@@ -1946,8 +1949,8 @@ pub(crate) fn strip_row_el(
             .font(TextStyle::new(12.0, 500.0).mono())
             .color(color(t.ink_secondary)),
     );
-    if !record_in_list(s, id) {
-        let missing = s.missing_for(&record.id, &record.record.recording);
+    if !session_in_list(s, id) {
+        let missing = s.missing_for(&session.id, &session.session.recording);
         if missing {
             strip = strip.child(
                 text("録音なし")
@@ -1960,7 +1963,7 @@ pub(crate) fn strip_row_el(
                 .role("button")
                 .label(format!(
                     "ラベル {}",
-                    s.records.labels().name_of(&record.record.label)
+                    s.sessions.labels().name_of(&session.session.label)
                 ))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
@@ -1975,7 +1978,7 @@ pub(crate) fn strip_row_el(
                 .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
                 .focus_ring(2.0, -2.0, color(t.focus_ring))
                 .on_press(|state: &mut UiState, tx: &mut Tx| {
-                    let Some(id) = state.open_record.clone() else {
+                    let Some(id) = state.open_session.clone() else {
                         return;
                     };
                     state.list_focus_active = false;
@@ -1987,10 +1990,15 @@ pub(crate) fn strip_row_el(
                     );
                 })
                 .child(
-                    text(s.records.labels().name_of(&record.record.label).to_owned())
-                        .key("strip-label")
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(color(t.ink_primary)),
+                    text(
+                        s.sessions
+                            .labels()
+                            .name_of(&session.session.label)
+                            .to_owned(),
+                    )
+                    .key("strip-label")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(color(t.ink_primary)),
                 )
                 .child(
                     text("▼")
@@ -2001,14 +2009,14 @@ pub(crate) fn strip_row_el(
     }
     if !small {
         let model = s
-            .open_record
+            .open_session
             .as_ref()
             .and_then(|id| {
-                s.records
-                    .records()
+                s.sessions
+                    .sessions()
                     .iter()
                     .find(|stored| &stored.id == id)
-                    .map(|stored| short_model_id(&stored.record.model_ids.asr))
+                    .map(|stored| short_model_id(&stored.session.model_ids.asr))
             })
             .or_else(|| state_spec(s.run.state()).map(|spec| short_choice(&spec.models.asr)))
             .unwrap_or_default();
@@ -2030,14 +2038,14 @@ fn short_model_id(id: &str) -> String {
 pub(crate) fn blank_main_el(resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     col()
-        .key("no-record-open")
+        .key("no-session-open")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .fill(color(t.bg_base))
         .child(
             row().w_full().px(16.0).pt(28.0).child(
-                text("開いている記録はありません")
+                text("開いているセッションはありません")
                     .font(TextStyle::new(13.0, 400.0).lh(18.0))
                     .color(color(t.ink_secondary)),
             ),

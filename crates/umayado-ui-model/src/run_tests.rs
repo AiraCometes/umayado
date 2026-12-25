@@ -3,7 +3,7 @@ use umayado_core::SamplePos;
 
 use super::*;
 use crate::protocol::ModelChoice;
-use crate::record::{LabelId, RecordStatus};
+use crate::session::{LabelId, SessionStatus};
 use crate::settings::RunModels;
 
 fn path(name: &str) -> JobPath {
@@ -50,8 +50,8 @@ fn kept_spec() -> JobSpec {
     }
 }
 
-fn saved_record(status: RecordStatus) -> Record {
-    let mut record = Record::new(
+fn saved_session(status: SessionStatus) -> Session {
+    let mut session = Session::new(
         "保存.wav",
         "保存.txt",
         models(),
@@ -63,8 +63,8 @@ fn saved_record(status: RecordStatus) -> Record {
         LabelId::new(1),
         0,
     );
-    record.status = status;
-    record
+    session.status = status;
+    session
 }
 
 fn saved_journal() -> JobPath {
@@ -80,35 +80,35 @@ fn saved_spec() -> JobSpec {
     }
 }
 
-fn open_saved(status: RecordStatus) -> UiAction {
+fn open_saved(status: SessionStatus) -> UiAction {
     open_saved_with_journal(status, true)
 }
 
-fn open_saved_with_journal(status: RecordStatus, journal_exists: bool) -> UiAction {
-    UiAction::OpenRecord {
-        record: Box::new(saved_record(status)),
+fn open_saved_with_journal(status: SessionStatus, journal_exists: bool) -> UiAction {
+    UiAction::OpenSession {
+        session: Box::new(saved_session(status)),
         journal: saved_journal(),
         journal_exists,
     }
 }
 
-fn saved_interrupted() -> RecordStatus {
-    RecordStatus::Interrupted {
+fn saved_interrupted() -> SessionStatus {
+    SessionStatus::Interrupted {
         reached: SamplePos::new(32_000),
         settled: SamplePos::new(16_000),
     }
 }
 
-fn saved_failed() -> RecordStatus {
-    RecordStatus::Failed {
+fn saved_failed() -> SessionStatus {
+    SessionStatus::Failed {
         failure: Failure::Refused("理由".to_owned()),
         reached: SamplePos::new(32_000),
         settled: SamplePos::new(16_000),
     }
 }
 
-fn saved_done() -> RecordStatus {
-    RecordStatus::Done {
+fn saved_done() -> SessionStatus {
+    SessionStatus::Done {
         lines: SUMMARY.lines,
         length: SUMMARY.length,
         skipped: SUMMARY.skipped,
@@ -853,7 +853,7 @@ fn a_failed_discard_can_be_retried_or_set_up_again_and_says_the_reason() {
 }
 
 #[test]
-fn opening_a_saved_record_restores_its_state_without_a_worker() {
+fn opening_a_saved_session_restores_its_state_without_a_worker() {
     for (status, expected) in [
         (saved_interrupted(), RunState::Paused(saved_spec())),
         (
@@ -885,7 +885,7 @@ fn opening_a_saved_record_restores_its_state_without_a_worker() {
 }
 
 #[test]
-fn an_opened_paused_record_resumes_with_its_own_journal() {
+fn an_opened_paused_session_resumes_with_its_own_journal() {
     let mut run = Run::new();
     assert_eq!(run.handle(open_saved(saved_interrupted())), []);
     assert_eq!(run.state(), &RunState::Paused(saved_spec()));
@@ -901,7 +901,7 @@ fn an_opened_paused_record_resumes_with_its_own_journal() {
 }
 
 #[test]
-fn an_opened_failed_record_keeps_the_transcript_and_offers_resume_and_setup_again() {
+fn an_opened_failed_session_keeps_the_transcript_and_offers_resume_and_setup_again() {
     let mut run = Run::new();
     assert_eq!(run.handle(open_saved(saved_failed())), []);
     assert_eq!(
@@ -950,7 +950,7 @@ fn an_opened_failed_record_keeps_the_transcript_and_offers_resume_and_setup_agai
 }
 
 #[test]
-fn an_opened_failed_record_without_a_journal_opens_the_setup_with_its_chosen_job() {
+fn an_opened_failed_session_without_a_journal_opens_the_setup_with_its_chosen_job() {
     let mut run = Run::new();
     assert_eq!(
         run.handle(open_saved_with_journal(saved_failed(), false)),
@@ -980,8 +980,8 @@ fn an_opened_failed_record_without_a_journal_opens_the_setup_with_its_chosen_job
 }
 
 #[test]
-fn opening_a_failed_record_keeps_whether_it_refused_or_crashed() {
-    let crashed = RecordStatus::Failed {
+fn opening_a_failed_session_keeps_whether_it_refused_or_crashed() {
+    let crashed = SessionStatus::Failed {
         failure: Failure::Crashed { code: Some(9) },
         reached: SamplePos::new(4),
         settled: SamplePos::new(2),
@@ -1017,7 +1017,7 @@ fn setup_again_only_leaves_a_failed_job_with_a_journal() {
 }
 
 #[test]
-fn opening_a_saved_record_is_refused_while_a_job_is_active_or_discarding() {
+fn opening_a_saved_session_is_refused_while_a_job_is_active_or_discarding() {
     let mut discarding = running();
     discarding.handle(says(WorkerEvent::Paused));
     discarding.handle(exited(0));
@@ -1083,7 +1083,7 @@ fn closing_the_open_job_returns_idle_without_touching_its_journal() {
 }
 
 #[test]
-fn opening_another_saved_record_replaces_an_open_one_without_discard() {
+fn opening_another_saved_session_replaces_an_open_one_without_discard() {
     let mut run = Run::new();
     run.handle(open_saved(saved_interrupted()));
     assert_eq!(run.handle(open_saved(saved_done())), []);
@@ -1097,7 +1097,7 @@ fn opening_another_saved_record_replaces_an_open_one_without_discard() {
 }
 
 #[test]
-fn only_cancel_discards_a_journal_from_an_open_saved_record() {
+fn only_cancel_discards_a_journal_from_an_open_saved_session() {
     let mut run = Run::new();
     run.handle(open_saved(saved_interrupted()));
     for action in [

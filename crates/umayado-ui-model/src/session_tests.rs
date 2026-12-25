@@ -2,8 +2,8 @@ use proptest::prelude::*;
 use umayado_core::SamplePos;
 
 use super::{
-    Label, LabelError, LabelId, Labels, ModelChoice, ModelSelection, Record, RecordError, RecordId,
-    RecordStatus, RowKey, RunModels, SkippedAudio, escape, name_from_recording, unescape,
+    Label, LabelError, LabelId, Labels, ModelChoice, ModelSelection, RowKey, RunModels, Session,
+    SessionError, SessionId, SessionStatus, SkippedAudio, escape, name_from_recording, unescape,
 };
 use crate::protocol::JobPath;
 use crate::run::Failure;
@@ -64,16 +64,16 @@ fn failure() -> impl Strategy<Value = Failure> {
     ]
 }
 
-fn status() -> impl Strategy<Value = RecordStatus> {
+fn status() -> impl Strategy<Value = SessionStatus> {
     prop_oneof![
         (any::<u64>(), any::<u64>()).prop_map(|(reached, settled)| {
-            RecordStatus::Interrupted {
+            SessionStatus::Interrupted {
                 reached: SamplePos::new(reached),
                 settled: SamplePos::new(settled),
             }
         }),
         (failure(), any::<u64>(), any::<u64>()).prop_map(|(failure, reached, settled)| {
-            RecordStatus::Failed {
+            SessionStatus::Failed {
                 failure,
                 reached: SamplePos::new(reached),
                 settled: SamplePos::new(settled),
@@ -84,7 +84,7 @@ fn status() -> impl Strategy<Value = RecordStatus> {
             any::<u64>(),
             prop::option::of((any::<u64>(), any::<u64>())),
         )
-            .prop_map(|(lines, length, skipped)| RecordStatus::Done {
+            .prop_map(|(lines, length, skipped)| SessionStatus::Done {
                 lines,
                 length: SamplePos::new(length),
                 skipped: skipped.map(|(count, first_at)| SkippedAudio {
@@ -95,7 +95,7 @@ fn status() -> impl Strategy<Value = RecordStatus> {
     ]
 }
 
-fn record() -> impl Strategy<Value = Record> {
+fn session() -> impl Strategy<Value = Session> {
     (
         text(),
         text(),
@@ -127,7 +127,7 @@ fn record() -> impl Strategy<Value = Record> {
                 archived,
                 (row, top),
                 status,
-            )| Record {
+            )| Session {
                 name,
                 recording,
                 output,
@@ -175,7 +175,7 @@ fn labels() -> impl Strategy<Value = Labels> {
     })
 }
 
-fn record_config() -> proptest::test_runner::Config {
+fn session_config() -> proptest::test_runner::Config {
     let mut config = test_config();
     if cfg!(miri) {
         config.cases = 1;
@@ -183,14 +183,14 @@ fn record_config() -> proptest::test_runner::Config {
     config
 }
 
-fn decode_bytes(bytes: &[u8]) -> Result<Record, ()> {
+fn decode_bytes(bytes: &[u8]) -> Result<Session, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
-    Record::decode(text).map_err(|_| ())
+    Session::decode(text).map_err(|_| ())
 }
 
 #[test]
-fn record_round_trips_through_text() {
-    let record = Record {
+fn session_round_trips_through_text() {
+    let session = Session {
         name: "名前\nline\\\"😀%".to_owned(),
         recording: "C:\\録音\\a\nb.flac".to_owned(),
         output: "/out/結果 1.txt".to_owned(),
@@ -214,7 +214,7 @@ fn record_round_trips_through_text() {
         archived: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
         last_top_row: Some(RowKey { region: 2, line: 1 }),
-        status: RecordStatus::Done {
+        status: SessionStatus::Done {
             lines: 12,
             length: SamplePos::new(48_000),
             skipped: Some(SkippedAudio {
@@ -223,16 +223,16 @@ fn record_round_trips_through_text() {
             }),
         },
     };
-    assert_eq!(Record::decode(&record.encode()), Ok(record));
+    assert_eq!(Session::decode(&session.encode()), Ok(session));
 }
 
 proptest! {
-    #![proptest_config(record_config())]
+    #![proptest_config(session_config())]
 
     #[test]
-    fn any_record_round_trips(record in record()) {
-        let encoded = record.encode();
-        prop_assert_eq!(Record::decode(&encoded), Ok(record));
+    fn any_session_round_trips(session in session()) {
+        let encoded = session.encode();
+        prop_assert_eq!(Session::decode(&encoded), Ok(session));
     }
 
     #[test]
@@ -384,30 +384,30 @@ fn label_errors_explain_themselves_in_japanese() {
     }
     assert_eq!(LabelId::new(7).to_string(), "7");
     assert_eq!(
-        super::RecordIdError::Invalid.to_string(),
-        "記録 ID の形式が正しくありません。"
+        super::SessionIdError::Invalid.to_string(),
+        "セッション ID の形式が正しくありません。"
     );
     assert_eq!(
-        super::RecordIdError::Random.japanese(),
-        "記録 ID を作れませんでした。"
+        super::SessionIdError::Random.japanese(),
+        "セッション ID を作れませんでした。"
     );
     assert_eq!(
-        RecordError::Damaged.japanese(),
-        "記録ファイルの内容を読み取れません。"
+        SessionError::Damaged.japanese(),
+        "セッションファイルの内容を読み取れません。"
     );
     assert_eq!(
-        RecordError::UnsupportedVersion.to_string(),
-        "記録ファイルの形式に対応していません。"
+        SessionError::UnsupportedVersion.to_string(),
+        "セッションファイルの形式に対応していません。"
     );
     assert_eq!(
-        RecordError::Damaged.to_string(),
-        "記録ファイルの内容を読み取れません。"
+        SessionError::Damaged.to_string(),
+        "セッションファイルの内容を読み取れません。"
     );
 }
 
 #[test]
-fn record_ids_reject_unsafe_folder_names() {
-    assert!(RecordId::parse("0123456789abcdef0123456789abcdef").is_ok());
+fn session_ids_reject_unsafe_folder_names() {
+    assert!(SessionId::parse("0123456789abcdef0123456789abcdef").is_ok());
     for bad in [
         "",
         "0123456789abcdef0123456789abcde",
@@ -419,20 +419,20 @@ fn record_ids_reject_unsafe_folder_names() {
         "0123456789abcdef0123456789abcde.",
         "0123456789abcdef0123456789abcdeg",
     ] {
-        assert_eq!(RecordId::parse(bad), Err(super::RecordIdError::Invalid));
+        assert_eq!(SessionId::parse(bad), Err(super::SessionIdError::Invalid));
     }
-    let id: RecordId = "0123456789abcdef0123456789abcdef".parse().expect("parse");
+    let id: SessionId = "0123456789abcdef0123456789abcdef".parse().expect("parse");
     assert_eq!(id.as_str(), "0123456789abcdef0123456789abcdef");
     assert_eq!(id.to_string(), "0123456789abcdef0123456789abcdef");
 }
 
 #[cfg(not(miri))]
 #[test]
-fn generated_record_ids_are_unique_and_parse() {
+fn generated_session_ids_are_unique_and_parse() {
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..128 {
-        let id = RecordId::generate().expect("random id");
-        assert_eq!(RecordId::parse(id.as_str()), Ok(id.clone()));
+        let id = SessionId::generate().expect("random id");
+        assert_eq!(SessionId::parse(id.as_str()), Ok(id.clone()));
         assert!(seen.insert(id), "generated id repeated");
     }
 }
@@ -449,8 +449,8 @@ fn names_come_from_the_recording_file_name() {
 }
 
 #[test]
-fn new_record_derives_its_name_and_defaults() {
-    let record = Record::new(
+fn new_session_derives_its_name_and_defaults() {
+    let session = Session::new(
         "/audio/会議 2026.wav",
         "/out/会議 2026.txt",
         ModelSelection {
@@ -466,25 +466,25 @@ fn new_record_derives_its_name_and_defaults() {
         LabelId::new(1),
         123,
     );
-    assert_eq!(record.name, "会議 2026");
-    assert_eq!(record.created, 123);
-    assert_eq!(record.edited, 123);
+    assert_eq!(session.name, "会議 2026");
+    assert_eq!(session.created, 123);
+    assert_eq!(session.edited, 123);
     assert_eq!(
-        record.status,
-        RecordStatus::Interrupted {
+        session.status,
+        SessionStatus::Interrupted {
             reached: SamplePos::new(0),
             settled: SamplePos::new(0),
         }
     );
-    assert_eq!(record.length, None);
-    assert!(!record.archived);
-    assert_eq!(record.last_viewed_row, None);
-    assert_eq!(record.last_top_row, None);
-    assert_eq!(Record::decode(&record.encode()), Ok(record));
+    assert_eq!(session.length, None);
+    assert!(!session.archived);
+    assert_eq!(session.last_viewed_row, None);
+    assert_eq!(session.last_top_row, None);
+    assert_eq!(Session::decode(&session.encode()), Ok(session));
 }
 
-fn record_for_interrupted() -> Record {
-    let mut record = Record::new(
+fn session_for_interrupted() -> Session {
+    let mut session = Session::new(
         "/a/interrupted.wav",
         "/a/interrupted.txt",
         ModelSelection {
@@ -500,21 +500,21 @@ fn record_for_interrupted() -> Record {
         LabelId::new(1),
         10,
     );
-    record.status = RecordStatus::Interrupted {
+    session.status = SessionStatus::Interrupted {
         reached: SamplePos::new(48_000),
         settled: SamplePos::new(32_000),
     };
-    record
+    session
 }
 
 #[test]
 fn interrupted_status_keeps_reached_and_settled() {
-    let record = record_for_interrupted();
-    let decoded = Record::decode(&record.encode()).expect("decode interrupted");
-    assert_eq!(decoded, record);
+    let session = session_for_interrupted();
+    let decoded = Session::decode(&session.encode()).expect("decode interrupted");
+    assert_eq!(decoded, session);
     assert_eq!(
         decoded.status,
-        RecordStatus::Interrupted {
+        SessionStatus::Interrupted {
             reached: SamplePos::new(48_000),
             settled: SamplePos::new(32_000),
         }
@@ -523,31 +523,31 @@ fn interrupted_status_keeps_reached_and_settled() {
 
 #[test]
 fn failed_status_keeps_how_it_failed_and_how_far_it_got() {
-    let mut record = record_for_interrupted();
+    let mut session = session_for_interrupted();
     for failure in [
         Failure::Refused("理由\n".to_owned()),
         Failure::Crashed { code: Some(3) },
         Failure::Crashed { code: Some(-1) },
         Failure::Crashed { code: None },
     ] {
-        record.status = RecordStatus::Failed {
+        session.status = SessionStatus::Failed {
             failure: failure.clone(),
             reached: SamplePos::new(48_000),
             settled: SamplePos::new(32_000),
         };
-        let decoded = Record::decode(&record.encode()).expect("decode failed");
-        assert_eq!(decoded, record);
+        let decoded = Session::decode(&session.encode()).expect("decode failed");
+        assert_eq!(decoded, session);
         assert_eq!(
             decoded.status,
-            RecordStatus::Failed {
+            SessionStatus::Failed {
                 failure,
                 reached: SamplePos::new(48_000),
                 settled: SamplePos::new(32_000),
             }
         );
     }
-    let mut crashed = record_for_interrupted();
-    crashed.status = RecordStatus::Failed {
+    let mut crashed = session_for_interrupted();
+    crashed.status = SessionStatus::Failed {
         failure: Failure::Crashed { code: Some(7) },
         reached: SamplePos::new(1),
         settled: SamplePos::new(2),
@@ -565,12 +565,12 @@ fn failed_status_keeps_how_it_failed_and_how_far_it_got() {
         let changed = body.replace(from, to);
         assert_ne!(changed, body, "{from}");
         assert!(
-            Record::decode(&super::sign(changed)).is_err(),
+            Session::decode(&super::sign(changed)).is_err(),
             "{from} -> {to} decoded"
         );
     }
     let changed = body.replace("failed.kind=crashed", "failed.kind=refused");
-    assert!(Record::decode(&super::sign(changed)).is_err());
+    assert!(Session::decode(&super::sign(changed)).is_err());
     assert_eq!(super::parse_i32(""), None);
     assert_eq!(super::parse_i32("-"), None);
     assert_eq!(super::parse_i32("+1"), None);
@@ -582,7 +582,7 @@ fn failed_status_keeps_how_it_failed_and_how_far_it_got() {
 }
 
 #[test]
-fn rebuilt_labels_keep_defaults_record_ids_and_next_id() {
+fn rebuilt_labels_keep_defaults_session_ids_and_next_id() {
     let labels = Labels::rebuilt([
         LabelId::new(7),
         LabelId::new(4),
@@ -669,7 +669,7 @@ fn removed_label_ids_are_never_reused() {
 
 #[test]
 fn unknown_keys_are_ignored_after_the_checksum_is_kept_valid() {
-    let record = Record::new(
+    let session = Session::new(
         "/a/b.wav",
         "/a/b.txt",
         ModelSelection {
@@ -685,11 +685,11 @@ fn unknown_keys_are_ignored_after_the_checksum_is_kept_valid() {
         LabelId::new(1),
         1,
     );
-    let encoded = record.encode();
-    let (body, _) = super::split_signed(&encoded).expect("signed record");
+    let encoded = session.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed session");
     let extended = format!("{body}future.key=anything\n");
     let signed = super::sign(extended);
-    assert_eq!(Record::decode(&signed), Ok(record));
+    assert_eq!(Session::decode(&signed), Ok(session));
 
     let labels = Labels::default();
     let encoded = labels.encode();
@@ -700,8 +700,8 @@ fn unknown_keys_are_ignored_after_the_checksum_is_kept_valid() {
 }
 
 #[test]
-fn a_damaged_value_is_an_error_for_a_record() {
-    let record = Record::new(
+fn a_damaged_value_is_an_error_for_a_session() {
+    let session = Session::new(
         "/a/b.wav",
         "/a/b.txt",
         ModelSelection {
@@ -717,7 +717,7 @@ fn a_damaged_value_is_an_error_for_a_record() {
         LabelId::new(1),
         1,
     );
-    let encoded = record.encode();
+    let encoded = session.encode();
     let (body, _) = super::split_signed(&encoded).expect("signed");
     for (from, to) in [
         ("version=1", "version=2"),
@@ -762,18 +762,18 @@ fn a_damaged_value_is_an_error_for_a_record() {
         let changed = body.replace(from, to);
         assert_ne!(changed, body, "{from}");
         assert!(
-            Record::decode(&super::sign(changed.clone())).is_err() || from == "version=1",
+            Session::decode(&super::sign(changed.clone())).is_err() || from == "version=1",
             "{from} -> {to} decoded"
         );
         if from == "version=1" && to == "version=2" {
             assert_eq!(
-                Record::decode(&super::sign(changed)),
-                Err(RecordError::UnsupportedVersion)
+                Session::decode(&super::sign(changed)),
+                Err(SessionError::UnsupportedVersion)
             );
         }
     }
-    assert!(!RecordError::Damaged.japanese().is_empty());
-    assert!(!RecordError::UnsupportedVersion.japanese().is_empty());
+    assert!(!SessionError::Damaged.japanese().is_empty());
+    assert!(!SessionError::UnsupportedVersion.japanese().is_empty());
     assert_eq!(super::parse_u64(""), None);
     assert_eq!(super::parse_u64("+1"), None);
     assert_eq!(super::parse_u64("12"), Some(12));
@@ -836,8 +836,8 @@ fn escaped_text_reports_bad_percent_sequences() {
 }
 
 #[test]
-fn cut_or_altered_record_bytes_never_give_a_wrong_record() {
-    let record = Record {
+fn cut_or_altered_session_bytes_never_give_a_wrong_session() {
+    let session = Session {
         name: "名前\nline\\\"😀%".to_owned(),
         recording: "C:\\録音\\a\nb.flac".to_owned(),
         output: "/out/結果 1.txt".to_owned(),
@@ -861,7 +861,7 @@ fn cut_or_altered_record_bytes_never_give_a_wrong_record() {
         archived: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
         last_top_row: Some(RowKey { region: 4, line: 2 }),
-        status: RecordStatus::Done {
+        status: SessionStatus::Done {
             lines: 12,
             length: SamplePos::new(48_000),
             skipped: Some(SkippedAudio {
@@ -870,7 +870,7 @@ fn cut_or_altered_record_bytes_never_give_a_wrong_record() {
             }),
         },
     };
-    let text = record.encode();
+    let text = session.encode();
     let bytes = text.as_bytes();
     let indices: Vec<usize> = if cfg!(miri) {
         vec![0, bytes.len() / 2, bytes.len() - 1]
@@ -879,10 +879,10 @@ fn cut_or_altered_record_bytes_never_give_a_wrong_record() {
     };
     for &cut in &indices {
         if let Ok(decoded) = decode_bytes(&bytes[..cut]) {
-            assert_eq!(decoded, record, "cut at {cut} gave a different record");
+            assert_eq!(decoded, session, "cut at {cut} gave a different session");
         }
     }
-    assert_eq!(decode_bytes(bytes), Ok(record.clone()));
+    assert_eq!(decode_bytes(bytes), Ok(session.clone()));
     for &index in &indices {
         let mut altered = bytes.to_vec();
         altered[index] ^= 0xff;
@@ -894,8 +894,8 @@ fn cut_or_altered_record_bytes_never_give_a_wrong_record() {
 }
 
 #[test]
-fn cut_or_altered_record_text_never_gives_a_wrong_record() {
-    let record = Record {
+fn cut_or_altered_session_text_never_gives_a_wrong_session() {
+    let session = Session {
         name: "n\n\\\"😀%".to_owned(),
         recording: "/a/録音.flac".to_owned(),
         output: "/a/out.txt".to_owned(),
@@ -919,13 +919,13 @@ fn cut_or_altered_record_text_never_gives_a_wrong_record() {
         archived: false,
         last_viewed_row: None,
         last_top_row: None,
-        status: RecordStatus::Failed {
+        status: SessionStatus::Failed {
             failure: Failure::Refused("理由\n".to_owned()),
             reached: SamplePos::new(9),
             settled: SamplePos::new(5),
         },
     };
-    let text = record.encode();
+    let text = session.encode();
     let bytes = text.as_bytes();
     let indices: Vec<usize> = if cfg!(miri) {
         vec![0, bytes.len() / 2, bytes.len() - 1]
@@ -934,7 +934,7 @@ fn cut_or_altered_record_text_never_gives_a_wrong_record() {
     };
     for &cut in &indices {
         if let Ok(decoded) = decode_bytes(&bytes[..cut]) {
-            assert_eq!(decoded, record, "cut at {cut} gave a different record");
+            assert_eq!(decoded, session, "cut at {cut} gave a different session");
         }
     }
     for &index in &indices {

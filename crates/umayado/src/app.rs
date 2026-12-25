@@ -955,7 +955,7 @@ mod state_tests {
     }
 
     fn kept_place(dir: &Path) -> Option<(JournalPlace, PathBuf)> {
-        let kept = dir.join("records/1/recognition.rsm");
+        let kept = dir.join("sessions/1/recognition.rsm");
         fs::create_dir_all(kept.parent()?).ok()?;
         let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).ok()?);
         Some((place, kept))
@@ -980,7 +980,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_with_changed_conditions_says_what_changed_and_keeps_the_text() {
+    fn a_kept_session_with_changed_conditions_says_what_changed_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1003,7 +1003,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_with_damaged_progress_says_so_and_keeps_the_text() {
+    fn a_kept_session_with_damaged_progress_says_so_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1023,7 +1023,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_whose_replay_differs_says_so_and_keeps_the_text() {
+    fn a_kept_session_whose_replay_differs_says_so_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1047,7 +1047,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_held_by_another_run_says_to_try_again_later() {
+    fn a_kept_session_held_by_another_run_says_to_try_again_later() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1061,7 +1061,7 @@ mod state_tests {
         let text = refusal.to_string();
         assert_eq!(
             text,
-            "別の umayado がこの記録を処理中です。終わってから再開してください。"
+            "別の umayado がこのセッションを処理中です。終わってから再開してください。"
         );
         assert_eq!(refusal.exit_code(), 2);
         let kept_name = kept.to_string_lossy();
@@ -1352,7 +1352,7 @@ mod state_tests {
         use umayado_ui_model::protocol::JobPath;
 
         let dir = tempfile::tempdir().unwrap();
-        let kept = dir.path().join("records/1/recognition.rsm");
+        let kept = dir.path().join("sessions/1/recognition.rsm");
         let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
         let (input, output, dll, models, state) = settle_ready_job_at(dir.path(), &place).unwrap();
         assert_eq!(state, kept);
@@ -1410,7 +1410,7 @@ mod state_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
-        let kept = dir.path().join("records/1/recognition.rsm");
+        let kept = dir.path().join("sessions/1/recognition.rsm");
         fs::create_dir_all(kept.parent().unwrap()).unwrap();
         let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
         let key = job_key(
@@ -1462,7 +1462,7 @@ mod state_tests {
         let (input, output, dll, models) = prepare_job(dir.path());
         let exe = std::env::current_exe().unwrap();
         let key = job_key(&input, &models, &output, &dll, &exe);
-        let journal_path = dir.path().join("records/1/recognition.rsm");
+        let journal_path = dir.path().join("sessions/1/recognition.rsm");
         fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
         drop(Journal::open(journal_path.clone(), key).unwrap());
         let moved = dir.path().join("renamed.wav");

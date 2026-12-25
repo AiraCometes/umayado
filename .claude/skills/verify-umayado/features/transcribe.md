@@ -13,7 +13,7 @@ The user picks a recording, chooses models, presses 開始 and watches rows arri
 
 ## How to get to it (user POV)
 
-- Press ファイルを参照… on the start screen, or + (新しい録音) beside the record list.
+- Press ファイルを参照… on the start screen, or + (新しい録音) beside the session list.
 - Press Ctrl+N or Ctrl+O.
 - Drop a recording on the window; it goes to the setup screen and never starts by itself.
 - Run `umayado.exe <recording> --model-id <id> --vad-id <id>`.
@@ -29,7 +29,7 @@ Preconditions:
 - **Choose a model.** On a fresh run `#workbench-readiness` reads `音声認識のモデルを選んでください` and `#setup-start` is disabled. Run `click -Run <id> -Id asr-option-0`, then `wait -Run <id> -Id setup-start -Enabled`. `#workbench-readiness` reads `準備ができました`.
 - **Start.** Save `tree -Label setup` and `shot -Label setup`. Run `click -Run <id> -Id setup-start`.
 - **Finish.** Run `wait -Run <id> -Text 文字起こし済み -Timeout 120`. It takes about 25 s. Save `tree -Label done` and `shot -Label done`. `#row-count` reads `9 行`. Rows alternate between 話者1 and 話者2, and one reads `来月の予算は300万円を予定しています。`
-- **Check the file.** `<media>/kaigi.txt` has the same 9 lines, each starting `[話者1] ` or `[話者2] `, and no `kaigi.txt.rsm` or `kaigi.txt.part` is left beside it. Its record folder under `work\library\records` holds `record` with `status=done` and `recognition.rsm`. Copy the `.txt`, `record` and `recognition.rsm` into `evidence`.
+- **Check the file.** `<media>/kaigi.txt` has the same 9 lines, each starting `[話者1] ` or `[話者2] `, and no `kaigi.txt.rsm` or `kaigi.txt.part` is left beside it. Its session folder under `work\library\records` holds `record` with `status=done` and `recognition.rsm`. Copy the `.txt`, `record` and `recognition.rsm` into `evidence`.
 - **Existing output.** From the list use + (新しい録音) or Ctrl+N, then open `kaigi.wav` again and click `setup-start`. `wait -Text 出力先が既に存在します` succeeds and `kaigi.txt` keeps its contents and time.
 - **Unreadable file.** Open `<media>/not-audio.wav` and click `setup-start`. `wait -Text 音声ファイルとして読み取れません` succeeds and no `not-audio.txt` appears.
 - **Bad name.** Run `set -Run <id> -Id output-name-input -Text a/b.txt`. `#output-name-error` reads `ファイル名に扱えない文字が含まれています。` and `#setup-start` is disabled. Setting `second.txt` clears both.
@@ -43,4 +43,4 @@ Preconditions:
 - Drag and drop is not drivable here. Report it as not verified.
 - `key -Text ctrl+o` uses a real chord through messages to the app window only.
 - Exact wording depends on the model. If a different ASR model is chosen, check the row count and speakers, not the sentence.
-- 完了 is what the CLI prints; the GUI strip reads 文字起こし済み. For the GUI, `wait` on 文字起こし済み only after `click`, since the finished state stays on screen until the next recording is opened. The record list is now beside the transcript; a fresh library opens the setup screen, while a library with records opens the list.
+- 完了 is what the CLI prints; the GUI strip reads 文字起こし済み. For the GUI, `wait` on 文字起こし済み only after `click`, since the finished state stays on screen until the next recording is opened. The session list is now beside the transcript; a fresh library opens the setup screen, while a library with sessions opens the list.

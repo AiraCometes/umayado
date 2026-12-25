@@ -876,7 +876,7 @@ fn run_capture(
     update(handle, |state| {
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.set_screen(ActiveScreen::Workspace);
-        state.capture_load_records();
+        state.capture_load_sessions();
     });
     update_tx(handle, |_, tx| tx.blur());
     park_pointer(handle, window)?;
@@ -948,7 +948,7 @@ fn run_capture(
         state.capture_close_open();
     });
     settle(170);
-    shot_clean(handle, out_dir, "r13-no-record-open-light-1000x700.png")?;
+    shot_clean(handle, out_dir, "r13-no-session-open-light-1000x700.png")?;
 
     resize(window, 1000.0, 700.0);
     update(handle, |state| {
@@ -986,7 +986,7 @@ fn run_capture(
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.capture_set_folded(false);
         state.capture_set_work_open(true);
-        state.capture_load_records();
+        state.capture_load_sessions();
     });
     update_tx(handle, |_, tx| {
         tx.blur();
@@ -1055,7 +1055,7 @@ fn run_capture(
 
     update(handle, |state| {
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
-        state.capture_set_filter(&[3], &[umayado_ui_model::shelf::RecordState::Paused]);
+        state.capture_set_filter(&[3], &[umayado_ui_model::shelf::SessionState::Paused]);
     });
     settle(240);
     shot_clean(handle, out_dir, "r26-filter-nothing-light-1000x700.png")?;
@@ -1095,7 +1095,7 @@ fn run_capture(
     settle(180);
 
     update(handle, |state| {
-        state.capture_load_records();
+        state.capture_load_sessions();
         state.capture_set_sidebar_width(Some(220));
     });
     update_tx(handle, |_, tx| {
@@ -1113,11 +1113,11 @@ fn run_capture(
 
     resize(window, 640.0, 700.0);
     update(handle, |state| {
-        state.capture_load_records();
-        let Some(id) = state.capture_record_id(long_name) else {
+        state.capture_load_sessions();
+        let Some(id) = state.capture_session_id(long_name) else {
             return;
         };
-        state.open_record(&id);
+        state.open_session(&id);
     });
     update_tx(handle, |_, tx| tx.scroll_to_y("transcript", 0.0));
     settle(260);
@@ -1133,7 +1133,7 @@ fn run_capture(
 
     resize(window, 1000.0, 700.0);
     update(handle, |state| {
-        state.capture_load_records();
+        state.capture_load_sessions();
         state.set_capture_view(
             ViewPreset::Taku,
             ThemeMode::Light,
@@ -1149,8 +1149,8 @@ fn run_capture(
     settle(220);
     let undo_name = "2026-12-19_読書会_第14回";
     update(handle, move |state| {
-        if let Some(id) = state.capture_record_id(undo_name) {
-            state.archive_record(&id);
+        if let Some(id) = state.capture_session_id(undo_name) {
+            state.archive_session(&id);
         }
     });
     settle(200);
@@ -1192,7 +1192,7 @@ fn overlay_shot(
 ) -> Result<(), String> {
     resize(window, width, 700.0);
     update(handle, move |state| {
-        state.capture_load_records();
+        state.capture_load_sessions();
         state.set_capture_view(
             ViewPreset::Taku,
             mode,

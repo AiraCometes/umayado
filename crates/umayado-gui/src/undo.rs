@@ -69,27 +69,32 @@ impl UiState {
     }
 
     fn undo_note_holds(&self, note: &UndoNote) -> bool {
-        if !note.action.applicable(self.records.labels()) {
+        if !note.action.applicable(self.sessions.labels()) {
             return false;
         }
-        let id = note.action.record_id();
-        if !self.records.records().iter().any(|stored| &stored.id == id) {
+        let id = note.action.session_id();
+        if !self
+            .sessions
+            .sessions()
+            .iter()
+            .any(|stored| &stored.id == id)
+        {
             return false;
         }
         !matches!(&note.action, UndoAction::Archive { archived: true, .. })
-            || !self.record_running(id)
+            || !self.session_running(id)
     }
 
-    fn set_archived(&mut self, id: &RecordId, archived: bool) -> Result<bool, String> {
-        if archived && self.record_running(id) {
+    fn set_archived(&mut self, id: &SessionId, archived: bool) -> Result<bool, String> {
+        if archived && self.session_running(id) {
             return Ok(false);
         }
-        self.records
-            .update_now(id, |record| record.archived = archived)?;
+        self.sessions
+            .update_now(id, |session| session.archived = archived)?;
         Ok(true)
     }
 
-    pub(crate) fn archive_record(&mut self, id: &RecordId) {
+    pub(crate) fn archive_session(&mut self, id: &SessionId) {
         match self.set_archived(id, true) {
             Err(error) => self.transient_error = Some(error),
             Ok(false) => {}
@@ -108,7 +113,7 @@ impl UiState {
         }
     }
 
-    pub(crate) fn unarchive_record(&mut self, id: &RecordId) {
+    pub(crate) fn unarchive_session(&mut self, id: &SessionId) {
         match self.set_archived(id, false) {
             Err(error) => self.transient_error = Some(error),
             Ok(_) => {
@@ -142,20 +147,20 @@ impl UiState {
                     self.bump_shelf();
                     self.flow.invalidate_rest();
                     self.sync_shelf_focus();
-                    self.focus_record_list(tx);
+                    self.focus_session_list(tx);
                 }
             },
             UndoAction::Label { id, previous } => {
                 match self
-                    .records
-                    .update_now(&id, |record| record.label = previous)
+                    .sessions
+                    .update_now(&id, |session| session.label = previous)
                 {
                     Err(error) => self.transient_error = Some(error),
                     Ok(_) => {
                         self.bump_shelf();
                         self.flow.invalidate_rest();
                         self.sync_shelf_focus();
-                        self.focus_record_list(tx);
+                        self.focus_session_list(tx);
                     }
                 }
             }
@@ -163,25 +168,28 @@ impl UiState {
         tx.instant();
     }
 
-    pub(crate) fn set_record_label(&mut self, id: &RecordId, label: LabelId) {
-        if self.records.labels_are_unreadable() {
+    pub(crate) fn set_session_label(&mut self, id: &SessionId, label: LabelId) {
+        if self.sessions.labels_are_unreadable() {
             self.transient_error =
                 Some("ラベルを読み込めませんでした。ラベルは変更できません。".to_owned());
             return;
         }
         let old = self
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| &stored.id == id)
-            .map(|stored| stored.record.label);
+            .map(|stored| stored.session.label);
         if old == Some(label) {
             return;
         }
         let was_visible = self.shelf_view_cached().shown.contains(id);
-        let old_exists = old.is_some_and(|old| self.records.labels().contains(&old));
-        let new_name = self.records.labels().name_of(&label).to_owned();
-        match self.records.update_now(id, |record| record.label = label) {
+        let old_exists = old.is_some_and(|old| self.sessions.labels().contains(&old));
+        let new_name = self.sessions.labels().name_of(&label).to_owned();
+        match self
+            .sessions
+            .update_now(id, |session| session.label = label)
+        {
             Err(error) => self.transient_error = Some(error),
             Ok(_) => {
                 self.bump_shelf();

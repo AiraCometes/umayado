@@ -8,11 +8,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use umayado_core::SamplePos;
-use umayado_records::{Library, Listing, StoredRecord, default_data_root};
+use umayado_sessions::{Library, Listing, StoredSession, default_data_root};
 use umayado_ui_model::projection::RowKey;
-use umayado_ui_model::record::{LabelId, Labels, Record, RecordId, RecordStatus};
+use umayado_ui_model::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 
-pub(crate) enum RecordsOrigin {
+pub(crate) enum SessionsOrigin {
     Default,
     #[cfg(test)]
     At(PathBuf),
@@ -20,14 +20,14 @@ pub(crate) enum RecordsOrigin {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum RecordEdit {
+pub(crate) enum SessionEdit {
     Progress {
         reached: SamplePos,
         settled: SamplePos,
         length: Option<SamplePos>,
     },
     Final {
-        status: RecordStatus,
+        status: SessionStatus,
         length: Option<SamplePos>,
         edited: u64,
     },
@@ -37,8 +37,8 @@ pub(crate) enum RecordEdit {
     },
 }
 
-impl RecordEdit {
-    fn apply(self, record: &mut Record) {
+impl SessionEdit {
+    fn apply(self, session: &mut Session) {
         match self {
             Self::Progress {
                 reached,
@@ -46,9 +46,9 @@ impl RecordEdit {
                 length,
             } => {
                 if let Some(length) = length {
-                    record.length = Some(length);
+                    session.length = Some(length);
                 }
-                record.status = RecordStatus::Interrupted { reached, settled };
+                session.status = SessionStatus::Interrupted { reached, settled };
             }
             Self::Final {
                 status,
@@ -56,22 +56,22 @@ impl RecordEdit {
                 edited,
             } => {
                 if let Some(length) = length {
-                    record.length = Some(length);
+                    session.length = Some(length);
                 }
-                record.status = status;
-                record.edited = edited;
+                session.status = status;
+                session.edited = edited;
             }
             Self::LastView { selected, top } => {
-                record.last_viewed_row = selected;
-                record.last_top_row = top;
+                session.last_viewed_row = selected;
+                session.last_top_row = top;
             }
         }
     }
 }
 
 struct SaveJob {
-    id: RecordId,
-    edit: RecordEdit,
+    id: SessionId,
+    edit: SessionEdit,
 }
 
 enum SaveCommand {
@@ -100,24 +100,24 @@ impl Drop for Saver {
 }
 
 pub(crate) struct RecordingPresence {
-    entries: Arc<Mutex<HashMap<RecordId, (String, bool)>>>,
+    entries: Arc<Mutex<HashMap<SessionId, (String, bool)>>>,
     pending: Arc<AtomicUsize>,
     generation: Arc<AtomicUsize>,
-    sender: Sender<Vec<(RecordId, String)>>,
+    sender: Sender<Vec<(SessionId, String)>>,
 }
 
 impl RecordingPresence {
     pub(crate) fn new(wake: impl Fn() + Send + 'static) -> Self {
-        let entries: Arc<Mutex<HashMap<RecordId, (String, bool)>>> =
+        let entries: Arc<Mutex<HashMap<SessionId, (String, bool)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending = Arc::new(AtomicUsize::new(0));
         let generation = Arc::new(AtomicUsize::new(0));
-        let (sender, receiver) = mpsc::channel::<Vec<(RecordId, String)>>();
+        let (sender, receiver) = mpsc::channel::<Vec<(SessionId, String)>>();
         let shared = Arc::clone(&entries);
         let left = Arc::clone(&pending);
         let seen = Arc::clone(&generation);
         let _ = thread::Builder::new()
-            .name("umayado-record-presence".to_owned())
+            .name("umayado-session-presence".to_owned())
             .spawn(move || {
                 while let Ok(items) = receiver.recv() {
                     for (id, path) in items {
@@ -139,7 +139,7 @@ impl RecordingPresence {
         }
     }
 
-    pub(crate) fn request(&self, items: Vec<(RecordId, String)>) {
+    pub(crate) fn request(&self, items: Vec<(SessionId, String)>) {
         if items.is_empty() {
             return;
         }
@@ -150,7 +150,7 @@ impl RecordingPresence {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> HashMap<RecordId, (String, bool)> {
+    pub(crate) fn snapshot(&self) -> HashMap<SessionId, (String, bool)> {
         self.entries
             .lock()
             .map(|map| map.clone())
@@ -166,7 +166,7 @@ impl RecordingPresence {
     }
 }
 
-pub(crate) struct RecordStore {
+pub(crate) struct SessionStore {
     library: Option<Library>,
     _temp: Option<tempfile::TempDir>,
     listing: Listing,
@@ -181,14 +181,14 @@ pub(crate) struct RecordStore {
     saver: Option<Saver>,
 }
 
-impl RecordStore {
-    pub(crate) fn open(origin: RecordsOrigin) -> Self {
+impl SessionStore {
+    pub(crate) fn open(origin: SessionsOrigin) -> Self {
         let mut temp = None;
         let library = match origin {
-            RecordsOrigin::Default => default_data_root().map_err(|error| error.japanese()),
+            SessionsOrigin::Default => default_data_root().map_err(|error| error.japanese()),
             #[cfg(test)]
-            RecordsOrigin::At(root) => Ok(root),
-            RecordsOrigin::Temporary => match tempfile::tempdir() {
+            SessionsOrigin::At(root) => Ok(root),
+            SessionsOrigin::Temporary => match tempfile::tempdir() {
                 Ok(dir) => {
                     let root = dir.path().join("records");
                     temp = Some(dir);
@@ -207,13 +207,13 @@ impl RecordStore {
                 Err(error) => (
                     None,
                     Listing::default(),
-                    Some(format!("記録を読み込めません: {}", error.japanese())),
+                    Some(format!("セッションを読み込めません: {}", error.japanese())),
                 ),
             },
             Err(error) => (
                 None,
                 Listing::default(),
-                Some(format!("記録の保存先を開けません: {error}")),
+                Some(format!("セッションの保存先を開けません: {error}")),
             ),
         };
         let labels_rebuilt = listing.labels_rebuilt;
@@ -264,8 +264,8 @@ impl RecordStore {
         &self.listing.labels
     }
 
-    pub(crate) fn records(&self) -> &[StoredRecord] {
-        &self.listing.records
+    pub(crate) fn sessions(&self) -> &[StoredSession] {
+        &self.listing.sessions
     }
 
     pub(crate) fn unreadable_count(&self) -> usize {
@@ -304,18 +304,18 @@ impl RecordStore {
         self.listing.labels.first().id
     }
 
-    pub(crate) fn journal_path(&self, id: &RecordId) -> Option<PathBuf> {
+    pub(crate) fn journal_path(&self, id: &SessionId) -> Option<PathBuf> {
         self.library
             .as_ref()
             .map(|library| library.journal_path(id))
     }
 
-    pub(crate) fn journal_exists(&self, id: &RecordId) -> bool {
+    pub(crate) fn journal_exists(&self, id: &SessionId) -> bool {
         self.journal_path(id)
             .is_some_and(|path| is_regular_file(&path))
     }
 
-    pub(crate) fn mark_cancelled(&mut self, id: &RecordId) {
+    pub(crate) fn mark_cancelled(&mut self, id: &SessionId) {
         let Some(library) = &self.library else {
             return;
         };
@@ -324,7 +324,7 @@ impl RecordStore {
         }
     }
 
-    pub(crate) fn clear_cancelled(&mut self, id: &RecordId) {
+    pub(crate) fn clear_cancelled(&mut self, id: &SessionId) {
         let Some(library) = &self.library else {
             return;
         };
@@ -352,9 +352,9 @@ impl RecordStore {
         }
     }
 
-    pub(crate) fn enqueue(&mut self, id: RecordId, edit: RecordEdit) {
-        if let Some(item) = self.listing.records.iter_mut().find(|item| item.id == id) {
-            edit.clone().apply(&mut item.record);
+    pub(crate) fn enqueue(&mut self, id: SessionId, edit: SessionEdit) {
+        if let Some(item) = self.listing.sessions.iter_mut().find(|item| item.id == id) {
+            edit.clone().apply(&mut item.session);
         }
         if let Some(saver) = &self.saver
             && let Some(sender) = &saver.sender
@@ -370,77 +370,77 @@ impl RecordStore {
         let Some(library) = &self.library else {
             return;
         };
-        if let Err(error) = library.update(&id, |record| edit.apply(record)) {
+        if let Err(error) = library.update(&id, |session| edit.apply(session)) {
             self.set_save_error(error.japanese());
         }
     }
 
-    pub(crate) fn create(&mut self, record: Record) -> Result<RecordId, String> {
+    pub(crate) fn create(&mut self, session: Session) -> Result<SessionId, String> {
         let Some(library) = &self.library else {
             return Err(self
                 .open_error
                 .clone()
-                .unwrap_or_else(|| "記録の保存先を開けません。".to_owned()));
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
         };
         let id = library
-            .create(record.clone())
+            .create(session.clone())
             .map_err(|error| error.japanese())?;
-        self.listing.records.push(StoredRecord {
+        self.listing.sessions.push(StoredSession {
             id: id.clone(),
-            record,
+            session,
         });
         self.listing
-            .records
+            .sessions
             .sort_by(|left, right| left.id.cmp(&right.id));
         Ok(id)
     }
 
-    pub(crate) fn load(&mut self, id: &RecordId) -> Result<Record, String> {
+    pub(crate) fn load(&mut self, id: &SessionId) -> Result<Session, String> {
         self.flush();
         let Some(library) = &self.library else {
             return Err(self
                 .open_error
                 .clone()
-                .unwrap_or_else(|| "記録の保存先を開けません。".to_owned()));
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
         };
         library.load(id).map_err(|error| error.japanese())
     }
 
     pub(crate) fn update_now(
         &mut self,
-        id: &RecordId,
-        change: impl FnOnce(&mut Record),
-    ) -> Result<Record, String> {
+        id: &SessionId,
+        change: impl FnOnce(&mut Session),
+    ) -> Result<Session, String> {
         self.flush();
         let Some(library) = &self.library else {
             return Err(self
                 .open_error
                 .clone()
-                .unwrap_or_else(|| "記録の保存先を開けません。".to_owned()));
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
         };
         let updated = library
             .update(id, change)
             .map_err(|error| error.japanese())?;
-        if let Some(item) = self.listing.records.iter_mut().find(|item| item.id == *id) {
-            item.record = updated.clone();
+        if let Some(item) = self.listing.sessions.iter_mut().find(|item| item.id == *id) {
+            item.session = updated.clone();
         }
         Ok(updated)
     }
 
-    pub(crate) fn delete(&mut self, id: &RecordId) -> Result<(), String> {
+    pub(crate) fn delete(&mut self, id: &SessionId) -> Result<(), String> {
         self.flush();
         let Some(library) = &self.library else {
             return Ok(());
         };
         library.delete(id).map_err(|error| error.japanese())?;
-        self.listing.records.retain(|item| item.id != *id);
+        self.listing.sessions.retain(|item| item.id != *id);
         Ok(())
     }
 
     pub(crate) fn add_label(&mut self, name: &str) -> Result<(LabelId, Labels), String> {
         self.flush();
         let Some(library) = &self.library else {
-            return Err("記録の保存先を開けません。".to_owned());
+            return Err("セッションの保存先を開けません。".to_owned());
         };
         let (id, labels) = library.add_label(name).map_err(|error| error.japanese())?;
         self.listing.labels = labels.clone();
@@ -450,7 +450,7 @@ impl RecordStore {
     pub(crate) fn rename_label(&mut self, id: &LabelId, name: &str) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {
-            return Err("記録の保存先を開けません。".to_owned());
+            return Err("セッションの保存先を開けません。".to_owned());
         };
         let labels = library
             .rename_label(id, name)
@@ -462,7 +462,7 @@ impl RecordStore {
     pub(crate) fn move_label(&mut self, id: &LabelId, to: usize) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {
-            return Err("記録の保存先を開けません。".to_owned());
+            return Err("セッションの保存先を開けません。".to_owned());
         };
         let labels = library
             .move_label(id, to)
@@ -474,7 +474,7 @@ impl RecordStore {
     pub(crate) fn remove_label(&mut self, id: &LabelId, to: &LabelId) -> Result<Labels, String> {
         self.flush();
         let Some(library) = &self.library else {
-            return Err("記録の保存先を開けません。".to_owned());
+            return Err("セッションの保存先を開けません。".to_owned());
         };
         let labels = library
             .remove_label(id, to)
@@ -499,13 +499,13 @@ impl RecordStore {
 fn spawn_saver(library: Library, errors: Arc<Mutex<Option<String>>>) -> Saver {
     let (sender, receiver) = mpsc::channel();
     let spawned = thread::Builder::new()
-        .name("umayado-record-save".to_owned())
+        .name("umayado-session-save".to_owned())
         .spawn(move || {
             while let Ok(command) = receiver.recv() {
                 match command {
                     SaveCommand::Update(job) => {
                         let edit = job.edit;
-                        if let Err(error) = library.update(&job.id, |record| edit.apply(record))
+                        if let Err(error) = library.update(&job.id, |session| edit.apply(session))
                             && let Ok(mut slot) = errors.lock()
                         {
                             *slot = Some(error.japanese());

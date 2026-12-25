@@ -1507,7 +1507,7 @@ dependencies = [
  "umayado-core",
  "umayado-decode",
  "umayado-models",
- "umayado-records",
+ "umayado-sessions",
  "umayado-ui-model",
 ]
 
@@ -1521,7 +1521,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "umayado-records"
+name = "umayado-sessions"
 version = "0.1.0"
 dependencies = [
  "fs2",

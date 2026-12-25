@@ -1,4 +1,4 @@
-//! The flowing of long record names, kept apart from the window and the disk.
+//! The flowing of long session names, kept apart from the window and the disk.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -146,7 +146,7 @@ impl FlowState {
         }
     }
 
-    pub(crate) fn forget_records(&mut self) {
+    pub(crate) fn forget_sessions(&mut self) {
         let keys: Vec<String> = self
             .lives
             .borrow()
@@ -154,7 +154,7 @@ impl FlowState {
             .chain(self.geometry.keys())
             .chain(self.marks.borrow().keys())
             .chain(self.rest.keys())
-            .filter(|key| key.starts_with("record-"))
+            .filter(|key| key.starts_with("session-"))
             .cloned()
             .collect();
         for key in keys {
@@ -163,28 +163,28 @@ impl FlowState {
         if self
             .hover
             .as_deref()
-            .is_some_and(|key| key.starts_with("record-"))
+            .is_some_and(|key| key.starts_with("session-"))
         {
             self.hover = None;
         }
         if self
             .focus
             .as_deref()
-            .is_some_and(|key| key.starts_with("record-"))
+            .is_some_and(|key| key.starts_with("session-"))
         {
             self.focus = None;
         }
         if self
             .pressed
             .as_deref()
-            .is_some_and(|key| key.starts_with("record-"))
+            .is_some_and(|key| key.starts_with("session-"))
         {
             self.pressed = None;
         }
         if self
             .run
             .as_ref()
-            .is_some_and(|run| run.key.starts_with("record-"))
+            .is_some_and(|run| run.key.starts_with("session-"))
         {
             self.run = None;
         }

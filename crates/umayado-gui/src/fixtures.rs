@@ -5,10 +5,10 @@ use sha2::{Digest, Sha256};
 use umayado_core::{RATE, SamplePos};
 use umayado_ui_model::eta::ProgressSnapshot;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
-use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus};
 use umayado_ui_model::run::Failure;
+use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus};
 use umayado_ui_model::settings::RunModels;
-use umayado_ui_model::shelf::{LocalTime, RecordState};
+use umayado_ui_model::shelf::{LocalTime, SessionState};
 
 use super::*;
 
@@ -323,26 +323,26 @@ fn write_journal(
 }
 
 impl UiState {
-    pub(crate) fn capture_load_records(&mut self) -> Vec<RecordId> {
+    pub(crate) fn capture_load_sessions(&mut self) -> Vec<SessionId> {
         self.capture_close_overlays();
         self.undo_note = None;
         self.run = Run::new();
-        self.open_record = None;
+        self.open_session = None;
         self.open_busy = false;
         self.recording_missing = false;
-        self.record_notice = None;
+        self.session_notice = None;
         self.transient_error = None;
         self.selected = None;
         self.last_progress_save = None;
         self.reset_transcript(Mode::Plain);
-        let existing: Vec<RecordId> = self
-            .records
-            .records()
+        let existing: Vec<SessionId> = self
+            .sessions
+            .sessions()
             .iter()
             .map(|stored| stored.id.clone())
             .collect();
         for id in existing {
-            let _ = self.records.delete(&id);
+            let _ = self.sessions.delete(&id);
         }
         let Ok(media) = tempfile::tempdir() else {
             return Vec::new();
@@ -361,11 +361,11 @@ impl UiState {
         self.shelf.filter.search.clear();
         self.search_edit.replace_text(String::new());
         self.search_focused = false;
-        self.record_filter_menu_open = false;
+        self.session_filter_menu_open = false;
         self.flow.reset();
         self.failure_hidden = true;
         let checking = self
-            .records
+            .sessions
             .add_label("確認待ち")
             .map(|(id, _)| id)
             .unwrap_or(LabelId::new(4));
@@ -506,13 +506,13 @@ impl UiState {
                 SeedStatus::Done => (total, SamplePos::ZERO),
             };
             let status = match seed.status {
-                SeedStatus::Done => RecordStatus::Done {
+                SeedStatus::Done => SessionStatus::Done {
                     lines: seed.lines.len() as u64,
                     length: total,
                     skipped: None,
                 },
-                SeedStatus::Running => RecordStatus::Interrupted { reached, settled },
-                SeedStatus::Failed => RecordStatus::Failed {
+                SeedStatus::Running => SessionStatus::Interrupted { reached, settled },
+                SeedStatus::Failed => SessionStatus::Failed {
                     failure: Failure::Refused(
                         "音声ファイルを開けませんでした（デモ）。".to_owned(),
                     ),
@@ -520,7 +520,7 @@ impl UiState {
                     settled,
                 },
             };
-            let mut record = Record::new(
+            let mut session = Session::new(
                 recording.to_string_lossy().into_owned(),
                 media_root
                     .join(format!("out-{index}.txt"))
@@ -531,16 +531,16 @@ impl UiState {
                 seed.label,
                 edited_at(seed.edited, now_local, now),
             );
-            record.name = seed.name.to_owned();
-            record.edited = edited_at(seed.edited, now_local, now);
-            record.created = record.edited;
-            record.length = Some(total);
-            record.archived = seed.archived;
-            record.status = status;
-            let Ok(id) = self.records.create(record) else {
+            session.name = seed.name.to_owned();
+            session.edited = edited_at(seed.edited, now_local, now);
+            session.created = session.edited;
+            session.length = Some(total);
+            session.archived = seed.archived;
+            session.status = status;
+            let Ok(id) = self.sessions.create(session) else {
                 continue;
             };
-            if let Some(journal) = self.records.journal_path(&id) {
+            if let Some(journal) = self.sessions.journal_path(&id) {
                 let ending = match seed.status {
                     SeedStatus::Done => Some((seed.lines.len() as u64, seed.length_s)),
                     SeedStatus::Running | SeedStatus::Failed => None,
@@ -554,7 +554,7 @@ impl UiState {
         self.wait_for_presence();
         self.bump_shelf();
         if let Some(first) = ids.first().cloned() {
-            self.open_record(&first);
+            self.open_session(&first);
         }
         self.request_presence_all();
         self.wait_for_presence();
@@ -567,22 +567,20 @@ impl UiState {
 
     pub(crate) fn capture_present_running(
         &mut self,
-        id: &RecordId,
+        id: &SessionId,
         percent: u16,
         reached_s: u64,
         eta_s: u64,
     ) {
-        self.open_record(id);
+        self.open_session(id);
         let _ = self.run.handle(UiAction::Resume);
-        let _ = self
-            .run
-            .handle(UiAction::WorkerEvent(WorkerEvent::Ready));
+        let _ = self.run.handle(UiAction::WorkerEvent(WorkerEvent::Ready));
         let length = self
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| &stored.id == id)
-            .and_then(|stored| stored.record.length);
+            .and_then(|stored| stored.session.length);
         let reached = SamplePos::new(reached_s * u64::from(RATE));
         self.reached = reached;
         self.length = length;
@@ -597,26 +595,26 @@ impl UiState {
         self.sync_shelf_focus();
     }
 
-    pub(crate) fn capture_present_paused(&mut self, id: &RecordId) {
-        self.open_record(id);
+    pub(crate) fn capture_present_paused(&mut self, id: &SessionId) {
+        self.open_session(id);
         self.failure_hidden = true;
         self.bump_shelf();
     }
 
-    pub(crate) fn capture_present_failed(&mut self, id: &RecordId) {
-        self.open_record(id);
+    pub(crate) fn capture_present_failed(&mut self, id: &SessionId) {
+        self.open_session(id);
         self.failure_hidden = false;
         self.bump_shelf();
     }
 
     pub(crate) fn capture_close_open(&mut self) {
-        if let Some(id) = self.open_record.clone() {
+        if let Some(id) = self.open_session.clone() {
             self.save_last_viewed_row(Some(&id));
         }
         let _ = self.run.handle(UiAction::Close);
-        self.open_record = None;
+        self.open_session = None;
         self.recording_missing = false;
-        self.record_notice = None;
+        self.session_notice = None;
         self.selected = None;
         self.reset_transcript(Mode::Plain);
         self.setup_open = false;
@@ -647,18 +645,18 @@ impl UiState {
     }
 
     pub(crate) fn capture_set_hover(&mut self, name: &str, hovered: bool) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
-        let key = format!("record-{}", id.as_str());
+        let key = format!("session-{}", id.as_str());
         self.flow.hover_changed(&key, hovered);
     }
 
     pub(crate) fn capture_set_pressed(&mut self, name: &str) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
-        let key = format!("record-{}", id.as_str());
+        let key = format!("session-{}", id.as_str());
         self.flow.set_pressed(Some(&key));
     }
 
@@ -667,35 +665,35 @@ impl UiState {
     }
 
     pub(crate) fn capture_open_row_menu(&mut self, name: &str, tx: &mut Tx) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
         self.open_row_menu(&id, MenuAnchor::Key(super::sidebar::row_more_key(&id)), tx);
     }
 
     pub(crate) fn capture_open_label_menu(&mut self, name: &str, tx: &mut Tx) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
         self.open_label_menu(
             &id,
             MenuAnchor::Key(super::sidebar::row_label_key(&id)),
-            super::sidebar::record_widget_key(&id),
+            super::sidebar::session_widget_key(&id),
             tx,
         );
     }
 
     pub(crate) fn capture_open_delete_dialog(&mut self, name: &str, tx: &mut Tx) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
-        self.open_delete_dialog(&id, super::sidebar::record_widget_key(&id), tx);
+        self.open_delete_dialog(&id, super::sidebar::session_widget_key(&id), tx);
     }
 
     pub(crate) fn capture_open_labels_dialog(&mut self, ask: Option<&str>, tx: &mut Tx) {
         self.open_label_dialog(None, tx);
         if let Some(name) = ask {
-            let labels = self.records.labels().clone();
+            let labels = self.sessions.labels().clone();
             if let Some(id) = labels
                 .entries()
                 .iter()
@@ -738,7 +736,7 @@ impl UiState {
         self.flow.invalidate_rest();
     }
 
-    pub(crate) fn capture_set_filter(&mut self, labels: &[u64], states: &[RecordState]) {
+    pub(crate) fn capture_set_filter(&mut self, labels: &[u64], states: &[SessionState]) {
         self.shelf.filter.labels.clear();
         self.shelf.filter.states.clear();
         for &label in labels {
@@ -753,7 +751,7 @@ impl UiState {
     }
 
     pub(crate) fn capture_set_filter_menu(&mut self, open: bool) {
-        self.record_filter_menu_open = open;
+        self.session_filter_menu_open = open;
     }
 
     pub(crate) fn capture_dismiss_failure_notice(&mut self) {
@@ -770,17 +768,17 @@ impl UiState {
         self.work_open = open;
     }
 
-    pub(crate) fn capture_record_id(&self, name: &str) -> Option<RecordId> {
-        self.records
-            .records()
+    pub(crate) fn capture_session_id(&self, name: &str) -> Option<SessionId> {
+        self.sessions
+            .sessions()
             .iter()
-            .find(|stored| stored.record.name == name)
+            .find(|stored| stored.session.name == name)
             .map(|stored| stored.id.clone())
     }
 
     pub(crate) fn capture_open_named(&mut self, name: &str) {
-        if let Some(id) = self.capture_record_id(name) {
-            self.open_record(&id);
+        if let Some(id) = self.capture_session_id(name) {
+            self.open_session(&id);
             self.failure_hidden = true;
         }
     }
@@ -792,19 +790,19 @@ impl UiState {
         reached_s: u64,
         eta_s: u64,
     ) {
-        if let Some(id) = self.capture_record_id(name) {
+        if let Some(id) = self.capture_session_id(name) {
             self.capture_present_running(&id, percent, reached_s, eta_s);
         }
     }
 
     pub(crate) fn capture_paused_named(&mut self, name: &str) {
-        if let Some(id) = self.capture_record_id(name) {
+        if let Some(id) = self.capture_session_id(name) {
             self.capture_present_paused(&id);
         }
     }
 
     pub(crate) fn capture_failed_named(&mut self, name: &str) {
-        if let Some(id) = self.capture_record_id(name) {
+        if let Some(id) = self.capture_session_id(name) {
             self.capture_present_failed(&id);
         }
     }

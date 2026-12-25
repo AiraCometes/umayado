@@ -10,8 +10,8 @@ use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{
     HostCommand, JobPath, ModelChoice, ModelSelection, SkippedAudio, Summary, WorkerEvent,
 };
-use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus};
 use umayado_ui_model::run::{Failure, JobId, RunState};
+use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus};
 use umayado_ui_model::shelf::EmptyList;
 
 use super::*;
@@ -53,13 +53,13 @@ impl WorkerHost for ScriptedHost {
 fn state_with(host: ScriptedHost, root: &Path) -> UiState {
     let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
     let handle = rune::App::new(spec).handle();
-    UiState::with_records(
+    UiState::with_sessions(
         handle,
         Box::new(host),
         None,
         false,
         None,
-        RecordsOrigin::At(root.to_path_buf()),
+        SessionsOrigin::At(root.to_path_buf()),
     )
 }
 
@@ -82,15 +82,15 @@ fn start_demo_job(state: &mut UiState, audio: &Path) {
     state.start_job();
 }
 
-fn open_library(root: &Path) -> umayado_records::Library {
-    umayado_records::Library::open(root).unwrap()
+fn open_library(root: &Path) -> umayado_sessions::Library {
+    umayado_sessions::Library::open(root).unwrap()
 }
 
-fn load_record(root: &Path, id: &RecordId) -> Record {
+fn load_session(root: &Path, id: &SessionId) -> Session {
     open_library(root).load(id).unwrap()
 }
 
-fn record_file_path(root: &Path, id: &RecordId) -> PathBuf {
+fn session_file_path(root: &Path, id: &SessionId) -> PathBuf {
     root.join("records").join(id.as_str()).join("record")
 }
 
@@ -110,9 +110,14 @@ fn plain_models() -> (ModelSelection, RunModels) {
     )
 }
 
-fn stored_record(status: RecordStatus, recording: &Path, directory: &Path, edited: u64) -> Record {
+fn stored_session(
+    status: SessionStatus,
+    recording: &Path,
+    directory: &Path,
+    edited: u64,
+) -> Session {
     let (models, model_ids) = plain_models();
-    let mut record = Record::new(
+    let mut session = Session::new(
         recording.to_string_lossy().into_owned(),
         directory.join("out.txt").to_string_lossy().into_owned(),
         models,
@@ -120,9 +125,9 @@ fn stored_record(status: RecordStatus, recording: &Path, directory: &Path, edite
         LabelId::new(1),
         edited,
     );
-    record.edited = edited;
-    record.status = status;
-    record
+    session.edited = edited;
+    session.status = status;
+    session
 }
 
 struct JournalFixture {
@@ -233,17 +238,17 @@ fn turns_settled(turns: &[(u64, u64, u32)], watermark: u64) -> UiAction {
 }
 
 #[test]
-fn a_finished_job_saves_a_done_record_and_keeps_its_journal() {
+fn a_finished_job_saves_a_done_session_and_keeps_its_journal() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
-    let journal = state.records.journal_path(&id).expect("journal path");
+    let id = state.open_session.clone().expect("session id");
+    let journal = state.sessions.journal_path(&id).expect("journal path");
     fs::write(&journal, b"journal").unwrap();
-    let created = load_record(&root, &id).created;
+    let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
     state.dispatch(progress(32_000, Some(48_000)));
     state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(Summary {
@@ -255,19 +260,19 @@ fn a_finished_job_saves_a_done_record_and_keeps_its_journal() {
         code: Some(0),
         journal_exists: true,
     });
-    state.flush_records();
-    let record = load_record(&root, &id);
+    state.flush_sessions();
+    let session = load_session(&root, &id);
     assert_eq!(
-        record.status,
-        RecordStatus::Done {
+        session.status,
+        SessionStatus::Done {
             lines: 2,
             length: SamplePos::new(48_000),
             skipped: None,
         }
     );
-    assert_eq!(record.length, Some(SamplePos::new(48_000)));
-    assert!(record.edited > created);
-    assert!(journal.exists(), "finished record lost its journal");
+    assert_eq!(session.length, Some(SamplePos::new(48_000)));
+    assert!(session.edited > created);
+    assert!(journal.exists(), "finished session lost its journal");
     assert_eq!(shared.lock().unwrap().specs.len(), 1);
 }
 
@@ -278,8 +283,8 @@ fn a_paused_job_saves_interrupted_progress_and_edited_time() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
-    let created = load_record(&root, &id).created;
+    let id = state.open_session.clone().expect("session id");
+    let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
     state.dispatch(progress(16_000, Some(32_000)));
     state.dispatch(region_heard(0, 16_000, "はい"));
@@ -289,17 +294,17 @@ fn a_paused_job_saves_interrupted_progress_and_edited_time() {
         code: Some(0),
         journal_exists: true,
     });
-    state.flush_records();
-    let record = load_record(&root, &id);
+    state.flush_sessions();
+    let session = load_session(&root, &id);
     assert_eq!(
-        record.status,
-        RecordStatus::Interrupted {
+        session.status,
+        SessionStatus::Interrupted {
             reached: SamplePos::new(16_000),
             settled: SamplePos::new(16_000),
         }
     );
-    assert_eq!(record.length, Some(SamplePos::new(32_000)));
-    assert!(record.edited > created);
+    assert_eq!(session.length, Some(SamplePos::new(32_000)));
+    assert!(session.edited > created);
 }
 
 #[test]
@@ -309,8 +314,8 @@ fn a_refused_job_saves_the_reason_and_progress() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
-    let created = load_record(&root, &id).created;
+    let id = state.open_session.clone().expect("session id");
+    let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
     state.dispatch(progress(8_000, Some(16_000)));
     state.dispatch(region_heard(0, 8_000, "途中"));
@@ -321,18 +326,18 @@ fn a_refused_job_saves_the_reason_and_progress() {
         code: Some(0),
         journal_exists: true,
     });
-    state.flush_records();
-    let record = load_record(&root, &id);
+    state.flush_sessions();
+    let session = load_session(&root, &id);
     assert_eq!(
-        record.status,
-        RecordStatus::Failed {
+        session.status,
+        SessionStatus::Failed {
             failure: Failure::Refused("音声を開けません".to_owned()),
             reached: SamplePos::new(8_000),
             settled: SamplePos::ZERO,
         }
     );
-    assert_eq!(record.length, Some(SamplePos::new(16_000)));
-    assert!(record.edited > created);
+    assert_eq!(session.length, Some(SamplePos::new(16_000)));
+    assert!(session.edited > created);
 }
 
 #[test]
@@ -342,25 +347,25 @@ fn a_crashed_job_saves_the_exit_code_and_progress() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
-    let created = load_record(&root, &id).created;
+    let id = state.open_session.clone().expect("session id");
+    let created = load_session(&root, &id).created;
     thread::sleep(Duration::from_millis(20));
     state.dispatch(progress(12_000, None));
     state.dispatch(UiAction::WorkerExited {
         code: Some(7),
         journal_exists: false,
     });
-    state.flush_records();
-    let record = load_record(&root, &id);
+    state.flush_sessions();
+    let session = load_session(&root, &id);
     assert_eq!(
-        record.status,
-        RecordStatus::Failed {
+        session.status,
+        SessionStatus::Failed {
             failure: Failure::Crashed { code: Some(7) },
             reached: SamplePos::new(12_000),
             settled: SamplePos::ZERO,
         }
     );
-    assert!(record.edited > created);
+    assert!(session.edited > created);
 }
 
 #[test]
@@ -370,23 +375,23 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
-    let created = load_record(&root, &id);
+    let id = state.open_session.clone().expect("session id");
+    let created = load_session(&root, &id);
 
     state.dispatch(progress(16_000, Some(32_000)));
-    state.flush_records();
-    let fresh = load_record(&root, &id);
+    state.flush_sessions();
+    let fresh = load_session(&root, &id);
     assert_eq!(fresh.length, None, "progress was saved before ten seconds");
     assert_eq!(fresh.status, created.status);
 
     state.last_progress_save = Some(Instant::now() - Duration::from_secs(11));
     state.dispatch(progress(32_000, Some(32_000)));
-    state.flush_records();
-    let saved = load_record(&root, &id);
+    state.flush_sessions();
+    let saved = load_session(&root, &id);
     assert_eq!(saved.length, Some(SamplePos::new(32_000)));
     assert_eq!(
         saved.status,
-        RecordStatus::Interrupted {
+        SessionStatus::Interrupted {
             reached: SamplePos::new(32_000),
             settled: SamplePos::ZERO,
         }
@@ -396,12 +401,12 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
     state.last_progress_save = Some(Instant::now());
     state.dispatch(progress(40_000, Some(64_000)));
     state.dispatch(UiAction::Pause);
-    state.flush_records();
-    let paused = load_record(&root, &id);
+    state.flush_sessions();
+    let paused = load_session(&root, &id);
     assert_eq!(paused.length, Some(SamplePos::new(64_000)));
     assert_eq!(
         paused.status,
-        RecordStatus::Interrupted {
+        SessionStatus::Interrupted {
             reached: SamplePos::new(40_000),
             settled: SamplePos::ZERO,
         }
@@ -410,7 +415,7 @@ fn progress_is_saved_at_most_every_ten_seconds_and_on_state_change() {
 }
 
 #[test]
-fn cancel_deletes_the_record_folder_even_with_models_and_recording_gone() {
+fn cancel_deletes_the_session_folder_even_with_models_and_recording_gone() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let model_dir = temp.path().join("models");
@@ -445,10 +450,10 @@ fn cancel_deletes_the_record_folder_even_with_models_and_recording_gone() {
     state.dispatch(UiAction::SelectModels(selection));
     state.dispatch(UiAction::PickFile(audio.clone()));
     state.start_job();
-    let id = state.open_record.clone().expect("record id");
+    let id = state.open_session.clone().expect("session id");
     let dir = root.join("records").join(id.as_str());
     assert!(dir.exists());
-    let journal = state.records.journal_path(&id).expect("journal path");
+    let journal = state.sessions.journal_path(&id).expect("journal path");
     fs::write(&journal, b"journal").unwrap();
     fs::remove_file(&asr).unwrap();
     fs::remove_file(&vad).unwrap();
@@ -460,49 +465,49 @@ fn cancel_deletes_the_record_folder_even_with_models_and_recording_gone() {
         journal_exists: false,
     });
     assert_eq!(state.run.state(), &RunState::Idle);
-    assert!(!dir.exists(), "cancel kept the record folder");
+    assert!(!dir.exists(), "cancel kept the session folder");
     assert!(matches!(
         open_library(&root).load(&id),
-        Err(umayado_records::LibraryError::NotFound(_))
+        Err(umayado_sessions::LibraryError::NotFound(_))
     ));
-    assert!(state.records.records().is_empty());
+    assert!(state.sessions.sessions().is_empty());
 }
 
 #[test]
-fn kill_between_creating_the_record_and_starting_leaves_an_interrupted_record() {
+fn kill_between_creating_the_session_and_starting_leaves_an_interrupted_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
-    let journal = state.records.journal_path(&id).expect("journal path");
+    let id = state.open_session.clone().expect("session id");
+    let journal = state.sessions.journal_path(&id).expect("journal path");
     assert!(!journal.exists());
     drop(state);
-    let record = load_record(&root, &id);
+    let session = load_session(&root, &id);
     assert_eq!(
-        record.status,
-        RecordStatus::Interrupted {
+        session.status,
+        SessionStatus::Interrupted {
             reached: SamplePos::ZERO,
             settled: SamplePos::ZERO,
         }
     );
-    assert_eq!(record.length, None);
+    assert_eq!(session.length, None);
     assert!(!journal.exists());
     let listing = open_library(&root).list().unwrap();
-    assert_eq!(listing.records.len(), 1);
-    assert_eq!(listing.records[0].id, id);
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].id, id);
 }
 
 #[test]
-fn open_paused_record_matches_live_rows_progress_and_last_row() {
+fn open_paused_session_matches_live_rows_progress_and_last_row() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
-    let journal = state.records.journal_path(&id).expect("journal path");
+    let id = state.open_session.clone().expect("session id");
+    let journal = state.sessions.journal_path(&id).expect("journal path");
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "はい");
     fixture.region(1, 16_000, 32_000, "次");
@@ -518,20 +523,20 @@ fn open_paused_record_matches_live_rows_progress_and_last_row() {
         code: Some(0),
         journal_exists: true,
     });
-    state.flush_records();
+    state.flush_sessions();
     let live_rows = state.projection.rows().to_vec();
     let last_row = RowKey { region: 0, line: 0 };
-    let before = load_record(&root, &id);
+    let before = load_session(&root, &id);
     state.selected = Some(last_row);
     state.on_window_close();
-    let closed = load_record(&root, &id);
+    let closed = load_session(&root, &id);
     assert_eq!(closed.last_viewed_row, Some(last_row));
     assert_eq!(closed.edited, before.edited);
     let edited = closed.edited;
     drop(state);
 
     let mut reopened = state_at(&root);
-    reopened.open_record(&id);
+    reopened.open_session(&id);
     assert!(matches!(reopened.run.state(), RunState::Paused(_)));
     assert_eq!(reopened.projection.rows(), live_rows.as_slice());
     assert_eq!(reopened.selected, Some(last_row));
@@ -539,17 +544,17 @@ fn open_paused_record_matches_live_rows_progress_and_last_row() {
     assert_eq!(reopened.progress.total, Some(SamplePos::new(48_000)));
     assert!(!reopened.recording_missing);
     assert_eq!(reopened.listen_path, Some(audio));
-    assert_eq!(load_record(&root, &id).edited, edited);
+    assert_eq!(load_session(&root, &id).edited, edited);
 }
 
 #[test]
-fn open_done_record_shows_finished_rows_and_progress() {
+fn open_done_session_shows_finished_rows_and_progress() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let mut record = stored_record(
-        RecordStatus::Done {
+    let mut session = stored_session(
+        SessionStatus::Done {
             lines: 2,
             length: SamplePos::new(32_000),
             skipped: Some(SkippedAudio {
@@ -561,8 +566,8 @@ fn open_done_record_shows_finished_rows_and_progress() {
         temp.path(),
         1_700_000_000_000,
     );
-    record.length = Some(SamplePos::new(32_000));
-    let id = library.create(record).unwrap();
+    session.length = Some(SamplePos::new(32_000));
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "前");
     fixture.region(1, 16_000, 32_000, "後");
@@ -570,7 +575,7 @@ fn open_done_record_shows_finished_rows_and_progress() {
     fixture.write(&library.journal_path(&id));
 
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     assert_eq!(
         state.run.state(),
         &RunState::Completed {
@@ -604,13 +609,13 @@ fn open_done_record_shows_finished_rows_and_progress() {
 }
 
 #[test]
-fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
+fn opened_failed_session_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let mut record = stored_record(
-        RecordStatus::Failed {
+    let mut session = stored_session(
+        SessionStatus::Failed {
             failure: Failure::Refused("理由".to_owned()),
             reached: SamplePos::new(16_000),
             settled: SamplePos::ZERO,
@@ -619,8 +624,8 @@ fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
         temp.path(),
         1_700_000_000_000,
     );
-    record.length = Some(SamplePos::new(32_000));
-    let id = library.create(record).unwrap();
+    session.length = Some(SamplePos::new(32_000));
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "途中");
     fixture.write(&library.journal_path(&id));
@@ -629,7 +634,7 @@ fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
     let state = state_with(host, &root);
     let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
     settle(&mut runtime, 4);
-    runtime.update(|state, _| state.open_record(&id));
+    runtime.update(|state, _| state.open_session(&id));
     settle(&mut runtime, 4);
     assert!(matches!(
         runtime.state.run.state(),
@@ -656,7 +661,7 @@ fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
             code: Some(0),
             journal_exists: true,
         });
-        state.flush_records();
+        state.flush_sessions();
     });
     settle(&mut runtime, 4);
     assert!(matches!(
@@ -664,8 +669,8 @@ fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
         Some((Notice::Failure, ref message)) if message.contains("また理由")
     ));
     assert_eq!(
-        load_record(&root, &id).status,
-        RecordStatus::Failed {
+        load_session(&root, &id).status,
+        SessionStatus::Failed {
             failure: Failure::Refused("また理由".to_owned()),
             reached: SamplePos::new(16_000),
             settled: SamplePos::ZERO,
@@ -687,14 +692,14 @@ fn opened_failed_record_keeps_rows_shows_reason_and_retries_or_sets_up_again() {
 }
 
 #[test]
-fn opened_failed_record_without_journal_opens_setup_and_reuses_the_record() {
+fn opened_failed_session_without_journal_opens_setup_and_reuses_the_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let old_audio = write_audio(temp.path(), "古い.wav");
     let new_audio = write_audio(temp.path(), "新しい.wav");
     let library = open_library(&root);
-    let record = stored_record(
-        RecordStatus::Failed {
+    let session = stored_session(
+        SessionStatus::Failed {
             failure: Failure::Crashed { code: None },
             reached: SamplePos::ZERO,
             settled: SamplePos::ZERO,
@@ -703,10 +708,10 @@ fn opened_failed_record_without_journal_opens_setup_and_reuses_the_record() {
         temp.path(),
         1_700_000_000_000,
     );
-    let id = library.create(record).unwrap();
+    let id = library.create(session).unwrap();
     let mut state = state_at(&root);
     state.install_demo_models(demo_data::demo_catalog());
-    state.open_record(&id);
+    state.open_session(&id);
     assert!(matches!(
         state.run.state(),
         RunState::Failed {
@@ -726,7 +731,7 @@ fn opened_failed_record_without_journal_opens_setup_and_reuses_the_record() {
     let (selection, _) = state.ready_selection().expect("demo models");
     state.dispatch(UiAction::SelectModels(selection));
     state.start_job();
-    assert_eq!(state.open_record.as_ref(), Some(&id));
+    assert_eq!(state.open_session.as_ref(), Some(&id));
     assert_eq!(
         state
             .run
@@ -735,13 +740,13 @@ fn opened_failed_record_without_journal_opens_setup_and_reuses_the_record() {
             .map(|job| job.spec.input.as_path().to_path_buf()),
         Some(new_audio.clone())
     );
-    assert_eq!(open_library(&root).list().unwrap().records.len(), 1);
-    state.flush_records();
-    let updated = load_record(&root, &id);
+    assert_eq!(open_library(&root).list().unwrap().sessions.len(), 1);
+    state.flush_sessions();
+    let updated = load_session(&root, &id);
     assert_eq!(updated.recording, new_audio.to_string_lossy());
     assert_eq!(
         updated.status,
-        RecordStatus::Interrupted {
+        SessionStatus::Interrupted {
             reached: SamplePos::ZERO,
             settled: SamplePos::ZERO,
         }
@@ -755,8 +760,8 @@ fn damaged_journal_shows_what_was_read_and_says_so() {
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let record = stored_record(
-        RecordStatus::Interrupted {
+    let session = stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(32_000),
             settled: SamplePos::ZERO,
         },
@@ -764,7 +769,7 @@ fn damaged_journal_shows_what_was_read_and_says_so() {
         temp.path(),
         1_700_000_000_000,
     );
-    let id = library.create(record).unwrap();
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "前");
     let first_len = fixture.bytes.len();
@@ -773,7 +778,7 @@ fn damaged_journal_shows_what_was_read_and_says_so() {
     fixture.write(&library.journal_path(&id));
 
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     let rows: Vec<&str> = state
         .projection
         .rows()
@@ -783,7 +788,7 @@ fn damaged_journal_shows_what_was_read_and_says_so() {
     assert_eq!(rows, ["前"]);
     assert!(matches!(
         state.notice(),
-        Some((Notice::Record, ref message)) if message.contains("壊れ")
+        Some((Notice::Session, ref message)) if message.contains("壊れ")
     ));
 }
 
@@ -794,8 +799,8 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
     let missing = temp.path().join("消えた.wav");
     let moved = write_audio(temp.path(), "移動後.wav");
     let library = open_library(&root);
-    let mut record = stored_record(
-        RecordStatus::Interrupted {
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(16_000),
             settled: SamplePos::ZERO,
         },
@@ -803,15 +808,15 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
         temp.path(),
         1_700_000_000_000,
     );
-    record.name = "名前".to_owned();
-    let id = library.create(record).unwrap();
+    session.name = "名前".to_owned();
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "残る");
     fixture.write(&library.journal_path(&id));
 
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &root);
-    state.open_record(&id);
+    state.open_session(&id);
     state.wait_for_presence();
     assert_eq!(state.projection.rows().len(), 1);
     assert!(state.recording_missing);
@@ -833,12 +838,12 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
     assert!(!pressed);
     assert!(matches!(state.run.state(), RunState::Paused(_)));
 
-    let before = load_record(&root, &id);
+    let before = load_session(&root, &id);
     let mut expected = before.clone();
     expected.recording = moved.to_string_lossy().into_owned();
-    state.relink_open_record(moved.clone());
-    state.flush_records();
-    let after = load_record(&root, &id);
+    state.relink_open_session(moved.clone());
+    state.flush_sessions();
+    let after = load_session(&root, &id);
     assert_eq!(after, expected);
     assert_eq!(after.edited, before.edited);
     assert_eq!(after.name, "名前");
@@ -863,18 +868,18 @@ fn closing_the_window_while_running_saves_the_progress_of_that_moment() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
+    let id = state.open_session.clone().expect("session id");
     state.dispatch(progress(16_000, Some(32_000)));
     state.on_window_close();
-    let record = load_record(&root, &id);
+    let session = load_session(&root, &id);
     assert_eq!(
-        record.status,
-        RecordStatus::Interrupted {
+        session.status,
+        SessionStatus::Interrupted {
             reached: SamplePos::new(16_000),
             settled: SamplePos::ZERO,
         }
     );
-    assert_eq!(record.length, Some(SamplePos::new(32_000)));
+    assert_eq!(session.length, Some(SamplePos::new(32_000)));
 }
 
 #[test]
@@ -884,7 +889,7 @@ fn window_close_waits_for_the_last_viewed_row_without_changing_edited() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().expect("record id");
+    let id = state.open_session.clone().expect("session id");
     state.dispatch(progress(16_000, Some(32_000)));
     state.dispatch(region_heard(0, 16_000, "はい"));
     state.dispatch(UiAction::WorkerEvent(WorkerEvent::Paused));
@@ -892,25 +897,25 @@ fn window_close_waits_for_the_last_viewed_row_without_changing_edited() {
         code: Some(0),
         journal_exists: true,
     });
-    state.flush_records();
-    let before = load_record(&root, &id);
+    state.flush_sessions();
+    let before = load_session(&root, &id);
     let row = RowKey { region: 0, line: 0 };
     state.selected = Some(row);
     state.on_window_close();
-    let after = load_record(&root, &id);
+    let after = load_session(&root, &id);
     assert_eq!(after.last_viewed_row, Some(row));
     assert_eq!(after.edited, before.edited);
 }
 
 #[test]
-fn record_operations_refresh_the_shelf_data() {
+fn session_operations_refresh_the_shelf_data() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
     let first = library
-        .create(stored_record(
-            RecordStatus::Done {
+        .create(stored_session(
+            SessionStatus::Done {
                 lines: 1,
                 length: SamplePos::new(16_000),
                 skipped: None,
@@ -921,8 +926,8 @@ fn record_operations_refresh_the_shelf_data() {
         ))
         .unwrap();
     let second = library
-        .create(stored_record(
-            RecordStatus::Interrupted {
+        .create(stored_session(
+            SessionStatus::Interrupted {
                 reached: SamplePos::ZERO,
                 settled: SamplePos::ZERO,
             },
@@ -943,12 +948,12 @@ fn record_operations_refresh_the_shelf_data() {
     assert_eq!(view.empty, EmptyList::None);
     drop(view);
 
-    state.archive_record(&first);
+    state.archive_session(&first);
     let view = state.shelf_view_cached();
     assert!(view.main.iter().all(|row| row.id != first));
     assert_eq!(view.archive_count, 1);
     drop(view);
-    state.unarchive_record(&first);
+    state.unarchive_session(&first);
     assert!(
         state
             .shelf_view_cached()
@@ -970,7 +975,7 @@ fn record_operations_refresh_the_shelf_data() {
     });
     let label = runtime
         .state
-        .records
+        .sessions
         .labels()
         .entries()
         .iter()
@@ -981,32 +986,32 @@ fn record_operations_refresh_the_shelf_data() {
         state.label_edit_mut(label).replace_text("校正中");
         state.commit_label_rename(label);
     });
-    assert_eq!(runtime.state.records.labels().name_of(&label), "校正中");
+    assert_eq!(runtime.state.sessions.labels().name_of(&label), "校正中");
     runtime.update(|state, tx| {
         for _ in 0..3 {
             state.move_label_in_dialog(label, -1, tx);
         }
     });
-    assert_eq!(runtime.state.records.labels().entries()[0].id, label);
-    runtime.update(|state, _| state.set_record_label(&first, label));
-    assert_eq!(load_record(&root, &first).label, label);
+    assert_eq!(runtime.state.sessions.labels().entries()[0].id, label);
+    runtime.update(|state, _| state.set_session_label(&first, label));
+    assert_eq!(load_session(&root, &first).label, label);
     runtime.update(|state, tx| {
         state.label_delete_pressed(label, tx);
         state.label_delete_confirmed(tx);
     });
-    let record = load_record(&root, &first);
-    assert_eq!(record.label, LabelId::new(1));
+    let session = load_session(&root, &first);
+    assert_eq!(session.label, LabelId::new(1));
     assert_eq!(
-        runtime.state.records.labels().first().name.as_str(),
+        runtime.state.sessions.labels().first().name.as_str(),
         "未着手"
     );
 
-    runtime.state.delete_record(&second);
-    assert_eq!(open_library(&root).list().unwrap().records.len(), 1);
+    runtime.state.delete_session(&second);
+    assert_eq!(open_library(&root).list().unwrap().sessions.len(), 1);
     assert!(
         runtime
             .state
-            .with_shelf_data(|data| data.records.iter().any(|entry| entry.id == &first))
+            .with_shelf_data(|data| data.sessions.iter().any(|entry| entry.id == &first))
     );
 }
 
@@ -1050,7 +1055,7 @@ fn an_unopenable_library_is_shown_in_the_notice_strip_and_refuses_start() {
     let audio = write_audio(temp.path(), "会議.wav");
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &blocker);
-    assert!(state.records.error().is_some());
+    assert!(state.sessions.error().is_some());
     assert!(matches!(state.notice(), Some((Notice::Library, _))));
     state.install_demo_models(demo_data::demo_catalog());
     let (selection, _) = state.ready_selection().expect("demo models");
@@ -1059,7 +1064,7 @@ fn an_unopenable_library_is_shown_in_the_notice_strip_and_refuses_start() {
     assert!(!state.start_ready());
     state.start_job();
     assert!(matches!(state.run.state(), RunState::Idle));
-    assert!(state.open_record.is_none());
+    assert!(state.open_session.is_none());
     assert!(shared.lock().unwrap().specs.is_empty());
     let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
     settle(&mut runtime, 4);
@@ -1076,8 +1081,8 @@ fn missing_recording_disables_playback_and_resume_in_the_view() {
     let root = temp.path().join("data");
     let missing = temp.path().join("消えた.wav");
     let library = open_library(&root);
-    let record = stored_record(
-        RecordStatus::Interrupted {
+    let session = stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(16_000),
             settled: SamplePos::ZERO,
         },
@@ -1085,14 +1090,14 @@ fn missing_recording_disables_playback_and_resume_in_the_view() {
         temp.path(),
         1_700_000_000_000,
     );
-    let id = library.create(record).unwrap();
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "残る");
     fixture.write(&library.journal_path(&id));
     let state = state_at(&root);
     let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
     runtime.update(|state, _| {
-        state.open_record(&id);
+        state.open_session(&id);
         state.wait_for_presence();
     });
     settle(&mut runtime, 4);
@@ -1115,26 +1120,23 @@ fn missing_recording_disables_playback_and_resume_in_the_view() {
 }
 
 #[test]
-fn closing_right_after_cancel_does_not_restore_the_record() {
+fn closing_right_after_cancel_does_not_restore_the_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().unwrap();
+    let id = state.open_session.clone().unwrap();
     state.dispatch(progress(16_000, Some(32_000)));
     state.dispatch(UiAction::Cancel);
-    assert!(matches!(
-        state.run.state(),
-        RunState::Cancelling { .. }
-    ));
+    assert!(matches!(state.run.state(), RunState::Cancelling { .. }));
     state.on_window_close();
     drop(state);
     let reopened = state_at(&root);
     assert!(
         reopened
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .all(|stored| stored.id != id)
     );
@@ -1149,14 +1151,14 @@ fn closing_right_after_cancel_does_not_restore_the_record() {
 }
 
 #[test]
-fn killing_the_app_right_after_cancel_does_not_restore_the_record() {
+fn killing_the_app_right_after_cancel_does_not_restore_the_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().unwrap();
-    let journal = state.records.journal_path(&id).unwrap();
+    let id = state.open_session.clone().unwrap();
+    let journal = state.sessions.journal_path(&id).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "saved row");
     fixture.write(&journal);
@@ -1165,8 +1167,8 @@ fn killing_the_app_right_after_cancel_does_not_restore_the_record() {
     let reopened = state_at(&root);
     assert!(
         reopened
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .all(|stored| stored.id != id)
     );
@@ -1187,8 +1189,8 @@ fn cancel_then_close_does_not_hang_while_the_worker_holds_the_journal() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().unwrap();
-    let journal = state.records.journal_path(&id).unwrap();
+    let id = state.open_session.clone().unwrap();
+    let journal = state.sessions.journal_path(&id).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "saved row");
     fixture.write(&journal);
@@ -1211,8 +1213,8 @@ fn cancel_then_close_does_not_hang_while_the_worker_holds_the_journal() {
     let reopened = state_at(&root);
     assert!(
         reopened
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .all(|stored| stored.id != id)
     );
@@ -1220,8 +1222,8 @@ fn cancel_then_close_does_not_hang_while_the_worker_holds_the_journal() {
     let reopened_again = state_at(&root);
     assert!(
         reopened_again
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .all(|stored| stored.id != id)
     );
@@ -1236,7 +1238,7 @@ fn a_job_finished_before_cancel_is_kept_as_finished() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().unwrap();
+    let id = state.open_session.clone().unwrap();
     let summary = Summary {
         lines: 1,
         length: SamplePos::new(16_000),
@@ -1244,22 +1246,19 @@ fn a_job_finished_before_cancel_is_kept_as_finished() {
     };
     state.dispatch(UiAction::WorkerEvent(WorkerEvent::Finished(summary)));
     state.dispatch(UiAction::Cancel);
-    assert!(matches!(
-        state.run.state(),
-        RunState::Cancelling { .. }
-    ));
+    assert!(matches!(state.run.state(), RunState::Cancelling { .. }));
     state.on_window_close();
     drop(state);
     let reopened = state_at(&root);
     let stored = reopened
-        .records
-        .records()
+        .sessions
+        .sessions()
         .iter()
         .find(|stored| stored.id == id)
-        .expect("finished record was thrown away");
+        .expect("finished session was thrown away");
     assert_eq!(
-        stored.record.status,
-        RecordStatus::Done {
+        stored.session.status,
+        SessionStatus::Done {
             lines: 1,
             length: SamplePos::new(16_000),
             skipped: None,
@@ -1273,8 +1272,8 @@ fn a_recording_behind_a_symbolic_link_is_not_missing() {
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let mut record = stored_record(
-        RecordStatus::Interrupted {
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(32_000),
             settled: SamplePos::ZERO,
         },
@@ -1282,8 +1281,8 @@ fn a_recording_behind_a_symbolic_link_is_not_missing() {
         temp.path(),
         1_700_000_000_000,
     );
-    record.length = Some(SamplePos::new(64_000));
-    let id = library.create(record).unwrap();
+    session.length = Some(SamplePos::new(64_000));
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "前");
     fixture.region(1, 16_000, 32_000, "後");
@@ -1298,7 +1297,7 @@ fn a_recording_behind_a_symbolic_link_is_not_missing() {
     assert_eq!(fs::read(&audio).unwrap(), b"audio");
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &root);
-    state.open_record(&id);
+    state.open_session(&id);
     state.wait_for_presence();
     assert!(!state.recording_missing);
     state.dispatch(UiAction::Resume);
@@ -1306,13 +1305,13 @@ fn a_recording_behind_a_symbolic_link_is_not_missing() {
 }
 
 #[test]
-fn unreadable_labels_keep_records_visible_and_show_a_notice() {
+fn unreadable_labels_keep_sessions_visible_and_show_a_notice() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let record = stored_record(
-        RecordStatus::Done {
+    let session = stored_session(
+        SessionStatus::Done {
             lines: 1,
             length: SamplePos::new(16_000),
             skipped: None,
@@ -1321,36 +1320,36 @@ fn unreadable_labels_keep_records_visible_and_show_a_notice() {
         temp.path(),
         1_700_000_000_000,
     );
-    let existing = library.create(record).unwrap();
+    let existing = library.create(session).unwrap();
     let labels = root.join("labels");
     fs::create_dir(&labels).unwrap();
 
     let mut state = state_at(&root);
-    assert_eq!(state.records.records().len(), 1);
-    assert!(state.records.usable());
+    assert_eq!(state.sessions.sessions().len(), 1);
+    assert!(state.sessions.usable());
     assert!(matches!(
         state.notice(),
         Some((Notice::LabelsUnreadable, ref message)) if message.contains("ラベル")
     ));
-    state.set_record_label(&existing, LabelId::new(2));
+    state.set_session_label(&existing, LabelId::new(2));
     assert_eq!(
         state
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| stored.id == existing)
-            .expect("existing record")
-            .record
+            .expect("existing session")
+            .session
             .label,
         LabelId::new(1)
     );
-    state.open_record(&existing);
-    assert_eq!(state.open_record.as_ref(), Some(&existing));
+    state.open_session(&existing);
+    assert_eq!(state.open_session.as_ref(), Some(&existing));
 
     let mut fresh = state_at(&root);
     let other_audio = write_audio(temp.path(), "新しい.wav");
     start_demo_job(&mut fresh, &other_audio);
-    assert_eq!(fresh.records.records().len(), 2);
+    assert_eq!(fresh.sessions.sessions().len(), 2);
     assert!(matches!(fresh.run.state(), RunState::Running(_)));
 
     fs::remove_dir(&labels).unwrap();
@@ -1359,15 +1358,15 @@ fn unreadable_labels_keep_records_visible_and_show_a_notice() {
         restored.notice(),
         Some((Notice::LabelsUnreadable, _))
     ));
-    assert_eq!(restored.records.records().len(), 2);
+    assert_eq!(restored.sessions.sessions().len(), 2);
     assert_eq!(
         restored
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| stored.id == existing)
-            .expect("existing record")
-            .record
+            .expect("existing session")
+            .session
             .label,
         LabelId::new(1)
     );
@@ -1380,7 +1379,7 @@ fn a_job_that_finishes_while_cancelling_is_kept_as_finished() {
     let audio = write_audio(temp.path(), "会議.wav");
     let mut state = state_at(&root);
     start_demo_job(&mut state, &audio);
-    let id = state.open_record.clone().unwrap();
+    let id = state.open_session.clone().unwrap();
     let summary = Summary {
         lines: 1,
         length: SamplePos::new(16_000),
@@ -1392,22 +1391,19 @@ fn a_job_that_finishes_while_cancelling_is_kept_as_finished() {
         code: Some(0),
         journal_exists: true,
     });
-    assert!(matches!(
-        state.run.state(),
-        RunState::Completed { .. }
-    ));
-    state.flush_records();
+    assert!(matches!(state.run.state(), RunState::Completed { .. }));
+    state.flush_sessions();
     drop(state);
     let stored = open_library(&root)
         .list()
         .unwrap()
-        .records
+        .sessions
         .into_iter()
         .find(|stored| stored.id == id)
-        .expect("finished record was thrown away");
+        .expect("finished session was thrown away");
     assert_eq!(
-        stored.record.status,
-        RecordStatus::Done {
+        stored.session.status,
+        SessionStatus::Done {
             lines: 1,
             length: SamplePos::new(16_000),
             skipped: None,
@@ -1417,11 +1413,11 @@ fn a_job_that_finishes_while_cancelling_is_kept_as_finished() {
 fn store_interrupted_with_two_rows(
     temp: &Path,
     root: &Path,
-) -> (RecordId, PathBuf, umayado_records::Library) {
+) -> (SessionId, PathBuf, umayado_sessions::Library) {
     let audio = write_audio(temp, "会議.wav");
     let library = open_library(root);
-    let mut record = stored_record(
-        RecordStatus::Interrupted {
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(32_000),
             settled: SamplePos::ZERO,
         },
@@ -1429,10 +1425,10 @@ fn store_interrupted_with_two_rows(
         temp,
         1_700_000_000_000,
     );
-    record.length = Some(SamplePos::new(64_000));
-    record.last_viewed_row = Some(RowKey { region: 0, line: 0 });
-    record.last_top_row = Some(RowKey { region: 1, line: 0 });
-    let id = library.create(record).unwrap();
+    session.length = Some(SamplePos::new(64_000));
+    session.last_viewed_row = Some(RowKey { region: 0, line: 0 });
+    session.last_top_row = Some(RowKey { region: 1, line: 0 });
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "前");
     fixture.region(1, 16_000, 32_000, "後");
@@ -1440,11 +1436,11 @@ fn store_interrupted_with_two_rows(
     (id, audio, library)
 }
 
-fn with_speakers(mut record: Record) -> Record {
+fn with_speakers(mut session: Session) -> Session {
     let path = |name: &str| JobPath::from(name.to_owned());
-    record.models.diarization = Some(ModelChoice::File(path("diar.gguf")));
-    record.model_ids.diarization = Some("diar".to_owned());
-    record
+    session.models.diarization = Some(ModelChoice::File(path("diar.gguf")));
+    session.model_ids.diarization = Some("diar".to_owned());
+    session
 }
 
 fn texts(state: &UiState) -> Vec<String> {
@@ -1470,7 +1466,7 @@ fn refused_resume_keeps_rows_selection_and_saved_place() {
     let root = temp.path().join("data");
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     assert_eq!(texts(&state), ["前", "後"]);
     state.dispatch(UiAction::Resume);
     finish_worker(
@@ -1487,7 +1483,7 @@ fn refused_resume_keeps_rows_selection_and_saved_place() {
         }
     ));
     state.on_window_close();
-    let saved = load_record(&root, &id);
+    let saved = load_session(&root, &id);
     assert_eq!(saved.last_viewed_row, Some(RowKey { region: 0, line: 0 }));
     assert_eq!(saved.last_top_row, Some(RowKey { region: 1, line: 0 }));
 }
@@ -1498,7 +1494,7 @@ fn paused_resume_before_replay_ends_keeps_rows_and_selection() {
     let root = temp.path().join("data");
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     state.dispatch(UiAction::Resume);
     state.dispatch(UiAction::Pause);
     finish_worker(&mut state, WorkerEvent::Paused, true);
@@ -1506,7 +1502,7 @@ fn paused_resume_before_replay_ends_keeps_rows_and_selection() {
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
     state.on_window_close();
-    let saved = load_record(&root, &id);
+    let saved = load_session(&root, &id);
     assert_eq!(saved.last_viewed_row, Some(RowKey { region: 0, line: 0 }));
     assert_eq!(saved.last_top_row, Some(RowKey { region: 1, line: 0 }));
 }
@@ -1517,7 +1513,7 @@ fn a_replayed_resume_does_not_show_rows_twice() {
     let root = temp.path().join("data");
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     state.dispatch(UiAction::Resume);
     state.dispatch(region_heard(0, 16_000, "前"));
     state.dispatch(region_heard(16_000, 32_000, "後"));
@@ -1529,14 +1525,14 @@ fn a_replayed_resume_does_not_show_rows_twice() {
 }
 
 #[test]
-fn back_from_setup_again_restores_the_failed_record() {
+fn back_from_setup_again_restores_the_failed_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
     let id = library
-        .create(stored_record(
-            RecordStatus::Failed {
+        .create(stored_session(
+            SessionStatus::Failed {
                 failure: Failure::Refused("理由".to_owned()),
                 reached: SamplePos::new(16_000),
                 settled: SamplePos::ZERO,
@@ -1556,7 +1552,7 @@ fn back_from_setup_again_restores_the_failed_record() {
         rune::Env::new(true, 1.0),
     );
     settle(&mut runtime, 4);
-    runtime.update(|state, _| state.open_record(&id));
+    runtime.update(|state, _| state.open_session(&id));
     settle(&mut runtime, 4);
     assert_eq!(texts(&runtime.state), ["途中"]);
     runtime.click("failure-setup-again");
@@ -1574,14 +1570,14 @@ fn back_from_setup_again_restores_the_failed_record() {
 }
 
 #[test]
-fn failed_record_without_journal_reports_only_the_failure_and_reopens_setup_from_its_row() {
+fn failed_session_without_journal_reports_only_the_failure_and_reopens_setup_from_its_row() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
     let id = library
-        .create(stored_record(
-            RecordStatus::Failed {
+        .create(stored_session(
+            SessionStatus::Failed {
                 failure: Failure::Refused("出力先に同じ名前のファイルがあります".to_owned()),
                 reached: SamplePos::ZERO,
                 settled: SamplePos::ZERO,
@@ -1598,7 +1594,7 @@ fn failed_record_without_journal_reports_only_the_failure_and_reopens_setup_from
         rune::Env::new(true, 1.0),
     );
     settle(&mut runtime, 4);
-    let key = sidebar::record_widget_key(&id);
+    let key = sidebar::session_widget_key(&id);
     runtime.click(&key);
     settle(&mut runtime, 4);
     assert!(runtime.state.setup_open);
@@ -1606,7 +1602,7 @@ fn failed_record_without_journal_reports_only_the_failure_and_reopens_setup_from
         runtime.state.notice(),
         Some((Notice::Failure, ref message))
             if message.contains("出力先に同じ名前のファイルがあります")
-                && !message.contains("書き起こし記録")
+                && !message.contains("文字起こし")
     ));
     runtime.click("workbench-back");
     settle(&mut runtime, 6);
@@ -1618,13 +1614,13 @@ fn failed_record_without_journal_reports_only_the_failure_and_reopens_setup_from
 }
 
 #[test]
-fn missing_journal_is_still_reported_for_paused_and_finished_records() {
+fn missing_journal_is_still_reported_for_paused_and_finished_sessions() {
     for status in [
-        RecordStatus::Interrupted {
+        SessionStatus::Interrupted {
             reached: SamplePos::new(16_000),
             settled: SamplePos::ZERO,
         },
-        RecordStatus::Done {
+        SessionStatus::Done {
             lines: 1,
             length: SamplePos::new(16_000),
             skipped: None,
@@ -1635,7 +1631,7 @@ fn missing_journal_is_still_reported_for_paused_and_finished_records() {
         let audio = write_audio(temp.path(), "会議.wav");
         let library = open_library(&root);
         let id = library
-            .create(stored_record(
+            .create(stored_session(
                 status,
                 &audio,
                 temp.path(),
@@ -1643,10 +1639,10 @@ fn missing_journal_is_still_reported_for_paused_and_finished_records() {
             ))
             .unwrap();
         let mut state = state_at(&root);
-        state.open_record(&id);
+        state.open_session(&id);
         assert!(matches!(
             state.notice(),
-            Some((Notice::Record, ref message)) if message.contains("書き起こし記録")
+            Some((Notice::Session, ref message)) if message.contains("文字起こし")
         ));
     }
 }
@@ -1657,8 +1653,8 @@ fn published_txt_with_its_journal_opens_and_stores_as_finished() {
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let mut record = stored_record(
-        RecordStatus::Interrupted {
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(32_000),
             settled: SamplePos::ZERO,
         },
@@ -1666,9 +1662,9 @@ fn published_txt_with_its_journal_opens_and_stores_as_finished() {
         temp.path(),
         1_700_000_000_000,
     );
-    record.length = Some(SamplePos::new(32_000));
-    let output = PathBuf::from(&record.output);
-    let id = library.create(record).unwrap();
+    session.length = Some(SamplePos::new(32_000));
+    let output = PathBuf::from(&session.output);
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "前");
     fixture.region(1, 16_000, 32_000, "後");
@@ -1678,48 +1674,45 @@ fn published_txt_with_its_journal_opens_and_stores_as_finished() {
 
     let listing = open_library(&root).list().unwrap();
     assert_eq!(
-        listing.records[0].record.status,
-        RecordStatus::Done {
+        listing.sessions[0].session.status,
+        SessionStatus::Done {
             lines: 2,
             length: SamplePos::new(32_000),
             skipped: None,
         }
     );
-    let raw = fs::read_to_string(record_file_path(&root, &id)).unwrap();
+    let raw = fs::read_to_string(session_file_path(&root, &id)).unwrap();
     assert_eq!(
-        Record::decode(&raw).unwrap().status,
-        listing.records[0].record.status
+        Session::decode(&raw).unwrap().status,
+        listing.sessions[0].session.status
     );
     assert_eq!(
-        load_record(&root, &id).status,
-        listing.records[0].record.status
+        load_session(&root, &id).status,
+        listing.sessions[0].session.status
     );
     let mut state = state_at(&root);
     let view = state.shelf_view_cached();
     assert_eq!(
         view.main[0].state,
-        umayado_ui_model::shelf::RecordState::Done
+        umayado_ui_model::shelf::SessionState::Done
     );
     drop(view);
-    state.open_record(&id);
-    assert!(matches!(
-        state.run.state(),
-        RunState::Completed { .. }
-    ));
+    state.open_session(&id);
+    assert!(matches!(state.run.state(), RunState::Completed { .. }));
     assert_eq!(texts(&state), ["前", "後"]);
     assert!(state.projection.is_finished());
     assert_eq!(state.notice(), None);
 }
 
 #[test]
-fn ending_frame_without_a_matching_txt_does_not_make_the_record_finished() {
+fn ending_frame_without_a_matching_txt_does_not_make_the_session_finished() {
     for foreign_output in [None, Some("別のファイル\n")] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
         let audio = write_audio(temp.path(), "会議.wav");
         let library = open_library(&root);
-        let mut record = stored_record(
-            RecordStatus::Interrupted {
+        let mut session = stored_session(
+            SessionStatus::Interrupted {
                 reached: SamplePos::new(16_000),
                 settled: SamplePos::ZERO,
             },
@@ -1727,9 +1720,9 @@ fn ending_frame_without_a_matching_txt_does_not_make_the_record_finished() {
             temp.path(),
             1_700_000_000_000,
         );
-        record.length = Some(SamplePos::new(16_000));
-        let output = PathBuf::from(&record.output);
-        let id = library.create(record).unwrap();
+        session.length = Some(SamplePos::new(16_000));
+        let output = PathBuf::from(&session.output);
+        let id = library.create(session).unwrap();
         let mut fixture = JournalFixture::new();
         fixture.region(0, 0, 16_000, "保存");
         fixture.ending(1, 16_000);
@@ -1739,17 +1732,17 @@ fn ending_frame_without_a_matching_txt_does_not_make_the_record_finished() {
         }
         let listing = open_library(&root).list().unwrap();
         assert!(matches!(
-            listing.records[0].record.status,
-            RecordStatus::Interrupted { .. }
+            listing.sessions[0].session.status,
+            SessionStatus::Interrupted { .. }
         ));
         let mut state = state_at(&root);
         let view = state.shelf_view_cached();
         assert_eq!(
             view.main[0].state,
-            umayado_ui_model::shelf::RecordState::Paused
+            umayado_ui_model::shelf::SessionState::Paused
         );
         drop(view);
-        state.open_record(&id);
+        state.open_session(&id);
         assert!(matches!(state.run.state(), RunState::Paused(_)));
         assert!(state.run.state().resumable_job().is_some());
     }
@@ -1761,8 +1754,8 @@ fn published_speaker_output_with_its_journal_opens_as_finished() {
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let mut record = with_speakers(stored_record(
-        RecordStatus::Interrupted {
+    let mut session = with_speakers(stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(32_000),
             settled: SamplePos::ZERO,
         },
@@ -1770,9 +1763,9 @@ fn published_speaker_output_with_its_journal_opens_as_finished() {
         temp.path(),
         1_700_000_000_000,
     ));
-    record.length = Some(SamplePos::new(32_000));
-    let output = PathBuf::from(&record.output);
-    let id = library.create(record).unwrap();
+    session.length = Some(SamplePos::new(32_000));
+    let output = PathBuf::from(&session.output);
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "前");
     fixture.region(1, 16_000, 32_000, "後");
@@ -1782,15 +1775,12 @@ fn published_speaker_output_with_its_journal_opens_as_finished() {
     fs::write(&output, "[話者1] 前\n[話者2] 後\n").unwrap();
     let listing = open_library(&root).list().unwrap();
     assert!(matches!(
-        listing.records[0].record.status,
-        RecordStatus::Done { lines: 2, .. }
+        listing.sessions[0].session.status,
+        SessionStatus::Done { lines: 2, .. }
     ));
     let mut state = state_at(&root);
-    state.open_record(&id);
-    assert!(matches!(
-        state.run.state(),
-        RunState::Completed { .. }
-    ));
+    state.open_session(&id);
+    assert!(matches!(state.run.state(), RunState::Completed { .. }));
     assert_eq!(texts(&state), ["前", "後"]);
 }
 
@@ -1801,8 +1791,8 @@ fn cut_finished_journal_shows_remaining_rows_and_says_some_are_missing() {
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
     let id = library
-        .create(stored_record(
-            RecordStatus::Done {
+        .create(stored_session(
+            SessionStatus::Done {
                 lines: 2,
                 length: SamplePos::new(32_000),
                 skipped: None,
@@ -1820,24 +1810,24 @@ fn cut_finished_journal_shows_remaining_rows_and_says_some_are_missing() {
     fixture.bytes.truncate(keep);
     fixture.write(&library.journal_path(&id));
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     assert_eq!(texts(&state), ["前"]);
     assert!(state.projection.is_finished());
     assert!(matches!(
         state.notice(),
-        Some((Notice::Record, ref message)) if message.contains("欠け")
+        Some((Notice::Session, ref message)) if message.contains("欠け")
     ));
 }
 
 #[test]
-fn finished_record_with_fewer_lines_than_recorded_says_some_are_missing() {
+fn finished_session_with_fewer_lines_than_recorded_says_some_are_missing() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
     let id = library
-        .create(stored_record(
-            RecordStatus::Done {
+        .create(stored_session(
+            SessionStatus::Done {
                 lines: 2,
                 length: SamplePos::new(16_000),
                 skipped: None,
@@ -1852,23 +1842,23 @@ fn finished_record_with_fewer_lines_than_recorded_says_some_are_missing() {
     fixture.ending(1, 16_000);
     fixture.write(&library.journal_path(&id));
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     assert_eq!(texts(&state), ["前"]);
     assert!(matches!(
         state.notice(),
-        Some((Notice::Record, ref message)) if message.contains("欠け")
+        Some((Notice::Session, ref message)) if message.contains("欠け")
     ));
 }
 
 #[test]
-fn intact_finished_records_show_no_missing_notice_plain_or_with_speakers() {
+fn intact_finished_sessions_show_no_missing_notice_plain_or_with_speakers() {
     for speakers in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
         let audio = write_audio(temp.path(), "会議.wav");
         let library = open_library(&root);
-        let mut record = stored_record(
-            RecordStatus::Done {
+        let mut session = stored_session(
+            SessionStatus::Done {
                 lines: 2,
                 length: SamplePos::new(32_000),
                 skipped: None,
@@ -1878,9 +1868,9 @@ fn intact_finished_records_show_no_missing_notice_plain_or_with_speakers() {
             1_700_000_000_000,
         );
         if speakers {
-            record = with_speakers(record);
+            session = with_speakers(session);
         }
-        let id = library.create(record).unwrap();
+        let id = library.create(session).unwrap();
         let mut fixture = JournalFixture::new();
         fixture.region(0, 0, 16_000, "前");
         fixture.region(1, 16_000, 32_000, "後");
@@ -1890,7 +1880,7 @@ fn intact_finished_records_show_no_missing_notice_plain_or_with_speakers() {
         fixture.ending(2, 32_000);
         fixture.write(&library.journal_path(&id));
         let mut state = state_at(&root);
-        state.open_record(&id);
+        state.open_session(&id);
         assert_eq!(texts(&state), ["前", "後"]);
         assert_eq!(state.notice(), None, "speakers={speakers}");
     }
@@ -1902,10 +1892,10 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let mut records = Vec::new();
+    let mut sessions = Vec::new();
     for output in ["一回目.txt", "二回目.txt"] {
-        let mut record = stored_record(
-            RecordStatus::Failed {
+        let mut session = stored_session(
+            SessionStatus::Failed {
                 failure: Failure::Refused("理由".to_owned()),
                 reached: SamplePos::ZERO,
                 settled: SamplePos::ZERO,
@@ -1914,16 +1904,16 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
             temp.path(),
             1_700_000_000_000,
         );
-        record.output = temp.path().join(output).to_string_lossy().into_owned();
-        records.push(library.create(record).unwrap());
+        session.output = temp.path().join(output).to_string_lossy().into_owned();
+        sessions.push(library.create(session).unwrap());
     }
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &root);
     state.install_demo_models(demo_data::demo_catalog());
-    state.open_record(&records[0]);
+    state.open_session(&sessions[0]);
     assert_eq!(state.output_name_edit.text, "一回目.txt");
     state.leave_setup();
-    state.open_record(&records[1]);
+    state.open_session(&sessions[1]);
     assert_eq!(state.output_name_edit.text, "二回目.txt");
     let shown = state.output_name_edit.text.clone();
     let mut tx = Tx::default();
@@ -1941,8 +1931,8 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let record = stored_record(
-        RecordStatus::Failed {
+    let session = stored_session(
+        SessionStatus::Failed {
             failure: Failure::Refused("理由".to_owned()),
             reached: SamplePos::ZERO,
             settled: SamplePos::ZERO,
@@ -1951,10 +1941,10 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
         temp.path(),
         1_700_000_000_000,
     );
-    let id = library.create(record).unwrap();
+    let id = library.create(session).unwrap();
     let mut state = state_at(&root);
     state.install_demo_models(demo_data::demo_catalog());
-    state.open_record(&id);
+    state.open_session(&id);
     let before = state.output_name_edit.text.clone();
     state.output_name_edit.replace_text("入力中.txt");
     state.dispatch(UiAction::DismissBanner);
@@ -1972,13 +1962,13 @@ fn setup_shows_the_output_name_the_worker_receives_and_keeps_a_typed_name() {
 }
 
 #[test]
-fn a_new_job_from_an_archived_failure_returns_the_record_to_the_main_list() {
+fn a_new_job_from_an_archived_failure_returns_the_session_to_the_main_list() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let old = write_audio(temp.path(), "古い.wav");
     let new = write_audio(temp.path(), "新しい.wav");
-    let mut record = stored_record(
-        RecordStatus::Failed {
+    let mut session = stored_session(
+        SessionStatus::Failed {
             failure: Failure::Crashed { code: None },
             reached: SamplePos::ZERO,
             settled: SamplePos::ZERO,
@@ -1987,10 +1977,10 @@ fn a_new_job_from_an_archived_failure_returns_the_record_to_the_main_list() {
         temp.path(),
         1_700_000_000_000,
     );
-    record.archived = true;
-    let id = open_library(&root).create(record).unwrap();
+    session.archived = true;
+    let id = open_library(&root).create(session).unwrap();
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     start_demo_job(&mut state, &new);
     finish_worker(
         &mut state,
@@ -2001,20 +1991,20 @@ fn a_new_job_from_an_archived_failure_returns_the_record_to_the_main_list() {
         }),
         true,
     );
-    state.flush_records();
+    state.flush_sessions();
     let view = state.shelf_view_cached();
     assert!(view.main.iter().any(|row| row.name == "新しい"));
     assert_eq!(view.archive_count, 0);
     drop(view);
-    let saved = load_record(&root, &id);
+    let saved = load_session(&root, &id);
     assert!(!saved.archived);
     assert_eq!(saved.name, "新しい");
 }
 
-fn resumed_and_replayed(temp: &Path, root: &Path) -> (UiState, RecordId) {
+fn resumed_and_replayed(temp: &Path, root: &Path) -> (UiState, SessionId) {
     let (id, _, _) = store_interrupted_with_two_rows(temp, root);
     let mut state = state_at(root);
-    state.open_record(&id);
+    state.open_session(&id);
     assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
     state.dispatch(UiAction::Resume);
     state.dispatch(region_heard(0, 16_000, "前"));
@@ -2083,7 +2073,7 @@ fn missing_rows_at_exit_restore_the_saved_scroll_place() {
     let root = temp.path().join("data");
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     state.dispatch(UiAction::Resume);
     state.pending_scroll = None;
     finish_worker(&mut state, WorkerEvent::Paused, true);
@@ -2095,30 +2085,30 @@ fn missing_rows_at_exit_restore_the_saved_scroll_place() {
 }
 
 #[test]
-fn pressing_the_row_of_the_open_record_keeps_the_speaker_filter() {
+fn pressing_the_row_of_the_open_session_keeps_the_speaker_filter() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
     let mut state = state_at(&root);
-    state.open_record(&id);
+    state.open_session(&id);
     state.toggle_speaker(0);
     assert!(!state.speaker_filter.is_all());
     let selected = state.selected;
     let listen_id = state.listen_id;
-    state.open_record(&id);
+    state.open_session(&id);
     assert!(!state.speaker_filter.is_all());
     assert_eq!(state.selected, selected);
     assert_eq!(state.listen_id, listen_id);
 }
 
 #[test]
-fn cancelled_record_stays_out_of_the_list_even_when_its_txt_matches() {
+fn cancelled_session_stays_out_of_the_list_even_when_its_txt_matches() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let audio = write_audio(temp.path(), "会議.wav");
     let library = open_library(&root);
-    let mut record = stored_record(
-        RecordStatus::Interrupted {
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
             reached: SamplePos::new(32_000),
             settled: SamplePos::ZERO,
         },
@@ -2126,9 +2116,9 @@ fn cancelled_record_stays_out_of_the_list_even_when_its_txt_matches() {
         temp.path(),
         1_700_000_000_000,
     );
-    record.length = Some(SamplePos::new(32_000));
-    let output = PathBuf::from(&record.output);
-    let id = library.create(record).unwrap();
+    session.length = Some(SamplePos::new(32_000));
+    let output = PathBuf::from(&session.output);
+    let id = library.create(session).unwrap();
     let mut fixture = JournalFixture::new();
     fixture.region(0, 0, 16_000, "前");
     fixture.region(1, 16_000, 32_000, "後");
@@ -2137,18 +2127,18 @@ fn cancelled_record_stays_out_of_the_list_even_when_its_txt_matches() {
     fs::write(&output, "前\n後\n").unwrap();
     library.mark_cancelled(&id).unwrap();
     let listing = library.list().unwrap();
-    assert!(listing.records.iter().all(|stored| stored.id != id));
+    assert!(listing.sessions.iter().all(|stored| stored.id != id));
 }
 
 #[test]
-fn repairing_a_published_record_keeps_its_stored_label_when_labels_are_unreadable() {
+fn repairing_a_published_session_keeps_its_stored_label_when_labels_are_unreadable() {
     for operation in ["update", "load"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
         let audio = write_audio(temp.path(), "会議.wav");
         let library = open_library(&root);
-        let mut record = stored_record(
-            RecordStatus::Interrupted {
+        let mut session = stored_session(
+            SessionStatus::Interrupted {
                 reached: SamplePos::new(32_000),
                 settled: SamplePos::ZERO,
             },
@@ -2156,10 +2146,10 @@ fn repairing_a_published_record_keeps_its_stored_label_when_labels_are_unreadabl
             temp.path(),
             1_700_000_000_000,
         );
-        record.label = LabelId::new(9);
-        record.length = Some(SamplePos::new(32_000));
-        let output = PathBuf::from(&record.output);
-        let id = library.create(record).unwrap();
+        session.label = LabelId::new(9);
+        session.length = Some(SamplePos::new(32_000));
+        let output = PathBuf::from(&session.output);
+        let id = library.create(session).unwrap();
         let mut fixture = JournalFixture::new();
         fixture.region(0, 0, 16_000, "前");
         fixture.region(1, 16_000, 32_000, "後");
@@ -2171,22 +2161,22 @@ fn repairing_a_published_record_keeps_its_stored_label_when_labels_are_unreadabl
         match operation {
             "update" => {
                 let updated = library
-                    .update(&id, |record| record.name = "changed".to_owned())
+                    .update(&id, |session| session.name = "changed".to_owned())
                     .unwrap();
                 assert_eq!(updated.name, "changed");
             }
             _ => {
                 let loaded = library.load(&id).unwrap();
-                assert!(matches!(loaded.status, RecordStatus::Done { .. }));
+                assert!(matches!(loaded.status, SessionStatus::Done { .. }));
             }
         }
         let raw =
-            Record::decode(&fs::read_to_string(record_file_path(&root, &id)).unwrap()).unwrap();
+            Session::decode(&fs::read_to_string(session_file_path(&root, &id)).unwrap()).unwrap();
         assert_eq!(raw.label, LabelId::new(9), "{operation}");
         assert!(
             matches!(
                 raw.status,
-                RecordStatus::Done {
+                SessionStatus::Done {
                     lines: 2,
                     length,
                     ..
