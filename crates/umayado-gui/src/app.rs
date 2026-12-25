@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2082,13 +2082,12 @@ impl UiState {
             return;
         };
         let loaded = self.load_transcript(&id, &record);
-        let rows_missing = loaded.projection.rows().iter().any(|row| {
-            !self
-                .projection
-                .rows()
-                .iter()
-                .any(|current| current.id == row.id)
-        });
+        let shown: HashSet<RowKey> = self.projection.rows().iter().map(|row| row.id).collect();
+        let rows_missing = loaded
+            .projection
+            .rows()
+            .iter()
+            .any(|row| !shown.contains(&row.id));
         let has_row = |row: &RowKey| {
             loaded
                 .projection
