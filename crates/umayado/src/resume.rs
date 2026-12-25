@@ -1128,10 +1128,7 @@ fn read_failure(error: io::Error) -> ReadError {
     #[cfg(windows)]
     let busy = matches!(error.raw_os_error(), Some(32) | Some(33));
     #[cfg(not(windows))]
-    let busy = {
-        let _ = &error;
-        false
-    };
+    let busy = false;
     if busy {
         ReadError::Busy
     } else {

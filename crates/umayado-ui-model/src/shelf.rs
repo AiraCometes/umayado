@@ -768,6 +768,199 @@ fn matches_entry(
     matches_terms(&chars, terms)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelErrorTarget {
+    Label(LabelId),
+    Add,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelDialogError {
+    pub target: LabelErrorTarget,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelDialogState {
+    pub error: Option<LabelDialogError>,
+    pub ask_delete: Option<LabelId>,
+    pub move_to: Option<LabelId>,
+    pub move_menu_open: bool,
+}
+
+impl LabelDialogState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_error(&mut self, target: LabelErrorTarget, message: String) {
+        self.error = Some(LabelDialogError { target, message });
+    }
+
+    pub fn clear_error(&mut self, target: LabelErrorTarget) {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.target == target)
+        {
+            self.error = None;
+        }
+    }
+
+    pub fn request_delete(&mut self, id: LabelId, to: LabelId) {
+        self.ask_delete = Some(id);
+        self.move_to = Some(to);
+        self.move_menu_open = false;
+    }
+
+    #[must_use]
+    pub fn cancel_delete(&mut self) -> Option<LabelId> {
+        let id = self.ask_delete.take()?;
+        self.move_to = None;
+        self.move_menu_open = false;
+        Some(id)
+    }
+
+    /// Returns whether the move menu was open before closing it.
+    pub fn close_move_menu(&mut self) -> bool {
+        let was_open = self.move_menu_open;
+        self.move_menu_open = false;
+        was_open
+    }
+
+    pub fn toggle_move_menu(&mut self) -> bool {
+        self.move_menu_open = !self.move_menu_open;
+        self.move_menu_open
+    }
+
+    pub fn choose_move_target(&mut self, id: LabelId) {
+        self.move_to = Some(id);
+        self.move_menu_open = false;
+    }
+
+    pub fn finish_remove(&mut self, id: LabelId) {
+        self.ask_delete = None;
+        self.move_to = None;
+        self.move_menu_open = false;
+        self.clear_error(LabelErrorTarget::Label(id));
+    }
+
+    #[must_use]
+    pub fn move_target(&self, labels: &Labels, id: LabelId) -> LabelId {
+        self.move_to
+            .filter(|to| labels.contains(to))
+            .unwrap_or_else(|| {
+                labels
+                    .entries()
+                    .iter()
+                    .find(|other| other.id != id)
+                    .map(|other| other.id)
+                    .unwrap_or(id)
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelDeletePlan {
+    Unavailable,
+    DeleteNow(LabelId),
+    Ask { from: LabelId, to: LabelId },
+}
+
+#[must_use]
+pub fn plan_label_delete(labels: &Labels, id: LabelId, in_use: bool) -> LabelDeletePlan {
+    if labels.len() <= 1 {
+        return LabelDeletePlan::Unavailable;
+    }
+    let Some(to) = labels
+        .entries()
+        .iter()
+        .find(|label| label.id != id)
+        .map(|label| label.id)
+    else {
+        return LabelDeletePlan::Unavailable;
+    };
+    if in_use {
+        LabelDeletePlan::Ask { from: id, to }
+    } else {
+        LabelDeletePlan::DeleteNow(to)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UndoAction {
+    Archive { id: RecordId, archived: bool },
+    Label { id: RecordId, previous: LabelId },
+}
+
+impl UndoAction {
+    #[must_use]
+    pub fn record_id(&self) -> &RecordId {
+        match self {
+            Self::Archive { id, .. } | Self::Label { id, .. } => id,
+        }
+    }
+
+    #[must_use]
+    pub fn previous_label(&self) -> Option<LabelId> {
+        match self {
+            Self::Archive { .. } => None,
+            Self::Label { previous, .. } => Some(*previous),
+        }
+    }
+
+    #[must_use]
+    pub fn touches_record(&self, id: &RecordId) -> bool {
+        self.record_id() == id
+    }
+
+    #[must_use]
+    pub fn uses_label(&self, id: LabelId) -> bool {
+        self.previous_label() == Some(id)
+    }
+
+    #[must_use]
+    pub fn applicable(&self, labels: &Labels) -> bool {
+        match self {
+            Self::Archive { .. } => true,
+            Self::Label { previous, .. } => labels.contains(previous),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMenu {
+    pub archived: bool,
+    pub running: bool,
+}
+
+impl RowMenu {
+    #[must_use]
+    pub const fn new(archived: bool, running: bool) -> Self {
+        Self { archived, running }
+    }
+
+    #[must_use]
+    pub const fn archive_disabled(self) -> bool {
+        !self.archived && self.running
+    }
+
+    #[must_use]
+    pub const fn delete_disabled(self) -> bool {
+        self.running
+    }
+
+    #[must_use]
+    pub const fn archive_label(self) -> &'static str {
+        if self.archived {
+            "アーカイブから戻す"
+        } else {
+            "アーカイブ"
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "shelf_tests.rs"]
 mod tests;

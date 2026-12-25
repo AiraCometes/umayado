@@ -8,9 +8,10 @@ Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
   umayado.ps1 tree    -Run <id> [-Id <key>] [-Label <name>]    print the UI tree under -Id; -Label also saves it
   umayado.ps1 shot    -Run <id> -Label <name>      save a PNG of the window
   umayado.ps1 click   -Run <id> -Id <key> | -Name <text>
+  umayado.ps1 rightclick -Run <id> -Id <key>     right-click from the element's centre
   umayado.ps1 focus   -Run <id> -Id <key>          give keyboard focus to the element
   umayado.ps1 set     -Run <id> -Id <key> -Text <text>
-  umayado.ps1 key     -Run <id> -Text <keys>       e.g. j, k, p, 1, 2, 3, ctrl+k, {SPACE}, {ENTER}, {ESC}, {UP}, {DOWN}
+  umayado.ps1 key     -Run <id> -Text <keys>       e.g. j, k, p, 1, 2, 3, ctrl+k, shift+{F10}, {DELETE}, {SPACE}, {ENTER}, {ESC}, {UP}, {DOWN}
   umayado.ps1 drag    -Run <id> -Id <key> -Dx <px> -Dy <px>   drag from the element's centre
   umayado.ps1 open    -Run <id> -Path <file> [-Id workbench-open]
   umayado.ps1 wait    -Run <id> -Id <key> | -Text <substring> [-Gone] [-Enabled] [-Timeout 60]
@@ -21,7 +22,7 @@ Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('prepare', 'launch', 'doctor', 'tree', 'shot', 'click', 'set', 'key', 'focus', 'drag', 'open', 'wait', 'cli', 'quit', 'cleanup')]
+    [ValidateSet('prepare', 'launch', 'doctor', 'tree', 'shot', 'click', 'rightclick', 'set', 'key', 'focus', 'drag', 'open', 'wait', 'cli', 'quit', 'cleanup')]
     [string]$Command,
     [string]$Run,
     [string]$Id,
@@ -331,6 +332,29 @@ switch ($Command) {
         Write-ActionLog "click $what"
         "clicked $what"
     }
+    'rightclick' {
+        Initialize-Ui
+        if (-not $Id) { Stop-Verify 'rightclick needs -Id' }
+        $e = Find-Soon $Id
+        if (-not $e) { Stop-Verify "no element #$Id" }
+        $r = $e.Current.BoundingRectangle
+        $x = [int]($r.X + $r.Width / 2)
+        $y = [int]($r.Y + $r.Height / 2)
+        $p = Get-Gui
+        $h = $p.MainWindowHandle
+        $pt = New-Object Verify.Win32+Point
+        $pt.X = $x; $pt.Y = $y
+        [void][Verify.Win32]::ScreenToClient($h, [ref]$pt)
+        $mk = { param([int]$mx, [int]$my) [IntPtr](($my -shl 16) -bor ($mx -band 0xFFFF)) }
+        [void][Verify.Win32]::PostMessageW($h, 0x0200, [IntPtr]0, (& $mk $pt.X $pt.Y))
+        Start-Sleep -Milliseconds 40
+        [void][Verify.Win32]::PostMessageW($h, 0x0204, [IntPtr]2, (& $mk $pt.X $pt.Y))
+        Start-Sleep -Milliseconds 60
+        [void][Verify.Win32]::PostMessageW($h, 0x0205, [IntPtr]0, (& $mk $pt.X $pt.Y))
+        Start-Sleep -Milliseconds 120
+        Write-ActionLog "rightclick #$Id at client ($($pt.X),$($pt.Y))"
+        "right-clicked #$Id"
+    }
     'focus' {
         Initialize-Ui
         $e = Find-Soon $Id
@@ -389,7 +413,7 @@ switch ($Command) {
         Initialize-Ui
         [void](Get-Window)
         $h = (Get-Gui).MainWindowHandle
-        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; 'tab' = 0x09 }
+        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F10}' = 0x79; 'tab' = 0x09 }
         $send = {
             param([int]$code, [long]$extra = 0)
             $scan = [Verify.Win32]::MapVirtualKeyW($code, 0)
@@ -397,10 +421,19 @@ switch ($Command) {
             [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]$code, [IntPtr]$down)
             [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]$code, [IntPtr]($down -bor 0xC0000000L))
         }
-        $chord = $Text -match '^ctrl\+(?:(shift)\+)?([a-z0-9]+)$'
-        if ($chord) {
+        $ctrlChord = $Text -match '^ctrl\+(?:(shift)\+)?(.+)$'
+        $shifted = $false
+        $ctrlDown = $false
+        $keyText = $Text
+        if ($ctrlChord) {
+            $ctrlDown = $true
             $shifted = [bool]$Matches[1]
             $keyText = $Matches[2]
+        } elseif ($Text -match '^shift\+(.+)$') {
+            $shifted = $true
+            $keyText = $Matches[1]
+        }
+        if ($ctrlChord -or $shifted) {
             if ($named.ContainsKey($keyText)) { $vk = $named[$keyText] }
             elseif ($keyText -match '^[a-z0-9]$') { $vk = [int][char]$keyText.ToUpperInvariant() }
             else { Stop-Verify "unknown key $Text" }
@@ -414,7 +447,7 @@ switch ($Command) {
                 $saved = New-Object byte[] 256
                 [void][Verify.Win32]::GetKeyboardState($saved)
                 $state = [byte[]]$saved.Clone()
-                $state[0x11] = 0x80; $state[0xA2] = 0x80
+                if ($ctrlDown) { $state[0x11] = 0x80; $state[0xA2] = 0x80 }
                 if ($shifted) { $state[0x10] = 0x80; $state[0xA0] = 0x80 }
                 if (-not [Verify.Win32]::SetKeyboardState($state)) { Stop-Verify "could not set keyboard state for $Text" }
                 $scanCtrl = [Verify.Win32]::MapVirtualKeyW(0x11, 0)
@@ -426,8 +459,10 @@ switch ($Command) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x10, [IntPtr](& $down $scanShift))
                     Start-Sleep -Milliseconds 30
                 }
-                [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x11, [IntPtr](& $down $scanCtrl))
-                Start-Sleep -Milliseconds 30
+                if ($ctrlDown) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x11, [IntPtr](& $down $scanCtrl))
+                    Start-Sleep -Milliseconds 30
+                }
                 $state[$vk] = 0x80
                 [void][Verify.Win32]::SetKeyboardState($state)
                 [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]$vk, [IntPtr](& $down $scanKey))
@@ -436,10 +471,16 @@ switch ($Command) {
                 [void][Verify.Win32]::SetKeyboardState($state)
                 [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]$vk, [IntPtr](& $up $scanKey))
                 Start-Sleep -Milliseconds 30
-                $state[0x11] = 0x00; $state[0xA2] = 0x00
-                if ($shifted) { $state[0x10] = 0x00; $state[0xA0] = 0x00 }
+                if ($ctrlDown) {
+                    $state[0x11] = 0x00; $state[0xA2] = 0x00
+                }
+                if ($shifted) {
+                    $state[0x10] = 0x00; $state[0xA0] = 0x00
+                }
                 [void][Verify.Win32]::SetKeyboardState($state)
-                [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]0x11, [IntPtr](& $up $scanCtrl))
+                if ($ctrlDown) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]0x11, [IntPtr](& $up $scanCtrl))
+                }
                 if ($shifted) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]0x10, [IntPtr](& $up $scanShift))
                 }
@@ -449,11 +490,10 @@ switch ($Command) {
                 [void][Verify.Win32]::AttachThreadInput($me, $guiThread, $false)
             }
         } else {
-            $keyText = $Text
             if ($named.ContainsKey($keyText)) { $vk = $named[$keyText] }
             elseif ($keyText -match '^[a-z0-9]$') { $vk = [int][char]$keyText.ToUpperInvariant() }
             else { Stop-Verify "unknown key $Text" }
-            $extended = $vk -in 0x21, 0x22, 0x23, 0x24, 0x26, 0x28 ? 0x01000000 : 0
+            $extended = $vk -in 0x21, 0x22, 0x23, 0x24, 0x26, 0x28, 0x2E ? 0x01000000 : 0
             & $send $vk $extended
         }
         Write-ActionLog "key $Text"

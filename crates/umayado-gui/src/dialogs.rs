@@ -1,0 +1,990 @@
+use rune::{
+    Align, Color, Cursor, El, Key, KeyEvent, Side, TextEdit, TextStyle, Tx, col, el, row, spacer,
+    text, text_input,
+};
+use umayado_ui_model::record::LabelId;
+use umayado_ui_model::shelf::{
+    LabelDeletePlan, LabelDialogState, LabelErrorTarget, plan_label_delete,
+};
+use umayado_ui_model::theme::{Interaction, ResolvedTheme};
+
+use super::menus::{MenuItemSpec, menu_item_el};
+use super::*;
+
+pub(crate) enum DialogKind {
+    Delete { id: RecordId },
+    Labels(LabelDialogState),
+}
+
+pub(crate) struct DialogState {
+    pub(crate) kind: DialogKind,
+    pub(crate) opener: Option<String>,
+}
+
+fn label_input_key(id: LabelId) -> String {
+    format!("label-input-{}", id.value())
+}
+
+fn label_delete_key(id: LabelId) -> String {
+    format!("label-delete-{}", id.value())
+}
+
+fn label_move_choice_key(label: LabelId) -> String {
+    format!("label-move-choice-{}", label.value())
+}
+
+fn label_up_key(id: LabelId) -> String {
+    format!("label-up-{}", id.value())
+}
+
+fn label_down_key(id: LabelId) -> String {
+    format!("label-down-{}", id.value())
+}
+
+fn dialog_button(
+    key: &str,
+    label: &str,
+    danger: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = if danger { t.bg_base } else { t.bg_chrome };
+    let hover = if danger {
+        t.danger_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Hover).fill
+    };
+    let press = if danger {
+        t.danger_surface.mix(t.bg_base, 30)
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Active).fill
+    };
+    let ink = if danger { t.danger } else { t.ink_primary };
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .focus_on_press()
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .min_w(84.0)
+        .px(12.0)
+        .center()
+        .radius(4.0)
+        .fill(color(base))
+        .border(1.0, color(if danger { t.danger } else { t.border_subtle }))
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(13.0, 500.0))
+                .color(color(ink)),
+        )
+}
+
+fn dialog_small_button(
+    key: &str,
+    label: &str,
+    glyph: &str,
+    disabled: bool,
+    danger: bool,
+    t: &SemanticTokens,
+) -> El {
+    let ink = if disabled {
+        t.ink_muted
+    } else if danger {
+        t.danger
+    } else {
+        t.ink_primary
+    };
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(!disabled)
+        .focus_on_press()
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .h(26.0)
+        .min_w(28.0)
+        .px(7.0)
+        .center()
+        .radius(3.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(if disabled {
+            Color::TRANSPARENT
+        } else {
+            color(t.hover_surface())
+        })
+        .press_fill(if disabled {
+            Color::TRANSPARENT
+        } else {
+            color(t.press_surface())
+        })
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(glyph.to_owned())
+                .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                .color(color(ink)),
+        );
+    if disabled {
+        button = button.aria_disabled(true).opacity(0.45);
+    }
+    button
+}
+
+fn label_move_target(name: &str, t: &SemanticTokens) -> El {
+    el().key("label-move-target")
+        .role("button")
+        .label("移すラベル")
+        .focusable(true)
+        .focus_on_press()
+        .cursor(Cursor::Pointer)
+        .w(150.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .radius(3.0)
+        .fill(color(t.bg_base))
+        .border(1.0, color(t.border_strong))
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(name.to_owned())
+                .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate_fade()
+                .a11y_hidden(),
+        )
+        .child(
+            text("▼")
+                .font(TextStyle::new(7.0, 500.0).lh(16.0))
+                .color(color(t.ink_secondary))
+                .a11y_hidden(),
+        )
+}
+
+fn label_error_text(message: &str, key: Option<String>, t: &SemanticTokens) -> El {
+    let mut error = text(message.to_owned())
+        .font(TextStyle::new(12.0, 400.0).lh(16.0))
+        .color(color(t.danger))
+        .wrap();
+    if let Some(key) = key {
+        error = error.key(key);
+    }
+    error
+}
+
+pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let Some(dialog) = s.dialog.as_ref() else {
+        return el();
+    };
+    let scrim_color = color(t.bg_scrim.color).alpha(f32::from(t.bg_scrim.opacity_percent) / 100.0);
+    let outer = col()
+        .key("dialog-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .fill(scrim_color)
+        .items_center()
+        .justify_center()
+        .modal_tx(false, |state: &mut UiState, tx: &mut Tx| {
+            state.dismiss_dialog_or_ask(tx);
+        });
+    match &dialog.kind {
+        DialogKind::Delete { id } => {
+            let name = s
+                .records
+                .records()
+                .iter()
+                .find(|stored| &stored.id == id)
+                .map(|stored| stored.record.name.clone())
+                .unwrap_or_default();
+            let cancel = dialog_button("delete-cancel", "やめる", false, &t, resolved)
+                .autofocus()
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let delete_id = id.clone();
+            let confirm = dialog_button("delete-confirm", "削除する", true, &t, resolved).on_press(
+                move |state: &mut UiState, tx: &mut Tx| {
+                    state.confirm_delete(&delete_id, tx);
+                },
+            );
+            let card = col()
+                .key("delete-dialog")
+                .w(440.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("記録を削除")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .gap(8.0)
+                        .child(
+                            text(name)
+                                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                                .color(color(t.ink_primary))
+                                .wrap(),
+                        )
+                        .child(
+                            text("録音と TXT は残ります。文字起こしはこのアプリから消えます。")
+                                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                                .color(color(t.ink_primary))
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(cancel)
+                        .child(confirm),
+                );
+            outer.role("alertdialog").label("記録を削除").child(card)
+        }
+        DialogKind::Labels(dialog_state) => {
+            let labels = s.records.labels();
+            let label_count = labels.len();
+            let mut rows = col().key("label-dialog-body").w_full().px(20.0).gap(2.0);
+            let mut move_menu = None;
+            for (index, label) in labels.entries().iter().enumerate() {
+                let id = label.id;
+                let first = index == 0;
+                let last = index + 1 == label_count;
+                let count = s
+                    .records
+                    .records()
+                    .iter()
+                    .filter(|stored| stored.record.label == id)
+                    .count();
+                let Some(edit) = s.label_edit(id) else {
+                    continue;
+                };
+                let mut input = text_input(edit, TextStyle::new(13.0, 500.0).lh(18.0))
+                    .key(label_input_key(id))
+                    .single_line()
+                    .label("ラベルの名前")
+                    .max_len(20)
+                    .color(color(t.ink_primary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(28.0)
+                    .px(7.0)
+                    .align_y(Align::Center)
+                    .radius(4.0)
+                    .fill(Color::TRANSPARENT)
+                    .border(1.0, Color::TRANSPARENT)
+                    .hover_border(color(t.border_subtle))
+                    .focus_ring(2.0, 1.0, color(t.focus_ring))
+                    .on_edit(move |state: &mut UiState| state.label_edit_mut(id))
+                    .on_input_key(move |state: &mut UiState, ev, tx| {
+                        state.label_rename_key(id, ev, tx)
+                    })
+                    .on_focus_change(move |state: &mut UiState, focused, tx| {
+                        if !focused {
+                            state.label_rename_blurred(id, tx);
+                        }
+                    });
+                if first {
+                    input = input.autofocus();
+                }
+                let up_disabled = first;
+                let up =
+                    dialog_small_button(&label_up_key(id), "上へ", "↑", up_disabled, false, &t);
+                let up = if up_disabled {
+                    up
+                } else {
+                    up.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.move_label_in_dialog(id, -1, tx);
+                    })
+                };
+                let down_disabled = last;
+                let down =
+                    dialog_small_button(&label_down_key(id), "下へ", "↓", down_disabled, false, &t);
+                let down = if down_disabled {
+                    down
+                } else {
+                    down.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.move_label_in_dialog(id, 1, tx);
+                    })
+                };
+                let delete_disabled = label_count == 1;
+                let delete = dialog_small_button(
+                    &label_delete_key(id),
+                    "削除",
+                    "削除",
+                    delete_disabled,
+                    !delete_disabled,
+                    &t,
+                );
+                let delete = if delete_disabled {
+                    delete
+                } else {
+                    delete.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.label_delete_pressed(id, tx);
+                    })
+                };
+                let label_row = row()
+                    .w_full()
+                    .h(30.0)
+                    .items_center()
+                    .gap(2.0)
+                    .child(input)
+                    .child(
+                        text(format!("{count} 件"))
+                            .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                            .color(color(t.ink_secondary))
+                            .w(52.0)
+                            .align(Align::End)
+                            .pr(12.0),
+                    )
+                    .child(up)
+                    .child(down)
+                    .child(delete);
+                let mut row_col = col()
+                    .key(format!("label-row-{}", id.value()))
+                    .w_full()
+                    .gap(0.0)
+                    .pt(5.0)
+                    .pb(5.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle))
+                    .child(label_row);
+                if let Some(error) = &dialog_state.error
+                    && error.target == LabelErrorTarget::Label(id)
+                {
+                    row_col = row_col.child(label_error_text(
+                        &error.message,
+                        Some(format!("label-error-{}", id.value())),
+                        &t,
+                    ));
+                }
+                if dialog_state.ask_delete == Some(id) {
+                    let to = dialog_state.move_target(labels, id);
+                    let target = label_move_target(labels.name_of(&to), &t).on_press(
+                        |state: &mut UiState, tx: &mut Tx| {
+                            state.label_move_menu_toggled(tx);
+                        },
+                    );
+                    let move_cancel =
+                        dialog_button("label-move-cancel", "やめる", false, &t, resolved).on_press(
+                            |state: &mut UiState, tx: &mut Tx| {
+                                state.label_delete_cancelled(tx);
+                            },
+                        );
+                    let move_confirm =
+                        dialog_button("label-move-confirm", "移して削除", true, &t, resolved)
+                            .on_press(|state: &mut UiState, tx: &mut Tx| {
+                                state.label_delete_confirmed(tx);
+                            });
+                    row_col = row_col.child(
+                        col()
+                            .key("label-move-panel")
+                            .w_full()
+                            .pb(6.0)
+                            .gap(6.0)
+                            .child(
+                                text(format!("この {count} 件を移すラベル"))
+                                    .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                                    .color(color(t.ink_secondary)),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(4.0)
+                                    .items_center()
+                                    .child(target)
+                                    .child(spacer())
+                                    .child(move_cancel)
+                                    .child(move_confirm),
+                            ),
+                    );
+                    if dialog_state.move_menu_open {
+                        let mut choices = col()
+                            .key("label-move-menu")
+                            .role("menu")
+                            .label("移すラベル")
+                            .focus_group()
+                            .focus_group_wrap(true)
+                            .w(180.0)
+                            .padding(4.0)
+                            .gap(1.0)
+                            .radius(4.0)
+                            .fill(color(t.bg_elevated))
+                            .border(1.0, color(t.border_strong))
+                            .anchored_fit("label-move-target", Side::Bottom, Align::Start, 2.0)
+                            .anchored_round()
+                            .gap(1.0);
+                        for other in labels.entries() {
+                            if other.id == id {
+                                continue;
+                            }
+                            let checked = other.id == to;
+                            let other_id = other.id;
+                            choices = choices.child(
+                                menu_item_el(
+                                    MenuItemSpec {
+                                        key: label_move_choice_key(other.id),
+                                        label: other.name.clone(),
+                                        hint: None,
+                                        checked: Some(checked),
+                                        destructive: false,
+                                        disabled: false,
+                                        autofocus: checked,
+                                        reserve_check: true,
+                                    },
+                                    &t,
+                                    resolved,
+                                )
+                                .on_press(
+                                    move |state: &mut UiState, tx: &mut Tx| {
+                                        state.label_move_target_chosen(other_id, tx);
+                                    },
+                                ),
+                            );
+                        }
+                        move_menu = Some(choices);
+                    }
+                }
+                rows = rows.child(row_col);
+            }
+            rows = rows.child(
+                row()
+                    .key("label-add-row")
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .pt(11.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle))
+                    .child(
+                        text_input(&s.label_add_edit, TextStyle::new(13.0, 500.0))
+                            .key("label-add")
+                            .single_line()
+                            .label("新しいラベル")
+                            .placeholder("新しいラベル", color(t.ink_muted))
+                            .max_len(20)
+                            .color(color(t.ink_primary))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(28.0)
+                            .px(7.0)
+                            .align_y(Align::Center)
+                            .radius(4.0)
+                            .fill(color(t.bg_base))
+                            .border(1.0, color(t.border_strong))
+                            .focus_ring(2.0, 1.0, color(t.focus_ring))
+                            .on_edit(|state: &mut UiState| &mut state.label_add_edit)
+                            .on_input_key(|state: &mut UiState, ev, tx| {
+                                state.label_add_key(ev, tx)
+                            }),
+                    )
+                    .child(
+                        dialog_button("label-add-button", "追加", false, &t, resolved)
+                            .min_w(60.0)
+                            .on_press(|state: &mut UiState, tx: &mut Tx| {
+                                state.commit_label_add(tx);
+                            }),
+                    ),
+            );
+            if let Some(error) = &dialog_state.error
+                && error.target == LabelErrorTarget::Add
+            {
+                rows = rows.child(label_error_text(
+                    &error.message,
+                    Some("label-add-error".to_owned()),
+                    &t,
+                ));
+            }
+            rows = rows.max_h(430.0).scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+            let close = dialog_button("label-dialog-close", "閉じる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let mut card = col()
+                .key("label-dialog")
+                .w(440.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("ラベルを編集")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(rows)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(close),
+                );
+            if let Some(menu) = move_menu {
+                card = card.child(menu);
+            }
+            outer.role("dialog").label("ラベルを編集").child(card)
+        }
+    }
+}
+
+impl UiState {
+    pub(crate) fn open_delete_dialog(&mut self, id: &RecordId, opener: String, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.record_filter_menu_open = false;
+        self.filter_menu_open = false;
+        self.dialog = Some(DialogState {
+            kind: DialogKind::Delete { id: id.clone() },
+            opener: Some(opener),
+        });
+        tx.focus_when_shown("delete-cancel", true);
+        tx.instant();
+    }
+
+    pub(crate) fn confirm_delete(&mut self, id: &RecordId, tx: &mut Tx) {
+        self.dialog = None;
+        self.label_edits.clear();
+        self.label_add_edit.replace_text("");
+        self.delete_record(id);
+        self.focus_record_list(tx);
+        tx.instant();
+    }
+
+    pub(crate) fn dismiss_dialog(&mut self, tx: &mut Tx) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        self.label_edits.clear();
+        self.label_add_edit.replace_text("");
+        self.restore_dialog_focus(dialog.opener.as_deref(), tx);
+        tx.instant();
+    }
+
+    pub(crate) fn dismiss_dialog_or_ask(&mut self, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            if dialog.close_move_menu() {
+                tx.focus_when_shown("label-move-target", true);
+                tx.instant();
+                return;
+            }
+            if let Some(id) = dialog.cancel_delete() {
+                tx.focus_when_shown(label_delete_key(id), true);
+                tx.instant();
+                return;
+            }
+        }
+        self.dismiss_dialog(tx);
+    }
+
+    fn restore_dialog_focus(&mut self, opener: Option<&str>, tx: &mut Tx) {
+        if let Some(opener) = opener {
+            if opener == "record-filter-trigger" || opener == "strip-label-button" {
+                tx.focus_when_shown(opener, true);
+                return;
+            }
+            if let Some(id) = opener
+                .strip_prefix("record-")
+                .and_then(|text| RecordId::parse(text).ok())
+            {
+                let shown = self.shelf_view_cached().shown.clone();
+                if shown.contains(&id) {
+                    self.focus_record = Some(id.clone());
+                    self.list_focus_active = true;
+                    let key = sidebar::record_widget_key(&id);
+                    tx.focus(key.clone(), true);
+                    tx.scroll_into_view(key);
+                    return;
+                }
+            }
+        }
+        self.focus_record_list(tx);
+    }
+
+    pub(crate) fn open_label_dialog(&mut self, opener: Option<String>, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.record_filter_menu_open = false;
+        self.filter_menu_open = false;
+        self.label_edits.clear();
+        for label in self.records.labels().entries() {
+            self.label_edits
+                .push((label.id, TextEdit::new(label.name.clone())));
+        }
+        self.label_add_edit = TextEdit::new("");
+        let first = self
+            .records
+            .labels()
+            .entries()
+            .first()
+            .map(|label| label_input_key(label.id))
+            .unwrap_or_else(|| "label-add".to_owned());
+        self.dialog = Some(DialogState {
+            kind: DialogKind::Labels(LabelDialogState::new()),
+            opener,
+        });
+        tx.focus_when_shown(first, true);
+        tx.instant();
+    }
+
+    pub(crate) fn label_edit(&self, id: LabelId) -> Option<&TextEdit> {
+        self.label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .map(|(_, edit)| edit)
+    }
+
+    pub(crate) fn label_edit_mut(&mut self, id: LabelId) -> &mut TextEdit {
+        if let Some(index) = self.label_edits.iter().position(|(label, _)| *label == id) {
+            return &mut self.label_edits[index].1;
+        }
+        let name = self.records.labels().name_of(&id).to_owned();
+        self.label_edits.push((id, TextEdit::new(name)));
+        let index = self.label_edits.len().saturating_sub(1);
+        &mut self.label_edits[index].1
+    }
+
+    fn set_label_dialog_error(&mut self, target: LabelErrorTarget, message: String) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.set_error(target, message);
+        }
+    }
+
+    fn clear_label_dialog_error(&mut self, target: LabelErrorTarget) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.clear_error(target);
+        }
+    }
+
+    pub(crate) fn commit_label_rename(&mut self, id: LabelId) {
+        if !matches!(
+            self.dialog.as_ref().map(|dialog| &dialog.kind),
+            Some(DialogKind::Labels(_))
+        ) {
+            return;
+        }
+        let Some(text) = self
+            .label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .map(|(_, edit)| edit.text.clone())
+        else {
+            return;
+        };
+        let old_name = self.records.labels().name_of(&id).to_owned();
+        let trimmed = text.trim().to_owned();
+        if old_name == trimmed {
+            self.clear_label_dialog_error(LabelErrorTarget::Label(id));
+            if let Some((_, edit)) = self.label_edits.iter_mut().find(|(label, _)| *label == id)
+                && edit.text != trimmed
+            {
+                edit.replace_text(trimmed);
+            }
+            return;
+        }
+        match self.records.rename_label(&id, &text) {
+            Err(error) => self.set_label_dialog_error(LabelErrorTarget::Label(id), error),
+            Ok(_) => {
+                self.clear_label_dialog_error(LabelErrorTarget::Label(id));
+                if let Some((_, edit)) = self.label_edits.iter_mut().find(|(label, _)| *label == id)
+                    && edit.text != trimmed
+                {
+                    edit.replace_text(trimmed);
+                }
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+            }
+        }
+    }
+
+    pub(crate) fn commit_label_add(&mut self, tx: &mut Tx) {
+        let text = self.label_add_edit.text.clone();
+        match self.records.add_label(&text) {
+            Err(error) => self.set_label_dialog_error(LabelErrorTarget::Add, error),
+            Ok((id, _)) => {
+                self.clear_label_dialog_error(LabelErrorTarget::Add);
+                self.label_add_edit.replace_text("");
+                self.label_edits
+                    .push((id, TextEdit::new(text.trim().to_owned())));
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                tx.focus_when_shown("label-add", true);
+            }
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_rename_key(&mut self, id: LabelId, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let composing = self
+            .label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .is_some_and(|(_, edit)| edit.is_composing());
+        if composing {
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match &ev.key {
+            Key::Enter => {
+                self.commit_label_rename(id);
+                tx.instant();
+                true
+            }
+            Key::Escape => {
+                self.dismiss_dialog_or_ask(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn label_add_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.label_add_edit.is_composing() {
+            return true;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
+            return false;
+        }
+        match &ev.key {
+            Key::Enter => {
+                self.commit_label_add(tx);
+                true
+            }
+            Key::Escape => {
+                self.dismiss_dialog_or_ask(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn label_rename_blurred(&mut self, id: LabelId, tx: &mut Tx) {
+        let composing = self
+            .label_edits
+            .iter()
+            .find(|(label, _)| *label == id)
+            .is_some_and(|(_, edit)| edit.is_composing());
+        if !composing {
+            self.commit_label_rename(id);
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn move_label_in_dialog(&mut self, id: LabelId, delta: i32, tx: &mut Tx) {
+        let labels = self.records.labels();
+        let Some(index) = labels.entries().iter().position(|label| label.id == id) else {
+            return;
+        };
+        let Some(target) = usize::try_from(index as i32 + delta).ok() else {
+            return;
+        };
+        if target >= labels.len() {
+            return;
+        }
+        match self.records.move_label(&id, target) {
+            Err(error) => self.transient_error = Some(error),
+            Ok(_) => {
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+            }
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_delete_pressed(&mut self, id: LabelId, tx: &mut Tx) {
+        let count = self
+            .records
+            .records()
+            .iter()
+            .filter(|stored| stored.record.label == id)
+            .count();
+        match plan_label_delete(self.records.labels(), id, count > 0) {
+            LabelDeletePlan::Unavailable => {}
+            LabelDeletePlan::DeleteNow(to) => self.finish_remove_label(id, to, tx),
+            LabelDeletePlan::Ask { from, to } => {
+                if let Some(DialogState {
+                    kind: DialogKind::Labels(dialog),
+                    ..
+                }) = self.dialog.as_mut()
+                {
+                    dialog.request_delete(from, to);
+                }
+                tx.focus_when_shown("label-move-target", true);
+                tx.instant();
+            }
+        }
+    }
+
+    pub(crate) fn label_delete_cancelled(&mut self, tx: &mut Tx) {
+        let focus = if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.cancel_delete()
+        } else {
+            None
+        };
+        if let Some(id) = focus {
+            tx.focus_when_shown(label_delete_key(id), true);
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_move_menu_toggled(&mut self, tx: &mut Tx) {
+        let (open, target) = if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            let open = dialog.toggle_move_menu();
+            (open, dialog.move_to)
+        } else {
+            (false, None)
+        };
+        if !open {
+            tx.focus_when_shown("label-move-target", true);
+        } else if let Some(to) = target {
+            tx.focus_when_shown(format!("label-move-choice-{}", to.value()), true);
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn label_move_target_chosen(&mut self, id: LabelId, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            dialog.choose_move_target(id);
+        }
+        tx.focus_when_shown("label-move-target", true);
+        tx.instant();
+    }
+
+    pub(crate) fn label_delete_confirmed(&mut self, tx: &mut Tx) {
+        let Some(DialogState {
+            kind: DialogKind::Labels(dialog),
+            ..
+        }) = self.dialog.as_ref()
+        else {
+            return;
+        };
+        let (Some(id), Some(to)) = (dialog.ask_delete, dialog.move_to) else {
+            return;
+        };
+        self.finish_remove_label(id, to, tx);
+    }
+
+    fn finish_remove_label(&mut self, id: LabelId, to: LabelId, tx: &mut Tx) {
+        match self.records.remove_label(&id, &to) {
+            Err(error) => {
+                self.set_label_dialog_error(LabelErrorTarget::Label(id), error);
+            }
+            Ok(_) => {
+                self.shelf.filter.labels.remove(&id);
+                self.label_edits.retain(|(label, _)| *label != id);
+                if self
+                    .undo_note
+                    .as_ref()
+                    .is_some_and(|note| note.action.uses_label(id))
+                {
+                    self.undo_note = None;
+                }
+                if let Some(DialogState {
+                    kind: DialogKind::Labels(dialog),
+                    ..
+                }) = self.dialog.as_mut()
+                {
+                    dialog.finish_remove(id);
+                }
+                self.bump_shelf();
+                self.flow.invalidate_rest();
+                self.sync_shelf_focus();
+                let focus = self
+                    .records
+                    .labels()
+                    .entries()
+                    .first()
+                    .map(|label| label_input_key(label.id))
+                    .unwrap_or_else(|| "label-add".to_owned());
+                tx.focus_when_shown(focus, true);
+            }
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn delete_record(&mut self, id: &RecordId) {
+        if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
+            self.transient_error = Some("処理中の記録は削除できません。".to_owned());
+            return;
+        }
+        let was_open = self.open_record.as_ref() == Some(id);
+        let result = self.records.delete(id);
+        if let Err(error) = result {
+            self.transient_error = Some(error);
+            return;
+        }
+        if self
+            .undo_note
+            .as_ref()
+            .is_some_and(|note| note.action.touches_record(id))
+        {
+            self.undo_note = None;
+        }
+        if was_open {
+            self.dispatch(UiAction::Close);
+            self.open_record = None;
+            self.recording_missing = false;
+            self.record_notice = None;
+            self.selected = None;
+            self.reached = SamplePos::ZERO;
+            self.settled = SamplePos::ZERO;
+            self.length = None;
+        }
+        self.flow.forget(&sidebar::record_widget_key(id));
+        self.bump_shelf();
+        self.sync_shelf_focus();
+    }
+}
