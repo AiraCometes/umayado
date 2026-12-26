@@ -836,7 +836,7 @@ mod tests {
         fn arbitrary_sequences_keep_the_playback_properties(
             lead in lead_strategy(),
             offset in offset_strategy(),
-            ops in proptest::collection::vec(op_strategy(), 0..40),
+            ops in proptest::collection::vec(op_strategy(), 0..if cfg!(miri) { 8 } else { 40 }),
         ) {
             let mut listening = Listening::new(lead);
             let _ = listening.observe(Observed::Offset(offset));

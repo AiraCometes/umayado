@@ -23,7 +23,7 @@ pub mod theme;
 #[cfg(test)]
 fn test_config() -> proptest::test_runner::Config {
     proptest::test_runner::Config {
-        cases: if cfg!(miri) { 4 } else { 256 },
+        cases: if cfg!(miri) { 2 } else { 256 },
         failure_persistence: None,
         ..Default::default()
     }

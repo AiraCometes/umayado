@@ -366,6 +366,9 @@ mod tests {
     fn every_truncation_of_the_base_header_is_refused_until_the_weights() {
         let base = valid_header_bytes();
         for cut in 0..=base.bytes.len() {
+            if cfg!(miri) && cut > 12 && cut + 12 < base.data_offset && cut % 16 != 0 {
+                continue;
+            }
             let parsed = read_bytes(&base.bytes[..cut]);
             if cut <= base.data_offset {
                 assert!(parsed.is_err(), "cut at {cut} parsed");

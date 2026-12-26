@@ -466,7 +466,8 @@ fn event(index: u64) -> WorkerEvent {
 
 #[test]
 fn any_split_of_the_same_events_gives_the_same_rows() {
-    let events: Vec<WorkerEvent> = (0..40).map(event).collect();
+    let count = if cfg!(miri) { 8 } else { 40 };
+    let events: Vec<WorkerEvent> = (0..count).map(event).collect();
     let saved = session(SessionStatus::Interrupted {
         reached: SamplePos::ZERO,
         settled: SamplePos::ZERO,
@@ -522,12 +523,16 @@ fn replay_tail_op(total: usize) -> impl Strategy<Value = ReplayOp> {
 }
 
 fn any_replay_script() -> impl Strategy<Value = (usize, usize, Vec<ReplayOp>, u8, Vec<ReplayOp>)> {
-    (1..=4_usize, 0..=3_usize).prop_flat_map(|(saved_count, new_count)| {
+    let max_saved: usize = if cfg!(miri) { 2 } else { 4 };
+    let max_new: usize = if cfg!(miri) { 2 } else { 3 };
+    let max_pre: usize = if cfg!(miri) { 4 } else { 10 };
+    let max_after: usize = if cfg!(miri) { 2 } else { 5 };
+    (1..=max_saved, 0..=max_new).prop_flat_map(move |(saved_count, new_count)| {
         let total = saved_count + new_count;
         (
-            prop::collection::vec(replay_op(total), 0..=10),
+            prop::collection::vec(replay_op(total), 0..=max_pre),
             0..6_u8,
-            prop::collection::vec(replay_tail_op(total), 0..=5),
+            prop::collection::vec(replay_tail_op(total), 0..=max_after),
         )
             .prop_map(move |(pre, ending, after)| (saved_count, new_count, pre, ending, after))
     })
@@ -561,7 +566,7 @@ fn row_texts(projection: &TranscriptProjection) -> Vec<String> {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 64,
+        cases: if cfg!(miri) { 2 } else { 64 },
         failure_persistence: None,
         ..ProptestConfig::default()
     })]
