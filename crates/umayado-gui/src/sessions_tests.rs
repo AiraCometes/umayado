@@ -527,7 +527,7 @@ fn open_paused_session_matches_live_rows_progress_and_last_row() {
     let live_rows = state.transcript().rows().to_vec();
     let last_row = RowKey { region: 0, line: 0 };
     let before = load_session(&root, &id);
-    state.selected = Some(last_row);
+    state.selected = Some(rid(last_row));
     state.on_window_close();
     let closed = load_session(&root, &id);
     assert_eq!(closed.last_viewed_row, Some(last_row));
@@ -543,7 +543,7 @@ fn open_paused_session_matches_live_rows_progress_and_last_row() {
         SessionStatus::Interrupted { .. }
     ));
     assert_eq!(reopened.transcript().rows(), live_rows.as_slice());
-    assert_eq!(reopened.selected, Some(last_row));
+    assert_eq!(reopened.selected, Some(rid(last_row)));
     assert_eq!(reopened.view_progress().decoded, SamplePos::new(32_000));
     assert_eq!(reopened.view_progress().total, Some(SamplePos::new(48_000)));
     assert!(!reopened.recording_missing);
@@ -878,7 +878,7 @@ fn window_close_waits_for_the_last_viewed_row_without_changing_edited() {
     state.flush_sessions();
     let before = load_session(&root, &id);
     let row = RowKey { region: 0, line: 0 };
-    state.selected = Some(row);
+    state.selected = Some(rid(row));
     state.on_window_close();
     let after = load_session(&root, &id);
     assert_eq!(after.last_viewed_row, Some(row));
@@ -1493,7 +1493,7 @@ fn paused_resume_before_replay_ends_keeps_rows_and_selection() {
     finish_worker(&mut state, WorkerEvent::Paused);
     assert!(state.view_job().is_none());
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+    assert_eq!(state.selected, Some(rid(RowKey { region: 0, line: 0 })));
     state.on_window_close();
     let saved = load_session(&root, &id);
     assert_eq!(saved.last_viewed_row, Some(RowKey { region: 0, line: 0 }));
@@ -1514,7 +1514,7 @@ fn a_replayed_resume_does_not_show_rows_twice() {
     finish_worker(&mut state, WorkerEvent::Paused);
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.transcript().rows().len(), 2);
-    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+    assert_eq!(state.selected, Some(rid(RowKey { region: 0, line: 0 })));
 }
 
 #[test]
@@ -1702,7 +1702,7 @@ fn published_txt_with_its_journal_opens_and_stores_as_finished() {
 }
 
 #[test]
-fn ending_frame_without_a_matching_txt_does_not_make_the_session_finished() {
+fn ending_frame_without_a_matching_txt_recovers_finished_and_marks_the_txt_stale() {
     for foreign_output in [None, Some("別のファイル\n")] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
@@ -1730,22 +1730,25 @@ fn ending_frame_without_a_matching_txt_does_not_make_the_session_finished() {
         let listing = open_library(&root).list().unwrap();
         assert!(matches!(
             listing.sessions[0].session.status,
-            SessionStatus::Interrupted { .. }
+            SessionStatus::Done { .. }
         ));
+        assert!(listing.sessions[0].session.txt_stale);
         let mut state = state_at(&root);
         let view = state.shelf_view_cached();
         assert_eq!(
             view.main[0].state,
-            umayado_ui_model::shelf::SessionState::Paused
+            umayado_ui_model::shelf::SessionState::Done
         );
         drop(view);
         state.open_session(&id);
         assert!(state.view_job().is_none());
         assert!(state.view_failure().is_none());
-        assert!(matches!(
-            load_session(&root, &id).status,
-            SessionStatus::Interrupted { .. }
-        ));
+        let loaded = load_session(&root, &id);
+        assert!(matches!(loaded.status, SessionStatus::Done { .. }));
+        assert!(loaded.txt_stale);
+        assert_eq!(texts(&state), ["保存"]);
+        assert!(state.transcript().is_finished());
+        assert_eq!(state.notice(), None);
     }
 }
 
@@ -2008,7 +2011,7 @@ fn resumed_and_replayed(temp: &Path, root: &Path) -> (UiState, SessionId) {
     let (id, _, _) = store_interrupted_with_two_rows(temp, root);
     let mut state = state_at(root);
     state.open_session(&id);
-    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+    assert_eq!(state.selected, Some(rid(RowKey { region: 0, line: 0 })));
     state.resume_view();
     state.worker_event(JobId(1), region_heard(0, 16_000, "前"));
     state.worker_event(JobId(1), region_heard(16_000, 32_000, "後"));
@@ -2044,11 +2047,11 @@ fn a_row_chosen_while_the_job_runs_stays_chosen_when_it_ends() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
         let (mut state, _) = resumed_and_replayed(temp.path(), &root);
-        state.selected = Some(RowKey { region: 1, line: 0 });
+        state.selected = Some(rid(RowKey { region: 1, line: 0 }));
         finish_replayed_worker(&mut state, event, code);
         assert_eq!(
             state.selected,
-            Some(RowKey { region: 1, line: 0 }),
+            Some(rid(RowKey { region: 1, line: 0 })),
             "{label}"
         );
     }
@@ -2077,10 +2080,10 @@ fn missing_rows_at_exit_restore_the_saved_scroll_place() {
     state.resume_view();
     state.pending_scroll = None;
     finish_worker(&mut state, WorkerEvent::Paused);
-    assert_eq!(state.selected, Some(RowKey { region: 0, line: 0 }));
+    assert_eq!(state.selected, Some(rid(RowKey { region: 0, line: 0 })));
     assert_eq!(
         state.pending_scroll,
-        Some(PendingScroll::Top(RowKey { region: 1, line: 0 }))
+        Some(PendingScroll::Top(rid(RowKey { region: 1, line: 0 })))
     );
 }
 
@@ -2829,11 +2832,11 @@ fn another_session_stays_readable_with_playback_while_a_finishes_and_keeps_unsee
     assert_eq!(texts(&state), ["Bの行"]);
     assert_eq!(state.open_session_id(), Some(&id_b));
     let row = state.transcript().rows()[0].clone();
-    state.selected = Some(row.id);
+    state.selected = Some(rid(row.id));
     state.toggle_speaker(1);
     assert_eq!(state.shown, vec![0]);
     let shown_b = state.shown.clone();
-    state.play_from_row(row.id, row.span.start());
+    state.play_from_row(rid(row.id), row.span.start());
     assert!(state.listening.is_playing());
     let selected_b = state.selected;
 
@@ -3114,15 +3117,15 @@ fn reopening_a_running_session_shows_live_rows_at_the_saved_place_without_readin
     assert_eq!(texts(&state), ["一行目", "二行目"]);
     let second = rows[1].id;
     let first = rows[0].id;
-    state.selected = Some(second);
-    state.pending_scroll = Some(PendingScroll::Top(first));
+    state.selected = Some(rid(second));
+    state.pending_scroll = Some(PendingScroll::Top(rid(first)));
     state.open_session(&id_b);
     assert_eq!(texts(&state), ["Bの行"]);
     state.open_session(&id_a);
     assert_eq!(state.open_session_id(), Some(&id_a));
     assert_eq!(texts(&state), ["一行目", "二行目"]);
-    assert_eq!(state.selected, Some(second));
-    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(first)));
+    assert_eq!(state.selected, Some(rid(second)));
+    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(rid(first))));
     assert!(state.session_notice.is_none());
 }
 
@@ -3337,7 +3340,7 @@ fn leaving_and_reopening_a_session_while_it_replays_keeps_the_reading_place() {
     let mut state = state_at(&root);
     state.open_session(&a);
     let second = state.transcript().rows()[1].id;
-    state.selected = Some(second);
+    state.selected = Some(rid(second));
     state.resume_session(&a);
     let job = job_of_session(&state, &a).unwrap();
     state.open_session(&b);
@@ -3354,7 +3357,7 @@ fn leaving_and_reopening_a_session_while_it_replays_keeps_the_reading_place() {
     state.worker_event(job, WorkerEvent::Paused);
     state.worker_exited(job, Some(0));
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(second));
+    assert_eq!(state.selected, Some(rid(second)));
 }
 
 #[test]
@@ -3393,8 +3396,8 @@ fn a_background_session_opened_during_replay_keeps_its_saved_reading_place() {
     let mut state = state_at(&root);
     state.open_session(&a);
     let second = state.transcript().rows()[1].id;
-    state.selected = Some(second);
-    state.pending_scroll = Some(PendingScroll::Top(second));
+    state.selected = Some(rid(second));
+    state.pending_scroll = Some(PendingScroll::Top(rid(second)));
     state.open_session(&b);
     state.resume_session(&a);
     let job = job_of_session(&state, &a).unwrap();
@@ -3408,12 +3411,12 @@ fn a_background_session_opened_during_replay_keeps_its_saved_reading_place() {
             }),
         );
     }
-    assert_eq!(state.selected, Some(second));
-    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(second)));
+    assert_eq!(state.selected, Some(rid(second)));
+    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(rid(second))));
     state.worker_event(job, WorkerEvent::Paused);
     state.worker_exited(job, Some(0));
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(second));
+    assert_eq!(state.selected, Some(rid(second)));
 }
 
 #[test]
@@ -3961,8 +3964,8 @@ fn new_rows_of_a_resumed_session_do_not_pull_the_reader_back() {
     let mut state = state_at(&root);
     state.open_session(&id);
     let first = state.transcript().rows()[0].id;
-    state.selected = Some(first);
-    state.pending_scroll = Some(PendingScroll::Top(first));
+    state.selected = Some(rid(first));
+    state.pending_scroll = Some(PendingScroll::Top(rid(first)));
     state.resume_session(&id);
     let job = job_of_session(&state, &id).unwrap();
     let hear = |state: &mut UiState, start: u64, text: &str| {
@@ -4052,7 +4055,7 @@ fn starting_a_new_recording_keeps_the_place_of_the_session_left() {
     let mut state = state_at(&root);
     state.install_demo_models(demo_data::demo_catalog());
     state.open_session(&a);
-    state.selected = Some(SECOND_ROW);
+    state.selected = Some(rid(SECOND_ROW));
     state.drop_files(vec![new_audio]);
     state.flush_sessions();
     assert_eq!(load_session(&root, &a).last_viewed_row, Some(SECOND_ROW));
@@ -4077,7 +4080,7 @@ fn a_waiting_session_in_view_shows_its_journal_rows_and_keeps_its_saved_place() 
     state.resume_session(&a);
     state.open_session(&b);
     assert_eq!(texts(&state), ["前", "後"]);
-    state.selected = Some(SECOND_ROW);
+    state.selected = Some(rid(SECOND_ROW));
     state.open_session(&a);
     state.flush_sessions();
     assert_eq!(load_session(&root, &b).last_viewed_row, Some(SECOND_ROW));
@@ -4101,16 +4104,16 @@ fn taking_the_session_in_view_out_of_the_queue_keeps_its_rows_and_chosen_row() {
     state.resume_session(&a);
     state.open_session(&b);
     assert_eq!(texts(&state), ["前", "後"]);
-    state.selected = Some(SECOND_ROW);
+    state.selected = Some(rid(SECOND_ROW));
     state.resume_view();
     assert_eq!(state.view_waiting_place(), Some(1));
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
 
     assert!(state.take_out_waiting(&b));
     assert_eq!(state.session_state(&b), SessionState::Paused);
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
     state.open_session(&a);
     state.flush_sessions();
     assert_eq!(load_session(&root, &b).last_viewed_row, Some(SECOND_ROW));
@@ -4141,7 +4144,7 @@ fn a_waiting_session_in_view_keeps_its_chosen_row_when_its_turn_comes() {
     let mut state = state_at(&root);
     state.resume_session(&a);
     state.open_session(&b);
-    state.selected = Some(SECOND_ROW);
+    state.selected = Some(rid(SECOND_ROW));
     state.open_session(&a);
     state.resume_session(&b);
     state.open_session(&b);
@@ -4151,7 +4154,7 @@ fn a_waiting_session_in_view_keeps_its_chosen_row_when_its_turn_comes() {
     let job_b = job_of_session(&state, &b).expect("B starts");
     replay_two_rows(&mut state, job_b);
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
 }
 
 #[test]
@@ -4244,14 +4247,14 @@ fn a_row_chosen_during_replay_is_not_scrolled_away() {
     let b = paused_with_two_rows(&root, temp.path(), "B", 20);
     let mut state = state_at(&root);
     state.open_session(&a);
-    state.pending_scroll = Some(PendingScroll::Top(SECOND_ROW));
+    state.pending_scroll = Some(PendingScroll::Top(rid(SECOND_ROW)));
     state.open_session(&b);
     state.resume_session(&a);
     let job = job_of_session(&state, &a).unwrap();
     state.open_session(&a);
     state.worker_event(job, region_heard(0, 16_000, "前"));
     let first = state.transcript().rows()[0].clone();
-    state.play_from_row(first.id, first.span.start());
+    state.play_from_row(rid(first.id), first.span.start());
     state.pending_scroll = None;
     state.worker_event(job, region_heard(16_000, 32_000, "後"));
     assert_eq!(state.pending_scroll, None);
@@ -4511,7 +4514,7 @@ fn scroll_transcript(
             region: 35,
             line: 0,
         };
-        runtime.update(move |_, tx| tx.scroll_key_to(row_widget_key(middle), 0.0));
+        runtime.update(move |_, tx| tx.scroll_key_to(row_widget_key(rid(middle)), 0.0));
     }
     settle(runtime, 6);
     let visible = runtime.state.visible.clone();
@@ -4822,16 +4825,19 @@ fn playing_a_row_cancels_a_scheduled_scroll_restore() {
     let mut state = state_at(&root);
     state.enable_fake_audio();
     state.open_session(&a);
-    state.pending_scroll = Some(PendingScroll::Top(SECOND_ROW));
+    state.pending_scroll = Some(PendingScroll::Top(rid(SECOND_ROW)));
     state.open_session(&b);
     state.resume_session(&a);
     let job = job_of_session(&state, &a).unwrap();
     state.open_session(&a);
     replay_two_rows(&mut state, job);
-    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(SECOND_ROW)));
+    assert_eq!(
+        state.pending_scroll,
+        Some(PendingScroll::Top(rid(SECOND_ROW)))
+    );
     let first = state.transcript().rows()[0].clone();
-    state.play_from_row(first.id, first.span.start());
-    assert_eq!(state.selected, Some(first.id));
+    state.play_from_row(rid(first.id), first.span.start());
+    assert_eq!(state.selected, Some(rid(first.id)));
     assert_eq!(state.pending_scroll, None);
 }
 
@@ -4850,11 +4856,11 @@ fn choosing_a_row_cancels_a_scheduled_scroll_restore_and_still_scrolls_to_it() {
     let visible = runtime.state.visible.clone();
     let from = visible.end - 2;
     runtime.update(move |state, _| {
-        state.selected = Some(RowKey {
+        state.selected = Some(rid(RowKey {
             region: from,
             line: 0,
-        });
-        state.pending_scroll = Some(PendingScroll::Top(RowKey { region: 0, line: 0 }));
+        }));
+        state.pending_scroll = Some(PendingScroll::Top(rid(RowKey { region: 0, line: 0 })));
     });
     runtime.update(|state, tx| state.move_selection(1, tx));
     settle(&mut runtime, 6);
@@ -4865,7 +4871,7 @@ fn choosing_a_row_cancels_a_scheduled_scroll_restore_and_still_scrolls_to_it() {
         .state
         .shown
         .iter()
-        .position(|&row_index| rows[row_index].id == selected)
+        .position(|&row_index| rid(rows[row_index].id) == selected)
         .unwrap();
     assert!(
         runtime.state.visible.contains(&shown_index),
@@ -4885,14 +4891,14 @@ fn text_stays_on_screen_while_a_session_starts_again() {
     state.resume_session(&a);
     state.resume_session(&b);
     state.open_session(&b);
-    state.selected = Some(SECOND_ROW);
+    state.selected = Some(rid(SECOND_ROW));
     state.request_playback(Intent::Toggle);
     let before = (texts(&state), state.selected, state.listening.is_playing());
     assert_eq!(
         before,
         (
             vec!["前".to_owned(), "後".to_owned()],
-            Some(SECOND_ROW),
+            Some(rid(SECOND_ROW)),
             true
         )
     );
@@ -4922,18 +4928,18 @@ fn every_ending_during_replay_keeps_the_rows_chosen_row_scroll_filter_and_playba
         let mut state = state_at(&root);
         state.enable_fake_audio();
         state.open_session(&id);
-        state.selected = Some(SECOND_ROW);
+        state.selected = Some(rid(SECOND_ROW));
         state.toggle_speaker(0);
         state.request_playback(Intent::Toggle);
         assert!(state.listening.is_playing(), "{label}");
-        state.pending_scroll = Some(PendingScroll::Top(RowKey { region: 0, line: 0 }));
+        state.pending_scroll = Some(PendingScroll::Top(rid(RowKey { region: 0, line: 0 })));
         state.resume_session(&id);
         let job = job_of_session(&state, &id).unwrap();
         assert_eq!(texts(&state), ["前", "後"], "{label}");
-        assert_eq!(state.selected, Some(SECOND_ROW), "{label}");
+        assert_eq!(state.selected, Some(rid(SECOND_ROW)), "{label}");
         assert_eq!(
             state.pending_scroll,
-            Some(PendingScroll::Top(RowKey { region: 0, line: 0 })),
+            Some(PendingScroll::Top(rid(RowKey { region: 0, line: 0 }))),
             "{label}"
         );
         assert!(!state.speaker_filter.is_all(), "{label}");
@@ -4943,7 +4949,7 @@ fn every_ending_during_replay_keeps_the_rows_chosen_row_scroll_filter_and_playba
         }
         state.worker_exited(job, code);
         assert_eq!(texts(&state), ["前", "後"], "{label}");
-        assert_eq!(state.selected, Some(SECOND_ROW), "{label}");
+        assert_eq!(state.selected, Some(rid(SECOND_ROW)), "{label}");
         assert!(!state.speaker_filter.is_all(), "{label}");
         assert!(state.listening.is_playing(), "{label}");
     }
@@ -4958,13 +4964,13 @@ fn cancelling_during_replay_keeps_the_rows_until_the_folder_is_deleted() {
     let mut state = state_at(&root);
     state.enable_fake_audio();
     state.open_session(&a);
-    state.selected = Some(SECOND_ROW);
+    state.selected = Some(rid(SECOND_ROW));
     state.request_playback(Intent::Toggle);
     state.resume_session(&a);
     let job = job_of_session(&state, &a).unwrap();
     state.cancel_session(&a);
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
     assert!(state.listening.is_playing());
     state.worker_event(job, WorkerEvent::Cancelled);
     state.worker_exited(job, Some(0));
@@ -4979,8 +4985,8 @@ fn leaving_and_coming_back_during_replay_shows_every_saved_row_once() {
     let b = paused_with_two_rows(&root, temp.path(), "B", 20);
     let mut state = state_at(&root);
     state.open_session(&a);
-    state.selected = Some(SECOND_ROW);
-    state.pending_scroll = Some(PendingScroll::Top(SECOND_ROW));
+    state.selected = Some(rid(SECOND_ROW));
+    state.pending_scroll = Some(PendingScroll::Top(rid(SECOND_ROW)));
     state.resume_session(&a);
     let job = job_of_session(&state, &a).unwrap();
     state.worker_event(job, region_heard(0, 16_000, "前"));
@@ -4992,8 +4998,11 @@ fn leaving_and_coming_back_during_replay_shows_every_saved_row_once() {
     state.worker_event(job, region_heard(16_000, 32_000, "後"));
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.transcript().rows().len(), 2);
-    assert_eq!(state.selected, Some(SECOND_ROW));
-    assert_eq!(state.pending_scroll, Some(PendingScroll::Top(SECOND_ROW)));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
+    assert_eq!(
+        state.pending_scroll,
+        Some(PendingScroll::Top(rid(SECOND_ROW)))
+    );
 }
 
 #[test]
@@ -5003,7 +5012,7 @@ fn finishing_straight_after_replay_keeps_the_rows_once() {
     let id = paused_with_two_rows(&root, temp.path(), "A", 10);
     let mut state = state_at(&root);
     state.open_session(&id);
-    state.selected = Some(SECOND_ROW);
+    state.selected = Some(rid(SECOND_ROW));
     state.resume_session(&id);
     let job = job_of_session(&state, &id).unwrap();
     state.worker_event(
@@ -5017,7 +5026,7 @@ fn finishing_straight_after_replay_keeps_the_rows_once() {
     state.worker_event(job, region_heard(0, 16_000, "前"));
     state.worker_event(job, region_heard(16_000, 32_000, "後"));
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
     state.worker_event(
         job,
         WorkerEvent::Progress(Progress {
@@ -5027,7 +5036,7 @@ fn finishing_straight_after_replay_keeps_the_rows_once() {
         }),
     );
     assert_eq!(texts(&state), ["前", "後"]);
-    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
     state.worker_event(
         job,
         WorkerEvent::Finished(Summary {
@@ -5039,7 +5048,7 @@ fn finishing_straight_after_replay_keeps_the_rows_once() {
     state.worker_exited(job, Some(0));
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.transcript().rows().len(), 2);
-    assert_eq!(state.selected, Some(SECOND_ROW));
+    assert_eq!(state.selected, Some(rid(SECOND_ROW)));
 }
 
 #[test]
@@ -5570,7 +5579,7 @@ proptest! {
                 }
                 GuiAction::Play => {
                     if let Some(row) = state.transcript().rows().first().cloned() {
-                        state.play_from_row(row.id, row.span.start());
+                        state.play_from_row(rid(row.id), row.span.start());
                         assert!(state.listening.is_playing(), "playing an open row did not start");
                     }
                 }

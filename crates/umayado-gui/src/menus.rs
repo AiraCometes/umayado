@@ -16,6 +16,8 @@ pub(crate) enum MenuAnchor {
 pub(crate) enum PopupKind {
     Row { id: SessionId },
     Label { id: SessionId },
+    TranscriptRow { row: RowId },
+    RowSpeaker { row: RowId },
 }
 
 #[derive(Clone, Debug)]
@@ -360,7 +362,7 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let Some(menu) = s.popup_menu.as_ref() else {
         return el();
     };
-    let (title, sealed, body): (&str, bool, El) = match &menu.kind {
+    let (title, panel_key, body): (&str, &str, El) = match &menu.kind {
         PopupKind::Row { id } => {
             let state = s.session_state(id);
             let waiting_at = s.jobs.waiting().iter().position(|other| other == id);
@@ -395,6 +397,28 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 )
                 .on_press(move |state: &mut UiState, tx: &mut Tx| {
                     state.menu_open_session(&open_id, tx);
+                }),
+            );
+            let rename_id = id.clone();
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "row-menu-rename".to_owned(),
+                        label: "名前を変更".to_owned(),
+                        hint: Some("F2"),
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    let opener = sidebar::session_widget_key(&rename_id);
+                    state.popup_menu = None;
+                    state.open_rename_session_dialog(&rename_id, Some(opener), tx);
                 }),
             );
             items = items.child(
@@ -620,7 +644,7 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 })
             };
             items = items.child(delete_item);
-            ("セッションの操作", false, items)
+            ("セッションの操作", "row-menu", items)
         }
         PopupKind::Label { id } => {
             let current = s
@@ -675,11 +699,211 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     state.open_label_dialog(Some(opener.clone()), tx);
                 }),
             );
-            ("ラベル", true, items)
+            ("ラベル", "label-menu", items)
+        }
+        PopupKind::TranscriptRow { row } => {
+            let row_id = *row;
+            let mut items = col().w_full().gap(1.0);
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "transcript-menu-edit".to_owned(),
+                        label: "本文を編集".to_owned(),
+                        hint: Some("F2"),
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: true,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.popup_menu = None;
+                    state.start_row_edit(row_id, tx);
+                }),
+            );
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "transcript-menu-speaker".to_owned(),
+                        label: "話者を変更…".to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.switch_to_row_speaker_menu(row_id, tx);
+                }),
+            );
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "transcript-menu-rename-speakers".to_owned(),
+                        label: "話者の名前を編集…".to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.popup_menu = None;
+                    state.open_speakers_dialog(Some(row_widget_key(row_id)), tx);
+                }),
+            );
+            items = items
+                .child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)))
+                .child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "transcript-menu-delete".to_owned(),
+                            label: "行を削除".to_owned(),
+                            hint: Some("Delete"),
+                            checked: None,
+                            destructive: true,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.delete_transcript_row(row_id, tx);
+                    }),
+                );
+            ("行の操作", "transcript-row-menu", items)
+        }
+        PopupKind::RowSpeaker { row } => {
+            let row_id = *row;
+            let current = s.edited.row(row_id).map(|row| row.speaker.clone());
+            let mut items = col().w_full().gap(1.0);
+            for info in s.edited.known_speakers() {
+                let checked = matches!(
+                    &current,
+                    Some(RowSpeaker::Single(number)) if *number == info.id.value()
+                );
+                let id = info.id;
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: format!("row-speaker-option-{}", id.value()),
+                            label: info.name.clone(),
+                            hint: None,
+                            checked: Some(checked),
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: true,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.set_row_speaker_choice(row_id, SpeakerChoice::Single(id), tx);
+                    }),
+                );
+            }
+            let unknown_checked = matches!(&current, Some(RowSpeaker::Unknown));
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "row-speaker-option-unknown".to_owned(),
+                        label: "不明".to_owned(),
+                        hint: None,
+                        checked: Some(unknown_checked),
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: true,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.set_row_speaker_choice(row_id, SpeakerChoice::Unknown, tx);
+                }),
+            );
+            if s.transcript_mode_is_plain() || matches!(&current, Some(RowSpeaker::Plain)) {
+                let plain_checked = matches!(&current, Some(RowSpeaker::Plain));
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-speaker-option-plain".to_owned(),
+                            label: "話者なし".to_owned(),
+                            hint: None,
+                            checked: Some(plain_checked),
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: true,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.set_row_speaker_choice(row_id, SpeakerChoice::Plain, tx);
+                    }),
+                );
+            }
+            items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "row-speaker-option-new".to_owned(),
+                        label: "新しい話者…".to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: true,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.popup_menu = None;
+                    state.open_new_speaker_dialog(row_id, tx);
+                }),
+            );
+            items = items.child(
+                menu_item_el(
+                    MenuItemSpec {
+                        key: "row-speaker-edit-names".to_owned(),
+                        label: "話者の名前を編集…".to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: false,
+                        autofocus: false,
+                        reserve_check: true,
+                    },
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.popup_menu = None;
+                    state.open_speakers_dialog(Some(row_widget_key(row_id)), tx);
+                }),
+            );
+            ("話者を変更", "row-speaker-menu", items)
         }
     };
     let panel = col()
-        .key(if sealed { "label-menu" } else { "row-menu" })
+        .key(panel_key)
         .role("menu")
         .label(title.to_owned())
         .focus_group()
@@ -771,8 +995,9 @@ impl UiState {
     }
 
     pub(crate) fn held_session(&self) -> Option<SessionId> {
-        self.popup_menu.as_ref().map(|menu| match &menu.kind {
-            PopupKind::Row { id } | PopupKind::Label { id } => id.clone(),
+        self.popup_menu.as_ref().and_then(|menu| match &menu.kind {
+            PopupKind::Row { id } | PopupKind::Label { id } => Some(id.clone()),
+            PopupKind::TranscriptRow { .. } | PopupKind::RowSpeaker { .. } => None,
         })
     }
 
@@ -854,6 +1079,7 @@ impl UiState {
         };
         let id = match menu.kind {
             PopupKind::Row { id } | PopupKind::Label { id } => id,
+            PopupKind::TranscriptRow { .. } | PopupKind::RowSpeaker { .. } => return,
         };
         self.popup_menu = Some(PopupMenuState {
             kind: PopupKind::Label { id: id.clone() },
@@ -882,15 +1108,21 @@ impl UiState {
 
     fn restore_menu_focus(&mut self, menu: &PopupMenuState, tx: &mut Tx) {
         let id = match &menu.kind {
-            PopupKind::Row { id } | PopupKind::Label { id } => id.clone(),
+            PopupKind::Row { id } | PopupKind::Label { id } => Some(id.clone()),
+            PopupKind::TranscriptRow { .. } | PopupKind::RowSpeaker { .. } => None,
         };
-        let shown = self.shelf_view_cached().shown.clone();
-        if shown.contains(&id) {
-            self.focus_session = Some(id.clone());
-            self.list_focus_active = true;
-            let key = sidebar::session_widget_key(&id);
-            tx.focus(key.clone(), true);
-            tx.scroll_into_view(key);
+        if let Some(id) = id {
+            let shown = self.shelf_view_cached().shown.clone();
+            if shown.contains(&id) {
+                self.focus_session = Some(id.clone());
+                self.list_focus_active = true;
+                let key = sidebar::session_widget_key(&id);
+                tx.focus(key.clone(), true);
+                tx.scroll_into_view(key);
+                return;
+            }
+        } else {
+            tx.focus(menu.opener.clone(), true);
             return;
         }
         if menu.opener == "strip-label-button" || menu.opener == "session-filter-trigger" {

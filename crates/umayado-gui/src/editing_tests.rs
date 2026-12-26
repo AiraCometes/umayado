@@ -1,0 +1,1252 @@
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use rune::{Ime, Key, KeyEvent, Mods, Runtime, SaveFileChoice};
+use sha2::{Digest, Sha256};
+use umayado_core::speakers::Turn;
+use umayado_ui_model::edit::InsertedRowId;
+use umayado_ui_model::protocol::WorkerEvent;
+
+use super::*;
+
+struct TestHost;
+
+impl WorkerHost for TestHost {
+    fn spawn(&mut self, _job_id: JobId, _spec: JobSpec, _sink: WorkerSink) {}
+    fn send(&mut self, _job: JobId, _stop: Stop) {}
+    fn kill(&mut self, _job: JobId) {}
+    fn forget(&mut self, _job: JobId) {}
+}
+
+struct JournalFixture {
+    nonce: [u8; 16],
+    bytes: Vec<u8>,
+}
+
+impl JournalFixture {
+    fn new() -> Self {
+        let nonce = [0x5a_u8; 16];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"UMAYADO1");
+        bytes.extend_from_slice(&[0x33_u8; 32]);
+        bytes.extend_from_slice(&nonce);
+        let checksum = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&checksum);
+        Self { nonce, bytes }
+    }
+
+    fn region(&mut self, ordinal: u64, start: u64, end: u64, text: &str) {
+        let mut body = Vec::new();
+        for number in [ordinal, start, end, end] {
+            body.extend_from_slice(&number.to_le_bytes());
+        }
+        body.extend_from_slice(&[0_u8; 32]);
+        body.extend_from_slice(text.as_bytes());
+        let len = u32::try_from(text.len()).unwrap();
+        self.bytes.extend_from_slice(&len.to_le_bytes());
+        self.bytes.extend_from_slice(&(!len).to_le_bytes());
+        self.bytes.extend_from_slice(&body);
+        let mut hash = Sha256::new();
+        hash.update(self.nonce);
+        hash.update(&body);
+        self.bytes.extend_from_slice(&hash.finalize());
+    }
+
+    fn turns(&mut self, turns: &[(u64, u64, u32)]) {
+        let mut body = Vec::new();
+        for (index, &(start, end, speaker)) in turns.iter().enumerate() {
+            let ordinal = u64::try_from(index).unwrap();
+            body.extend_from_slice(&ordinal.to_le_bytes());
+            body.extend_from_slice(&start.to_le_bytes());
+            body.extend_from_slice(&end.to_le_bytes());
+            body.extend_from_slice(&speaker.to_le_bytes());
+        }
+        let len = u32::try_from(body.len()).unwrap();
+        let tag = 0xA5A5_A5A5_u32;
+        self.bytes.extend_from_slice(&len.to_le_bytes());
+        self.bytes.extend_from_slice(&((!len) ^ tag).to_le_bytes());
+        self.bytes.extend_from_slice(&body);
+        let mut hash = Sha256::new();
+        hash.update(self.nonce);
+        hash.update(tag.to_le_bytes());
+        hash.update(&body);
+        self.bytes.extend_from_slice(&hash.finalize());
+    }
+
+    fn ending(&mut self, lines: u64, length: u64) {
+        let mut body = vec![0xff_u8; 8];
+        for number in [lines, length, 0] {
+            body.extend_from_slice(&number.to_le_bytes());
+        }
+        body.push(0);
+        body.extend_from_slice(&0_u64.to_le_bytes());
+        body.extend_from_slice(&0_u64.to_le_bytes());
+        let mut hash = Sha256::new();
+        hash.update(self.nonce);
+        hash.update(&body);
+        self.bytes.extend_from_slice(&body);
+        self.bytes.extend_from_slice(&hash.finalize());
+    }
+
+    fn write(&self, path: &Path) {
+        fs::write(path, &self.bytes).unwrap();
+    }
+}
+
+fn span(start: u64, end: u64) -> Span {
+    Span::new(SamplePos::new(start), SamplePos::new(end)).unwrap()
+}
+
+fn write_audio(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, b"audio").unwrap();
+    path
+}
+
+fn models(diarized: bool) -> (ModelSelection, RunModels) {
+    let path = |name: &str| JobPath::from(name.to_owned());
+    let diarization = diarized.then(|| ModelChoice::File(path("diar.gguf")));
+    (
+        ModelSelection {
+            asr: ModelChoice::File(path("asr.gguf")),
+            vad: ModelChoice::File(path("vad.gguf")),
+            diarization,
+        },
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: diarized.then(|| "diar".to_owned()),
+        },
+    )
+}
+
+fn diarized_fixture(root: &Path, dir: &Path, name: &str, edited: u64) -> SessionId {
+    let library = umayado_sessions::Library::open(root).unwrap();
+    let recording = write_audio(dir, &format!("{name}.wav"));
+    let output = dir.join(format!("{name}.txt"));
+    let (selection, model_ids) = models(true);
+    let mut session = Session::new(
+        recording.to_string_lossy().into_owned(),
+        output.to_string_lossy().into_owned(),
+        selection,
+        model_ids,
+        LabelId::new(1),
+        edited,
+    );
+    session.edited = edited;
+    session.length = Some(SamplePos::new(48_000));
+    session.status = SessionStatus::Done {
+        lines: 3,
+        length: SamplePos::new(48_000),
+        skipped: None,
+    };
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "最初の発言");
+    fixture.region(1, 16_000, 32_000, "次の発言");
+    fixture.region(2, 32_000, 48_000, "重なった発言");
+    fixture.turns(&[
+        (0, 16_000, 1),
+        (16_000, 32_000, 2),
+        (32_000, 48_000, 1),
+        (32_000, 48_000, 2),
+    ]);
+    fixture.ending(3, 48_000);
+    fixture.write(&library.journal_path(&id));
+    id
+}
+
+fn plain_fixture(root: &Path, dir: &Path, name: &str, edited: u64) -> SessionId {
+    let library = umayado_sessions::Library::open(root).unwrap();
+    let recording = write_audio(dir, &format!("{name}.wav"));
+    let output = dir.join(format!("{name}.txt"));
+    let (selection, model_ids) = models(false);
+    let mut session = Session::new(
+        recording.to_string_lossy().into_owned(),
+        output.to_string_lossy().into_owned(),
+        selection,
+        model_ids,
+        LabelId::new(1),
+        edited,
+    );
+    session.edited = edited;
+    session.length = Some(SamplePos::new(48_000));
+    session.status = SessionStatus::Done {
+        lines: 3,
+        length: SamplePos::new(48_000),
+        skipped: None,
+    };
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "最初の発言");
+    fixture.region(1, 16_000, 32_000, "次の発言");
+    fixture.region(2, 32_000, 48_000, "重なった発言");
+    fixture.ending(3, 48_000);
+    fixture.write(&library.journal_path(&id));
+    id
+}
+
+fn make_state(root: &Path) -> UiState {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    UiState::with_sessions(
+        handle,
+        Box::new(TestHost),
+        None,
+        false,
+        None,
+        SessionsOrigin::At(root.to_path_buf()),
+    )
+}
+
+fn settle(runtime: &mut Runtime<UiState>, frames: usize) {
+    for _ in 0..frames {
+        runtime.frame(1.0 / 60.0);
+    }
+}
+
+fn open_runtime(root: &Path, id: &SessionId) -> (Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
+    let mut state = make_state(root);
+    let fake = state.enable_fake_audio();
+    state.open_session(id);
+    let mut runtime = Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    runtime.poll = Some(poll);
+    runtime.on_key = Some(on_key);
+    settle(&mut runtime, 4);
+    runtime.update(|_, tx| tx.blur());
+    settle(&mut runtime, 2);
+    (runtime, fake)
+}
+
+fn element(runtime: &Runtime<UiState>, key: &str) -> Option<rune::ElementInfo> {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+}
+
+fn focused_key(runtime: &Runtime<UiState>) -> Option<String> {
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .and_then(|element| element.key)
+}
+
+fn press(runtime: &mut Runtime<UiState>, key: Key, mods: Mods) {
+    runtime.key(KeyEvent { key, mods });
+    settle(runtime, 4);
+}
+
+fn press_plain(runtime: &mut Runtime<UiState>, key: Key) {
+    press(runtime, key, Mods::default());
+}
+
+fn click(runtime: &mut Runtime<UiState>, key: &str) {
+    runtime.click(key);
+    settle(runtime, 4);
+}
+
+fn secondary_click(runtime: &mut Runtime<UiState>, key: &str) {
+    let rect = element(runtime, key).expect("element to right click").rect;
+    let x = rect[0] + rect[2] * 0.5;
+    let y = rect[1] + rect[3] * 0.5;
+    runtime.pointer_move(x, y);
+    runtime.secondary_down(x, y);
+    runtime.secondary_up(x, y);
+    settle(runtime, 4);
+}
+
+fn row_key(region: usize) -> RowId {
+    RowId::Recognised(RowKey { region, line: 0 })
+}
+
+fn edit_row_text(runtime: &mut Runtime<UiState>, text: &str) {
+    runtime.update(|state, _| {
+        if let Some(edit) = state.row_edit.as_mut() {
+            edit.edit.replace_text(text);
+        }
+    });
+}
+
+fn row_texts(runtime: &Runtime<UiState>) -> Vec<String> {
+    runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .map(|row| row.text.clone())
+        .collect()
+}
+
+fn send_event(runtime: &mut Runtime<UiState>, job: JobId, event: WorkerEvent) {
+    runtime.update(move |state, _| state.worker_event(job, event));
+    settle(runtime, 3);
+}
+
+fn region_event(start: u64, end: u64, text: &str) -> WorkerEvent {
+    WorkerEvent::RegionHeard(umayado_ui_model::projection::HeardRegion {
+        span: span(start, end),
+        heard: umayado_core::speakers::Recognition::from(text.to_owned()),
+    })
+}
+
+fn turns_event(turns: &[(u64, u64, u32)], watermark: u64) -> WorkerEvent {
+    WorkerEvent::TurnsSettled(umayado_ui_model::projection::SettledTurns {
+        turns: turns
+            .iter()
+            .map(|&(start, end, speaker)| Turn {
+                span: span(start, end),
+                speaker,
+            })
+            .collect(),
+        watermark: SamplePos::new(watermark),
+    })
+}
+
+fn running_state(
+    root: &Path,
+    dir: &Path,
+) -> (
+    Runtime<UiState>,
+    JobId,
+    Rc<RefCell<FakeAudioState>>,
+    SessionId,
+) {
+    let audio = write_audio(dir, "録音.wav");
+    let mut state = make_state(root);
+    let fake = state.enable_fake_audio();
+    state.install_demo_models(demo_data::demo_catalog());
+    let (_selection, model_ids) = state.ready_selection().expect("demo models");
+    state.remember_models(&model_ids);
+    state.pick_file(audio);
+    state.start_job();
+    let id = state
+        .open_session_id()
+        .cloned()
+        .expect("open running session");
+    let job = state
+        .jobs
+        .running()
+        .iter()
+        .find(|job| job.session == id)
+        .map(|job| job.id)
+        .expect("running job");
+    let mut runtime = Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    runtime.poll = Some(poll);
+    runtime.on_key = Some(on_key);
+    settle(&mut runtime, 4);
+    (runtime, job, fake, id)
+}
+
+#[test]
+fn session_rename_via_header_guards_ime_rejects_empty_and_persists() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    click(&mut runtime, "header-title-button");
+    assert!(element(&runtime, "session-name-input").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("session-name-input"));
+    runtime.update(|state, _| {
+        if let Some(rename) = state.header_rename.as_mut() {
+            rename.edit.replace_text("入力中の名前");
+        }
+    });
+    runtime.ime(Ime::Preedit(
+        "へんかん".to_owned(),
+        Some((0, 12)),
+        Vec::new(),
+    ));
+    settle(&mut runtime, 2);
+    assert!(
+        runtime
+            .state
+            .header_rename
+            .as_ref()
+            .is_some_and(|rename| rename.edit.is_composing())
+    );
+    press_plain(&mut runtime, Key::Enter);
+    assert_eq!(
+        runtime
+            .state
+            .saved_session(&id)
+            .map(|session| session.name.as_str()),
+        Some("会議"),
+        "IME confirm committed the header rename"
+    );
+    assert!(element(&runtime, "session-name-input").is_some());
+    runtime.ime(Ime::Preedit(String::new(), None, Vec::new()));
+    settle(&mut runtime, 2);
+
+    runtime.update(|state, _| {
+        if let Some(rename) = state.header_rename.as_mut() {
+            rename.edit.replace_text("");
+        }
+    });
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "session-name-error").is_some());
+    assert!(element(&runtime, "session-name-input").is_some());
+    assert_eq!(
+        runtime
+            .state
+            .saved_session(&id)
+            .map(|session| session.name.as_str()),
+        Some("会議")
+    );
+
+    runtime.update(|state, _| {
+        if let Some(rename) = state.header_rename.as_mut() {
+            rename.edit.replace_text("月曜の打ち合わせ");
+        }
+    });
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "session-name-input").is_none());
+    assert_eq!(
+        runtime
+            .state
+            .saved_session(&id)
+            .map(|session| session.name.as_str()),
+        Some("月曜の打ち合わせ")
+    );
+    let saved = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load(&id)
+        .unwrap();
+    assert_eq!(saved.name, "月曜の打ち合わせ");
+
+    let mut reopened = open_runtime(&root, &id).0;
+    assert_eq!(
+        element(&reopened, "file-name").and_then(|element| element.text),
+        Some("月曜の打ち合わせ".to_owned())
+    );
+    assert_eq!(reopened.state.edited.rows().len(), 3);
+
+    secondary_click(&mut reopened, &sidebar::session_widget_key(&id));
+    assert!(element(&reopened, "row-menu").is_some());
+    click(&mut reopened, "row-menu-rename");
+    assert!(element(&reopened, "rename-session-dialog").is_some());
+    assert_eq!(
+        focused_key(&reopened).as_deref(),
+        Some("rename-session-input")
+    );
+    reopened.update(|state, _| state.rename_session_edit.replace_text("一覧から変更"));
+    press_plain(&mut reopened, Key::Enter);
+    assert!(element(&reopened, "rename-session-dialog").is_none());
+    assert_eq!(
+        reopened
+            .state
+            .saved_session(&id)
+            .map(|session| session.name.as_str()),
+        Some("一覧から変更")
+    );
+    let saved = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load(&id)
+        .unwrap();
+    assert_eq!(saved.name, "一覧から変更");
+}
+
+#[test]
+fn sidebar_row_f2_and_empty_dialog_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    let row_key = sidebar::session_widget_key(&id);
+    runtime.update(|_, tx| tx.focus(row_key.clone(), true));
+    settle(&mut runtime, 3);
+    press_plain(&mut runtime, Key::Function(2));
+    assert!(element(&runtime, "rename-session-dialog").is_some());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("rename-session-input")
+    );
+    runtime.update(|state, _| state.rename_session_edit.replace_text(""));
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "rename-session-error").is_some());
+    assert!(element(&runtime, "rename-session-dialog").is_some());
+    assert_eq!(
+        runtime
+            .state
+            .saved_session(&id)
+            .map(|session| session.name.as_str()),
+        Some("会議")
+    );
+    runtime.update(|state, _| state.rename_session_edit.replace_text("F2で変更"));
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "rename-session-dialog").is_none());
+    assert_eq!(
+        runtime
+            .state
+            .saved_session(&id)
+            .map(|session| session.name.as_str()),
+        Some("F2で変更")
+    );
+}
+
+#[test]
+fn row_body_edit_while_running_survives_ime_and_live_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (mut runtime, job, _fake, id) = running_state(&root, temp.path());
+    send_event(&mut runtime, job, region_event(0, 16_000, "最初の行"));
+    assert!(running_job_visible(&runtime));
+    let rows = runtime.state.edited.rows();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().any(|row| row.provisional));
+    let before = rows.len();
+
+    runtime.update(|state, _| state.selected = Some(row_key(0)));
+    press_plain(&mut runtime, Key::Function(2));
+    assert!(runtime.state.row_edit.is_some());
+    assert!(element(&runtime, "row-body-edit").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+
+    runtime.ime(Ime::Preedit(
+        "にほんごにゅうりょく".to_owned(),
+        Some((0, 42)),
+        Vec::new(),
+    ));
+    settle(&mut runtime, 2);
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    press_plain(&mut runtime, Key::Enter);
+    press_plain(&mut runtime, Key::Escape);
+    assert!(runtime.state.row_edit.is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+    assert_eq!(row_texts(&runtime)[0], "最初の行");
+    runtime.ime(Ime::Commit("確定".to_owned()));
+    settle(&mut runtime, 2);
+
+    edit_row_text(&mut runtime, "直した本文");
+    send_event(&mut runtime, job, region_event(16_000, 32_000, "次の行"));
+    send_event(
+        &mut runtime,
+        job,
+        turns_event(&[(0, 16_000, 1), (16_000, 32_000, 2)], 32_000),
+    );
+    assert_eq!(runtime.state.edited.rows().len(), before + 1);
+    assert!(runtime.state.row_edit.is_some());
+    assert_eq!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .map(|edit| edit.edit.text.clone()),
+        Some("直した本文".to_owned())
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+
+    press_plain(&mut runtime, Key::Enter);
+    assert!(runtime.state.row_edit.is_none());
+    assert_eq!(row_texts(&runtime)[0], "直した本文");
+    let loaded = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load_edits(&id)
+        .unwrap();
+    assert_eq!(loaded.history.active_ops().len(), 1);
+    assert!(matches!(
+        loaded.history.active_ops()[0],
+        EditOp::SetRowText { .. }
+    ));
+    runtime.update(|state, _| {
+        state.worker_exited(job, Some(1));
+    });
+    settle(&mut runtime, 2);
+}
+
+fn running_job_visible(runtime: &Runtime<UiState>) -> bool {
+    runtime
+        .state
+        .jobs
+        .running()
+        .iter()
+        .any(|job| job.session == *runtime.state.open_session_id().unwrap())
+}
+
+#[test]
+fn row_body_edit_cancel_and_blur_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    secondary_click(&mut runtime, "row-0-0");
+    assert!(element(&runtime, "transcript-row-menu").is_some());
+    click(&mut runtime, "transcript-menu-edit");
+    assert!(runtime.state.row_edit.is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+    edit_row_text(&mut runtime, "破棄する本文");
+    press_plain(&mut runtime, Key::Escape);
+    assert!(runtime.state.row_edit.is_none());
+    assert_eq!(row_texts(&runtime)[0], "最初の発言");
+    assert!(runtime.state.edits.is_empty());
+
+    runtime.update(|state, _| state.selected = Some(row_key(0)));
+    press_plain(&mut runtime, Key::Text("e".to_owned()));
+    assert!(runtime.state.row_edit.is_some());
+    edit_row_text(&mut runtime, "フォーカスで確定");
+    runtime.update(|_, tx| tx.focus("export-txt", true));
+    settle(&mut runtime, 4);
+    assert!(runtime.state.row_edit.is_none());
+    assert_eq!(row_texts(&runtime)[0], "フォーカスで確定");
+    assert_eq!(runtime.state.edits.active_ops().len(), 1);
+}
+
+#[test]
+fn ordinary_keys_type_only_and_alt_keys_play_while_editing_and_composing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, fake) = open_runtime(&root, &id);
+
+    runtime.update(|state, _| state.selected = Some(row_key(1)));
+    press_plain(&mut runtime, Key::Function(2));
+    assert!(runtime.state.row_edit.is_some());
+    let preset_before = runtime.state.settings.view.preset;
+    let selected_before = runtime.state.selected;
+    let rows_before = runtime.state.edited.rows().len();
+    let text_before = runtime
+        .state
+        .row_edit
+        .as_ref()
+        .map(|edit| edit.edit.text.clone())
+        .unwrap();
+    for key in [
+        Key::Text("p".to_owned()),
+        Key::Text("j".to_owned()),
+        Key::Text("k".to_owned()),
+        Key::Text(" ".to_owned()),
+        Key::Text("1".to_owned()),
+        Key::Text("2".to_owned()),
+        Key::Text("3".to_owned()),
+        Key::Text("f".to_owned()),
+        Key::Delete,
+    ] {
+        press_plain(&mut runtime, key);
+    }
+    assert!(!runtime.state.listening.is_playing());
+    assert_eq!(runtime.state.settings.view.preset, preset_before);
+    assert_eq!(runtime.state.selected, selected_before);
+    assert_eq!(runtime.state.edited.rows().len(), rows_before);
+    assert!(runtime.state.row_edit.is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+    assert_ne!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .map(|edit| edit.edit.text.clone()),
+        Some(text_before)
+    );
+
+    runtime.ime(Ime::Preedit("かな".to_owned(), Some((0, 6)), Vec::new()));
+    settle(&mut runtime, 2);
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(runtime.state.listening.is_playing());
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(!runtime.state.listening.is_playing());
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Up, Mods::ALT);
+    assert!(runtime.state.listening.is_playing());
+    let commands = fake.borrow().commands.clone();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Play))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Seek(_)))
+    );
+    assert_eq!(
+        runtime.state.selected,
+        Some(row_key(1)),
+        "Alt+Up did not play from the edited row"
+    );
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+
+    fake.borrow_mut().clock = seek_time(SamplePos::new(10 * u64::from(RATE)), 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 2);
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Right, Mods::ALT);
+    let after_right = fake.borrow().commands.clone();
+    assert!(after_right.iter().any(|command| match command {
+        AudioCommand::Seek(time) => {
+            time.0 == seek_time(SamplePos::new(15 * u64::from(RATE)), 0, ClockOffset(0)).0
+        }
+        _ => false,
+    }));
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Left, Mods::ALT);
+    let after_left = fake.borrow().commands.clone();
+    assert!(after_left.iter().any(|command| match command {
+        AudioCommand::Seek(time) => {
+            time.0 == seek_time(SamplePos::new(10 * u64::from(RATE)), 0, ClockOffset(0)).0
+        }
+        _ => false,
+    }));
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+}
+
+#[test]
+fn speaker_rename_updates_all_rows_filter_and_txt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .format_speaker(&RowSpeaker::Overlap(vec![1, 2])),
+        "重複: 話者1, 話者2"
+    );
+
+    click(&mut runtime, "filter-trigger");
+    assert!(element(&runtime, "filter-list").is_some());
+    click(&mut runtime, "filter-edit-speakers");
+    assert!(element(&runtime, "speaker-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("speaker-input-1"));
+    runtime.update(|state, _| {
+        state
+            .speaker_edit_mut(SpeakerId::new(1).unwrap())
+            .unwrap()
+            .replace_text("");
+    });
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "speaker-error-1").is_some());
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .speaker_name(SpeakerId::new(1).unwrap()),
+        "話者1"
+    );
+
+    runtime.update(|state, _| {
+        state
+            .speaker_edit_mut(SpeakerId::new(1).unwrap())
+            .unwrap()
+            .replace_text("田中");
+    });
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "speaker-error-1").is_none());
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .speaker_name(SpeakerId::new(1).unwrap()),
+        "田中"
+    );
+    assert_eq!(
+        element(&runtime, "row-speaker-row-0-0").and_then(|element| element.text),
+        Some("田中".to_owned())
+    );
+    assert_eq!(
+        element(&runtime, "row-speaker-row-2-0").and_then(|element| element.text),
+        Some("重複: 田中, 話者2".to_owned())
+    );
+    click(&mut runtime, "speaker-dialog-close");
+    assert!(element(&runtime, "speaker-dialog").is_none());
+
+    click(&mut runtime, "filter-trigger");
+    assert_eq!(
+        element(&runtime, "filter-option-speaker-1").and_then(|element| element.label),
+        Some("田中".to_owned())
+    );
+    runtime_press_escape(&mut runtime);
+
+    click(&mut runtime, "export-txt");
+    let session = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load(&id)
+        .unwrap();
+    let txt = fs::read_to_string(session.output).unwrap();
+    assert!(txt.contains("[田中] 最初の発言"));
+    assert!(txt.contains("[重複: 田中, 話者2] 重なった発言"));
+    assert!(!txt.contains("話者1"));
+}
+
+fn runtime_press_escape(runtime: &mut Runtime<UiState>) {
+    press_plain(runtime, Key::Escape);
+}
+
+#[test]
+fn per_row_speaker_change_new_speaker_and_row_delete_update_view_and_txt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    click(&mut runtime, "row-speaker-row-0-0");
+    assert!(element(&runtime, "row-speaker-menu").is_some());
+    assert_eq!(
+        element(&runtime, "row-speaker-option-1").and_then(|element| element.label),
+        Some("話者1".to_owned())
+    );
+    click(&mut runtime, "row-speaker-option-2");
+    assert!(element(&runtime, "row-speaker-menu").is_none());
+    assert_eq!(
+        element(&runtime, "row-speaker-row-0-0").and_then(|element| element.text),
+        Some("話者2".to_owned())
+    );
+
+    click(&mut runtime, "row-speaker-row-1-0");
+    click(&mut runtime, "row-speaker-option-unknown");
+    assert_eq!(
+        element(&runtime, "row-speaker-row-1-0").and_then(|element| element.text),
+        Some("不明".to_owned())
+    );
+
+    click(&mut runtime, "row-speaker-row-0-0");
+    click(&mut runtime, "row-speaker-option-new");
+    assert!(element(&runtime, "new-speaker-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("new-speaker-input"));
+    runtime.update(|state, _| state.new_speaker_edit.replace_text("佐藤"));
+    click(&mut runtime, "new-speaker-confirm");
+    assert!(element(&runtime, "new-speaker-dialog").is_none());
+    assert_eq!(
+        element(&runtime, "row-speaker-row-0-0").and_then(|element| element.text),
+        Some("佐藤".to_owned())
+    );
+    assert!(
+        runtime
+            .state
+            .edited
+            .known_speakers()
+            .iter()
+            .any(|info| info.name == "佐藤" && info.id.value() == 3)
+    );
+
+    secondary_click(&mut runtime, "row-2-0");
+    assert!(element(&runtime, "transcript-row-menu").is_some());
+    click(&mut runtime, "transcript-menu-delete");
+    assert!(element(&runtime, "row-2-0").is_none());
+    assert_eq!(runtime.state.edited.rows().len(), 2);
+
+    click(&mut runtime, "export-txt");
+    let session = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load(&id)
+        .unwrap();
+    let txt = fs::read_to_string(session.output).unwrap();
+    assert!(txt.contains("[佐藤] 最初の発言"));
+    assert!(txt.contains("[不明] 次の発言"));
+    assert!(!txt.contains("重なった発言"));
+}
+
+#[test]
+fn row_delete_key_deletes_selected_row_and_plain_mode_offers_no_speaker() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = plain_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    runtime.update(|state, _| state.selected = Some(row_key(0)));
+    press_plain(&mut runtime, Key::Delete);
+    assert!(runtime.state.edited.row(row_key(0)).is_none());
+    assert_eq!(runtime.state.edited.rows().len(), 2);
+
+    secondary_click(&mut runtime, "row-1-0");
+    click(&mut runtime, "transcript-menu-speaker");
+    assert!(element(&runtime, "row-speaker-menu").is_some());
+    assert!(element(&runtime, "row-speaker-option-plain").is_some());
+    assert!(element(&runtime, "row-speaker-option-unknown").is_some());
+}
+
+#[test]
+fn undo_redo_cover_all_ops_and_survive_crash_without_window_close() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    runtime.update(|state, _| state.selected = Some(row_key(0)));
+    press_plain(&mut runtime, Key::Function(2));
+    edit_row_text(&mut runtime, "本文を直した");
+    press_plain(&mut runtime, Key::Enter);
+    assert_eq!(row_texts(&runtime)[0], "本文を直した");
+
+    runtime.update(|state, tx| {
+        state.set_row_speaker_choice(row_key(1), SpeakerChoice::Unknown, tx);
+    });
+    settle(&mut runtime, 2);
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(row_key(1))
+            .map(|row| row.speaker.clone()),
+        Some(RowSpeaker::Unknown)
+    );
+
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::RenameSpeaker {
+            speaker: SpeakerId::new(1).unwrap(),
+            name: Some("話し手".to_owned()),
+        });
+    });
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::CreateSpeakerForRow {
+            row: row_key(2),
+            speaker: SpeakerId::new(3).unwrap(),
+            name: "新人".to_owned(),
+        });
+    });
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::InsertRow {
+            id: InsertedRowId::new(1),
+            after: Some(row_key(0)),
+            span: span(1000, 2000),
+            speaker: SpeakerChoice::Single(SpeakerId::new(1).unwrap()),
+            text: "挿入した行".to_owned(),
+        });
+    });
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::DeleteRow { row: row_key(0) });
+    });
+    settle(&mut runtime, 2);
+    assert_eq!(runtime.state.edited.rows().len(), 3);
+    assert!(runtime.state.edited.row(row_key(0)).is_none());
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(RowId::Inserted(InsertedRowId::new(1)))
+            .map(|row| row.text.clone()),
+        Some("挿入した行".to_owned())
+    );
+    let stored = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load_edits(&id)
+        .unwrap();
+    assert_eq!(stored.history.active_ops().len(), 6);
+
+    press(&mut runtime, Key::Command('z'), Mods::CMD | Mods::CTRL);
+    assert!(runtime.state.edited.row(row_key(0)).is_some());
+    assert_eq!(
+        umayado_sessions::Library::open(&root)
+            .unwrap()
+            .load_edits(&id)
+            .unwrap()
+            .history
+            .cursor(),
+        5
+    );
+    click(&mut runtime, "edit-undo");
+    assert!(
+        runtime
+            .state
+            .edited
+            .row(RowId::Inserted(InsertedRowId::new(1)))
+            .is_none()
+    );
+    click(&mut runtime, "edit-redo");
+    assert!(
+        runtime
+            .state
+            .edited
+            .row(RowId::Inserted(InsertedRowId::new(1)))
+            .is_some()
+    );
+    press(&mut runtime, Key::Command('y'), Mods::CMD | Mods::CTRL);
+    assert!(runtime.state.edited.row(row_key(0)).is_none());
+    click(&mut runtime, "edit-undo");
+    assert!(runtime.state.edited.row(row_key(0)).is_some());
+    press(
+        &mut runtime,
+        Key::Command('z'),
+        Mods::CMD | Mods::CTRL | Mods::SHIFT,
+    );
+    assert!(runtime.state.edited.row(row_key(0)).is_none());
+    assert_eq!(
+        umayado_sessions::Library::open(&root)
+            .unwrap()
+            .load_edits(&id)
+            .unwrap()
+            .history
+            .cursor(),
+        6
+    );
+
+    let cursor_before_crash = runtime.state.edits.cursor();
+    let ops_before_crash = runtime.state.edits.ops().to_vec();
+    drop(runtime);
+    let (reopened, _fake) = open_runtime(&root, &id);
+    assert_eq!(reopened.state.edits.cursor(), cursor_before_crash);
+    assert_eq!(reopened.state.edits.ops(), ops_before_crash.as_slice());
+    assert!(reopened.state.edited.row(row_key(0)).is_none());
+    assert_eq!(
+        row_texts(&reopened),
+        ["挿入した行", "次の発言", "重なった発言"]
+    );
+    assert_eq!(
+        reopened
+            .state
+            .edited
+            .row(row_key(1))
+            .map(|row| row.speaker.clone()),
+        Some(RowSpeaker::Unknown)
+    );
+    assert_eq!(
+        reopened.state.edited.format_speaker(&RowSpeaker::Single(3)),
+        "新人"
+    );
+}
+
+#[test]
+fn damaged_edits_notice_recovers_readable_ops_and_quarantines_on_next_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let library = umayado_sessions::Library::open(&root).unwrap();
+    let mut history = EditHistory::new();
+    history.push(EditOp::SetRowText {
+        row: row_key(0),
+        text: "読める修正".to_owned(),
+    });
+    let damaged = format!("{}op|set_text|r:9:9|壊れた行|crc=0000\n", history.encode());
+    fs::write(library.edits_path(&id), damaged.as_bytes()).unwrap();
+
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    assert!(element(&runtime, "strip-notice").is_some());
+    assert_eq!(row_texts(&runtime)[0], "読める修正");
+    assert!(runtime.state.edits_damaged_notice.is_some());
+    assert!(runtime.state.edits_quarantine_pending);
+
+    click(&mut runtime, "edit-undo");
+    click(&mut runtime, "edit-redo");
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::DeleteRow { row: row_key(2) });
+    });
+    settle(&mut runtime, 2);
+    assert!(!runtime.state.edits_quarantine_pending);
+    let damaged_path = library.edits_path(&id).with_file_name("edits.damaged-1");
+    assert!(damaged_path.exists(), "damaged edits were not quarantined");
+    assert_eq!(fs::read(&damaged_path).unwrap(), damaged.as_bytes());
+    let loaded = library.load_edits(&id).unwrap();
+    assert_eq!(loaded.status, EditsStatus::Clean);
+    assert_eq!(loaded.history.active_ops().len(), 2);
+    assert!(element(&runtime, "strip-notice").is_some());
+    click(&mut runtime, "notice-dismiss");
+    assert!(element(&runtime, "strip-notice").is_none());
+}
+
+#[test]
+fn txt_export_clears_stale_and_conflicts_never_overwrite_silently() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "会議", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    let output = PathBuf::from(
+        runtime
+            .state
+            .saved_session(&id)
+            .expect("session")
+            .output
+            .clone(),
+    );
+
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::SetRowText {
+            row: row_key(0),
+            text: "編集後の本文".to_owned(),
+        });
+    });
+    settle(&mut runtime, 2);
+    assert!(element(&runtime, "txt-stale").is_some());
+    assert!(
+        runtime
+            .state
+            .saved_session(&id)
+            .is_some_and(|session| session.txt_stale)
+    );
+
+    click(&mut runtime, "export-txt");
+    let expected = runtime.state.edited.render_txt();
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert!(!runtime.state.saved_session(&id).unwrap().txt_stale);
+    assert!(
+        runtime
+            .state
+            .saved_session(&id)
+            .unwrap()
+            .txt_sha256
+            .is_some()
+    );
+    assert!(element(&runtime, "txt-stale").is_none());
+
+    fs::write(&output, "外で直した内容\n").unwrap();
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::SetRowText {
+            row: row_key(0),
+            text: "二度目の編集".to_owned(),
+        });
+    });
+    settle(&mut runtime, 2);
+    click(&mut runtime, "export-txt");
+    assert!(element(&runtime, "export-conflict-dialog").is_some());
+    assert!(element(&runtime, "export-conflict-cancel").is_some());
+    assert_eq!(fs::read_to_string(&output).unwrap(), "外で直した内容\n");
+    click(&mut runtime, "export-conflict-cancel");
+    assert!(element(&runtime, "export-conflict-dialog").is_none());
+    assert_eq!(fs::read_to_string(&output).unwrap(), "外で直した内容\n");
+
+    click(&mut runtime, "export-txt");
+    assert!(element(&runtime, "export-conflict-dialog").is_some());
+    let expected_after = runtime.state.edited.render_txt();
+    click(&mut runtime, "export-conflict-save-as");
+    let (kind, options) = runtime.file_dialog().expect("save dialog");
+    assert_eq!(kind, rune::FileDialogKind::Save);
+    assert_eq!(options.directory.as_deref(), output.parent());
+    let suggested = options.file_name.clone().expect("suggested name");
+    assert!(suggested.ends_with(".txt"));
+    assert_ne!(suggested, "会議.txt");
+    let alternate = temp.path().join(&suggested);
+    runtime
+        .resolve_save_file_dialog(Some(SaveFileChoice {
+            path: alternate.clone(),
+            filter_index: None,
+        }))
+        .unwrap();
+    settle(&mut runtime, 4);
+    assert!(element(&runtime, "export-conflict-dialog").is_none());
+    assert_eq!(fs::read_to_string(&alternate).unwrap(), expected_after);
+    assert_eq!(
+        runtime
+            .state
+            .saved_session(&id)
+            .map(|session| session.output.clone()),
+        Some(alternate.to_string_lossy().into_owned())
+    );
+    assert!(!runtime.state.saved_session(&id).unwrap().txt_stale);
+
+    fs::write(&alternate, "別名も外で変更\n").unwrap();
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::SetRowText {
+            row: row_key(1),
+            text: "三度目の編集".to_owned(),
+        });
+    });
+    settle(&mut runtime, 2);
+    click(&mut runtime, "export-txt");
+    assert!(element(&runtime, "export-conflict-dialog").is_some());
+    click(&mut runtime, "export-conflict-overwrite");
+    assert!(element(&runtime, "export-conflict-dialog").is_none());
+    let final_txt = fs::read_to_string(&alternate).unwrap();
+    assert!(final_txt.contains("三度目の編集"));
+    assert!(!runtime.state.saved_session(&id).unwrap().txt_stale);
+}
+
+#[test]
+fn mid_transcription_manual_export_then_finish_writes_final_edited_txt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (mut runtime, job, _fake, id) = running_state(&root, temp.path());
+    send_event(&mut runtime, job, region_event(0, 16_000, "途中の行"));
+    send_event(&mut runtime, job, region_event(16_000, 32_000, "続きの行"));
+    send_event(
+        &mut runtime,
+        job,
+        turns_event(&[(0, 16_000, 1), (16_000, 32_000, 1)], 32_000),
+    );
+    runtime.update(|state, _| {
+        state.apply_edit_op(EditOp::SetRowText {
+            row: row_key(0),
+            text: "途中で直した行".to_owned(),
+        });
+    });
+    settle(&mut runtime, 2);
+    click(&mut runtime, "export-txt");
+    let output = PathBuf::from(
+        runtime
+            .state
+            .saved_session(&id)
+            .expect("session")
+            .output
+            .clone(),
+    );
+    let partial = fs::read_to_string(&output).unwrap();
+    assert!(partial.contains("途中で直した行"));
+    assert!(!runtime.state.saved_session(&id).unwrap().txt_stale);
+
+    runtime.update(move |state, _| {
+        state.worker_event(
+            job,
+            WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            }),
+        );
+    });
+    settle(&mut runtime, 2);
+    runtime.update(move |state, _| state.worker_exited(job, Some(0)));
+    settle(&mut runtime, 4);
+    let session = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load(&id)
+        .unwrap();
+    assert!(matches!(session.status, SessionStatus::Done { .. }));
+    assert!(!session.txt_stale);
+    assert_eq!(runtime.state.transient_error, None);
+    let txt = fs::read_to_string(&output).unwrap();
+    assert!(txt.contains("途中で直した行"));
+    assert!(txt.contains("続きの行"));
+}

@@ -493,7 +493,7 @@ fn closing_saves_the_top_row_when_away_from_selection_and_reopening_restores_bot
     let selected_row = rows[shown[0]].id;
 
     runtime.update(|state, _| {
-        state.selected = Some(selected_row);
+        state.selected = Some(rid(selected_row));
         state.flush_sessions();
     });
     runtime.update(|state, tx| state.new_recording(tx));
@@ -511,7 +511,7 @@ fn closing_saves_the_top_row_when_away_from_selection_and_reopening_restores_bot
 
     runtime.update(|state, _| state.open_session(&id));
     settle(&mut runtime, 10);
-    assert_eq!(runtime.state.selected, Some(selected_row));
+    assert_eq!(runtime.state.selected, Some(rid(selected_row)));
     let (offset, _) = transcript_scroll(&runtime);
     assert!(offset > 20.0, "scroll place was not restored: {offset}");
     let rows = runtime.state.transcript().rows();
@@ -731,7 +731,7 @@ fn closing_saves_the_selected_row_alone_when_it_is_on_screen() {
     runtime.update(|_, tx| tx.scroll_to_y("transcript", 0.0));
     settle(&mut runtime, 6);
     let row = runtime.state.transcript().rows()[0].id;
-    runtime.update(|state, _| state.selected = Some(row));
+    runtime.update(|state, _| state.selected = Some(rid(row)));
     runtime.update(|state, tx| state.new_recording(tx));
     settle(&mut runtime, 4);
     runtime.update(|state, _| state.flush_sessions());
@@ -741,7 +741,7 @@ fn closing_saves_the_selected_row_alone_when_it_is_on_screen() {
 
     runtime.update(|state, _| state.open_session(&id));
     settle(&mut runtime, 8);
-    assert_eq!(runtime.state.selected, Some(row));
+    assert_eq!(runtime.state.selected, Some(rid(row)));
 }
 
 #[test]
@@ -1983,7 +1983,7 @@ fn row_menu_opens_from_more_button_right_click_and_keyboard_and_returns_focus_on
     assert!(!archive.disabled);
     assert!(element(&runtime, "row-menu-delete").is_some());
     runtime_press(&mut runtime, Key::Down, Mods::default());
-    assert_eq!(focused_key(&runtime).as_deref(), Some("row-menu-label"));
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-menu-rename"));
     runtime_press(&mut runtime, Key::Escape, Mods::default());
     settle(&mut runtime, 4);
     assert!(element(&runtime, "row-menu").is_none());

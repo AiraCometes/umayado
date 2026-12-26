@@ -16,6 +16,10 @@ use rune::{
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
+use umayado_sessions::{EditsStatus, ExportOutcome, ExportPolicy};
+use umayado_ui_model::edit::{
+    EditHistory, EditOp, EditedRow, EditedTranscript, RowId, SpeakerChoice, SpeakerId,
+};
 use umayado_ui_model::eta::ProgressSnapshot;
 use umayado_ui_model::jobs::{Failure, JobId, Jobs, Outcome, Phase, Standing, Stop, restore};
 use umayado_ui_model::layout::{
@@ -27,7 +31,7 @@ use umayado_ui_model::listen::{
 };
 use umayado_ui_model::live::{Change, Live, progress_of};
 use umayado_ui_model::projection::{
-    DisplayRow, Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
+    Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
 use umayado_ui_model::protocol::{JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection};
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name_from_recording};
@@ -38,7 +42,9 @@ use umayado_ui_model::setup::{
     Draft, Problem, compose_output_path, free_output_name, free_session_name, job_spec,
 };
 use umayado_ui_model::shelf::{LocalTime, RowEnd, Shelf, ShelfData, ShelfSession, ShelfView};
-use umayado_ui_model::shown::{SpeakerFilter, heard_row, shown_rows, speakers_present};
+use umayado_ui_model::shown::{
+    SpeakerFilter, edited_heard_row, edited_shown_rows, edited_speakers_present,
+};
 use umayado_ui_model::theme::{
     Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
@@ -52,6 +58,11 @@ use crate::settings_file;
 
 #[path = "dialogs.rs"]
 mod dialogs;
+#[path = "editing.rs"]
+mod editing;
+#[cfg(test)]
+#[path = "editing_tests.rs"]
+mod editing_tests;
 #[path = "fixtures.rs"]
 mod fixtures;
 #[path = "menus.rs"]
@@ -64,6 +75,7 @@ mod undo;
 mod work;
 
 use dialogs::{DialogKind, DialogState};
+use editing::{HeaderRename, RowBodyEdit};
 use menus::{MenuAnchor, PopupMenuState};
 use undo::UndoNote;
 
@@ -141,8 +153,8 @@ struct SidebarDrag {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingScroll {
-    Top(RowKey),
-    Reveal(RowKey),
+    Top(RowId),
+    Reveal(RowId),
 }
 
 struct LoadedTranscript {
@@ -175,6 +187,7 @@ enum Notice {
     Unreadable,
     LabelsRebuilt,
     LabelsUnreadable,
+    EditsDamaged,
     Settings,
     Local,
 }
@@ -217,7 +230,7 @@ fn set_choice(target: &mut Option<String>, id: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RowHeightSlot {
-    id: RowKey,
+    id: RowId,
     text_hash: u64,
     opens_turn: bool,
     height: f32,
@@ -231,16 +244,23 @@ struct HeightCache {
     slots: Vec<RowHeightSlot>,
 }
 
+struct HeightLayout<'a> {
+    preset: ViewPreset,
+    metrics: &'a LayoutMetrics,
+    body_width: u32,
+    stack: bool,
+    editing: Option<(RowId, &'a str)>,
+}
+
 impl HeightCache {
-    fn prepare(
-        &mut self,
-        rows: &[DisplayRow],
-        shown: &[usize],
-        preset: ViewPreset,
-        metrics: &LayoutMetrics,
-        body_width: u32,
-        stack: bool,
-    ) {
+    fn prepare(&mut self, rows: &[EditedRow], shown: &[usize], layout: HeightLayout<'_>) {
+        let HeightLayout {
+            preset,
+            metrics,
+            body_width,
+            stack,
+            editing,
+        } = layout;
         let invalid = self.key.as_ref() != Some(&metrics.key)
             || self.body_width != body_width
             || self.stack != stack;
@@ -261,7 +281,10 @@ impl HeightCache {
                 .and_then(|&previous_index| rows.get(previous_index))
                 .map(|previous| &previous.speaker);
             let look = RowLook::new(preset, above, &row.speaker);
-            let text_hash = fnv1a(row.text.as_bytes());
+            let text = editing
+                .filter(|(id, _)| *id == row.id)
+                .map_or(row.text.as_str(), |(_, text)| text);
+            let text_hash = fnv1a(text.as_bytes());
             let reusable = self.slots.get(index).is_some_and(|slot| {
                 slot.id == row.id
                     && slot.text_hash == text_hash
@@ -270,7 +293,7 @@ impl HeightCache {
             if reusable {
                 continue;
             }
-            let height = estimate_row_height(&row.text, look, metrics, body_width, stack);
+            let height = estimate_row_height(text, look, metrics, body_width, stack);
             let slot = RowHeightSlot {
                 id: row.id,
                 text_hash,
@@ -405,7 +428,7 @@ impl SurfaceMix for SemanticTokens {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Heard {
-    row: RowKey,
+    row: RowId,
     said: usize,
 }
 
@@ -414,7 +437,7 @@ enum Following {
     #[default]
     Off,
     On {
-        row: Option<RowKey>,
+        row: Option<RowId>,
         fresh: bool,
     },
 }
@@ -496,8 +519,20 @@ pub(crate) struct UiState {
     settings: Settings,
     screen: ActiveScreen,
     drag_hover: bool,
-    selected: Option<RowKey>,
+    selected: Option<RowId>,
     visible: Range<usize>,
+    edits: EditHistory,
+    edits_damaged_notice: Option<String>,
+    edits_quarantine_pending: bool,
+    edited: EditedTranscript,
+    row_edit: Option<RowBodyEdit>,
+    header_rename: Option<HeaderRename>,
+    speaker_edits: Vec<(SpeakerId, TextEdit)>,
+    speaker_errors: Vec<(SpeakerId, String)>,
+    new_speaker_edit: TextEdit,
+    new_speaker_error: Option<String>,
+    rename_session_edit: TextEdit,
+    rename_session_error: Option<String>,
     env_models_folder: Option<PathBuf>,
     models_folder: PathBuf,
     models_folder_is_custom: bool,
@@ -559,7 +594,7 @@ pub(crate) struct UiState {
     file_dialog_open: bool,
     heard: Option<Heard>,
     following: Following,
-    pressed: Option<RowKey>,
+    pressed: Option<RowId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -746,6 +781,21 @@ impl UiState {
             drag_hover: false,
             selected: None,
             visible: 0..0,
+            edits: EditHistory::new(),
+            edits_damaged_notice: None,
+            edits_quarantine_pending: false,
+            edited: EditedTranscript::build(
+                &TranscriptProjection::new(Mode::Diarized),
+                &EditHistory::new(),
+            ),
+            row_edit: None,
+            header_rename: None,
+            speaker_edits: Vec::new(),
+            speaker_errors: Vec::new(),
+            new_speaker_edit: TextEdit::new(""),
+            new_speaker_error: None,
+            rename_session_edit: TextEdit::new(""),
+            rename_session_error: None,
             env_models_folder: env_models,
             models_folder,
             models_folder_is_custom,
@@ -1695,8 +1745,8 @@ impl UiState {
 
     fn heard_now(&self, clock: PlayerTime) -> Option<Heard> {
         let at = self.listening.heard_at(clock)?;
-        let rows = self.transcript().rows();
-        let index = heard_row(rows, at, self.pressed)?;
+        let rows = self.edited.rows();
+        let index = edited_heard_row(rows, at, self.pressed)?;
         if self.shown.binary_search(&index).is_err() {
             return None;
         }
@@ -1781,7 +1831,7 @@ impl UiState {
         }
     }
 
-    fn play_from_row(&mut self, id: RowKey, start: SamplePos) {
+    fn play_from_row(&mut self, id: RowId, start: SamplePos) {
         self.selected = Some(id);
         self.cancel_pending_scroll();
         if self.recording_missing {
@@ -1798,7 +1848,7 @@ impl UiState {
         let Some(id) = self.selected else {
             return false;
         };
-        let Some(row) = self.transcript().rows().iter().find(|row| row.id == id) else {
+        let Some(row) = self.edited.row(id) else {
             return false;
         };
         let start = row.span.start();
@@ -1914,6 +1964,11 @@ impl UiState {
 
     fn restart_transcript(&mut self, mode: Mode) {
         self.read = TranscriptProjection::new(mode);
+        self.edits = EditHistory::new();
+        self.edits_damaged_notice = None;
+        self.edits_quarantine_pending = false;
+        self.row_edit = None;
+        self.header_rename = None;
         self.rows_version = self.rows_version.wrapping_add(1);
         self.selected = None;
         self.visible = 0..0;
@@ -1922,10 +1977,11 @@ impl UiState {
     }
 
     fn refresh_shown(&mut self) {
+        self.rebuild_edited_transcript();
         let (speakers, shown, next_selected) = {
-            let rows = self.transcript().rows();
-            let speakers = speakers_present(rows);
-            let shown = shown_rows(rows, &self.speaker_filter);
+            let rows = self.edited.rows();
+            let speakers = edited_speakers_present(rows);
+            let shown = edited_shown_rows(rows, &self.speaker_filter);
             let next_selected = match self.selected {
                 None => None,
                 Some(selected) => match rows.iter().position(|row| row.id == selected) {
@@ -1945,6 +2001,20 @@ impl UiState {
         self.speakers = speakers;
         if !self.filter_control_visible() {
             self.filter_menu_open = false;
+        }
+        if self
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| self.edited.row(edit.row).is_none())
+        {
+            self.row_edit = None;
+        }
+        if self
+            .header_rename
+            .as_ref()
+            .is_some_and(|rename| self.open_session_id() != Some(&rename.id))
+        {
+            self.header_rename = None;
         }
     }
 
@@ -2110,6 +2180,9 @@ impl UiState {
                     .to_owned(),
             ));
         }
+        if let Some(message) = &self.edits_damaged_notice {
+            return Some((Notice::EditsDamaged, message.clone()));
+        }
         if let Some(error) = &self.session_notice {
             return Some((Notice::Session, error.clone()));
         }
@@ -2132,6 +2205,7 @@ impl UiState {
             Notice::Unreadable => self.sessions.dismiss_unreadable(),
             Notice::LabelsRebuilt => self.sessions.dismiss_labels_rebuilt(),
             Notice::LabelsUnreadable => self.sessions.dismiss_labels_unreadable(),
+            Notice::EditsDamaged => self.edits_damaged_notice = None,
             Notice::Settings => self.persistent_settings_error = None,
             Notice::Local => self.transient_error = None,
         }
@@ -2192,6 +2266,7 @@ impl UiState {
     }
 
     fn show_session(&mut self, id: &SessionId, open_setup_for_failure: bool) {
+        self.commit_pending_edits_before_switch();
         let running = matches!(self.jobs.standing(id), Some(Standing::Running(_)));
         let (session, loaded, journal) = if running {
             let Some(session) = self.saved_session(id).cloned() else {
@@ -2229,6 +2304,22 @@ impl UiState {
             )
         };
         let recording = session.recording.clone();
+        let (history, damaged_notice, quarantine) = match self.sessions.load_edits(id) {
+            Ok(loaded) => {
+                let notice = loaded.notice();
+                let quarantine = loaded.status != EditsStatus::Clean;
+                (loaded.history, notice, quarantine)
+            }
+            Err(error) => {
+                self.transient_error = Some(error);
+                (EditHistory::new(), None, false)
+            }
+        };
+        self.edits = history;
+        self.edits_damaged_notice = damaged_notice;
+        self.edits_quarantine_pending = quarantine;
+        self.row_edit = None;
+        self.header_rename = None;
         if self.open_session_id() != Some(id) {
             self.leave_open_session(Some(PathBuf::from(&recording)));
         } else {
@@ -2278,6 +2369,7 @@ impl UiState {
             self.refresh_shown();
             self.sync_setup_panel(true);
         } else {
+            self.rebuild_edited_transcript();
             self.restore_reading_place(&session);
             self.refresh_shown();
             self.sync_setup_panel(false);
@@ -2290,12 +2382,16 @@ impl UiState {
 
     fn restore_reading_place(&mut self, session: &Session) {
         let (selected, scroll) = {
-            let rows = self.transcript().rows();
-            let has_row = |row: &RowKey| rows.iter().any(|candidate| candidate.id == *row);
-            let selected = session.last_viewed_row.filter(|row| has_row(row));
+            let rows = self.edited.rows();
+            let has_row = |row: RowId| rows.iter().any(|candidate| candidate.id == row);
+            let selected = session
+                .last_viewed_row
+                .map(RowId::Recognised)
+                .filter(|row| has_row(*row));
             let scroll = session
                 .last_top_row
-                .filter(|row| has_row(row))
+                .map(RowId::Recognised)
+                .filter(|row| has_row(*row))
                 .map(PendingScroll::Top)
                 .or_else(|| selected.map(PendingScroll::Reveal));
             (selected, scroll)
@@ -2413,27 +2509,30 @@ impl UiState {
         let Some(id) = id else {
             return;
         };
-        let selected = self.selected;
-        let selected_visible = selected.is_some_and(|selected| self.row_is_visible(selected));
+        let selected = self.selected.and_then(row_key_of);
+        let selected_visible = selected.is_some_and(|selected| {
+            self.selected
+                .is_some_and(|row| self.row_is_visible(row) && row_key_of(row) == Some(selected))
+        });
         let top = if self.visible.is_empty() {
             match self.pending_scroll {
-                Some(PendingScroll::Top(row)) => Some(row),
+                Some(PendingScroll::Top(row)) => row_key_of(row),
                 _ => None,
             }
         } else if selected_visible {
             None
         } else {
-            self.topmost_visible_row()
+            self.topmost_visible_row().and_then(row_key_of)
         };
         self.sessions
             .enqueue(id.clone(), SessionEdit::LastView { selected, top });
     }
 
-    fn row_is_visible(&self, row: RowKey) -> bool {
+    fn row_is_visible(&self, row: RowId) -> bool {
         if self.visible.is_empty() {
             return false;
         }
-        let rows = self.transcript().rows();
+        let rows = self.edited.rows();
         let Some(shown_index) = self.shown.iter().position(|&row_index| {
             rows.get(row_index)
                 .is_some_and(|candidate| candidate.id == row)
@@ -2453,9 +2552,9 @@ impl UiState {
         self.topmost_visible_row().map(PendingScroll::Top)
     }
 
-    fn topmost_visible_row(&self) -> Option<RowKey> {
+    fn topmost_visible_row(&self) -> Option<RowId> {
         let index = self.visible.start;
-        let rows = self.transcript().rows();
+        let rows = self.edited.rows();
         let shown_index = *self.shown.get(index)?;
         rows.get(shown_index).map(|row| row.id)
     }
@@ -2465,6 +2564,7 @@ impl UiState {
             return;
         }
         self.closed = true;
+        self.commit_pending_edits_before_switch();
         let mut running: Vec<(SessionId, Option<Outcome>)> = self
             .drain_worker_messages_for_close()
             .into_iter()
@@ -2629,7 +2729,7 @@ impl UiState {
             return;
         }
         self.following.stop();
-        let rows = self.transcript().rows();
+        let rows = self.edited.rows();
         let last = self.shown.len().saturating_sub(1);
         let current = self.selected.and_then(|id| {
             self.shown
@@ -2672,7 +2772,7 @@ impl UiState {
     }
 
     pub(crate) fn probe(&self) -> Probe {
-        let rows = self.transcript().rows();
+        let rows = self.edited.rows();
         let view_paused = self.view_job().is_none()
             && self.view_waiting_place().is_none()
             && self.open_session_id().is_some_and(|id| {
@@ -2729,7 +2829,7 @@ impl UiState {
     }
 
     pub(crate) fn add_speaker_turns_for_capture(&mut self, speakers: &[usize]) {
-        let Some(base) = self.transcript().rows().last().map(|row| row.span.end()) else {
+        let Some(base) = self.edited.rows().last().map(|row| row.span.end()) else {
             return;
         };
         let mut facts = Vec::new();
@@ -2917,7 +3017,7 @@ impl UiState {
         let Some(&row_index) = self.shown.get(shown_index) else {
             return;
         };
-        let rows = self.transcript().rows();
+        let rows = self.edited.rows();
         let Some(row) = rows.get(row_index) else {
             return;
         };
@@ -2933,7 +3033,7 @@ impl UiState {
         let Some(&row_index) = self.shown.get(shown_index) else {
             return;
         };
-        let Some(row) = self.transcript().rows().get(row_index) else {
+        let Some(row) = self.edited.rows().get(row_index) else {
             return;
         };
         let at = row.span.start().after(row.span.samples() * 3 / 5);
@@ -2948,7 +3048,7 @@ impl UiState {
         let Some(&row_index) = self.shown.get(shown_index) else {
             return;
         };
-        let Some(row) = self.transcript().rows().get(row_index) else {
+        let Some(row) = self.edited.rows().get(row_index) else {
             return;
         };
         self.selected = Some(row.id);
@@ -2961,8 +3061,23 @@ impl UiState {
     }
 }
 
-fn row_widget_key(id: RowKey) -> String {
-    format!("row-{}-{}", id.region, id.line)
+fn row_widget_key(id: RowId) -> String {
+    match id {
+        RowId::Recognised(key) => format!("row-{}-{}", key.region, key.line),
+        RowId::Inserted(id) => format!("row-ins-{}", id.value()),
+    }
+}
+
+fn row_key_of(id: RowId) -> Option<RowKey> {
+    match id {
+        RowId::Recognised(key) => Some(key),
+        RowId::Inserted(_) => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn rid(key: RowKey) -> RowId {
+    RowId::Recognised(key)
 }
 
 fn focus_key_is_session_control(key: &str) -> bool {
@@ -3060,13 +3175,20 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         window_size.0 - s.sidebar_width(window_size.0)
     };
     let body_width = body_width_px(s.settings.view.preset, &metrics, main_width, !s.folded);
+    let editing = s
+        .row_edit
+        .as_ref()
+        .map(|edit| (edit.row, edit.edit.text.as_str()));
     s.heights.borrow_mut().prepare(
-        s.transcript().rows(),
+        s.edited.rows(),
         &s.shown,
-        s.settings.view.preset,
-        &metrics,
-        body_width,
-        !s.folded && main_width < 560.0,
+        HeightLayout {
+            preset: s.settings.view.preset,
+            metrics: &metrics,
+            body_width,
+            stack: !s.folded && main_width < 560.0,
+            editing,
+        },
     );
 
     let mut root = col().key("root").w_full().h_full().fill(color(t.bg_base));
@@ -3091,12 +3213,12 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             if let Some(strip) = sidebar::strip_row_el(s, &resolved, id, main_width) {
                 main = main.child(strip);
             }
-        } else if !s.transcript().rows().is_empty() {
+        } else if !s.edited.rows().is_empty() {
             main = main.child(strip_el(s, &resolved));
         }
         if s.open_session_id().is_some()
             || s.setup_input().is_some()
-            || !s.transcript().rows().is_empty()
+            || !s.edited.rows().is_empty()
             || !s.speaker_filter.is_all()
         {
             let central = transcript_el(s, &resolved, &metrics, main_width, !s.folded);
@@ -3295,13 +3417,25 @@ fn help_look(resolved: &ResolvedTheme) -> HelpLook {
         .max_width(None)
 }
 
+fn speaker_display(s: &UiState, speaker: usize) -> String {
+    SpeakerId::new(speaker).map_or_else(|| format!("話者{speaker}"), |id| s.edited.speaker_name(id))
+}
+
 fn filter_label(s: &UiState) -> String {
     let picked: Vec<usize> = s.speaker_filter.selected().collect();
     match picked.as_slice() {
         [] => "全員".to_owned(),
-        [speaker] => format!("話者{speaker}"),
-        [first, second] => format!("話者{first}, 話者{second}"),
-        [first, second, ..] => format!("話者{first}, 話者{second}, 他"),
+        [speaker] => speaker_display(s, *speaker),
+        [first, second] => format!(
+            "{}, {}",
+            speaker_display(s, *first),
+            speaker_display(s, *second)
+        ),
+        [first, second, ..] => format!(
+            "{}, {}, 他",
+            speaker_display(s, *first),
+            speaker_display(s, *second)
+        ),
     }
 }
 
@@ -3312,7 +3446,7 @@ fn filter_full_label(s: &UiState) -> String {
     }
     picked
         .iter()
-        .map(|speaker| format!("話者{speaker}"))
+        .map(|speaker| speaker_display(s, *speaker))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -3423,7 +3557,7 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         options = options.child(
             filter_option_el(
                 &format!("filter-option-speaker-{speaker}"),
-                &format!("話者{speaker}"),
+                &speaker_display(s, speaker),
                 selected,
                 false,
                 &t,
@@ -3432,6 +3566,26 @@ fn filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             .on_press(move |state: &mut UiState| state.toggle_speaker(speaker)),
         );
     }
+    options = options.child(
+        menus::menu_item_el(
+            menus::MenuItemSpec {
+                key: "filter-edit-speakers".to_owned(),
+                label: "話者の名前を編集…".to_owned(),
+                hint: None,
+                checked: None,
+                destructive: false,
+                disabled: false,
+                autofocus: false,
+                reserve_check: false,
+            },
+            &t,
+            resolved,
+        )
+        .on_press(|state: &mut UiState, tx: &mut Tx| {
+            state.filter_menu_open = false;
+            state.open_speakers_dialog(Some("filter-trigger".to_owned()), tx);
+        }),
+    );
     col()
         .key("filter-list")
         .role("listbox")
@@ -3522,7 +3676,7 @@ fn strip_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         return notice;
     }
     let t = resolved.tokens;
-    let total = s.transcript().rows().len();
+    let total = s.edited.rows().len();
     let row_count = if s.speaker_filter.is_all() {
         format!("{total} 行")
     } else {
@@ -3655,7 +3809,7 @@ fn transcript_el(
                 state
                     .shown
                     .get(index)
-                    .and_then(|&row_index| state.transcript().rows().get(row_index))
+                    .and_then(|&row_index| state.edited.rows().get(row_index))
                     .map_or_else(
                         || Cow::Borrowed("row-missing"),
                         |row| Cow::Owned(row_widget_key(row.id)),
@@ -3713,7 +3867,7 @@ fn transcript_el(
 }
 
 fn row_el(s: &UiState, ctx: &RowBuildCtx, index: usize) -> El {
-    let rows = s.transcript().rows();
+    let rows = s.edited.rows();
     let Some(&row_index) = s.shown.get(index) else {
         return el();
     };
@@ -3727,13 +3881,18 @@ fn row_el(s: &UiState, ctx: &RowBuildCtx, index: usize) -> El {
         .map(|previous| &previous.speaker);
     let look = RowLook::new(ctx.preset, above, &row.speaker);
     let selected = s.selected == Some(row.id);
+    let speaker_label = s.edited.format_speaker(&row.speaker);
+    let editing = s
+        .row_edit
+        .as_ref()
+        .filter(|edit| edit.row == row.id && s.open_session_id() == Some(&edit.session));
     if ctx.stack {
-        return stack_row_el(row, look, selected, ctx);
+        return stack_row_el(row, look, selected, ctx, &speaker_label, editing);
     }
     match ctx.preset {
-        ViewPreset::Taku => taku_row_el(row, look, selected, ctx),
-        ViewPreset::Standard => standard_row_el(row, look, selected, ctx),
-        ViewPreset::Taidan => taidan_row_el(row, look, selected, ctx),
+        ViewPreset::Taku => taku_row_el(row, look, selected, ctx, &speaker_label, editing),
+        ViewPreset::Standard => standard_row_el(row, look, selected, ctx, &speaker_label, editing),
+        ViewPreset::Taidan => taidan_row_el(row, look, selected, ctx, &speaker_label, editing),
     }
 }
 
@@ -3796,7 +3955,7 @@ fn timestamp_cell(
         .w(width)
 }
 
-fn marker_cell(row: &DisplayRow, ctx: &RowBuildCtx) -> El {
+fn marker_cell(row: &EditedRow, ctx: &RowBuildCtx) -> El {
     let t = ctx.resolved.tokens;
     let style = TextStyle::new(ctx.metrics.timestamp_size_px as f32, 500.0)
         .lh(ctx.metrics.line_height_px as f32)
@@ -3810,13 +3969,13 @@ fn marker_cell(row: &DisplayRow, ctx: &RowBuildCtx) -> El {
 }
 
 fn speaker_cell(
-    row: &DisplayRow,
+    row: &EditedRow,
     look: RowLook,
     width: f32,
     strong_weight: f32,
     muted_weight: f32,
     ctx: &RowBuildCtx,
-    speaker_family: Family,
+    speaker_label: &str,
 ) -> El {
     let t = ctx.resolved.tokens;
     if look.label == LabelStyle::Hidden {
@@ -3829,19 +3988,37 @@ fn speaker_cell(
     let label = if matches!(row.speaker, RowSpeaker::Pending) {
         "[判定中]".to_owned()
     } else {
-        row.speaker.to_string()
+        speaker_label.to_owned()
     };
     let style = TextStyle::new(ctx.metrics.timestamp_size_px as f32, weight)
         .lh(ctx.metrics.line_height_px as f32)
-        .family(speaker_family);
-    text(label)
+        .family(body_family(&ctx.font));
+    let key = format!("row-speaker-{}", row_widget_key(row.id));
+    let row_id = row.id;
+    let anchor = key.clone();
+    let mut element = text(label)
+        .key(key)
         .font(style)
         .color(color(ink))
         .w(width)
-        .truncate()
+        .truncate();
+    if !matches!(row.speaker, RowSpeaker::Plain) {
+        element =
+            element
+                .cursor(Cursor::Pointer)
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.open_row_speaker_menu(row_id, MenuAnchor::Key(anchor.clone()), tx);
+                });
+    }
+    element
 }
 
-fn body_cell(row: &DisplayRow, ctx: &RowBuildCtx, max_width: Option<f32>) -> El {
+fn body_cell(
+    row: &EditedRow,
+    ctx: &RowBuildCtx,
+    max_width: Option<f32>,
+    editing: Option<&RowBodyEdit>,
+) -> El {
     let t = ctx.resolved.tokens;
     let style = body_text_style(&ctx.metrics, &ctx.font);
     let mut spans = Vec::new();
@@ -3864,6 +4041,33 @@ fn body_cell(row: &DisplayRow, ctx: &RowBuildCtx, max_width: Option<f32>) -> El 
     } else {
         t.ink_primary
     };
+    if let Some(row_edit) = editing {
+        let row_id = row.id;
+        let mut cell = text_input(&row_edit.edit, style)
+            .key("row-body-edit")
+            .label("本文を編集")
+            .color(color(ink))
+            .wrap()
+            .grow(1.0)
+            .min_w(0.0)
+            .px(2.0)
+            .radius(3.0)
+            .fill(color(t.bg_elevated))
+            .border(1.0, color(t.focus_ring))
+            .on_edit_opt(move |state: &mut UiState| state.row_edit_text_mut(row_id))
+            .on_input_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+                state.row_body_edit_key(row_id, ev, tx)
+            })
+            .on_focus_change(move |state: &mut UiState, focused: bool, tx: &mut Tx| {
+                if !focused {
+                    state.row_edit_blurred(row_id, tx);
+                }
+            });
+        if let Some(max) = max_width {
+            cell = cell.max_w(max);
+        }
+        return cell;
+    }
     let mut cell = text(row.text.as_str())
         .key("row-body")
         .font(style)
@@ -3911,7 +4115,32 @@ fn lane_cell_w(speaker: &RowSpeaker, width: f32, t: &SemanticTokens) -> El {
     lane
 }
 
-fn stack_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+fn row_handlers(element: El, id: RowId, start: SamplePos, editing: bool) -> El {
+    element
+        .cursor(if editing {
+            Cursor::Text
+        } else {
+            Cursor::Pointer
+        })
+        .on_press(move |state: &mut UiState, _tx: &mut Tx| {
+            state.press_transcript_row(id, start);
+        })
+        .on_double_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.start_row_edit(id, tx);
+        })
+        .on_secondary_press(move |state: &mut UiState, point, tx: &mut Tx| {
+            state.open_transcript_row_menu(id, MenuAnchor::Point(point.x, point.y), tx);
+        })
+}
+
+fn stack_row_el(
+    line: &EditedRow,
+    look: RowLook,
+    selected: bool,
+    ctx: &RowBuildCtx,
+    speaker_label: &str,
+    editing: Option<&RowBodyEdit>,
+) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
     let base = el()
@@ -3926,10 +4155,12 @@ fn stack_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuild
             GridTrack::auto(),
             GridTrack::fr(1.0),
         ]);
-    let (id, start) = (line.id, line.span.start());
-    let styled = apply_row_surface(base, selected, metrics, &ctx.resolved)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
+    let styled = row_handlers(
+        apply_row_surface(base, selected, metrics, &ctx.resolved),
+        line.id,
+        line.span.start(),
+        editing.is_some(),
+    );
     let mut lane = row().w(28.0).h_full().items_start();
     let mut cursor = 0.0f32;
     for slot in speaker_slots(&line.speaker) {
@@ -3951,13 +4182,17 @@ fn stack_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuild
         let label = if matches!(line.speaker, RowSpeaker::Pending) {
             "[判定中]".to_owned()
         } else {
-            line.speaker.to_string()
+            speaker_label.to_owned()
         };
         let (weight, ink) = match look.label {
             LabelStyle::Strong => (500.0, t.ink_primary),
             LabelStyle::Muted | LabelStyle::Hidden => (500.0, t.ink_secondary),
         };
-        text(label)
+        let key = format!("row-speaker-{}", row_widget_key(line.id));
+        let row_id = line.id;
+        let anchor = key.clone();
+        let mut element = text(label)
+            .key(key)
             .font(
                 TextStyle::new(metrics.timestamp_size_px as f32, weight)
                     .lh(20.0)
@@ -3965,9 +4200,17 @@ fn stack_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuild
             )
             .color(color(ink))
             .pl(12.0)
-            .grid_place(2, 1, 0, 1)
+            .grid_place(2, 1, 0, 1);
+        if !matches!(line.speaker, RowSpeaker::Plain) {
+            element = element.cursor(Cursor::Pointer).on_press(
+                move |state: &mut UiState, tx: &mut Tx| {
+                    state.open_row_speaker_menu(row_id, MenuAnchor::Key(anchor.clone()), tx);
+                },
+            );
+        }
+        element
     };
-    let body = body_cell(line, ctx, None).grid_place(1, 2, 1, 1);
+    let body = body_cell(line, ctx, None, editing).grid_place(1, 2, 1, 1);
     styled
         .child(lane.grid_place(0, 1, 0, 2))
         .child(time)
@@ -3975,7 +4218,14 @@ fn stack_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuild
         .child(body)
 }
 
-fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+fn taku_row_el(
+    line: &EditedRow,
+    look: RowLook,
+    selected: bool,
+    ctx: &RowBuildCtx,
+    speaker_label: &str,
+    editing: Option<&RowBodyEdit>,
+) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
     let (num_w, time_w, lane_w, speaker_w, pad_r) = if ctx.tight {
@@ -4002,10 +4252,12 @@ fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildC
         .pr(pad_r)
         .pt(row_pad_top(look, metrics))
         .pb(metrics.row_padding_px as f32);
-    let (id, start) = (line.id, line.span.start());
-    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
+    let styled = row_handlers(
+        apply_row_surface(base_row, selected, metrics, &ctx.resolved),
+        line.id,
+        line.span.start(),
+        editing.is_some(),
+    );
     let number_style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
         .lh(metrics.line_height_px as f32)
         .mono();
@@ -4026,12 +4278,19 @@ fn taku_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildC
             500.0,
             500.0,
             ctx,
-            body_family(&ctx.font),
+            speaker_label,
         ))
-        .child(body_cell(line, ctx, None))
+        .child(body_cell(line, ctx, None, editing))
 }
 
-fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+fn standard_row_el(
+    line: &EditedRow,
+    look: RowLook,
+    selected: bool,
+    ctx: &RowBuildCtx,
+    speaker_label: &str,
+    editing: Option<&RowBodyEdit>,
+) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
     let body_max = metrics
@@ -4045,10 +4304,12 @@ fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBu
         .gap(STANDARD_GAP)
         .pt(row_pad_top(look, metrics))
         .pb(metrics.row_padding_px as f32);
-    let (id, start) = (line.id, line.span.start());
-    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
+    let styled = row_handlers(
+        apply_row_surface(base_row, selected, metrics, &ctx.resolved),
+        line.id,
+        line.span.start(),
+        editing.is_some(),
+    );
     styled
         .child(timestamp_cell(
             line.span.start(),
@@ -4063,13 +4324,20 @@ fn standard_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBu
             600.0,
             400.0,
             ctx,
-            body_family(&ctx.font),
+            speaker_label,
         ))
-        .child(body_cell(line, ctx, Some(body_max)))
+        .child(body_cell(line, ctx, Some(body_max), editing))
         .child(marker_cell(line, ctx))
 }
 
-fn taidan_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuildCtx) -> El {
+fn taidan_row_el(
+    line: &EditedRow,
+    look: RowLook,
+    selected: bool,
+    ctx: &RowBuildCtx,
+    speaker_label: &str,
+    editing: Option<&RowBodyEdit>,
+) -> El {
     let metrics = &ctx.metrics;
     let body_max = metrics
         .body_max_width_px
@@ -4087,9 +4355,9 @@ fn taidan_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuil
             700.0,
             500.0,
             ctx,
-            body_family(&ctx.font),
+            speaker_label,
         ))
-        .child(body_cell(line, ctx, Some(body_max)))
+        .child(body_cell(line, ctx, Some(body_max), editing))
         .child(marker_cell(line, ctx));
     let base_row = row()
         .key(row_widget_key(line.id))
@@ -4099,10 +4367,12 @@ fn taidan_row_el(line: &DisplayRow, look: RowLook, selected: bool, ctx: &RowBuil
         .px(TAIDAN_PAD_X)
         .pt(row_pad_top(look, metrics))
         .pb(metrics.row_padding_px as f32);
-    let (id, start) = (line.id, line.span.start());
-    let styled = apply_row_surface(base_row, selected, metrics, &ctx.resolved)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut UiState, _tx: &mut Tx| state.play_from_row(id, start));
+    let styled = row_handlers(
+        apply_row_surface(base_row, selected, metrics, &ctx.resolved),
+        line.id,
+        line.span.start(),
+        editing.is_some(),
+    );
     styled.child(inner)
 }
 
@@ -4638,6 +4908,15 @@ fn controls_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 ),
         )
         .child(settings_row("j / k キー", "jk-row", control, &t))
+        .child(
+            text("編集中の再生: Alt+P 再生/停止、Alt+↑ 行の頭から、Alt+← / Alt+→ 5秒移動")
+                .key("edit-playback-keys")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .pt(10.0)
+                .wrap(),
+        )
 }
 
 fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
@@ -4687,11 +4966,11 @@ fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) ->
         ) else {
             continue;
         };
-        let row = DisplayRow {
-            id: RowKey {
+        let row = EditedRow {
+            id: RowId::Recognised(RowKey {
                 region: index,
                 line: 0,
-            },
+            }),
             ordinal_index: index,
             span,
             speaker: RowSpeaker::Single(speaker),
@@ -4699,11 +4978,12 @@ fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) ->
             tokens: Vec::new(),
             provisional: false,
         };
+        let speaker_label = row.speaker.to_string();
         let look = RowLook::new(ctx.preset, above.as_ref(), &row.speaker);
         let row_el = match ctx.preset {
-            ViewPreset::Taku => taku_row_el(&row, look, false, &ctx),
-            ViewPreset::Standard => standard_row_el(&row, look, false, &ctx),
-            ViewPreset::Taidan => taidan_row_el(&row, look, false, &ctx),
+            ViewPreset::Taku => taku_row_el(&row, look, false, &ctx, &speaker_label, None),
+            ViewPreset::Standard => standard_row_el(&row, look, false, &ctx, &speaker_label, None),
+            ViewPreset::Taidan => taidan_row_el(&row, look, false, &ctx, &speaker_label, None),
         };
         preview = preview.child(row_el);
         above = Some(row.speaker);
@@ -5829,6 +6109,12 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.screen != ActiveScreen::Workspace {
         return false;
     }
+    if s.row_edit.is_some() {
+        if s.alt_playback_key(ev) {
+            return true;
+        }
+        return false;
+    }
     if ev.is_command('o') {
         open_dialog(s, tx);
         return true;
@@ -5839,6 +6125,17 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    if !tx.text_focused() && !s.search_focused && s.row_edit.is_none() && s.header_rename.is_none()
+    {
+        if is_undo_key(ev) {
+            s.undo_transcript_edit(tx);
+            return true;
+        }
+        if is_redo_key(ev) {
+            s.redo_transcript_edit(tx);
+            return true;
+        }
     }
     if ev.is_command('k') {
         s.focus_search(tx);
@@ -5861,6 +6158,25 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if tx.text_focused() || s.search_focused {
         return false;
+    }
+    let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift);
+    if plain
+        && (matches!(ev.key, Key::Function(2))
+            || matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("e")))
+        && let Some(row) = s.selected
+        && s.open_session_id().is_some()
+    {
+        s.start_row_edit(row, tx);
+        return true;
+    }
+    if plain
+        && matches!(ev.key, Key::Delete)
+        && let Some(row) = s.selected
+        && s.open_session_id().is_some()
+        && !s.list_focus_active
+    {
+        s.delete_transcript_row(row, tx);
+        return true;
     }
     if matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("f")) && !s.folded {
         s.toggle_session_filter_menu(tx);
@@ -5938,6 +6254,33 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+fn is_undo_key(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || ev.mods.shift || !(ev.mods.ctrl || ev.mods.cmd) {
+        return false;
+    }
+    match &ev.key {
+        Key::Command('z') => true,
+        Key::Text(label) => label.eq_ignore_ascii_case("z"),
+        _ => false,
+    }
+}
+
+fn is_redo_key(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !(ev.mods.ctrl || ev.mods.cmd) {
+        return false;
+    }
+    match &ev.key {
+        Key::Command('z') | Key::Text(_) if ev.mods.shift => match &ev.key {
+            Key::Command('z') => true,
+            Key::Text(label) => label.eq_ignore_ascii_case("z"),
+            _ => false,
+        },
+        Key::Command('y') => !ev.mods.shift,
+        Key::Text(label) => !ev.mods.shift && label.eq_ignore_ascii_case("y"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn command_event(letter: char) -> KeyEvent {
     let mods = rune::Mods::CMD | rune::Mods::CTRL;
@@ -5995,8 +6338,10 @@ mod tests {
 
     use umayado_core::Span;
     use umayado_ui_model::listen::{PlayerTime, heard_pos, seek_time};
+    use umayado_ui_model::projection::DisplayRow;
     use umayado_ui_model::projection::HeardRegion;
     use umayado_ui_model::protocol::WorkerEvent;
+    use umayado_ui_model::shown::speakers_present;
     use umayado_ui_model::theme::{
         NON_TEXT_CONTRAST, TEXT_CONTRAST, ThemeMode, ThemeSelection, contrast_ratio,
     };
@@ -6290,13 +6635,13 @@ mod tests {
         runtime
     }
 
-    fn shown_ids(runtime: &rune::Runtime<UiState>) -> Vec<RowKey> {
+    fn shown_ids(runtime: &rune::Runtime<UiState>) -> Vec<RowId> {
         let rows = runtime.state.transcript().rows();
         runtime
             .state
             .shown
             .iter()
-            .map(|&index| rows[index].id)
+            .map(|&index| RowId::Recognised(rows[index].id))
             .collect()
     }
 
@@ -6454,9 +6799,18 @@ mod tests {
         state.install_demo_models(demo_data::demo_catalog());
         let projection = state.read.clone();
         let (selection, model_ids) = state.ready_selection().expect("demo models");
+        let output = state
+            .sessions
+            .root()
+            .map_or_else(
+                || std::env::temp_dir().join("umayado-fixture-out.txt"),
+                |root| root.join("out.txt"),
+            )
+            .to_string_lossy()
+            .into_owned();
         let session = Session::new(
             demo_data::demo_input_path().to_string_lossy().into_owned(),
-            "demo/out.txt".to_owned(),
+            output,
             selection,
             model_ids,
             state.sessions.default_label(),
@@ -6656,7 +7010,7 @@ mod tests {
             .iter()
             .position(|row| row.speaker == RowSpeaker::Single(3))
             .unwrap();
-        let hidden_id = rows[hidden_index].id;
+        let hidden_id = RowId::Recognised(rows[hidden_index].id);
         let expected = rows[..hidden_index]
             .iter()
             .enumerate()
@@ -6666,10 +7020,10 @@ mod tests {
                 RowSpeaker::Overlap(speakers) => speakers.contains(&2),
                 _ => false,
             })
-            .map(|(index, _)| rows[index].id);
+            .map(|(index, _)| RowId::Recognised(rows[index].id));
         assert!(expected.is_some());
         assert!(matches!(rows[0].speaker, RowSpeaker::Single(1)));
-        let first_hidden = rows[0].id;
+        let first_hidden = RowId::Recognised(rows[0].id);
         runtime.update(|state, _| state.selected = Some(hidden_id));
         runtime.update(|state, _| state.toggle_speaker(2));
         settle_frames(&mut runtime, 4);
@@ -6788,7 +7142,7 @@ mod tests {
         ));
         state.refresh_shown();
         state.rows_version = state.rows_version.wrapping_add(1);
-        state.selected = Some(RowKey { region: 0, line: 0 });
+        state.selected = Some(rid(RowKey { region: 0, line: 0 }));
         let mut runtime =
             rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
         settle_frames(&mut runtime, 4);
@@ -6842,7 +7196,10 @@ mod tests {
             "selection moved off the first drawn line"
         );
         assert_ne!(after[1].3, selected_fill, "second line drawn as selected");
-        assert_eq!(runtime.state.selected, Some(RowKey { region: 0, line: 0 }));
+        assert_eq!(
+            runtime.state.selected,
+            Some(rid(RowKey { region: 0, line: 0 }))
+        );
     }
 
     #[test]
@@ -7525,10 +7882,9 @@ mod tests {
             scroll.max
         );
         runtime_press(&mut runtime, Key::End);
-        assert!(
-            focused_key(&runtime)
-                .as_deref()
-                .is_some_and(|key| key.starts_with("filter-option-speaker-"))
+        assert_eq!(
+            focused_key(&runtime).as_deref(),
+            Some("filter-edit-speakers")
         );
     }
 
@@ -8434,8 +8790,8 @@ mod tests {
         let Some(span) = Span::new(SamplePos::ZERO, SamplePos::new(16_000)) else {
             return;
         };
-        let rows = vec![DisplayRow {
-            id: RowKey { region: 0, line: 0 },
+        let rows = vec![EditedRow {
+            id: rid(RowKey { region: 0, line: 0 }),
             ordinal_index: 0,
             span,
             speaker: RowSpeaker::Single(1),
@@ -8446,21 +8802,55 @@ mod tests {
 
         let shown = [0usize];
         let mut cache = HeightCache::default();
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600, false);
+        fn height_layout<'a>(
+            preset: ViewPreset,
+            metrics: &'a LayoutMetrics,
+            body_width: u32,
+            stack: bool,
+        ) -> HeightLayout<'a> {
+            HeightLayout {
+                preset,
+                metrics,
+                body_width,
+                stack,
+                editing: None,
+            }
+        }
+        cache.prepare(
+            &rows,
+            &shown,
+            height_layout(ViewPreset::Taku, &small, 600, false),
+        );
         let small_height = cache.height(0);
         assert_eq!(cache.key.as_ref(), Some(&small.key));
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &small, 600, false);
+        cache.prepare(
+            &rows,
+            &shown,
+            height_layout(ViewPreset::Taku, &small, 600, false),
+        );
         assert_eq!(cache.height(0), small_height);
 
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 600, false);
+        cache.prepare(
+            &rows,
+            &shown,
+            height_layout(ViewPreset::Taku, &large, 600, false),
+        );
         assert_eq!(cache.key.as_ref(), Some(&large.key));
         let large_height = cache.height(0);
         assert!(large_height > small_height);
 
-        cache.prepare(&rows, &shown, ViewPreset::Taku, &large, 300, false);
+        cache.prepare(
+            &rows,
+            &shown,
+            height_layout(ViewPreset::Taku, &large, 300, false),
+        );
         assert!(cache.height(0) > large_height);
 
-        cache.prepare(&rows, &shown, ViewPreset::Taidan, &talk, 600, false);
+        cache.prepare(
+            &rows,
+            &shown,
+            height_layout(ViewPreset::Taidan, &talk, 600, false),
+        );
         assert_eq!(cache.key.as_ref(), Some(&talk.key));
         assert!(cache.height(0) > small_height);
     }
@@ -8549,13 +8939,13 @@ mod tests {
             .transcript()
             .rows()
             .iter()
-            .find(|row| row_widget_key(row.id) == *key)
+            .find(|row| row_widget_key(rid(row.id)) == *key)
             .expect("visible row")
             .clone()
     }
 
     fn click_row(runtime: &mut rune::Runtime<UiState>, row: &DisplayRow) {
-        let key = row_widget_key(row.id);
+        let key = row_widget_key(rid(row.id));
         let rect = runtime
             .elements()
             .into_iter()
@@ -8703,7 +9093,7 @@ mod tests {
     }
 
     fn assert_centered(runtime: &rune::Runtime<UiState>, id: RowKey) {
-        let key = row_widget_key(id);
+        let key = row_widget_key(rid(id));
         let scroller = element(runtime, "transcript")
             .expect("transcript scroller")
             .rect;
@@ -8745,7 +9135,7 @@ mod tests {
             .transcript()
             .rows()
             .iter()
-            .find(|row| row_widget_key(row.id) == key)
+            .find(|row| row_widget_key(rid(row.id)) == key)
             .expect("visible row")
             .clone()
     }
@@ -8756,7 +9146,7 @@ mod tests {
         take_commands(&fake);
         let row = visible_row(&runtime, 1);
         click_row(&mut runtime, &row);
-        assert_eq!(runtime.state.selected, Some(row.id));
+        assert_eq!(runtime.state.selected, Some(rid(row.id)));
         let commands = take_commands(&fake);
         assert_eq!(commands.first(), Some(&AudioCommand::Open));
         let seek_index = commands
@@ -8794,7 +9184,7 @@ mod tests {
             .transcript()
             .rows()
             .iter()
-            .find(|row| row.id == selected)
+            .find(|row| rid(row.id) == selected)
             .expect("selected row")
             .clone();
         runtime_press(&mut runtime, Key::Enter);
@@ -9071,7 +9461,7 @@ mod tests {
             .elements()
             .into_iter()
             .find(|element| {
-                element.key.as_deref() == Some(row_widget_key(first.id).as_str())
+                element.key.as_deref() == Some(row_widget_key(rid(first.id)).as_str())
                     && !element.exiting
             })
             .expect("first row")
@@ -9089,7 +9479,7 @@ mod tests {
             .elements()
             .into_iter()
             .find(|element| {
-                element.key.as_deref() == Some(row_widget_key(second.id).as_str())
+                element.key.as_deref() == Some(row_widget_key(rid(second.id)).as_str())
                     && !element.exiting
             })
             .expect("second row")
@@ -9597,7 +9987,7 @@ mod tests {
             .transcript()
             .rows()
             .iter()
-            .find(|row| row_widget_key(row.id) == played_key)
+            .find(|row| row_widget_key(rid(row.id)) == played_key)
             .cloned()
             .expect("played row");
         let next = runtime
@@ -9608,7 +9998,7 @@ mod tests {
             .find(|row| row.id.region == played.id.region + 1)
             .cloned()
             .expect("next row");
-        let next_key = row_widget_key(next.id);
+        let next_key = row_widget_key(rid(next.id));
         let played_rect = element(&runtime, &played_key).expect("played element").rect;
         let (offset, _) = transcript_scroll(&runtime);
         let target = offset + f64::from(played_rect[1] + played_rect[3] - list_bottom);
@@ -9818,7 +10208,7 @@ mod tests {
         assert!(offset_visible > offset_hidden + 10.0);
         let runs = body_runs(&mut runtime);
         assert_eq!(
-            color_at(&runs, &row_widget_key(visible.id), 0),
+            color_at(&runs, &row_widget_key(rid(visible.id)), 0),
             color(t.ink_primary)
         );
     }
@@ -9896,7 +10286,7 @@ mod tests {
 
         let (mut runtime, _fake) = playback_fixture();
         let far = row_in_region(&runtime, 25);
-        runtime.update(|state, _| state.selected = Some(far.id));
+        runtime.update(|state, _| state.selected = Some(rid(far.id)));
         runtime_press(&mut runtime, Key::Enter);
         settle_frames(&mut runtime, 90);
         assert_centered(&runtime, far.id);
@@ -9943,7 +10333,7 @@ mod tests {
         settle_frames(&mut runtime, 4);
         let row = row_in_region(&runtime, 0);
         assert!(
-            element(&runtime, &row_widget_key(row.id))
+            element(&runtime, &row_widget_key(rid(row.id)))
                 .expect("tall row")
                 .rect[3]
                 > 650.0,
@@ -9960,7 +10350,7 @@ mod tests {
         let runs = body_runs(&mut runtime);
         let t = theme_tokens(&runtime);
         let row_runs = runs
-            .get(&row_widget_key(row.id))
+            .get(&row_widget_key(rid(row.id)))
             .expect("tall row was not drawn");
         assert!(!row_runs.is_empty());
         for (_, ink, _) in row_runs {
@@ -10010,7 +10400,7 @@ mod tests {
         let t = theme_tokens(&runtime);
         let runs = body_runs(&mut runtime);
         assert_eq!(
-            color_at(&runs, &row_widget_key(row56.id), 0),
+            color_at(&runs, &row_widget_key(rid(row56.id)), 0),
             color(t.ink_primary)
         );
         let row70 = row_in_region(&runtime, 70);
@@ -10019,7 +10409,7 @@ mod tests {
         let (after_far, _) = transcript_scroll(&runtime);
         assert!((after_far - after_wheel).abs() <= 2.0);
 
-        runtime.update(|state, _| state.selected = Some(row25.id));
+        runtime.update(|state, _| state.selected = Some(rid(row25.id)));
         runtime_press(&mut runtime, Key::Enter);
         settle_frames(&mut runtime, 90);
         assert_centered(&runtime, row25.id);
@@ -10295,12 +10685,18 @@ mod tests {
         let runs = body_runs(&mut runtime);
         assert_eq!(color_at(&runs, "row-1-0", 0), color(t.ink_primary));
         assert_eq!(color_at(&runs, "row-0-0", 0), color(t.ink_muted));
-        assert_eq!(runtime.state.selected, Some(RowKey { region: 1, line: 0 }));
+        assert_eq!(
+            runtime.state.selected,
+            Some(rid(RowKey { region: 1, line: 0 }))
+        );
 
         let (mut runtime, _fake) = same_start_fixture();
         runtime_press(&mut runtime, Key::Down);
         runtime_press(&mut runtime, Key::Down);
-        assert_eq!(runtime.state.selected, Some(RowKey { region: 1, line: 0 }));
+        assert_eq!(
+            runtime.state.selected,
+            Some(rid(RowKey { region: 1, line: 0 }))
+        );
         runtime_press(&mut runtime, Key::Enter);
         settle_frames(&mut runtime, 30);
         let runs = body_runs(&mut runtime);
@@ -10349,7 +10745,7 @@ mod tests {
     fn starting_playback_during_momentum_ends_the_coast_and_keeps_following() {
         let (mut runtime, fake) = playback_fixture();
         let row3 = row_in_region(&runtime, 3);
-        runtime.update(|state, _| state.selected = Some(row3.id));
+        runtime.update(|state, _| state.selected = Some(rid(row3.id)));
         let (before_fling, _) = transcript_scroll(&runtime);
         runtime.fling(500.0, 400.0, -1_500.0);
         settle_frames(&mut runtime, 1);
@@ -10464,7 +10860,7 @@ mod tests {
     fn starting_playback_during_wheel_ease_ends_it_and_keeps_following() {
         let (mut runtime, fake) = playback_fixture();
         let row3 = row_in_region(&runtime, 3);
-        runtime.update(|state, _| state.selected = Some(row3.id));
+        runtime.update(|state, _| state.selected = Some(rid(row3.id)));
         let (before_wheel, _) = transcript_scroll(&runtime);
         runtime.wheel_event(
             rune::WheelEvent::new(0.0, -100.0)
@@ -10537,7 +10933,8 @@ mod tests {
         runtime_press(&mut runtime, Key::Down);
         settle_frames(&mut runtime, 120);
         let selected = runtime.state.selected.expect("selected row");
-        assert_eq!(selected.region, 4);
+        let selected_key = row_key_of(selected).expect("recognised row");
+        assert_eq!(selected_key.region, 4);
         let row = element(&runtime, &row_widget_key(selected))
             .expect("selected row mounted")
             .rect;
