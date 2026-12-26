@@ -1,0 +1,51 @@
+[package]
+name = "umayado-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3"
+umayado = { path = "../crates/umayado" }
+umayado-ui-model = { path = "../crates/umayado-ui-model" }
+
+[workspace]
+
+[[bin]]
+name = "saved_session"
+path = "fuzz_targets/saved_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "queue_file"
+path = "fuzz_targets/queue_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "settings_file"
+path = "fuzz_targets/settings_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_messages"
+path = "fuzz_targets/worker_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recognition_journal"
+path = "fuzz_targets/recognition_journal.rs"
+test = false
+doc = false
+bench = false
