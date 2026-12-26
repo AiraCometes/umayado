@@ -43,6 +43,16 @@ fn non_unicode_path() -> PathBuf {
     std::ffi::OsString::from_vec(vec![0xff]).into()
 }
 
+fn bounded_taken(contains: impl Fn(&Path) -> bool) -> impl Fn(&Path) -> bool {
+    let calls = std::cell::Cell::new(0_usize);
+    move |path| {
+        let count = calls.get() + 1;
+        calls.set(count);
+        assert!(count < 100, "the search never stopped");
+        contains(path)
+    }
+}
+
 #[test]
 fn output_names_are_trimmed_and_joined_under_the_folder() {
     let dir = Path::new("保存先");
@@ -340,14 +350,32 @@ fn a_draft_copies_a_failed_job_and_keeps_its_redo_session() {
 
 #[test]
 fn problems_explain_themselves_in_japanese() {
-    for problem in [
-        Problem::ManyFiles,
-        Problem::PathNotUnicode,
-        Problem::NoInput,
-        Problem::NoModels,
+    for (problem, expected) in [
+        (Problem::ManyFiles, "ファイルは 1 つずつ指定してください。"),
+        (
+            Problem::PathNotUnicode,
+            "ファイル名が扱えない文字を含んでいます。名前を変えてからもう一度指定してください。",
+        ),
+        (Problem::NoInput, "音声ファイルを指定してください。"),
+        (Problem::NoModels, "モデルを選んでください。"),
     ] {
-        assert!(!problem.japanese().is_empty());
+        assert_eq!(problem.japanese(), expected);
     }
+}
+
+#[test]
+fn setting_and_clearing_the_redo_session_is_remembered() {
+    let mut draft = Draft::new();
+    let redo = SessionId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    assert_eq!(draft.redo(), None);
+    draft.set_redo(Some(redo.clone()));
+    assert_eq!(draft.redo(), Some(&redo));
+    draft.set_redo(None);
+    assert_eq!(draft.redo(), None);
+    assert!(!draft.drop_files(vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")]));
+    assert_eq!(draft.problem(), Some(Problem::ManyFiles));
+    draft.dismiss();
+    assert_eq!(draft.problem(), None);
 }
 
 #[test]
@@ -397,6 +425,19 @@ fn free_session_names_number_taken_names_and_reuse_gaps() {
 }
 
 #[test]
+fn session_names_that_only_look_numbered_keep_their_text() {
+    let free =
+        |wanted: &str, taken: &[&str]| free_session_name(wanted, |name| taken.contains(&name));
+    assert_eq!(free("会議 (x)", &["会議 (x)"]), "会議 (x) (2)");
+    assert_eq!(free("会議 (2x)", &["会議 (2x)"]), "会議 (2x) (2)");
+    assert_eq!(free("会議 (2", &["会議 (2"]), "会議 (2 (2)");
+    assert_eq!(free("会議 ()", &["会議 ()"]), "会議 () (2)");
+    assert_eq!(free(" (2)", &[" (2)"]), " (2) (2)");
+    assert_eq!(free("会議 (0)", &["会議 (0)"]), "会議 (0) (2)");
+    assert_eq!(free("会議 (1)", &["会議 (1)"]), "会議 (1) (2)");
+}
+
+#[test]
 fn free_output_names_number_taken_names_and_reuse_gaps() {
     let dir = Path::new("保存先");
     let wanted = dir.join("会議.txt");
@@ -410,7 +451,7 @@ fn free_output_names_number_taken_names_and_reuse_gaps() {
     .into_iter()
     .collect();
     assert_eq!(
-        free_output_name(&wanted, |path| taken.contains(path)),
+        free_output_name(&wanted, bounded_taken(|path| taken.contains(path))),
         dir.join("会議 (3).txt")
     );
 
@@ -419,14 +460,14 @@ fn free_output_names_number_taken_names_and_reuse_gaps() {
         .into_iter()
         .collect();
     assert_eq!(
-        free_output_name(&numbered, |path| taken.contains(path)),
+        free_output_name(&numbered, bounded_taken(|path| taken.contains(path))),
         dir.join("会議 (4).txt")
     );
 
     let later = dir.join("会議 (5).txt");
     let taken: BTreeSet<PathBuf> = [later.clone()].into_iter().collect();
     assert_eq!(
-        free_output_name(&later, |path| taken.contains(path)),
+        free_output_name(&later, bounded_taken(|path| taken.contains(path))),
         dir.join("会議 (2).txt")
     );
 }
@@ -443,12 +484,19 @@ fn free_output_name_shortens_the_stem_never_the_number_at_the_limit() {
         Ok(wanted.clone())
     );
     let taken = wanted.clone();
-    let result = free_output_name(&wanted, |path| path == taken);
+    let result = free_output_name(&wanted, bounded_taken(|path| path == taken));
     let name = result.file_name().and_then(|name| name.to_str()).unwrap();
     assert_eq!(name.encode_utf16().count(), 250);
     assert!(name.ends_with(" (2).txt"));
     assert_eq!(compose_output_path(dir, name), Ok(result.clone()));
     assert_eq!(result.parent(), wanted.parent());
+}
+
+#[test]
+fn free_output_name_stops_at_the_first_free_name() {
+    let wanted = Path::new("保存先").join("会議.txt");
+    let result = free_output_name(&wanted, bounded_taken(|path| path == wanted));
+    assert_eq!(result, Path::new("保存先").join("会議 (2).txt"));
 }
 
 proptest! {
@@ -472,7 +520,7 @@ proptest! {
                 taken.insert(dir.join(format!("{stem} ({number}).{extension}")));
             }
         }
-        let result = free_output_name(&wanted, |path| taken.contains(path));
+        let result = free_output_name(&wanted, bounded_taken(|path| taken.contains(path)));
         prop_assert!(!taken.contains(&result));
         prop_assert_eq!(result.parent(), wanted.parent());
         prop_assert_eq!(result.extension(), wanted.extension());
@@ -541,6 +589,7 @@ proptest! {
             Ok(dir.join(format!("{stem}.{ext}")))
         );
     }
+
 }
 
 #[test]

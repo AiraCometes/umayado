@@ -237,6 +237,7 @@ fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
         new.held || new.waiting.is_empty() || new.running.len() >= limit,
         "idle room"
     );
+    assert_eq!(new.is_held(), new.held && !new.waiting.is_empty());
     if old.held && !matches!(act, Act::Ask(_) | Act::Release) {
         assert_eq!(spawned, 0, "{act:?} started a held queue");
     }
@@ -380,6 +381,200 @@ fn every_reachable_state_of_two_sessions_keeps_the_rules() {
         }
     }
     println!("{} states, {steps} steps", seen.len());
+}
+
+#[test]
+fn asking_starts_when_there_is_room_and_waits_at_the_end_when_full() {
+    let sessions: Vec<SessionId> = (1..=4).map(sid).collect();
+    let mut jobs = Jobs::reopened(Limit::new(2).unwrap(), Vec::new());
+    jobs.release();
+    let effects = jobs.ask(sessions[0].clone());
+    assert!(
+        effects.iter().any(
+            |effect| matches!(effect, Effect::Spawn { session, .. } if *session == sessions[0])
+        )
+    );
+    assert_eq!(jobs.running().len(), 1);
+    let effects = jobs.ask(sessions[1].clone());
+    assert!(
+        effects.iter().any(
+            |effect| matches!(effect, Effect::Spawn { session, .. } if *session == sessions[1])
+        )
+    );
+    assert_eq!(jobs.running().len(), 2);
+    let effects = jobs.ask(sessions[2].clone());
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Spawn { .. }))
+    );
+    assert_eq!(jobs.waiting(), &[sessions[2].clone()]);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::SaveAsked(session) if *session == sessions[2]
+    )));
+    let effects = jobs.ask(sessions[3].clone());
+    assert_eq!(jobs.waiting(), &[sessions[2].clone(), sessions[3].clone()]);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::SaveOrder(order) if *order == vec![sessions[2].clone(), sessions[3].clone()]
+    )));
+    assert!(jobs.ask(sessions[2].clone()).is_empty());
+}
+
+#[test]
+fn raising_the_limit_starts_waiting_sessions_and_lowering_keeps_the_running_ones() {
+    let sessions: Vec<SessionId> = (1..=4).map(sid).collect();
+    let mut jobs = Jobs::reopened(Limit::new(1).unwrap(), sessions.clone());
+    jobs.release();
+    assert_eq!(jobs.running().len(), 1);
+    assert_eq!(jobs.waiting(), &sessions[1..]);
+    let effects = jobs.set_limit(Limit::new(3).unwrap());
+    assert_eq!(jobs.limit, Limit::new(3).unwrap());
+    assert_eq!(
+        jobs.running()
+            .iter()
+            .map(|job| job.session.clone())
+            .collect::<Vec<_>>(),
+        sessions[..3]
+    );
+    assert_eq!(jobs.waiting(), &sessions[3..]);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Spawn { .. }))
+            .count(),
+        2
+    );
+    let before: Vec<JobId> = jobs.running().iter().map(|job| job.id).collect();
+    let effects = jobs.set_limit(Limit::new(1).unwrap());
+    assert_eq!(jobs.limit, Limit::new(1).unwrap());
+    assert_eq!(
+        jobs.running().iter().map(|job| job.id).collect::<Vec<_>>(),
+        before
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Spawn { .. }))
+    );
+}
+
+#[test]
+fn shift_moves_waiting_sessions_and_saves_the_new_order() {
+    let sessions: Vec<SessionId> = (1..=4).map(sid).collect();
+    let mut jobs = Jobs::reopened(Limit::new(1).unwrap(), sessions.clone());
+    let effects = jobs.shift(&sessions[1], Shift::Up);
+    assert_eq!(
+        jobs.waiting(),
+        &[
+            sessions[1].clone(),
+            sessions[0].clone(),
+            sessions[2].clone(),
+            sessions[3].clone()
+        ]
+    );
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::SaveOrder(order) if order.as_slice() == jobs.waiting()
+    )));
+    assert!(jobs.shift(&sessions[1], Shift::Up).is_empty());
+    let effects = jobs.shift(&sessions[1], Shift::Down);
+    assert_eq!(jobs.waiting(), &sessions);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::SaveOrder(_)))
+    );
+    assert!(jobs.shift(&sessions[3], Shift::Down).is_empty());
+    assert!(jobs.shift(&sid(9), Shift::Up).is_empty());
+}
+
+#[test]
+fn cancel_asks_once_then_kills_and_ignores_other_sessions() {
+    let sessions: Vec<SessionId> = (1..=3).map(sid).collect();
+    let mut jobs = Jobs::reopened(Limit::new(1).unwrap(), sessions.clone());
+    jobs.release();
+    let effects = jobs.cancel(&sessions[0]);
+    assert_eq!(
+        effects,
+        vec![
+            Effect::MarkCancelled(sessions[0].clone()),
+            Effect::Send {
+                job: JobId(1),
+                stop: Stop::Cancel,
+            }
+        ]
+    );
+    assert_eq!(
+        jobs.job(JobId(1)).map(|job| job.phase),
+        Some(Phase::Cancelling { killed: false })
+    );
+    let effects = jobs.cancel(&sessions[0]);
+    assert_eq!(effects, vec![Effect::Kill(JobId(1))]);
+    assert_eq!(
+        jobs.job(JobId(1)).map(|job| job.phase),
+        Some(Phase::Cancelling { killed: true })
+    );
+    assert!(jobs.cancel(&sessions[0]).is_empty());
+    assert!(jobs.cancel_timed_out(JobId(1)).is_empty());
+    assert!(jobs.cancel(&sessions[1]).is_empty());
+    assert!(jobs.cancel(&sid(9)).is_empty());
+}
+
+#[test]
+fn pause_asks_a_running_job_once_and_ignores_other_sessions() {
+    let sessions: Vec<SessionId> = (1..=3).map(sid).collect();
+    let mut jobs = Jobs::reopened(Limit::new(1).unwrap(), sessions.clone());
+    jobs.release();
+    let effects = jobs.pause(&sessions[0]);
+    assert_eq!(
+        effects,
+        vec![Effect::Send {
+            job: JobId(1),
+            stop: Stop::Pause,
+        }]
+    );
+    assert_eq!(
+        jobs.job(JobId(1)).map(|job| job.phase),
+        Some(Phase::Pausing)
+    );
+    assert!(jobs.pause(&sessions[0]).is_empty());
+    assert_eq!(jobs.running().len(), 1);
+    assert!(jobs.pause(&sessions[1]).is_empty());
+}
+
+#[test]
+fn exited_for_close_reports_the_job_without_starting_the_next() {
+    let sessions: Vec<SessionId> = (1..=3).map(sid).collect();
+    let mut jobs = Jobs::reopened(Limit::new(1).unwrap(), sessions.clone());
+    jobs.release();
+    jobs.hear(JobId(1), &WorkerEvent::Finished(summary()));
+    assert_eq!(
+        jobs.exited_for_close(JobId(1), Some(0)),
+        Some((sessions[0].clone(), Outcome::Done(summary())))
+    );
+    assert!(jobs.running().is_empty());
+    assert_eq!(jobs.waiting(), &sessions[1..]);
+    assert_eq!(jobs.exited_for_close(JobId(1), None), None);
+}
+
+#[test]
+fn a_job_reports_the_first_ending_it_heard() {
+    let session = sid(1);
+    let mut jobs = Jobs::reopened(Limit::default(), vec![session]);
+    jobs.release();
+    assert_eq!(jobs.job(JobId(1)).and_then(Job::ending), None);
+    jobs.hear(JobId(1), &WorkerEvent::Paused);
+    assert_eq!(
+        jobs.job(JobId(1)).and_then(Job::ending),
+        Some(&Ending::Paused)
+    );
+    jobs.hear(JobId(1), &WorkerEvent::Finished(summary()));
+    assert_eq!(
+        jobs.job(JobId(1)).and_then(Job::ending),
+        Some(&Ending::Paused)
+    );
 }
 
 #[test]
@@ -790,4 +985,5 @@ proptest! {
             prop_assert_eq!(result, nz(alone));
         }
     }
+
 }
