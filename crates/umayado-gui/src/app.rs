@@ -75,7 +75,7 @@ mod undo;
 mod work;
 
 use dialogs::{DialogKind, DialogState};
-use editing::{HeaderRename, RowBodyEdit};
+use editing::{AdjustTimeDraft, HeaderRename, InsertRowDraft, RowBodyEdit};
 use menus::{MenuAnchor, PopupMenuState};
 use undo::UndoNote;
 
@@ -527,6 +527,8 @@ pub(crate) struct UiState {
     edited: EditedTranscript,
     row_edit: Option<RowBodyEdit>,
     header_rename: Option<HeaderRename>,
+    insert_draft: Option<InsertRowDraft>,
+    adjust_time_draft: Option<AdjustTimeDraft>,
     speaker_edits: Vec<(SpeakerId, TextEdit)>,
     speaker_errors: Vec<(SpeakerId, String)>,
     new_speaker_edit: TextEdit,
@@ -790,6 +792,8 @@ impl UiState {
             ),
             row_edit: None,
             header_rename: None,
+            insert_draft: None,
+            adjust_time_draft: None,
             speaker_edits: Vec::new(),
             speaker_errors: Vec::new(),
             new_speaker_edit: TextEdit::new(""),
@@ -3940,6 +3944,7 @@ fn apply_row_surface(
 }
 
 fn timestamp_cell(
+    row: RowId,
     position: SamplePos,
     width: f32,
     metrics: &LayoutMetrics,
@@ -3948,11 +3953,17 @@ fn timestamp_cell(
     let style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
         .lh(metrics.line_height_px as f32)
         .mono();
+    let row_id = row;
     text(fmt_timestamp(position))
+        .key(format!("row-time-{}", row_widget_key(row)))
         .font(style)
         .color(color(t.ink_muted))
         .pl(10.0)
         .w(width)
+        .cursor(Cursor::Pointer)
+        .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.open_adjust_time_dialog(row_id, Some(row_widget_key(row_id)), tx);
+        })
 }
 
 fn marker_cell(row: &EditedRow, ctx: &RowBuildCtx) -> El {
@@ -4172,10 +4183,16 @@ fn stack_row_el(
     let time_style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
         .lh(20.0)
         .mono();
+    let row_id = line.id;
     let time = text(fmt_timestamp(line.span.start()))
+        .key(format!("row-time-{}", row_widget_key(line.id)))
         .font(time_style)
         .color(color(t.ink_muted))
-        .grid_place(1, 1, 0, 1);
+        .cursor(Cursor::Pointer)
+        .grid_place(1, 1, 0, 1)
+        .on_press(move |state: &mut UiState, tx: &mut Tx| {
+            state.open_adjust_time_dialog(row_id, Some(row_widget_key(row_id)), tx);
+        });
     let speaker = if look.label == LabelStyle::Hidden {
         el().grid_place(2, 1, 0, 1)
     } else {
@@ -4269,7 +4286,13 @@ fn taku_row_el(
                 .w(num_w)
                 .align(Align::End),
         )
-        .child(timestamp_cell(line.span.start(), time_w, metrics, &t))
+        .child(timestamp_cell(
+            line.id,
+            line.span.start(),
+            time_w,
+            metrics,
+            &t,
+        ))
         .child(lane_cell_w(&line.speaker, lane_w, &t))
         .child(speaker_cell(
             line,
@@ -4312,6 +4335,7 @@ fn standard_row_el(
     );
     styled
         .child(timestamp_cell(
+            line.id,
             line.span.start(),
             STANDARD_TIME_W,
             metrics,
@@ -6117,6 +6141,15 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('o') {
         open_dialog(s, tx);
+        return true;
+    }
+    if ev.is_command('i')
+        && !tx.text_focused()
+        && !s.search_focused
+        && s.open_session_id().is_some()
+        && s.dialog.is_none()
+    {
+        s.open_insert_row_from_header(tx);
         return true;
     }
     if s.shows_workbench() {

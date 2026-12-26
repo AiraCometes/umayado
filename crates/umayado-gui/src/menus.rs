@@ -768,6 +768,65 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .child(
                     menu_item_el(
                         MenuItemSpec {
+                            key: "transcript-menu-insert-above".to_owned(),
+                            label: "この上に挿入…".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.open_insert_row_above(row_id, tx);
+                    }),
+                )
+                .child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "transcript-menu-insert-below".to_owned(),
+                            label: "この下に挿入…".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.open_insert_row_below(row_id, tx);
+                    }),
+                )
+                .child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "transcript-menu-adjust-time".to_owned(),
+                            label: "時間を調整…".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.open_adjust_time_dialog(row_id, Some(row_widget_key(row_id)), tx);
+                    }),
+                );
+            items = items
+                .child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)))
+                .child(
+                    menu_item_el(
+                        MenuItemSpec {
                             key: "transcript-menu-delete".to_owned(),
                             label: "行を削除".to_owned(),
                             hint: Some("Delete"),

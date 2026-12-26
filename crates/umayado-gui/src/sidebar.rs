@@ -1947,6 +1947,12 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         }
         bar = bar.child(button);
     }
+    if !small && open_id.is_some() {
+        let add = header_edit_button("insert-row", "行を足す", true, false, small, &t, resolved);
+        bar = bar.child(add.on_press(|state: &mut UiState, tx: &mut Tx| {
+            state.open_insert_row_from_header(tx);
+        }));
+    }
     if !small
         && let Some(id) = &open_id
         && (!s.edited.rows().is_empty() || !s.edits.is_empty())
