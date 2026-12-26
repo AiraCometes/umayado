@@ -20,6 +20,7 @@ examine_globs = [
   "crates/umayado-ui-model/src/setup.rs",
   "crates/umayado-ui-model/src/settings.rs",
   "crates/umayado-ui-model/src/shelf.rs",
+  "crates/umayado-ui-model/src/shortcuts.rs",
   "crates/umayado-ui-model/src/shown.rs",
   "crates/umayado-ui-model/src/theme.rs",
 ]

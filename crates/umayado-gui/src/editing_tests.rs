@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rune::{Ime, Key, KeyEvent, Mods, Runtime, SaveFileChoice};
+use rune::{Ime, Key, KeyEvent, Mods, PhysicalKeyCode, Runtime, SaveFileChoice};
 use sha2::{Digest, Sha256};
 use umayado_core::speakers::Turn;
 use umayado_ui_model::edit::{InsertAnchor, InsertedRowId};
 use umayado_ui_model::protocol::WorkerEvent;
+use umayado_ui_model::shortcuts::{EditShortcut, ShortcutKey};
 
 use super::*;
 
@@ -234,6 +235,10 @@ fn custom_fixture(
 }
 
 fn make_state(root: &Path) -> UiState {
+    make_state_with_settings(root, None)
+}
+
+fn make_state_with_settings(root: &Path, settings_path: Option<PathBuf>) -> UiState {
     let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
     let handle = rune::App::new(spec).handle();
     UiState::with_sessions(
@@ -241,7 +246,7 @@ fn make_state(root: &Path) -> UiState {
         Box::new(TestHost),
         None,
         false,
-        None,
+        settings_path,
         SessionsOrigin::At(root.to_path_buf()),
     )
 }
@@ -253,7 +258,15 @@ fn settle(runtime: &mut Runtime<UiState>, frames: usize) {
 }
 
 fn open_runtime(root: &Path, id: &SessionId) -> (Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
-    let mut state = make_state(root);
+    open_runtime_with_settings(root, id, None)
+}
+
+fn open_runtime_with_settings(
+    root: &Path,
+    id: &SessionId,
+    settings_path: Option<PathBuf>,
+) -> (Runtime<UiState>, Rc<RefCell<FakeAudioState>>) {
+    let mut state = make_state_with_settings(root, settings_path);
     let fake = state.enable_fake_audio();
     state.open_session(id);
     let mut runtime = Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
@@ -287,6 +300,26 @@ fn press(runtime: &mut Runtime<UiState>, key: Key, mods: Mods) {
 
 fn press_plain(runtime: &mut Runtime<UiState>, key: Key) {
     press(runtime, key, Mods::default());
+}
+
+fn press_with_physical(
+    runtime: &mut Runtime<UiState>,
+    key: Key,
+    mods: Mods,
+    physical: PhysicalKeyCode,
+) {
+    runtime.key_with(KeyEvent { key, mods }, physical, None);
+    settle(runtime, 4);
+}
+
+fn open_controls_settings(runtime: &mut Runtime<UiState>) {
+    runtime.update(|state, _| state.set_screen(ActiveScreen::Settings(SettingsSection::Controls)));
+    settle(runtime, 4);
+    assert!(element(runtime, "controls-settings").is_some());
+}
+
+fn button_text(runtime: &Runtime<UiState>, key: &str) -> Option<String> {
+    element(runtime, key).and_then(|element| element.label)
 }
 
 fn click(runtime: &mut Runtime<UiState>, key: &str) {
@@ -2658,5 +2691,758 @@ fn closing_adjust_time_dialog_does_not_focus_session_list() {
     assert_ne!(
         focused_key(&runtime).as_deref(),
         Some(sidebar::session_widget_key(&id).as_str())
+    );
+}
+
+#[test]
+fn edit_playback_keys_defaults_and_disabled_reset_render_in_controls() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "既定", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    open_controls_settings(&mut runtime);
+    assert!(element(&runtime, "jk-row").is_some());
+    assert!(element(&runtime, "edit-key-row-toggle").is_some());
+    assert!(element(&runtime, "edit-key-row-play-row-start").is_some());
+    assert!(element(&runtime, "edit-key-row-skip-back").is_some());
+    assert!(element(&runtime, "edit-key-row-skip-forward").is_some());
+    assert_eq!(
+        button_text(&runtime, "edit-key-toggle").as_deref(),
+        Some("Alt + P")
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-play-row-start").as_deref(),
+        Some("Alt + ↑")
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-skip-back").as_deref(),
+        Some("Alt + ←")
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-skip-forward").as_deref(),
+        Some("Alt + →")
+    );
+    assert!(element(&runtime, "edit-key-error").is_none());
+    let reset = element(&runtime, "edit-keys-reset").expect("reset button");
+    assert!(reset.disabled);
+    assert_eq!(reset.label.as_deref(), Some("初期設定に戻す"));
+}
+
+#[test]
+fn custom_edit_playback_keys_capture_persist_and_drive_editing_and_dialogs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "変更", 10);
+    let settings_path = temp.path().join("settings.txt");
+    let (mut runtime, fake) = open_runtime_with_settings(&root, &id, Some(settings_path.clone()));
+    open_controls_settings(&mut runtime);
+
+    click(&mut runtime, "edit-key-toggle");
+    assert_eq!(
+        runtime.state.capturing_edit_key,
+        Some(EditPlaybackAction::Toggle)
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("edit-key-toggle"));
+    assert_eq!(
+        button_text(&runtime, "edit-key-toggle").as_deref(),
+        Some("キーを押してください…")
+    );
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(
+        runtime.state.settings.edit_keys.toggle().display_label(),
+        "Ctrl + P"
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-toggle").as_deref(),
+        Some("Ctrl + P")
+    );
+    assert!(element(&runtime, "edit-key-error").is_none());
+
+    click(&mut runtime, "edit-key-play-row-start");
+    press(&mut runtime, Key::Enter, Mods::SHIFT);
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(
+        runtime
+            .state
+            .settings
+            .edit_keys
+            .play_row_start()
+            .display_label(),
+        "Shift + Enter"
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-play-row-start").as_deref(),
+        Some("Shift + Enter")
+    );
+    let saved = crate::settings_file::load(&settings_path).unwrap();
+    assert_eq!(saved.edit_keys.toggle().display_label(), "Ctrl + P");
+    assert_eq!(
+        saved.edit_keys.play_row_start().display_label(),
+        "Shift + Enter"
+    );
+    let raw = fs::read_to_string(&settings_path).unwrap();
+    assert!(raw.contains("edit_key_toggle=ctrl+p"));
+    assert!(raw.contains("edit_key_play_row_start=shift+enter"));
+
+    click(&mut runtime, "settings-back");
+    assert_eq!(runtime.state.screen, ActiveScreen::Workspace);
+    runtime.update(|state, _| state.selected = Some(row_key(1)));
+    press_plain(&mut runtime, Key::Function(2));
+    assert!(runtime.state.row_edit.is_some());
+    runtime.ime(Ime::Preedit("かな".to_owned(), Some((0, 6)), Vec::new()));
+    settle(&mut runtime, 2);
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    let text_before = runtime
+        .state
+        .row_edit
+        .as_ref()
+        .map(|edit| edit.edit.text.clone());
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(runtime.state.listening.is_playing());
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    assert_eq!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .map(|edit| edit.edit.text.clone()),
+        text_before
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+    assert_eq!(row_texts(&runtime)[1], "次の発言");
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+
+    fake.borrow_mut().commands.clear();
+    press_with_physical(
+        &mut runtime,
+        Key::Enter,
+        Mods::SHIFT,
+        PhysicalKeyCode::Enter,
+    );
+    assert!(runtime.state.listening.is_playing());
+    assert!(runtime.state.row_edit.is_some());
+    assert_eq!(row_texts(&runtime)[1], "次の発言");
+    assert_eq!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .map(|edit| edit.edit.text.clone()),
+        text_before
+    );
+    assert!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .is_some_and(|edit| edit.edit.is_composing())
+    );
+    assert_eq!(focused_key(&runtime).as_deref(), Some("row-body-edit"));
+    let commands = fake.borrow().commands.clone();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Play))
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Seek(_)))
+    );
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+
+    runtime.ime(Ime::Commit("確定".to_owned()));
+    settle(&mut runtime, 2);
+    press_plain(&mut runtime, Key::Escape);
+    assert!(runtime.state.row_edit.is_none());
+
+    click(&mut runtime, "insert-row");
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("insert-body-input"));
+    runtime.ime(Ime::Preedit(
+        "にゅうりょく".to_owned(),
+        Some((0, 12)),
+        Vec::new(),
+    ));
+    settle(&mut runtime, 2);
+    let body_before = runtime
+        .state
+        .insert_draft
+        .as_ref()
+        .map(|draft| draft.body_edit.text.clone());
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(runtime.state.listening.is_playing());
+    assert_eq!(
+        runtime
+            .state
+            .insert_draft
+            .as_ref()
+            .map(|draft| draft.body_edit.text.clone()),
+        body_before
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+    press_with_physical(
+        &mut runtime,
+        Key::Enter,
+        Mods::SHIFT,
+        PhysicalKeyCode::Enter,
+    );
+    assert!(runtime.state.listening.is_playing());
+    assert_eq!(
+        runtime
+            .state
+            .insert_draft
+            .as_ref()
+            .map(|draft| draft.body_edit.text.clone()),
+        body_before
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+    runtime.ime(Ime::Commit("確定".to_owned()));
+    settle(&mut runtime, 2);
+
+    click(&mut runtime, "insert-time-input");
+    assert_eq!(focused_key(&runtime).as_deref(), Some("insert-time-input"));
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Enter, Mods::SHIFT);
+    assert!(runtime.state.listening.is_playing());
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+
+    click(&mut runtime, "insert-speaker-new-toggle");
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("insert-speaker-new-input")
+    );
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+
+    click(&mut runtime, "insert-time-m1");
+    assert_eq!(focused_key(&runtime).as_deref(), Some("insert-time-m1"));
+    let time_before = runtime
+        .state
+        .insert_draft
+        .as_ref()
+        .map(|draft| draft.time_edit.text.clone());
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Enter, Mods::SHIFT);
+    assert!(runtime.state.listening.is_playing());
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    assert_eq!(
+        runtime
+            .state
+            .insert_draft
+            .as_ref()
+            .map(|draft| draft.time_edit.text.clone()),
+        time_before
+    );
+    let commands = fake.borrow().commands.clone();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Play))
+    );
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+    click(&mut runtime, "insert-row-cancel");
+    assert!(element(&runtime, "insert-row-dialog").is_none());
+
+    click(&mut runtime, "row-time-row-0-0");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("adjust-time-input"));
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(runtime.state.listening.is_playing());
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+    runtime.ime(Ime::Preedit("じかん".to_owned(), Some((0, 6)), Vec::new()));
+    settle(&mut runtime, 2);
+    press_with_physical(
+        &mut runtime,
+        Key::Enter,
+        Mods::SHIFT,
+        PhysicalKeyCode::Enter,
+    );
+    assert!(runtime.state.listening.is_playing());
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    runtime.ime(Ime::Commit("確定".to_owned()));
+    settle(&mut runtime, 2);
+    click(&mut runtime, "adjust-time-m1");
+    assert_eq!(focused_key(&runtime).as_deref(), Some("adjust-time-m1"));
+    let time_before = runtime
+        .state
+        .adjust_time_draft
+        .as_ref()
+        .map(|draft| draft.time_edit.text.clone());
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Enter, Mods::SHIFT);
+    assert!(runtime.state.listening.is_playing());
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    assert_eq!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .map(|draft| draft.time_edit.text.clone()),
+        time_before
+    );
+    let commands = fake.borrow().commands.clone();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Play))
+    );
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.listening.is_playing());
+    click(&mut runtime, "adjust-time-cancel");
+    assert!(element(&runtime, "adjust-time-dialog").is_none());
+
+    let (mut reopened, _fake) = open_runtime_with_settings(&root, &id, Some(settings_path.clone()));
+    assert_eq!(
+        reopened.state.settings.edit_keys.toggle().display_label(),
+        "Ctrl + P"
+    );
+    assert_eq!(
+        reopened
+            .state
+            .settings
+            .edit_keys
+            .play_row_start()
+            .display_label(),
+        "Shift + Enter"
+    );
+    open_controls_settings(&mut reopened);
+    assert_eq!(
+        button_text(&reopened, "edit-key-toggle").as_deref(),
+        Some("Ctrl + P")
+    );
+    assert_eq!(
+        button_text(&reopened, "edit-key-play-row-start").as_deref(),
+        Some("Shift + Enter")
+    );
+}
+
+#[test]
+fn edit_key_capture_rejects_conflicts_and_duplicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "競合", 10);
+    let settings_path = temp.path().join("settings.txt");
+    let (mut runtime, _fake) = open_runtime_with_settings(&root, &id, Some(settings_path.clone()));
+    open_controls_settings(&mut runtime);
+    click(&mut runtime, "edit-key-toggle");
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    let baseline = runtime.state.settings.edit_keys;
+    let baseline_raw = fs::read_to_string(&settings_path).unwrap();
+
+    let cases = [
+        (
+            "ctrl+c",
+            Key::Command('c'),
+            Mods::CMD | Mods::CTRL,
+            "コピー",
+        ),
+        ("ctrl+k", Key::Command('k'), Mods::CMD | Mods::CTRL, "検索"),
+        (
+            "ctrl+i",
+            Key::Command('i'),
+            Mods::CMD | Mods::CTRL,
+            "行を足す",
+        ),
+        (
+            "ctrl+o",
+            Key::Command('o'),
+            Mods::CMD | Mods::CTRL,
+            "録音を開く",
+        ),
+        ("alt+f4", Key::Function(4), Mods::ALT, "Windows の操作"),
+        (
+            "plain a",
+            Key::Text("a".to_owned()),
+            Mods::default(),
+            "文字入力やカーソル移動",
+        ),
+        (
+            "space",
+            Key::Text(" ".to_owned()),
+            Mods::default(),
+            "文字入力やカーソル移動",
+        ),
+        ("tab", Key::Tab, Mods::default(), "文字入力やカーソル移動"),
+        (
+            "win+p",
+            Key::Text("p".to_owned()),
+            Mods::LOGO,
+            "Windows キーを使う組み合わせは選べません。",
+        ),
+        (
+            "f13",
+            Key::Function(13),
+            Mods::default(),
+            "このキーは選べません。",
+        ),
+    ];
+    for (name, key, mods, expected) in cases {
+        click(&mut runtime, "edit-key-toggle");
+        assert_eq!(
+            runtime.state.capturing_edit_key,
+            Some(EditPlaybackAction::Toggle),
+            "{name}"
+        );
+        press(&mut runtime, key, mods);
+        let error = element(&runtime, "edit-key-error")
+            .and_then(|element| element.text)
+            .unwrap_or_default();
+        assert!(error.contains(expected), "{name}: {error}");
+        assert_eq!(runtime.state.capturing_edit_key, None, "{name}");
+        assert_eq!(
+            runtime.state.edit_key_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert_eq!(runtime.state.settings.edit_keys, baseline, "{name}");
+        assert_eq!(
+            button_text(&runtime, "edit-key-toggle").as_deref(),
+            Some("Ctrl + P"),
+            "{name}"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            baseline_raw,
+            "{name}"
+        );
+    }
+
+    click(&mut runtime, "edit-key-skip-forward");
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    let error = element(&runtime, "edit-key-error")
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert!(error.contains("再生と停止"), "{error}");
+    assert_eq!(runtime.state.settings.edit_keys, baseline);
+    assert_eq!(
+        button_text(&runtime, "edit-key-skip-forward").as_deref(),
+        Some("Alt + →")
+    );
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), baseline_raw);
+
+    click(&mut runtime, "edit-key-skip-back");
+    press(&mut runtime, Key::Up, Mods::ALT);
+    let error = element(&runtime, "edit-key-error")
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert!(error.contains("行の頭から再生"), "{error}");
+    assert_eq!(runtime.state.settings.edit_keys, baseline);
+    assert_eq!(
+        button_text(&runtime, "edit-key-skip-back").as_deref(),
+        Some("Alt + ←")
+    );
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), baseline_raw);
+}
+
+#[test]
+fn edit_key_capture_handles_modifiers_escape_tab_switch_and_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "操作", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    open_controls_settings(&mut runtime);
+    runtime.set_modifier_keys(true);
+
+    click(&mut runtime, "edit-key-toggle");
+    assert_eq!(
+        runtime.state.capturing_edit_key,
+        Some(EditPlaybackAction::Toggle)
+    );
+    runtime.key(KeyEvent {
+        key: Key::Modifier {
+            modifier: rune::Modifier::ControlLeft,
+            pressed: true,
+        },
+        mods: Mods::CTRL,
+    });
+    settle(&mut runtime, 4);
+    assert_eq!(
+        runtime.state.capturing_edit_key,
+        Some(EditPlaybackAction::Toggle)
+    );
+    assert_eq!(runtime.state.edit_key_error, None);
+    assert!(element(&runtime, "edit-key-error").is_none());
+
+    press_plain(&mut runtime, Key::Escape);
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(runtime.state.edit_key_error, None);
+    assert_eq!(
+        runtime.state.screen,
+        ActiveScreen::Settings(SettingsSection::Controls)
+    );
+    assert!(element(&runtime, "controls-settings").is_some());
+
+    click(&mut runtime, "edit-key-toggle");
+    assert_eq!(
+        runtime.state.capturing_edit_key,
+        Some(EditPlaybackAction::Toggle)
+    );
+    click(&mut runtime, "edit-key-toggle");
+    assert_eq!(runtime.state.capturing_edit_key, None);
+
+    click(&mut runtime, "edit-key-toggle");
+    press_plain(&mut runtime, Key::Text("a".to_owned()));
+    assert!(runtime.state.edit_key_error.is_some());
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    click(&mut runtime, "settings-nav-transcript");
+    assert_eq!(
+        runtime.state.screen,
+        ActiveScreen::Settings(SettingsSection::Transcript)
+    );
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(runtime.state.edit_key_error, None);
+
+    click(&mut runtime, "settings-nav-controls");
+    assert!(element(&runtime, "controls-settings").is_some());
+    click(&mut runtime, "edit-key-toggle");
+    press_plain(&mut runtime, Key::Function(2));
+    assert!(runtime.state.edit_key_error.is_some());
+    click(&mut runtime, "settings-back");
+    assert_eq!(runtime.state.screen, ActiveScreen::Workspace);
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(runtime.state.edit_key_error, None);
+
+    open_controls_settings(&mut runtime);
+    click(&mut runtime, "edit-key-toggle");
+    assert_eq!(
+        runtime.state.capturing_edit_key,
+        Some(EditPlaybackAction::Toggle)
+    );
+    click(&mut runtime, "jk-down-up");
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(runtime.state.settings.jk_direction, JkDirection::JDownKUp);
+
+    click(&mut runtime, "edit-key-toggle");
+    press_plain(&mut runtime, Key::Text("b".to_owned()));
+    assert!(runtime.state.edit_key_error.is_some());
+    click(&mut runtime, "settings-back");
+    assert_eq!(runtime.state.screen, ActiveScreen::Workspace);
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(runtime.state.edit_key_error, None);
+}
+
+#[test]
+fn edit_key_capture_uses_physical_fallback_for_shifted_and_kana_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "物理", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    open_controls_settings(&mut runtime);
+    click(&mut runtime, "edit-key-skip-forward");
+    press_with_physical(
+        &mut runtime,
+        Key::Text("!".to_owned()),
+        Mods::CTRL | Mods::SHIFT,
+        PhysicalKeyCode::Digit1,
+    );
+    assert_eq!(
+        runtime
+            .state
+            .settings
+            .edit_keys
+            .skip_forward()
+            .display_label(),
+        "Ctrl + Shift + 1"
+    );
+    click(&mut runtime, "edit-key-skip-back");
+    press_with_physical(
+        &mut runtime,
+        Key::Text("１".to_owned()),
+        Mods::CTRL,
+        PhysicalKeyCode::Digit1,
+    );
+    assert_eq!(
+        runtime.state.settings.edit_keys.skip_back().display_label(),
+        "Ctrl + 1"
+    );
+}
+
+#[test]
+fn reset_edit_playback_keys_restores_defaults_and_persists() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "初期化", 10);
+    let settings_path = temp.path().join("settings.txt");
+    let (mut runtime, _fake) = open_runtime_with_settings(&root, &id, Some(settings_path.clone()));
+    open_controls_settings(&mut runtime);
+    assert!(
+        element(&runtime, "edit-keys-reset")
+            .expect("reset button")
+            .disabled
+    );
+    click(&mut runtime, "edit-key-toggle");
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    click(&mut runtime, "edit-key-play-row-start");
+    press(&mut runtime, Key::Enter, Mods::SHIFT);
+    click(&mut runtime, "edit-key-skip-back");
+    press(&mut runtime, Key::Command('c'), Mods::CMD | Mods::CTRL);
+    assert!(!runtime.state.settings.edit_keys.is_default());
+    assert!(runtime.state.edit_key_error.is_some());
+    assert!(element(&runtime, "edit-key-error").is_some());
+    assert!(
+        !element(&runtime, "edit-keys-reset")
+            .expect("reset button")
+            .disabled
+    );
+
+    click(&mut runtime, "edit-keys-reset");
+    assert_eq!(
+        runtime.state.settings.edit_keys,
+        EditPlaybackKeys::default()
+    );
+    assert_eq!(runtime.state.capturing_edit_key, None);
+    assert_eq!(runtime.state.edit_key_error, None);
+    assert!(element(&runtime, "edit-key-error").is_none());
+    assert_eq!(
+        button_text(&runtime, "edit-key-toggle").as_deref(),
+        Some("Alt + P")
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-play-row-start").as_deref(),
+        Some("Alt + ↑")
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-skip-back").as_deref(),
+        Some("Alt + ←")
+    );
+    assert_eq!(
+        button_text(&runtime, "edit-key-skip-forward").as_deref(),
+        Some("Alt + →")
+    );
+    assert!(
+        element(&runtime, "edit-keys-reset")
+            .expect("reset button")
+            .disabled
+    );
+    let saved = crate::settings_file::load(&settings_path).unwrap();
+    assert_eq!(saved.edit_keys, EditPlaybackKeys::default());
+}
+
+#[test]
+fn ime_function_keys_ctrl_arrows_and_key_repeat_are_handled_safely() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "変換と連打", 12);
+    let settings_path = temp.path().join("settings.txt");
+    let (mut runtime, _fake) = open_runtime_with_settings(&root, &id, Some(settings_path.clone()));
+    open_controls_settings(&mut runtime);
+
+    for key in [
+        Key::Function(6),
+        Key::Function(7),
+        Key::Function(8),
+        Key::Function(9),
+    ] {
+        click(&mut runtime, "edit-key-toggle");
+        press_plain(&mut runtime, key);
+        assert!(
+            runtime
+                .state
+                .edit_key_error
+                .as_deref()
+                .is_some_and(|message| message.contains("日本語入力の変換"))
+        );
+        assert_eq!(
+            runtime.state.settings.edit_keys.toggle(),
+            EditShortcut::alt(ShortcutKey::Letter('P'))
+        );
+    }
+
+    click(&mut runtime, "edit-key-toggle");
+    press(&mut runtime, Key::Up, Mods::CMD | Mods::CTRL);
+    assert!(
+        runtime
+            .state
+            .edit_key_error
+            .as_deref()
+            .is_some_and(|message| message.contains("文字の選択・移動"))
+    );
+    assert_eq!(
+        runtime.state.settings.edit_keys.toggle(),
+        EditShortcut::alt(ShortcutKey::Letter('P'))
+    );
+
+    click(&mut runtime, "edit-key-toggle");
+    runtime.repeat_key(KeyEvent {
+        key: Key::Text(" ".to_owned()),
+        mods: Mods::default(),
+    });
+    settle(&mut runtime, 4);
+    assert_eq!(
+        runtime.state.capturing_edit_key,
+        Some(EditPlaybackAction::Toggle)
+    );
+    assert_eq!(runtime.state.edit_key_error, None);
+
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert_eq!(
+        runtime.state.settings.edit_keys.toggle(),
+        EditShortcut::ctrl(ShortcutKey::Letter('P'))
+    );
+
+    click(&mut runtime, "settings-back");
+    let first = runtime.state.edited.rows()[0].id;
+    runtime.update(|state, tx| state.start_row_edit(first, tx));
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.listening.is_playing());
+
+    runtime.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::KeyP,
+        mods: Mods::CMD | Mods::CTRL,
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    settle(&mut runtime, 4);
+    assert!(runtime.state.listening.is_playing());
+
+    runtime.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::KeyP,
+        mods: Mods::CMD | Mods::CTRL,
+        pressed: true,
+        repeat: true,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    settle(&mut runtime, 4);
+    assert!(runtime.state.listening.is_playing());
+    assert_eq!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .map(|edit| edit.edit.text.as_str()),
+        Some("最初の発言")
     );
 }

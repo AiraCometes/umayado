@@ -99,6 +99,12 @@ mod tests {
                 width: Some(321),
                 folded: true,
             },
+            edit_keys: umayado_ui_model::shortcuts::EditPlaybackKeys::decode_fields([
+                Some("ctrl+p"),
+                Some("shift+enter"),
+                Some("alt+left"),
+                Some("alt+right"),
+            ]),
         }
     }
 

@@ -6,7 +6,7 @@ The user can rename a session, edit row text (even while transcription is runnin
 
 - `edit-session-name` renames the open session from the header (`#header-title-button` -> `#session-name-input`) or any session from the sidebar row menu (`#row-menu-rename` / `F2` -> `#rename-session-input`), and persists across relaunch.
 - `edit-body` edits a row's text via right-click (`#transcript-menu-edit`), double-click, or `F2`/`e` -> `#row-body-edit`. Works on completed and running (`文字起こし中`) sessions without losing edits as new rows arrive.
-- `edit-alt-playback` controls playback while `#row-body-edit` is focused using `Alt+P` (play/pause), `Alt+Up` (row start), and `Alt+Left`/`Alt+Right` (5-second seek).
+- `edit-alt-playback` controls playback while `#row-body-edit` is focused using the configured in-edit playback keys (defaults: `Alt+P` play/pause, `Alt+Up` row start, `Alt+Left`/`Alt+Right` 5-second seek; customizable in 詳細設定 → 操作).
 - `edit-speakers` renames a speaker across all its rows (`#filter-edit-speakers` or `#transcript-menu-rename-speakers` -> `#speaker-input-<n>`), changes one row's speaker (`#transcript-menu-speaker` -> `#row-speaker-option-<n>` / `unknown` / `new`), and deletes a row (`#transcript-menu-delete` or `Delete`).
 - `edit-undo-redo` undoes and redoes body, speaker, insert, timestamp, and delete operations (`#edit-undo`/`#edit-redo`, `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z`) and persists immediately to `work\library\records\<id>\edits`.
 - `insert-row` inserts a missed utterance with speaker, body, and reaction-lag estimated timestamp via the header button (`#insert-row`, `Ctrl+I`) or row right-click menu (`#transcript-menu-insert-above` / `#transcript-menu-insert-below` -> `#insert-row-dialog`).
@@ -17,7 +17,7 @@ The user can rename a session, edit row text (even while transcription is runnin
 
 - Click the session title in the header, or right-click a session in the list and choose 名前を変更 (`F2`).
 - Double-click a transcript row, right-click it and choose 本文を編集, or select a row and press `F2` or `e`.
-- While editing a row, use `Alt+P`, `Alt+↑`, `Alt+←`, `Alt+→` to control playback; press `Enter` to commit or `Escape` to cancel.
+- While editing a row, use the configured in-edit playback keys (defaults `Alt+P`, `Alt+↑`, `Alt+←`, `Alt+→`, customizable in 詳細設定 → 操作) to control playback; press `Enter` to commit or `Escape` to cancel.
 - Open 話者の名前を編集… from the speaker filter menu or row right-click menu to rename a speaker across all rows; click a speaker cell or choose 話者を変更… to reassign one row; choose 行を削除 or press `Delete` to remove a row.
 - Press 行を足す (`Ctrl+I`) in the header, or right-click a row and choose この上に挿入… / この下に挿入… to insert a missed utterance with an estimated timestamp.
 - Click a row's timestamp or right-click and choose 時間を調整… to adjust its timestamp without moving its position in the transcript.

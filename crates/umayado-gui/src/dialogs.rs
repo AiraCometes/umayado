@@ -1,6 +1,6 @@
 use rune::{
-    Align, Color, Cursor, El, Key, KeyEvent, Side, TextEdit, TextStyle, Tx, col, el, row, spacer,
-    text, text_input,
+    Align, Color, Cursor, El, Key, KeyEvent, PhysicalInput, Side, TextEdit, TextStyle, Tx, col, el,
+    row, spacer, text, text_input,
 };
 use umayado_ui_model::session::LabelId;
 use umayado_ui_model::shelf::{
@@ -254,7 +254,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         return el();
     };
     let scrim_color = color(t.bg_scrim.color).alpha(f32::from(t.bg_scrim.opacity_percent) / 100.0);
-    let outer = col()
+    let mut outer = col()
         .key("dialog-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .w_full()
@@ -265,6 +265,11 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .modal_tx(false, |state: &mut UiState, tx: &mut Tx| {
             state.dismiss_dialog_or_ask(tx);
         });
+    if matches!(&dialog.kind, DialogKind::InsertRow | DialogKind::AdjustTime) {
+        outer = outer.on_key_preview(|state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+            state.dialog_edit_playback_key(ev, tx)
+        });
+    }
     match &dialog.kind {
         DialogKind::Delete { id } => {
             let name = s
@@ -936,6 +941,11 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     .fill(color(t.bg_base))
                     .border(1.0, color(t.border_strong))
                     .focus_ring(2.0, 1.0, color(t.focus_ring))
+                    .on_physical_input(
+                        |state: &mut UiState, event: &PhysicalInput, _tx: &mut Tx| {
+                            state.physical_edit_playback_key(event)
+                        },
+                    )
                     .on_edit_opt(|state: &mut UiState| {
                         state
                             .insert_draft
@@ -974,6 +984,9 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .border(1.0, color(t.border_strong))
                 .focus_ring(2.0, 1.0, color(t.focus_ring))
                 .autofocus()
+                .on_physical_input(|state: &mut UiState, event: &PhysicalInput, _tx: &mut Tx| {
+                    state.physical_edit_playback_key(event)
+                })
                 .on_edit_opt(|state: &mut UiState| {
                     state
                         .insert_draft
@@ -994,6 +1007,9 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .fill(color(t.bg_base))
                 .border(1.0, color(t.border_strong))
                 .focus_ring(2.0, 1.0, color(t.focus_ring))
+                .on_physical_input(|state: &mut UiState, event: &PhysicalInput, _tx: &mut Tx| {
+                    state.physical_edit_playback_key(event)
+                })
                 .on_edit_opt(|state: &mut UiState| {
                     state
                         .insert_draft
@@ -1157,6 +1173,9 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .border(1.0, color(t.border_strong))
                 .focus_ring(2.0, 1.0, color(t.focus_ring))
                 .autofocus()
+                .on_physical_input(|state: &mut UiState, event: &PhysicalInput, _tx: &mut Tx| {
+                    state.physical_edit_playback_key(event)
+                })
                 .on_edit_opt(|state: &mut UiState| {
                     state
                         .adjust_time_draft

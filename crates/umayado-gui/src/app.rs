@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use rune::text::installed_families;
 use rune::{
     Align, AppHandle, Color, ColorSpan, Cursor, Cx, Drag, El, Family, FileDialogOptions, GridTrack,
-    HelpLook, KeepAwakeGuard, Key, KeyEvent, Orientation, ScrollPos, ScrollSource, ScrollSpec,
-    Side, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
+    HelpLook, KeepAwakeGuard, Key, KeyEvent, Orientation, PhysicalInput, ScrollPos, ScrollSource,
+    ScrollSpec, Side, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 use umayado_core::{RATE, SamplePos, Span, Task};
 use umayado_models::{Catalog, Entry};
@@ -42,6 +42,7 @@ use umayado_ui_model::setup::{
     Draft, Problem, compose_output_path, free_output_name, free_session_name, job_spec,
 };
 use umayado_ui_model::shelf::{LocalTime, RowEnd, Shelf, ShelfData, ShelfSession, ShelfView};
+use umayado_ui_model::shortcuts::{EditPlaybackAction, EditPlaybackKeys};
 use umayado_ui_model::shown::{
     SpeakerFilter, edited_heard_row, edited_shown_rows, edited_speakers_present,
 };
@@ -518,6 +519,8 @@ pub(crate) struct UiState {
     heights: RefCell<HeightCache>,
     settings: Settings,
     screen: ActiveScreen,
+    capturing_edit_key: Option<EditPlaybackAction>,
+    edit_key_error: Option<String>,
     drag_hover: bool,
     selected: Option<RowId>,
     visible: Range<usize>,
@@ -780,6 +783,8 @@ impl UiState {
             heights: RefCell::new(HeightCache::default()),
             settings,
             screen: ActiveScreen::Workspace,
+            capturing_edit_key: None,
+            edit_key_error: None,
             drag_hover: false,
             selected: None,
             visible: 0..0,
@@ -2660,6 +2665,7 @@ impl UiState {
     }
 
     fn set_jk_direction(&mut self, direction: JkDirection) {
+        self.capturing_edit_key = None;
         if self.settings.jk_direction != direction {
             self.settings.jk_direction = direction;
             self.persist_settings();
@@ -2820,6 +2826,12 @@ impl UiState {
     }
 
     pub(crate) fn set_screen(&mut self, screen: ActiveScreen) {
+        if self.screen == ActiveScreen::Settings(SettingsSection::Controls)
+            && screen != ActiveScreen::Settings(SettingsSection::Controls)
+        {
+            self.capturing_edit_key = None;
+            self.edit_key_error = None;
+        }
         if screen != ActiveScreen::Workspace {
             self.filter_menu_open = false;
             self.session_filter_menu_open = false;
@@ -4071,6 +4083,9 @@ fn body_cell(
             .radius(3.0)
             .fill(color(t.bg_elevated))
             .border(1.0, color(t.focus_ring))
+            .on_physical_input(|state: &mut UiState, event: &PhysicalInput, _tx: &mut Tx| {
+                state.physical_edit_playback_key(event)
+            })
             .on_edit_opt(move |state: &mut UiState| state.row_edit_text_mut(row_id))
             .on_input_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
                 state.row_body_edit_key(row_id, ev, tx)
@@ -4921,7 +4936,7 @@ fn controls_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     })
     .collect();
     let control = segmented_group("jk-direction-group", 264.0, options, &t);
-    col()
+    let mut content = col()
         .key("controls-settings")
         .w_full()
         .padding(28.0)
@@ -4944,14 +4959,176 @@ fn controls_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         )
         .child(settings_row("j / k キー", "jk-row", control, &t))
         .child(
-            text("編集中の再生: Alt+P 再生/停止、Alt+↑ 行の頭から、Alt+← / Alt+→ 5秒移動")
-                .key("edit-playback-keys")
+            col()
+                .key("edit-keys-heading")
+                .w_full()
+                .gap(4.0)
+                .pt(22.0)
+                .pb(8.0)
+                .child(
+                    text("編集中の再生キー")
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text("欄をクリックして使いたいキーを押すと決まります。Shift + Enter も選べます。")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    for (action, row_key, button_key) in [
+        (
+            EditPlaybackAction::Toggle,
+            "edit-key-row-toggle",
+            "edit-key-toggle",
+        ),
+        (
+            EditPlaybackAction::PlayRowStart,
+            "edit-key-row-play-row-start",
+            "edit-key-play-row-start",
+        ),
+        (
+            EditPlaybackAction::SkipBack,
+            "edit-key-row-skip-back",
+            "edit-key-skip-back",
+        ),
+        (
+            EditPlaybackAction::SkipForward,
+            "edit-key-row-skip-forward",
+            "edit-key-skip-forward",
+        ),
+    ] {
+        let capturing = s.capturing_edit_key == Some(action);
+        let label = if capturing {
+            "キーを押してください…".to_owned()
+        } else {
+            s.settings.edit_keys.get(action).display_label()
+        };
+        let base = if capturing {
+            t.accent_surface
+        } else {
+            t.bg_chrome
+        };
+        let hover = if capturing {
+            t.accent_surface
+        } else {
+            resolved.flat(t.bg_chrome, Interaction::Hover).fill
+        };
+        let press = if capturing {
+            t.accent_surface
+        } else {
+            resolved.flat(t.bg_chrome, Interaction::Active).fill
+        };
+        let button = el()
+            .key(button_key)
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .min_w(180.0)
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(4.0)
+            .fill(color(base))
+            .border(
+                1.0,
+                color(if capturing {
+                    t.accent_primary
+                } else {
+                    t.border_subtle
+                }),
+            )
+            .hover_fill(color(hover))
+            .press_fill(color(press))
+            .focus_ring(2.0, 1.0, color(t.focus_ring))
+            .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                if state.capturing_edit_key == Some(action) {
+                    state.capturing_edit_key = None;
+                } else {
+                    state.capturing_edit_key = Some(action);
+                    state.edit_key_error = None;
+                    tx.focus(button_key, true);
+                }
+                tx.instant();
+            })
+            .on_focus_change(move |state: &mut UiState, focused: bool, tx: &mut Tx| {
+                if !focused && state.capturing_edit_key == Some(action) {
+                    state.capturing_edit_key = None;
+                    tx.instant();
+                }
+            })
+            .child(
+                text(label)
+                    .font(TextStyle::new(12.5, 500.0))
+                    .color(color(t.ink_primary)),
+            );
+        content = content.child(settings_row(action.japanese(), row_key, button, &t));
+    }
+    if let Some(message) = &s.edit_key_error {
+        content = content.child(
+            text(message.clone())
+                .key("edit-key-error")
                 .font(TextStyle::new(11.5, 400.0))
-                .color(color(t.ink_secondary))
+                .color(color(t.danger))
                 .w_full()
                 .pt(10.0)
                 .wrap(),
-        )
+        );
+    }
+    let reset_disabled = s.settings.edit_keys.is_default();
+    let reset_ink = if reset_disabled {
+        t.ink_muted
+    } else {
+        t.ink_primary
+    };
+    let mut reset = el()
+        .key("edit-keys-reset")
+        .role("button")
+        .label("初期設定に戻す")
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .border(1.0, color(t.border_subtle))
+        .child(
+            text("初期設定に戻す")
+                .font(TextStyle::new(12.0, 500.0))
+                .color(color(reset_ink)),
+        );
+    if reset_disabled {
+        reset = reset
+            .focusable(false)
+            .aria_disabled(true)
+            .cursor(Cursor::Default)
+            .opacity(0.45)
+            .hover_fill(color(t.bg_chrome))
+            .press_fill(color(t.bg_chrome));
+    } else {
+        reset = reset
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
+            .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
+            .focus_ring(2.0, 1.0, color(t.focus_ring))
+            .on_press(|state: &mut UiState, tx: &mut Tx| {
+                state.settings.edit_keys = EditPlaybackKeys::default();
+                state.capturing_edit_key = None;
+                state.edit_key_error = None;
+                state.persist_settings();
+                tx.instant();
+            });
+    }
+    content.child(
+        row()
+            .key("edit-keys-reset-row")
+            .w_full()
+            .pt(12.0)
+            .child(reset),
+    )
 }
 
 fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) -> El {
@@ -5944,11 +6121,20 @@ fn settings_screen_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsSe
         .min_h(0.0)
         .fill(color(t.bg_base))
         .modal_tx(false, |state: &mut UiState, tx: &mut Tx| {
+            if state.capturing_edit_key.is_some() {
+                state.capturing_edit_key = None;
+                state.edit_key_error = None;
+                tx.instant();
+                return;
+            }
             if let Some((notice, _)) = state.notice() {
                 state.dismiss(notice);
             } else {
                 state.leave_settings(tx);
             }
+        })
+        .on_key_preview(|state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+            state.capture_edit_key_event(ev, tx)
         })
         .child(settings_header_el(resolved));
     if let Some(notice) = notice_strip_el(s, resolved) {
@@ -6080,7 +6266,7 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.dialog.is_some() {
-        return s.dialog_alt_playback_key(ev);
+        return s.dialog_edit_playback_key(ev, tx);
     }
     if s.popup_menu.is_some() {
         if matches!(ev.key, Key::Escape) {
@@ -6141,11 +6327,14 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.dismiss(notice);
         return true;
     }
+    if s.capture_edit_key_event(ev, tx) {
+        return true;
+    }
     if s.screen != ActiveScreen::Workspace {
         return false;
     }
     if s.row_edit.is_some() {
-        if s.alt_playback_key(ev) {
+        if s.edit_playback_key(ev, tx) {
             return true;
         }
         return false;

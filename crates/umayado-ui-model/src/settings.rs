@@ -1,4 +1,5 @@
 use crate::layout::{FontConfig, ViewPreset};
+use crate::shortcuts::EditPlaybackKeys;
 use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,6 +70,7 @@ pub struct Settings {
     pub jk_direction: JkDirection,
     pub models_folder: Option<String>,
     pub sidebar: SidebarSettings,
+    pub edit_keys: EditPlaybackKeys,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -246,6 +248,26 @@ impl Settings {
             "sidebar_folded",
             if self.sidebar.folded { "true" } else { "false" },
         );
+        push_line(
+            &mut out,
+            "edit_key_toggle",
+            &self.edit_keys.toggle().encode(),
+        );
+        push_line(
+            &mut out,
+            "edit_key_play_row_start",
+            &self.edit_keys.play_row_start().encode(),
+        );
+        push_line(
+            &mut out,
+            "edit_key_skip_back",
+            &self.edit_keys.skip_back().encode(),
+        );
+        push_line(
+            &mut out,
+            "edit_key_skip_forward",
+            &self.edit_keys.skip_forward().encode(),
+        );
         out
     }
 
@@ -258,6 +280,10 @@ impl Settings {
         let mut family: Option<String> = None;
         let mut size = defaults.size_px();
         let mut line_height = defaults.line_height_percent();
+        let mut toggle = None;
+        let mut play_row_start = None;
+        let mut skip_back = None;
+        let mut skip_forward = None;
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -285,10 +311,20 @@ impl Settings {
                     });
                 }
                 "sidebar_folded" => settings.sidebar.folded = value == "true",
+                "edit_key_toggle" => toggle = parse_value(value),
+                "edit_key_play_row_start" => play_row_start = parse_value(value),
+                "edit_key_skip_back" => skip_back = parse_value(value),
+                "edit_key_skip_forward" => skip_forward = parse_value(value),
                 _ => {}
             }
         }
         settings.view.font = FontConfig::new(family, size, line_height);
+        settings.edit_keys = EditPlaybackKeys::decode_fields([
+            toggle.as_deref(),
+            play_row_start.as_deref(),
+            skip_back.as_deref(),
+            skip_forward.as_deref(),
+        ]);
         settings
     }
 }
