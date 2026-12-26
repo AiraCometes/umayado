@@ -1,4 +1,4 @@
-#Requires -Version 7
+﻿#Requires -Version 7
 <#
 Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
 
@@ -413,7 +413,7 @@ switch ($Command) {
         Initialize-Ui
         [void](Get-Window)
         $h = (Get-Gui).MainWindowHandle
-        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F10}' = 0x79; 'tab' = 0x09 }
+        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{LEFT}' = 0x25; '{RIGHT}' = 0x27; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F2}' = 0x71; '{F10}' = 0x79; 'tab' = 0x09 }
         $send = {
             param([int]$code, [long]$extra = 0)
             $scan = [Verify.Win32]::MapVirtualKeyW($code, 0)
@@ -422,18 +422,23 @@ switch ($Command) {
             [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]$code, [IntPtr]($down -bor 0xC0000000L))
         }
         $ctrlChord = $Text -match '^ctrl\+(?:(shift)\+)?(.+)$'
+        $altChord = $Text -match '^alt\+(.+)$'
         $shifted = $false
         $ctrlDown = $false
+        $altDown = $false
         $keyText = $Text
         if ($ctrlChord) {
             $ctrlDown = $true
             $shifted = [bool]$Matches[1]
             $keyText = $Matches[2]
+        } elseif ($altChord) {
+            $altDown = $true
+            $keyText = $Matches[1]
         } elseif ($Text -match '^shift\+(.+)$') {
             $shifted = $true
             $keyText = $Matches[1]
         }
-        if ($ctrlChord -or $shifted) {
+        if ($ctrlChord -or $altChord -or $shifted) {
             if ($named.ContainsKey($keyText)) { $vk = $named[$keyText] }
             elseif ($keyText -match '^[a-z0-9]$') { $vk = [int][char]$keyText.ToUpperInvariant() }
             else { Stop-Verify "unknown key $Text" }
@@ -448,13 +453,16 @@ switch ($Command) {
                 [void][Verify.Win32]::GetKeyboardState($saved)
                 $state = [byte[]]$saved.Clone()
                 if ($ctrlDown) { $state[0x11] = 0x80; $state[0xA2] = 0x80 }
+                if ($altDown) { $state[0x12] = 0x80; $state[0xA4] = 0x80 }
                 if ($shifted) { $state[0x10] = 0x80; $state[0xA0] = 0x80 }
                 if (-not [Verify.Win32]::SetKeyboardState($state)) { Stop-Verify "could not set keyboard state for $Text" }
                 $scanCtrl = [Verify.Win32]::MapVirtualKeyW(0x11, 0)
+                $scanAlt = [Verify.Win32]::MapVirtualKeyW(0x12, 0)
                 $scanShift = [Verify.Win32]::MapVirtualKeyW(0x10, 0)
                 $scanKey = [Verify.Win32]::MapVirtualKeyW($vk, 0)
-                $down = { param([long]$scan) [long](1 -bor ($scan -shl 16)) }
-                $up = { param([long]$scan) [long](1 -bor ($scan -shl 16) -bor 0xC0000000L) }
+                $extended = if ($vk -in 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E) { 0x01000000L } else { 0L }
+                $down = { param([long]$scan, [long]$extra = 0) [long](1 -bor ($scan -shl 16) -bor $extra) }
+                $up = { param([long]$scan, [long]$extra = 0) [long](1 -bor ($scan -shl 16) -bor $extra -bor 0xC0000000L) }
                 if ($shifted) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x10, [IntPtr](& $down $scanShift))
                     Start-Sleep -Milliseconds 30
@@ -463,14 +471,24 @@ switch ($Command) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x11, [IntPtr](& $down $scanCtrl))
                     Start-Sleep -Milliseconds 30
                 }
+                if ($altDown) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0104, [IntPtr]0x12, [IntPtr](& $down $scanAlt 0x20000000L))
+                    Start-Sleep -Milliseconds 30
+                }
                 $state[$vk] = 0x80
                 [void][Verify.Win32]::SetKeyboardState($state)
-                [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]$vk, [IntPtr](& $down $scanKey))
+                $msgDown = if ($altDown) { 0x0104 } else { 0x0100 }
+                $msgUp = if ($altDown) { 0x0105 } else { 0x0101 }
+                $altBit = if ($altDown) { 0x20000000L } else { 0L }
+                [void][Verify.Win32]::PostMessageW($h, $msgDown, [IntPtr]$vk, [IntPtr](& $down $scanKey ($extended -bor $altBit)))
                 Start-Sleep -Milliseconds 60
                 $state[$vk] = 0x00
                 [void][Verify.Win32]::SetKeyboardState($state)
-                [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]$vk, [IntPtr](& $up $scanKey))
+                [void][Verify.Win32]::PostMessageW($h, $msgUp, [IntPtr]$vk, [IntPtr](& $up $scanKey ($extended -bor $altBit)))
                 Start-Sleep -Milliseconds 30
+                if ($altDown) {
+                    $state[0x12] = 0x00; $state[0xA4] = 0x00
+                }
                 if ($ctrlDown) {
                     $state[0x11] = 0x00; $state[0xA2] = 0x00
                 }
@@ -478,6 +496,9 @@ switch ($Command) {
                     $state[0x10] = 0x00; $state[0xA0] = 0x00
                 }
                 [void][Verify.Win32]::SetKeyboardState($state)
+                if ($altDown) {
+                    [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]0x12, [IntPtr](& $up $scanAlt))
+                }
                 if ($ctrlDown) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0101, [IntPtr]0x11, [IntPtr](& $up $scanCtrl))
                 }
@@ -493,7 +514,7 @@ switch ($Command) {
             if ($named.ContainsKey($keyText)) { $vk = $named[$keyText] }
             elseif ($keyText -match '^[a-z0-9]$') { $vk = [int][char]$keyText.ToUpperInvariant() }
             else { Stop-Verify "unknown key $Text" }
-            $extended = $vk -in 0x21, 0x22, 0x23, 0x24, 0x26, 0x28, 0x2E ? 0x01000000 : 0
+            $extended = $vk -in 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E ? 0x01000000 : 0
             & $send $vk $extended
         }
         Write-ActionLog "key $Text"

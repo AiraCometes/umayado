@@ -38,7 +38,7 @@ It works from the fastsh MCP `run` tool as is. The built-in Bash and PowerShell 
 | `rightclick -Id <key>` | Right-click from the element's centre with window messages |
 | `focus -Id <key>` | Give keyboard focus to the element |
 | `set -Id <key> -Text <text>` | Fill a text field |
-| `key -Text <key>` | Send one key: `j`, `1`, `ctrl+k`, `shift+{F10}`, `{DELETE}`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, ... |
+| `key -Text <key>` | Send one key: `j`, `1`, `ctrl+k`, `ctrl+z`, `alt+p`, `alt+{UP}`, `alt+{LEFT}`, `alt+{RIGHT}`, `shift+{F10}`, `{F2}`, `{DELETE}`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, `{LEFT}`, `{RIGHT}`, ... |
 | `drag -Id <key> -Dx <px> -Dy <px>` | Drag from the element's centre by logical points |
 | `open -Path <file>` | Press the open button and pick the file in the Windows dialog |
 | `wait -Id <key>` or `-Text <text>` `[-Gone] [-Enabled] [-Timeout 60]` | Poll until it holds |

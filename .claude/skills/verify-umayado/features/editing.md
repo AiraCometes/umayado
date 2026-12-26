@@ -1,0 +1,40 @@
+# Edit transcript, speakers, session name and export TXT
+
+The user can rename a session, edit row text (even while transcription is running), rename speakers across every row, change a single row's speaker, delete rows, undo and redo edits, control playback with `Alt` keys while editing, and export to TXT without silently overwriting files changed outside the app.
+
+## Sub-features
+
+- `edit-session-name` renames the open session from the header (`#header-title-button` -> `#session-name-input`) or any session from the sidebar row menu (`#row-menu-rename` / `F2` -> `#rename-session-input`), and persists across relaunch.
+- `edit-body` edits a row's text via right-click (`#transcript-menu-edit`), double-click, or `F2`/`e` -> `#row-body-edit`. Works on completed and running (`文字起こし中`) sessions without losing edits as new rows arrive.
+- `edit-alt-playback` controls playback while `#row-body-edit` is focused using `Alt+P` (play/pause), `Alt+Up` (row start), and `Alt+Left`/`Alt+Right` (5-second seek).
+- `edit-speakers` renames a speaker across all its rows (`#filter-edit-speakers` or `#transcript-menu-rename-speakers` -> `#speaker-input-<n>`), changes one row's speaker (`#transcript-menu-speaker` -> `#row-speaker-option-<n>` / `unknown` / `new`), and deletes a row (`#transcript-menu-delete` or `Delete`).
+- `edit-undo-redo` undoes and redoes body, speaker, and delete operations (`#edit-undo`/`#edit-redo`, `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z`) and persists immediately to `work\library\records\<id>\edits`.
+- `edit-export-txt` writes edited content to the `.txt` file (`#export-txt`), clears `TXT未更新`, and shows `#export-conflict-dialog` (`やめる` / `別名で保存…` / `上書きする`) instead of overwriting a `.txt` modified outside the app.
+
+## How to get to it (user POV)
+
+- Click the session title in the header, or right-click a session in the list and choose 名前を変更 (`F2`).
+- Double-click a transcript row, right-click it and choose 本文を編集, or select a row and press `F2` or `e`.
+- While editing a row, use `Alt+P`, `Alt+↑`, `Alt+←`, `Alt+→` to control playback; press `Enter` to commit or `Escape` to cancel.
+- Open 話者の名前を編集… from the speaker filter menu or row right-click menu to rename a speaker across all rows; click a speaker cell or choose 話者を変更… to reassign one row; choose 行を削除 or press `Delete` to remove a row.
+- Press 元に戻す / やり直す in the header or `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`.
+- Press TXTに書き出す in the header.
+
+## Driving it with umayado.ps1
+
+Preconditions:
+
+- The baseline in [README](./README.md).
+- Transcribe `kaigi.wav` from [transcribe.md](./transcribe.md) so the 9-row session and `<media>/kaigi.txt` exist.
+
+- **Rename session.** Click `header-title-button`, `wait -Id session-name-input`, `set -Id session-name-input -Text 月次定例`, `focus -Id session-name-input`, `key -Text {ENTER}`. `wait -Text 月次定例` succeeds in both the header and the sidebar.
+- **Edit body and Alt playback.** Right-click `row-0-0`, click `transcript-menu-edit`, `wait -Id row-body-edit`, `focus -Id row-body-edit`. Send `key -Text alt+p` and `wait -Text 止める`; send `alt+{RIGHT}`, `alt+{LEFT}`, `alt+{UP}`, then `alt+p` and `wait -Text 再生`. `set -Id row-body-edit -Text 'おはようございます。定例を始めます。'`, `focus -Id row-body-edit`, `key -Text {ENTER}`, `wait -Id row-body-edit -Gone`. The sidebar row shows `TXT未更新` and `#edit-undo` is enabled.
+- **Rename speaker, reassign row, delete row, undo/redo.** Click `filter-trigger` -> `filter-edit-speakers`, `set -Id speaker-input-1 -Text 田中`, press `{ENTER}`, click `speaker-dialog-close`. Right-click `row-2-0` -> `transcript-menu-speaker` -> `row-speaker-option-1`. Right-click `row-8-0` -> `transcript-menu-delete`; `wait -Text '8 行'`. Click `edit-undo` -> `wait -Text '9 行'`; click `edit-redo` -> `wait -Text '8 行'`.
+- **Export TXT and protect external edits.** Click `export-txt` and `wait -Text TXT未更新 -Gone`; verify `<media>/kaigi.txt` has 8 lines with `[田中]` and the edited first line. Modify `<media>/kaigi.txt` externally, then click `export-txt` again. `wait -Id export-conflict-dialog` succeeds and `<media>/kaigi.txt` retains the external contents. Dismiss with `export-conflict-cancel`.
+- **Persistence across restart.** Run `quit`, `launch`, click the saved `#session-<id>`. The renamed title, edited body, renamed speaker, and 8-row count remain.
+- **Live edit during transcription.** Start `kaigi-long.wav`, wait for `row-0-0`, right-click -> `transcript-menu-edit`, set text, press `{ENTER}`. Confirm `#strip-state` remains `文字起こし中`, the edited first row persists while later rows continue arriving, and `#txt-stale` appears; then click `cancel-button`.
+
+## Gotchas
+
+- `set` drives UI Automation `ValuePattern` and does not exercise a real Windows Japanese IME composition session. IME preedit/Enter non-commit and mid-composition `Alt` playback are verified in headless Rune Runtime tests (`crates/umayado-gui/src/editing_tests.rs`).
+- Stop playback promptly with `alt+p` once `止める` is verified so audio does not keep playing through the user's speakers.
