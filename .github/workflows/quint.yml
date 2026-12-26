@@ -26,7 +26,7 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          all='["journal-verify-0","journal-verify-1","journal-verify-2","journal-verify-3","journal-damaged","models","diarization","tests"]'
+          all='["journal-verify-0","journal-verify-1","journal-verify-2","journal-verify-3","journal-damaged","models","tests"]'
           run_quint=true
           checks=$all
           if [ "$EVENT_NAME" = pull_request ] \
@@ -56,9 +56,14 @@ jobs:
         with:
           node-version: '24'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-node-modules
         with:
           path: verification/quint/node_modules
           key: quint-node-modules-${{ runner.os }}-${{ hashFiles('verification/quint/package-lock.json') }}
+      - name: Install Quint dependencies
+        if: steps.cache-node-modules.outputs.cache-hit != 'true'
+        working-directory: verification/quint
+        run: npm ci --no-audit --no-fund
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.check == 'tests'
         id: cache-rust-evaluator
@@ -91,9 +96,10 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Run ${{ matrix.check }}
+        working-directory: verification/quint
         env:
           QUINT_CHECK: ${{ matrix.check }}
-        run: sh verification/quint/verify.sh "$QUINT_CHECK"
+        run: npm run "$QUINT_CHECK"
 
   quint:
     needs: [quint_inputs, quint_checks]

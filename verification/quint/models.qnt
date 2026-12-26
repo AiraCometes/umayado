@@ -46,8 +46,7 @@ module models {
   pure def under(disk: int -> Content, names: NamePair): ContentPair =
     { asr: disk.get(names.asr), vad: disk.get(names.vad) }
 
-  action init = {
-    nondet holds = Set(true, false).oneOf()
+  action initWith(holds: bool): bool =
     s' = {
       disk: NAMES.mapBy(name => original(name)),
       holds: holds,
@@ -62,6 +61,10 @@ module models {
       out: List(),
       recordsSincePublish: 0,
     }
+
+  action init = {
+    nondet holds = Set(true, false).oneOf()
+    initWith(holds)
   }
 
   action chooseAsr(name: int): bool = s' = s.with("nextChoice", s.nextChoice.with("asr", name))
@@ -184,7 +187,7 @@ module models {
   action transcribe = pin.then(load).then(recognise).then(recognise).then(publish)
 
   run switchingThereAndBackTest =
-    init
+    initWith(true)
       .then(transcribe)
       .expect(s.out == List(originalPair(A, V), originalPair(A, V)))
       .then(chooseAsr(B))
@@ -198,7 +201,7 @@ module models {
       .expect(s.out.nth(0) == originalPair(A, W))
 
   run anotherModelIsRefusedAndTheFirstResumesTest =
-    init
+    initWith(true)
       .then(pin).then(load).then(recognise).then(crash)
       .then(chooseAsr(B))
       .then(pin)
@@ -209,7 +212,7 @@ module models {
       .expect(s.out.length() == REGIONS)
 
   run otherWeightsUnderTheNameAreRefusedTest =
-    init
+    initWith(false)
       .then(pin).then(load).then(recognise).then(crash)
       .then(rewrite(A, { model: A, weights: OTHER_WEIGHTS }))
       .then(pin)
@@ -220,14 +223,14 @@ module models {
       .expect(s.loaded.asr == original(A))
 
   run choosingDuringAJobLeavesItAloneTest =
-    init
+    initWith(true)
       .then(pin).then(load).then(recognise)
       .then(chooseAsr(B))
       .then(recognise).then(publish)
       .expect(s.out == List(originalPair(A, V), originalPair(A, V)))
 
   run aModelOfAnotherTaskOrAMissingOneIsNotFixedTest =
-    init
+    initWith(false)
       .then(chooseAsr(V))
       .then(all { not(recognises(s.disk.get(s.nextChoice.asr))), s' = s })
       .then(chooseAsr(A))
@@ -236,7 +239,7 @@ module models {
       .fail()
 
   run anUnusableModelIsNotFixedTest =
-    init
+    initWith(false)
       .then(makeUnusable(A))
       .then(pin)
       .fail()

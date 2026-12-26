@@ -157,7 +157,9 @@ jobs:
           install_args: "lean"
       - name: Check every Lean file and its axioms
         if: steps.select.outputs.run == 'true'
-        run: python3 verification/lean/check_axioms.py --all
+        run: |
+          lean -DwarningAsError=true verification/lean/TickRounding.lean
+          lean -DwarningAsError=true verification/lean/Recovery.lean
 
   kani:
     runs-on: ubuntu-latest

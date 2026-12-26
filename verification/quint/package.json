@@ -1,8 +1,17 @@
 {
   "name": "umayado-quint",
   "private": true,
-  "apalacheVersion": "0.62.4",
-  "description": "State models for the recovery journal, model choice and diarization",
+  "description": "State models for the recovery journal and model choice",
+  "scripts": {
+    "tests": "quint test --backend=rust journal.qnt && quint run --backend=rust --max-samples=20000 --max-steps=16 --invariant=inv journal.qnt && quint test --backend=rust models.qnt && quint run --backend=rust --max-samples=20000 --max-steps=16 --invariant=inv models.qnt",
+    "journal-verify-0": "quint verify --verbosity=0 --max-steps=10 --apalache-version=0.62.4 --init=initPart0 --invariant=inv journal.qnt",
+    "journal-verify-1": "quint verify --verbosity=0 --max-steps=10 --apalache-version=0.62.4 --init=initPart1 --invariant=inv journal.qnt",
+    "journal-verify-2": "quint verify --verbosity=0 --max-steps=10 --apalache-version=0.62.4 --init=initPart2 --invariant=inv journal.qnt",
+    "journal-verify-3": "quint verify --verbosity=0 --max-steps=10 --apalache-version=0.62.4 --init=initPart3 --invariant=inv journal.qnt",
+    "journal-damaged": "quint verify --verbosity=0 --max-steps=6 --apalache-version=0.62.4 --apalache-config=apalache-invariant-after.json --init=damagedInit --invariant=damagedInv journal.qnt",
+    "models": "quint verify --verbosity=0 --max-steps=10 --apalache-version=0.62.4 --apalache-config=apalache-invariant-after.json --invariant=inv models.qnt",
+    "all": "npm run tests && quint verify --verbosity=0 --max-steps=10 --apalache-version=0.62.4 --init=init --invariant=inv journal.qnt && npm run journal-damaged && npm run models"
+  },
   "devDependencies": {
     "@informalsystems/quint": "0.35.0"
   }

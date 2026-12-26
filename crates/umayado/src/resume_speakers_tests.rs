@@ -1127,3 +1127,204 @@ proptest! {
         prop_assert_eq!(Settled::decode(encoded), None);
     }
 }
+
+#[derive(Default)]
+struct ThreeRegions {
+    pushed: u64,
+    ended: bool,
+}
+
+const THREE_SPANS: [(u64, u64); 3] = [(0, 12_000), (16_000, 28_000), (32_000, 44_000)];
+
+impl Detector for ThreeRegions {
+    fn push(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        self.pushed += samples.len() as u64;
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), EngineError> {
+        self.ended = true;
+        Ok(())
+    }
+
+    fn region_count(&self) -> usize {
+        THREE_SPANS
+            .iter()
+            .filter(|(_, end)| self.ended || end + 8_000 <= self.pushed)
+            .count()
+    }
+
+    fn region(&self, index: usize) -> Result<Span, EngineError> {
+        Ok(span(THREE_SPANS[index].0, THREE_SPANS[index].1))
+    }
+
+    fn speaking_start(&self) -> Option<SamplePos> {
+        None
+    }
+}
+
+fn three_region_diarizer(people: [u32; 3], late: bool, swapped: bool) -> Delayed {
+    let turns = THREE_SPANS
+        .iter()
+        .zip(people)
+        .map(|(&(start, end), person)| {
+            let speaker = if swapped { 1 - person } else { person };
+            (start, end, speaker)
+        })
+        .collect();
+    Delayed {
+        turns,
+        // Regular ThreeRegions emits at end + 8_000: delay 0 settles before region, 20_000 after.
+        delay: if late { 20_000 } else { 0 },
+        pushed: 0,
+        ended: false,
+    }
+}
+
+fn reference_speaker_transcript(people: [u32; 3]) -> String {
+    let mut out = String::new();
+    for (i, &person) in people.iter().enumerate() {
+        let label = if person == people[0] {
+            "話者1"
+        } else {
+            "話者2"
+        };
+        out.push_str(&format!("[{label}] 発話{i}。\n"));
+    }
+    out
+}
+
+fn drive_three(
+    input: &Path,
+    journal: &mut Journal,
+    diarizer: Delayed,
+    calls: &Cell<usize>,
+) -> Result<Transcript, PipelineError> {
+    let mut source = AudioSource::open(input).unwrap();
+    let mut target = ResumeSpeakers::new(journal, diarizer, |region: &Region<'_>| {
+        calls.set(calls.get() + 1);
+        Ok(Recognition::from(format!("発話{}。", region.ordinal)))
+    });
+    run_detected(
+        &mut source,
+        ThreeRegions::default(),
+        &mut target,
+        &mut |_, _| {},
+    )
+}
+
+#[test]
+fn exhaustive_diarization_numbering_late_turns_swaps_and_crash_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("three.wav");
+    wav(&input);
+
+    for mask in 0..8_u32 {
+        let people = [mask & 1, (mask >> 1) & 1, (mask >> 2) & 1];
+        let expected = reference_speaker_transcript(people);
+
+        for late in [false, true] {
+            for swapped in [false, true] {
+                let state = dir.path().join(format!("s-{mask}-{late}-{swapped}.rsm"));
+                let out = dir.path().join(format!("s-{mask}-{late}-{swapped}.txt"));
+
+                // 1. Complete run: numbering always follows appearance order regardless of late/swapped.
+                let calls = Cell::new(0);
+                let mut journal = Journal::open(state.clone(), key()).unwrap();
+                let run = drive_three(
+                    &input,
+                    &mut journal,
+                    three_region_diarizer(people, late, swapped),
+                    &calls,
+                )
+                .unwrap();
+                assert_eq!(calls.get(), 3);
+                end(&mut journal, &run);
+                journal.publish(&out, Retention::Keep).unwrap();
+                let published = fs::read_to_string(&out).unwrap();
+                assert_eq!(
+                    published, expected,
+                    "mask={mask} late={late} swapped={swapped}"
+                );
+
+                // Collect every frame boundary (excluding the final ending frame) for crash cuts.
+                let full_bytes = fs::read(&state).unwrap();
+                let mut cuts = Vec::new();
+                {
+                    let mut scan = Journal::open(state.clone(), key()).unwrap();
+                    loop {
+                        let frame = scan.read_frame().unwrap();
+                        let pos = scan.file.stream_position().unwrap() as usize;
+                        match frame {
+                            Frame::Eof | Frame::Ending(_) => break,
+                            Frame::Torn => panic!("unexpected torn frame"),
+                            Frame::Record(_) => cuts.push((pos, FrameKind::Region)),
+                            Frame::Turns(_) => cuts.push((pos, FrameKind::Turn)),
+                        }
+                    }
+                }
+                assert!(!cuts.is_empty());
+
+                // 2. Cut at a mid-journal frame: swapped re-run is refused, matching re-run skips saved ASR.
+                let mid = cuts[cuts.len() / 2].0;
+                let saved_regions = cuts[..=cuts.len() / 2]
+                    .iter()
+                    .filter(|(_, k)| *k == FrameKind::Region)
+                    .count();
+                let saved_turns = cuts[..=cuts.len() / 2]
+                    .iter()
+                    .filter(|(_, k)| *k == FrameKind::Turn)
+                    .count();
+
+                // 2a. Opposite speaker numbering must be refused whenever at least one turn was saved.
+                if saved_turns > 0 {
+                    let _ = fs::remove_file(&out);
+                    fs::write(&state, &full_bytes[..mid]).unwrap();
+                    let swap_calls = Cell::new(0);
+                    let mut journal = Journal::open(state.clone(), key()).unwrap();
+                    let run = drive_three(
+                        &input,
+                        &mut journal,
+                        three_region_diarizer(people, late, !swapped),
+                        &swap_calls,
+                    );
+                    let refusal = crate::app::finish_pipeline(
+                        journal,
+                        &input,
+                        &out,
+                        &umayado_ui_model::protocol::JournalPlace::BesideOutput,
+                        run,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        matches!(refusal, Refusal::StateUnusable { .. }),
+                        "swapped diarization must be refused: {refusal:?}"
+                    );
+                    assert!(!out.exists());
+                }
+
+                // 2b. Resuming with the same numbering never re-runs ASR on saved regions and matches expected.
+                let _ = fs::remove_file(&out);
+                fs::write(&state, &full_bytes[..mid]).unwrap();
+                let resume_calls = Cell::new(0);
+                let mut journal = Journal::open(state.clone(), key()).unwrap();
+                let run = drive_three(
+                    &input,
+                    &mut journal,
+                    three_region_diarizer(people, late, swapped),
+                    &resume_calls,
+                )
+                .unwrap();
+                assert_eq!(
+                    resume_calls.get(),
+                    3 - saved_regions,
+                    "ASR must run only for unsaved regions (mask={mask} late={late} swapped={swapped})"
+                );
+                end(&mut journal, &run);
+                journal.publish(&out, Retention::Remove).unwrap();
+                assert_eq!(fs::read_to_string(&out).unwrap(), expected);
+                let _ = fs::remove_file(&out);
+            }
+        }
+    }
+}
