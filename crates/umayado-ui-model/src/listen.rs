@@ -4,9 +4,7 @@ use umayado_core::{RATE, SamplePos};
 
 const SAMPLES_PER_MS: u64 = RATE as u64 / 1_000;
 
-/// How far the skip buttons move playback, in seconds.
 pub const EDIT_SKIP_SECONDS: u64 = 5;
-/// How far the skip buttons move playback, in samples.
 pub const EDIT_SKIP_SAMPLES: i64 = (EDIT_SKIP_SECONDS * RATE as u64) as i64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

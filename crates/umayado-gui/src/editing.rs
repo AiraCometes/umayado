@@ -1,6 +1,3 @@
-//! Transcript editing state and actions: row text, speakers, session rename,
-//! undo/redo, persistence, and TXT export.
-
 use umayado_ui_model::edit::{sanitize_row_text, validate_speaker_name};
 use umayado_ui_model::listen::EDIT_SKIP_SAMPLES;
 

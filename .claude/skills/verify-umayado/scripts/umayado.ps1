@@ -1,4 +1,4 @@
-﻿#Requires -Version 7
+#Requires -Version 7
 <#
 Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
 
