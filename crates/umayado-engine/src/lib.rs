@@ -437,7 +437,7 @@ impl Engine {
     /// Threads for a model: half the machine, at least one.
     #[must_use]
     pub fn worker_threads() -> i32 {
-        umayado_core::worker_threads().get() as i32
+        i32::try_from(umayado_core::worker_threads().get()).unwrap_or(i32::MAX)
     }
 }
 

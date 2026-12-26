@@ -140,10 +140,10 @@ the real function's range:
   - `#[kani::stub(frames_to_ticks, any_length)]` — replaces `frames_to_ticks` with any nonnegative `i64`; justified by `TickRounding.lean`.
   - `#[kani::stub(ticks_to_samples, any_samples)]` — replaces `ticks_to_samples` with any `u64`; confirm `ticks_to_samples` cannot violate its range assumptions.
   - `kani::assume(stated > 0 && stated <= i64::MAX as u64)` — matches valid container duration domain.
-- `crates/umayado-core/src/lib.rs:657`: `kani::assume(start <= end)` — valid `Span` precondition.
+- `crates/umayado-core/src/lib.rs:667`: `kani::assume(start <= end)` — valid `Span` precondition.
 - `crates/umayado-core/src/speakers.rs:438-439,455-456`: overlap/covered/sentence bounds (`<= WINDOW_LIMIT`).
 - `crates/umayado-models/src/gguf.rs:192`: `kani::assume(shift < 32)` — alignment shift domain.
-- `crates/umayado-journal/src/lib.rs:546`: `kani::assume(bit < 32)` — 32-bit header bit-flip index.
+- `crates/umayado-journal/src/lib.rs:551`: `kani::assume(bit < 32)` — 32-bit header bit-flip index.
 - `crates/umayado-ui-model/src/listen.rs:1602-1603`: `target <= 1_000_000`, `offset in -16_000..=16_000` — bounded seek-offset window.
 
 ## 5. Optimizing stock Quint runs (when Quint is genuinely needed)

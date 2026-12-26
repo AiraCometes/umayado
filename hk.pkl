@@ -7,7 +7,7 @@ env {
 
 local fastGate = new Mapping<String, Step> {
   ["cargo-fmt"] {
-    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "rust-toolchain.toml", "rustfmt.toml")
     exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo fmt --all -- --check"
@@ -63,7 +63,7 @@ local fastGate = new Mapping<String, Step> {
 
   ["clippy"] {
     depends = List("cargo-fmt")
-    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml")
     exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
@@ -100,7 +100,7 @@ local fastGate = new Mapping<String, Step> {
 
   ["tests-fast"] {
     depends = List("clippy")
-    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml", "rust-toolchain.toml")
     exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo nextest run --profile fast --workspace --lib"
@@ -136,7 +136,7 @@ local pushGate = new Mapping<String, Step> {
 
   ["tests-full"] {
     depends = List("clippy")
-    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml", "rust-toolchain.toml")
     exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo nextest run --workspace --lib"

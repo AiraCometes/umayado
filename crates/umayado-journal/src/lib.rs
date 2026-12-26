@@ -372,11 +372,14 @@ impl FrameReader {
     }
 
     pub fn compose_frame(&self, kind: Kind, body: &[u8]) -> io::Result<Vec<u8>> {
-        let len = body.len() - kind.fields();
+        let Some(len) = body.len().checked_sub(kind.fields()) else {
+            return Err(mismatch("復旧ファイルのフレーム長が不足しています"));
+        };
         if len > MAX_TEXT {
             return Err(mismatch("認識結果が復旧ファイルの上限を超えています"));
         }
-        let len = len as u32;
+        let len = u32::try_from(len)
+            .map_err(|_| mismatch("認識結果が復旧ファイルの上限を超えています"))?;
         let mut bytes = Vec::with_capacity(8 + body.len() + 32);
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(&(!len ^ kind.tag()).to_le_bytes());
@@ -551,3 +554,6 @@ fn no_single_bit_flip_in_header_aliases_another_frame_kind() {
     flipped_header_has_no_kind(Kind::Timed, len, flip);
     flipped_header_has_no_kind(Kind::Turns, len, flip);
 }
+
+#[cfg(test)]
+mod tests;

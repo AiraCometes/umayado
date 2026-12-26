@@ -780,6 +780,7 @@ name = "umayado-journal"
 version = "0.1.0"
 dependencies = [
  "sha2",
+ "tempfile",
  "umayado-core",
  "umayado-ui-model",
  "windows",
