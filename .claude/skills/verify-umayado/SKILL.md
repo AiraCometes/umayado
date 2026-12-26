@@ -11,7 +11,7 @@ same `umayado.exe` is also the CLI.
 
 The script drives the **release build, unmodified**, through Windows UI Automation.
 An element's `#id` in the UI tree is its `.key("...")` in
-`crates/umayado-gui/src/app.rs`, so new controls are reachable without extra work.
+`crates/umayado-gui/src/` (`app.rs`, `sidebar.rs`, `menus.rs`, `dialogs.rs`), so new controls are reachable without extra work.
 
 Read [features/README.md](features/README.md) before driving a feature.
 
@@ -66,7 +66,7 @@ It synthesizes the recordings into `work\media`:
 - `not-audio.wav`: text with a `.wav` name.
 
 `launch` prints `ready pid=<n>` once the start screen's open button is in the UI tree.
-There is nothing to migrate. Settings start empty, in `work\settings.txt`, and records
+There is nothing to migrate. Settings start empty, in `work\settings.txt`, and sessions
 start empty, in `work\library\records`.
 
 These are not in git. `prepare` stops with a message when one is missing:
@@ -103,7 +103,8 @@ umayado.ps1 wait  -Run <id> -Text 文字起こし済み -Timeout 120
 ```
 
 - Prefer `-Id`. `-Name` takes the first focusable element containing the text.
-- Find an id with `tree`, or `rg '\.key\("' crates/umayado-gui/src/app.rs`.
+- `tree -Id <key>` prints descendants of `#<key>`, not the element itself. To read a leaf control such as `#output-name-input`, pass a parent like `workbench-screen` or `strip`.
+- Find an id with `tree`, or `rg '\.key\("' crates/umayado-gui/src`.
 - Do not sleep. `wait` for a visible result.
 - `--demo` and `--capture-suite` run a fake worker and fake audio on canned text. They
   show layout, not behavior. Never use them as proof that a feature works.
@@ -116,7 +117,7 @@ action with its time, so labels only need to name the state.
 A proof has all of these:
 
 - The action and the state after it: `tree -Label` and `shot -Label` on both sides.
-- The side effect, read from disk: the `.txt` contents, the record folder under
+- The side effect, read from disk: the `.txt` contents, the session folder under
   `work\library\records` (its `record` and `recognition.rsm`), `settings.txt`. Copy the files that
   prove it into `evidence`, because `cleanup` deletes `work`.
 - The real path: the open dialog, buttons and keys a user has. No edits to `settings.txt`,

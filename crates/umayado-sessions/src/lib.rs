@@ -6,29 +6,41 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use umayado_ui_model::projection::{Mode, TranscriptProjection};
-use umayado_ui_model::record::{
-    LabelError, LabelId, Labels, Record, RecordError, RecordId, RecordIdError, RecordStatus,
+use umayado_ui_model::session::{
+    LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError, SessionStatus,
+    decode_queue, encode_queue,
 };
 
-const RECORDS_DIR: &str = "records";
-const RECORD_FILE: &str = "record";
-const JOURNAL_FILE: &str = "recognition.rsm";
-const RECORD_LOCK: &str = "record.lock";
-const LABELS_FILE: &str = "labels";
-const LABELS_LOCK: &str = "labels.lock";
-const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
-const TOMBSTONE_PREFIX: &str = ".deleting-";
-const CANCEL_FILE: &str = "cancel";
+mod shipped_format {
+    pub const RECORDS_DIR: &str = "records";
+    pub const RECORD_FILE: &str = "record";
+    pub const JOURNAL_FILE: &str = "recognition.rsm";
+    pub const RECORD_LOCK: &str = "record.lock";
+    pub const LABELS_FILE: &str = "labels";
+    pub const LABELS_LOCK: &str = "labels.lock";
+    pub const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
+    pub const TOMBSTONE_PREFIX: &str = ".deleting-";
+    pub const CANCEL_FILE: &str = "cancel";
+    pub const RECORDS_ENV: &str = "UMAYADO_RECORDS";
+}
+
+use shipped_format::{
+    CANCEL_FILE, JOURNAL_FILE, LABELS_DAMAGED_PREFIX, LABELS_FILE, LABELS_LOCK, RECORD_FILE,
+    RECORD_LOCK, RECORDS_DIR, RECORDS_ENV, TOMBSTONE_PREFIX,
+};
+
+const QUEUE_FILE: &str = "queue";
+const QUEUE_DAMAGED_PREFIX: &str = "queue.damaged-";
 
 #[derive(Debug)]
 pub enum LibraryError {
     Io(io::Error),
     MissingDataRoot,
-    NotFound(RecordId),
+    NotFound(SessionId),
     JournalBusy,
     UnsafePath,
-    RecordId(RecordIdError),
-    Record(RecordError),
+    SessionId(SessionIdError),
+    Session(SessionError),
     Labels(LabelError),
 }
 
@@ -38,11 +50,11 @@ impl LibraryError {
         match self {
             Self::Io(error) => format!("ファイル操作に失敗しました: {error}"),
             Self::MissingDataRoot => "保存先のフォルダーを決められません。".to_owned(),
-            Self::NotFound(_) => "記録が見つかりません。".to_owned(),
-            Self::JournalBusy => "処理中の記録は削除できません。".to_owned(),
-            Self::UnsafePath => "記録フォルダーとして扱えないパスです。".to_owned(),
-            Self::RecordId(error) => error.japanese().to_owned(),
-            Self::Record(error) => error.japanese().to_owned(),
+            Self::NotFound(_) => "セッションが見つかりません。".to_owned(),
+            Self::JournalBusy => "処理中のセッションは削除できません。".to_owned(),
+            Self::UnsafePath => "セッションフォルダーとして扱えないパスです。".to_owned(),
+            Self::SessionId(error) => error.japanese().to_owned(),
+            Self::Session(error) => error.japanese().to_owned(),
             Self::Labels(error) => error.japanese().to_owned(),
         }
     }
@@ -58,9 +70,9 @@ impl std::error::Error for LibraryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
-            Self::Record(error) => Some(error),
+            Self::Session(error) => Some(error),
             Self::Labels(error) => Some(error),
-            Self::RecordId(error) => Some(error),
+            Self::SessionId(error) => Some(error),
             Self::MissingDataRoot | Self::NotFound(_) | Self::JournalBusy | Self::UnsafePath => {
                 None
             }
@@ -74,9 +86,9 @@ impl From<io::Error> for LibraryError {
     }
 }
 
-impl From<RecordError> for LibraryError {
-    fn from(error: RecordError) -> Self {
-        Self::Record(error)
+impl From<SessionError> for LibraryError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
     }
 }
 
@@ -86,9 +98,9 @@ impl From<LabelError> for LibraryError {
     }
 }
 
-impl From<RecordIdError> for LibraryError {
-    fn from(error: RecordIdError) -> Self {
-        Self::RecordId(error)
+impl From<SessionIdError> for LibraryError {
+    fn from(error: SessionIdError) -> Self {
+        Self::SessionId(error)
     }
 }
 
@@ -108,15 +120,15 @@ pub fn data_root_from(
 }
 
 pub fn default_data_root() -> Result<PathBuf, LibraryError> {
-    let override_root = std::env::var_os("UMAYADO_RECORDS");
+    let override_root = std::env::var_os(RECORDS_ENV);
     let local_app_data = std::env::var_os("LOCALAPPDATA");
     data_root_from(override_root.as_deref(), local_app_data.as_deref())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredRecord {
-    pub id: RecordId,
-    pub record: Record,
+pub struct StoredSession {
+    pub id: SessionId,
+    pub session: Session,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,9 +137,16 @@ pub struct UnreadableFolder {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueRead {
+    Order(Vec<SessionId>),
+    Missing,
+    Unreadable,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listing {
-    pub records: Vec<StoredRecord>,
+    pub sessions: Vec<StoredSession>,
     pub unreadable: Vec<UnreadableFolder>,
     pub labels: Labels,
     pub labels_rebuilt: bool,
@@ -143,16 +162,16 @@ struct LabelsView {
 #[derive(Clone, Debug)]
 pub struct Library {
     root: PathBuf,
-    records: PathBuf,
+    sessions: PathBuf,
 }
 
 impl Library {
     pub fn open(root: &Path) -> Result<Self, LibraryError> {
-        let records = root.join(RECORDS_DIR);
-        fs::create_dir_all(&records)?;
+        let sessions = root.join(RECORDS_DIR);
+        fs::create_dir_all(&sessions)?;
         let library = Self {
             root: root.to_path_buf(),
-            records,
+            sessions,
         };
         library.clean_tombstones();
         library.clean_cancelled();
@@ -165,7 +184,7 @@ impl Library {
     }
 
     fn clean_tombstones(&self) {
-        let Ok(entries) = fs::read_dir(&self.records) else {
+        let Ok(entries) = fs::read_dir(&self.sessions) else {
             return;
         };
         for entry in entries {
@@ -190,7 +209,7 @@ impl Library {
     }
 
     fn clean_cancelled(&self) {
-        let Ok(entries) = fs::read_dir(&self.records) else {
+        let Ok(entries) = fs::read_dir(&self.sessions) else {
             return;
         };
         for entry in entries {
@@ -201,7 +220,7 @@ impl Library {
             if name.starts_with(TOMBSTONE_PREFIX) {
                 continue;
             }
-            let Ok(id) = RecordId::parse(&name) else {
+            let Ok(id) = SessionId::parse(&name) else {
                 continue;
             };
             let dir = entry.path();
@@ -210,34 +229,86 @@ impl Library {
             if !is_dir || fs::symlink_metadata(dir.join(CANCEL_FILE)).is_err() {
                 continue;
             }
-            let tombstone = self.records.join(format!(
+            let tombstone = self.sessions.join(format!(
                 "{}{}-{}",
                 TOMBSTONE_PREFIX,
                 id.as_str(),
                 std::process::id()
             ));
             if fs::rename(&dir, &tombstone).is_ok() {
-                let _ = sync_directory(&self.records);
+                let _ = sync_directory(&self.sessions);
                 let _ = fs::remove_dir_all(&tombstone);
             }
         }
     }
 
-    fn record_dir(&self, id: &RecordId) -> PathBuf {
-        self.records.join(id.as_str())
+    fn session_dir(&self, id: &SessionId) -> PathBuf {
+        self.sessions.join(id.as_str())
     }
 
-    fn record_file(&self, id: &RecordId) -> PathBuf {
-        self.record_dir(id).join(RECORD_FILE)
+    fn session_file(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join(RECORD_FILE)
     }
 
     #[must_use]
-    pub fn journal_path(&self, id: &RecordId) -> PathBuf {
-        self.record_dir(id).join(JOURNAL_FILE)
+    pub fn journal_path(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join(JOURNAL_FILE)
     }
 
     fn labels_path(&self) -> PathBuf {
         self.root.join(LABELS_FILE)
+    }
+
+    fn queue_path(&self) -> PathBuf {
+        self.root.join(QUEUE_FILE)
+    }
+
+    fn keep_damaged_queue(&self, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
+        let mut serial = 1_u64;
+        loop {
+            let path = self.root.join(format!("{QUEUE_DAMAGED_PREFIX}{serial}"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    return Ok(path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    serial = serial.checked_add(1).ok_or_else(|| {
+                        LibraryError::Io(io::Error::other("no free name for damaged queue"))
+                    })?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn queue(&self) -> QueueRead {
+        let path = self.queue_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return QueueRead::Missing,
+            Err(_) => return QueueRead::Unreadable,
+        };
+        let decoded = std::str::from_utf8(&bytes)
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue);
+        match decoded {
+            Ok(order) => QueueRead::Order(order),
+            Err(_) => {
+                if self.keep_damaged_queue(&bytes).is_ok() {
+                    let _ = fs::remove_file(&path);
+                    let _ = sync_directory(&self.root);
+                }
+                QueueRead::Unreadable
+            }
+        }
+    }
+
+    pub fn save_queue(&self, order: &[SessionId]) -> Result<(), LibraryError> {
+        write_atomic(&self.queue_path(), encode_queue(order).as_bytes())?;
+        Ok(())
     }
 
     fn read_labels_raw(&self) -> Result<LabelsRead, LibraryError> {
@@ -276,9 +347,9 @@ impl Library {
         }
     }
 
-    fn readable_record_label_ids(&self) -> Result<BTreeSet<LabelId>, LibraryError> {
+    fn readable_session_label_ids(&self) -> Result<BTreeSet<LabelId>, LibraryError> {
         let mut ids = BTreeSet::new();
-        let entries = match fs::read_dir(&self.records) {
+        let entries = match fs::read_dir(&self.sessions) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ids),
             Err(error) => return Err(error.into()),
@@ -289,7 +360,7 @@ impl Library {
             if name.starts_with(TOMBSTONE_PREFIX) {
                 continue;
             }
-            let Ok(id) = RecordId::parse(&name) else {
+            let Ok(id) = SessionId::parse(&name) else {
                 continue;
             };
             match entry.file_type() {
@@ -297,15 +368,15 @@ impl Library {
                 Ok(_) => continue,
                 Err(_) => continue,
             }
-            if let Ok(record) = read_record_at(&self.record_file(&id)) {
-                ids.insert(record.label);
+            if let Ok(session) = read_session_at(&self.session_file(&id)) {
+                ids.insert(session.label);
             }
         }
         Ok(ids)
     }
 
     fn repair_labels_locked(&self, bytes: &[u8]) -> Result<Labels, LibraryError> {
-        let ids = self.readable_record_label_ids()?;
+        let ids = self.readable_session_label_ids()?;
         let labels = Labels::rebuilt(ids);
         let kept = self.keep_damaged_labels(bytes)?;
         if let Err(error) = self.write_labels_file(&labels) {
@@ -316,7 +387,7 @@ impl Library {
     }
 
     fn fallback_labels(&self) -> Result<LabelsView, LibraryError> {
-        let ids = self.readable_record_label_ids().unwrap_or_default();
+        let ids = self.readable_session_label_ids().unwrap_or_default();
         Ok(LabelsView {
             labels: Labels::rebuilt(ids),
             known: false,
@@ -423,18 +494,18 @@ impl Library {
         let labels = self.read_labels_for_change_locked()?;
         let mut after = labels.clone();
         after.remove(id, to)?;
-        self.move_records_to_label(&labels, id, to)?;
+        self.move_sessions_to_label(&labels, id, to)?;
         self.write_labels_file(&after)?;
         Ok(after)
     }
 
-    fn move_records_to_label(
+    fn move_sessions_to_label(
         &self,
         labels: &Labels,
         from: &LabelId,
         to: &LabelId,
     ) -> Result<(), LibraryError> {
-        let entries = match fs::read_dir(&self.records) {
+        let entries = match fs::read_dir(&self.sessions) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -445,100 +516,100 @@ impl Library {
             if name.starts_with(TOMBSTONE_PREFIX) {
                 continue;
             }
-            let Ok(id) = RecordId::parse(&name) else {
+            let Ok(id) = SessionId::parse(&name) else {
                 continue;
             };
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            self.relabel_record(labels, &id, from, to)?;
+            self.relabel_session(labels, &id, from, to)?;
         }
         Ok(())
     }
 
-    fn relabel_record(
+    fn relabel_session(
         &self,
         labels: &Labels,
-        id: &RecordId,
+        id: &SessionId,
         from: &LabelId,
         to: &LabelId,
     ) -> Result<(), LibraryError> {
-        let dir = self.record_dir(id);
+        let dir = self.session_dir(id);
         let lock_path = dir.join(RECORD_LOCK);
         let _lock = match ExclusiveLock::acquire(&lock_path) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let record = match read_record_at(&self.record_file(id)) {
-            Ok(record) => record,
+        let session = match read_session_at(&self.session_file(id)) {
+            Ok(session) => session,
             Err(ReadError::NotFound) => return Ok(()),
             Err(ReadError::Io(error)) => return Err(error.into()),
-            Err(ReadError::Record(_)) => return Ok(()),
+            Err(ReadError::Session(_)) => return Ok(()),
         };
-        if labels.resolve(&record.label) != *from {
+        if labels.resolve(&session.label) != *from {
             return Ok(());
         }
-        let mut record = record;
-        record.label = *to;
-        write_atomic(&self.record_file(id), record.encode().as_bytes())?;
+        let mut session = session;
+        session.label = *to;
+        write_atomic(&self.session_file(id), session.encode().as_bytes())?;
         Ok(())
     }
 
-    pub fn create(&self, record: Record) -> Result<RecordId, LibraryError> {
+    pub fn create(&self, session: Session) -> Result<SessionId, LibraryError> {
         let (id, dir) = loop {
-            let id = RecordId::generate()?;
-            let dir = self.record_dir(&id);
+            let id = SessionId::generate()?;
+            let dir = self.session_dir(&id);
             match fs::create_dir(&dir) {
                 Ok(()) => break (id, dir),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
             }
         };
-        if let Err(error) = write_atomic(&dir.join(RECORD_FILE), record.encode().as_bytes()) {
+        if let Err(error) = write_atomic(&dir.join(RECORD_FILE), session.encode().as_bytes()) {
             let _ = fs::remove_dir_all(&dir);
             return Err(error.into());
         }
         Ok(id)
     }
 
-    fn load_record_raw(&self, id: &RecordId) -> Result<Record, LibraryError> {
-        match read_record_at(&self.record_file(id)) {
-            Ok(record) => Ok(record),
+    fn load_session_raw(&self, id: &SessionId) -> Result<Session, LibraryError> {
+        match read_session_at(&self.session_file(id)) {
+            Ok(session) => Ok(session),
             Err(ReadError::NotFound) => Err(LibraryError::NotFound(id.clone())),
             Err(ReadError::Io(error)) => Err(LibraryError::Io(error)),
-            Err(ReadError::Record(error)) => Err(LibraryError::Record(error)),
+            Err(ReadError::Session(error)) => Err(LibraryError::Session(error)),
         }
     }
 
-    pub fn load(&self, id: &RecordId) -> Result<Record, LibraryError> {
-        let mut record = self.load_record_raw(id)?;
-        if record_may_be_published(&self.record_dir(id), &record)
+    pub fn load(&self, id: &SessionId) -> Result<Session, LibraryError> {
+        let mut session = self.load_session_raw(id)?;
+        if session_may_be_published(&self.session_dir(id), &session)
             && let Some(reconciled) = self.reconcile_published(id)
         {
-            record = reconciled;
+            session = reconciled;
         }
         let labels = self.read_labels_view()?.labels;
-        record.label = labels.resolve(&record.label);
-        Ok(record)
+        session.label = labels.resolve(&session.label);
+        Ok(session)
     }
 
-    fn reconcile_published(&self, id: &RecordId) -> Option<Record> {
-        let dir = self.record_dir(id);
+    fn reconcile_published(&self, id: &SessionId) -> Option<Session> {
+        let dir = self.session_dir(id);
         let _lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK)).ok()?;
-        let mut record = read_record_at(&self.record_file(id)).ok()?;
-        if !apply_published(&dir, &mut record) {
+        let mut session = read_session_at(&self.session_file(id)).ok()?;
+        if !apply_published(&dir, &mut session) {
             return None;
         }
-        let _ = write_atomic(&self.record_file(id), record.encode().as_bytes());
-        Some(record)
+        let _ = write_atomic(&self.session_file(id), session.encode().as_bytes());
+        Some(session)
     }
 
-    pub fn update<F>(&self, id: &RecordId, change: F) -> Result<Record, LibraryError>
+    pub fn update<F>(&self, id: &SessionId, change: F) -> Result<Session, LibraryError>
     where
-        F: FnOnce(&mut Record),
+        F: FnOnce(&mut Session),
     {
-        let dir = self.record_dir(id);
+        let dir = self.session_dir(id);
         let metadata = match fs::metadata(&dir) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -558,17 +629,17 @@ impl Library {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut record = self.load_record_raw(id)?;
-        apply_published(&dir, &mut record);
-        change(&mut record);
-        write_atomic(&self.record_file(id), record.encode().as_bytes())?;
-        let mut visible = record;
+        let mut session = self.load_session_raw(id)?;
+        apply_published(&dir, &mut session);
+        change(&mut session);
+        write_atomic(&self.session_file(id), session.encode().as_bytes())?;
+        let mut visible = session;
         visible.label = labels.resolve(&visible.label);
         Ok(visible)
     }
 
-    pub fn mark_cancelled(&self, id: &RecordId) -> Result<(), LibraryError> {
-        let dir = self.record_dir(id);
+    pub fn mark_cancelled(&self, id: &SessionId) -> Result<(), LibraryError> {
+        let dir = self.session_dir(id);
         match fs::symlink_metadata(&dir) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => return Err(LibraryError::UnsafePath),
@@ -579,17 +650,17 @@ impl Library {
         Ok(())
     }
 
-    pub fn clear_cancelled(&self, id: &RecordId) -> Result<(), LibraryError> {
-        match fs::remove_file(self.record_dir(id).join(CANCEL_FILE)) {
+    pub fn clear_cancelled(&self, id: &SessionId) -> Result<(), LibraryError> {
+        match fs::remove_file(self.session_dir(id).join(CANCEL_FILE)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
 
-    pub fn delete(&self, id: &RecordId) -> Result<(), LibraryError> {
-        let dir = self.record_dir(id);
-        if dir.parent() != Some(self.records.as_path()) {
+    pub fn delete(&self, id: &SessionId) -> Result<(), LibraryError> {
+        let dir = self.session_dir(id);
+        if dir.parent() != Some(self.sessions.as_path()) {
             return Err(LibraryError::UnsafePath);
         }
         match fs::symlink_metadata(&dir) {
@@ -611,14 +682,14 @@ impl Library {
             return Err(LibraryError::JournalBusy);
         }
         drop(lock);
-        let tombstone = self.records.join(format!(
+        let tombstone = self.sessions.join(format!(
             "{}{}-{}",
             TOMBSTONE_PREFIX,
             id.as_str(),
             std::process::id()
         ));
         fs::rename(&dir, &tombstone)?;
-        sync_directory(&self.records)?;
+        sync_directory(&self.sessions)?;
         let _ = fs::remove_dir_all(&tombstone);
         Ok(())
     }
@@ -628,13 +699,13 @@ impl Library {
         let labels = view.labels;
         let labels_rebuilt = view.rebuilt;
         let labels_unreadable = !view.known;
-        let mut records = Vec::new();
+        let mut sessions = Vec::new();
         let mut unreadable = Vec::new();
-        let entries = match fs::read_dir(&self.records) {
+        let entries = match fs::read_dir(&self.sessions) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Listing {
-                    records,
+                    sessions,
                     unreadable,
                     labels,
                     labels_rebuilt,
@@ -663,23 +734,23 @@ impl Library {
                     continue;
                 }
             }
-            let Ok(id) = RecordId::parse(&folder) else {
+            let Ok(id) = SessionId::parse(&folder) else {
                 unreadable.push(UnreadableFolder {
                     folder,
-                    reason: "記録 ID の形式が正しくありません。".to_owned(),
+                    reason: "セッション ID の形式が正しくありません。".to_owned(),
                 });
                 continue;
             };
-            match read_record_at(&self.record_file(&id)) {
-                Ok(mut record) => {
-                    let dir = self.record_dir(&id);
-                    if record_may_be_published(&dir, &record)
+            match read_session_at(&self.session_file(&id)) {
+                Ok(mut session) => {
+                    let dir = self.session_dir(&id);
+                    if session_may_be_published(&dir, &session)
                         && let Some(reconciled) = self.reconcile_published(&id)
                     {
-                        record = reconciled;
+                        session = reconciled;
                     }
-                    record.label = labels.resolve(&record.label);
-                    records.push(StoredRecord { id, record });
+                    session.label = labels.resolve(&session.label);
+                    sessions.push(StoredSession { id, session });
                 }
                 Err(error) => unreadable.push(UnreadableFolder {
                     folder,
@@ -687,10 +758,10 @@ impl Library {
                 }),
             }
         }
-        records.sort_by(|left, right| left.id.cmp(&right.id));
+        sessions.sort_by(|left, right| left.id.cmp(&right.id));
         unreadable.sort_by(|left, right| left.folder.cmp(&right.folder));
         Ok(Listing {
-            records,
+            sessions,
             unreadable,
             labels,
             labels_rebuilt,
@@ -729,7 +800,7 @@ enum LabelsRead {
 enum ReadError {
     NotFound,
     Io(io::Error),
-    Record(RecordError),
+    Session(SessionError),
 }
 
 impl ReadError {
@@ -737,33 +808,34 @@ impl ReadError {
         match self {
             Self::NotFound => "record ファイルがありません。".to_owned(),
             Self::Io(error) => error.to_string(),
-            Self::Record(error) => error.japanese().to_owned(),
+            Self::Session(error) => error.japanese().to_owned(),
         }
     }
 }
 
-fn read_record_at(path: &Path) -> Result<Record, ReadError> {
+fn read_session_at(path: &Path) -> Result<Session, ReadError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(ReadError::NotFound),
         Err(error) => return Err(ReadError::Io(error)),
     };
-    let text = std::str::from_utf8(&bytes).map_err(|_| ReadError::Record(RecordError::Damaged))?;
-    Record::decode(text).map_err(ReadError::Record)
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| ReadError::Session(SessionError::Damaged))?;
+    Session::decode(text).map_err(ReadError::Session)
 }
 
 fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
-fn record_may_be_published(dir: &Path, record: &Record) -> bool {
-    matches!(record.status, RecordStatus::Interrupted { .. })
-        && is_regular_file(Path::new(&record.output))
+fn session_may_be_published(dir: &Path, session: &Session) -> bool {
+    matches!(session.status, SessionStatus::Interrupted { .. })
+        && is_regular_file(Path::new(&session.output))
         && is_regular_file(&dir.join(JOURNAL_FILE))
 }
 
-fn apply_published(dir: &Path, record: &mut Record) -> bool {
-    if !record_may_be_published(dir, record) {
+fn apply_published(dir: &Path, session: &mut Session) -> bool {
+    if !session_may_be_published(dir, session) {
         return false;
     }
     let Ok(recognised) = umayado::read_recognition(&dir.join(JOURNAL_FILE)) else {
@@ -772,7 +844,7 @@ fn apply_published(dir: &Path, record: &mut Record) -> bool {
     let Some(ending) = recognised.ending else {
         return false;
     };
-    let mode = if record.models.diarization.is_some() {
+    let mode = if session.models.diarization.is_some() {
         Mode::Diarized
     } else {
         Mode::Plain
@@ -791,18 +863,18 @@ fn apply_published(dir: &Path, record: &mut Record) -> bool {
     let Some(rendered) = projection.render_final_txt() else {
         return false;
     };
-    let Ok(bytes) = fs::read(Path::new(&record.output)) else {
+    let Ok(bytes) = fs::read(Path::new(&session.output)) else {
         return false;
     };
     if bytes != rendered.as_bytes() {
         return false;
     }
-    record.status = RecordStatus::Done {
+    session.status = SessionStatus::Done {
         lines: ending.lines,
         length: ending.length,
         skipped: ending.skipped,
     };
-    record.length = Some(ending.length);
+    session.length = Some(ending.length);
     true
 }
 

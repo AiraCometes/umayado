@@ -5,13 +5,15 @@
 #![forbid(unsafe_code)]
 
 pub mod eta;
+pub mod jobs;
 pub mod layout;
 pub mod listen;
+pub mod live;
 pub mod projection;
 pub mod protocol;
-pub mod record;
 pub mod session;
 pub mod settings;
+pub mod setup;
 pub mod shelf;
 pub mod shown;
 pub mod theme;

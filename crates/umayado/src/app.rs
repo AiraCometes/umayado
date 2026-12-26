@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -98,6 +99,7 @@ pub fn transcribe_with(
             dll,
             control: None,
             observer: None,
+            threads: Engine::worker_threads(),
         },
         progress,
     )? {
@@ -197,6 +199,41 @@ pub fn transcribe_streaming(
     control: &JobControl,
     events: &mut dyn FnMut(WorkerEvent),
 ) -> Result<StreamOutcome, Refusal> {
+    transcribe_streaming_job(
+        StreamingJob {
+            input,
+            models,
+            output,
+            journal,
+            threads: Engine::worker_threads(),
+        },
+        dll,
+        control,
+        events,
+    )
+}
+
+pub(crate) struct StreamingJob<'a> {
+    pub input: &'a Path,
+    pub models: Models,
+    pub output: &'a Path,
+    pub journal: &'a JournalPlace,
+    pub threads: i32,
+}
+
+pub(crate) fn transcribe_streaming_job(
+    job: StreamingJob<'_>,
+    dll: &Path,
+    control: &JobControl,
+    events: &mut dyn FnMut(WorkerEvent),
+) -> Result<StreamOutcome, Refusal> {
+    let StreamingJob {
+        input,
+        models,
+        output,
+        journal,
+        threads,
+    } = job;
     let reporter = Reporter {
         events: RefCell::new(events),
         replayed: Cell::new(false),
@@ -218,6 +255,7 @@ pub fn transcribe_streaming(
             dll,
             control: Some(control),
             observer: Some(&reporter),
+            threads,
         },
         &mut progress,
     )
@@ -264,6 +302,14 @@ impl StreamObserver for Reporter<'_> {
         self.control
             .is_some_and(|control| control.requested().is_some())
     }
+}
+
+#[must_use]
+pub fn worker_threads() -> NonZeroU32 {
+    u32::try_from(Engine::worker_threads())
+        .ok()
+        .and_then(NonZeroU32::new)
+        .unwrap_or(NonZeroU32::MIN)
 }
 
 #[must_use]
@@ -415,6 +461,7 @@ struct JobRun<'a> {
     dll: &'a Path,
     control: Option<&'a JobControl>,
     observer: Option<&'a dyn StreamObserver>,
+    threads: i32,
 }
 
 fn run_job(
@@ -429,6 +476,7 @@ fn run_job(
         dll,
         control,
         observer,
+        threads,
     } = job;
     let checkpoint = checkpoint_path(output, place);
     let retention = retention(place);
@@ -446,7 +494,6 @@ fn run_job(
         return Err(Refusal::PartExists { path: legacy });
     }
 
-    let threads = Engine::worker_threads();
     let executable = std::env::current_exe().map_err(|error| Refusal::output(output, error))?;
     let pinned = pin_models(models)?;
     let key = compute_key(input, &pinned, output, dll, &executable, threads)?;
@@ -955,7 +1002,7 @@ mod state_tests {
     }
 
     fn kept_place(dir: &Path) -> Option<(JournalPlace, PathBuf)> {
-        let kept = dir.join("records/1/recognition.rsm");
+        let kept = dir.join("sessions/1/recognition.rsm");
         fs::create_dir_all(kept.parent()?).ok()?;
         let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).ok()?);
         Some((place, kept))
@@ -980,7 +1027,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_with_changed_conditions_says_what_changed_and_keeps_the_text() {
+    fn a_kept_session_with_changed_conditions_says_what_changed_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1003,7 +1050,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_with_damaged_progress_says_so_and_keeps_the_text() {
+    fn a_kept_session_with_damaged_progress_says_so_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1023,7 +1070,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_whose_replay_differs_says_so_and_keeps_the_text() {
+    fn a_kept_session_whose_replay_differs_says_so_and_keeps_the_text() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1047,7 +1094,7 @@ mod state_tests {
     }
 
     #[test]
-    fn a_kept_record_held_by_another_run_says_to_try_again_later() {
+    fn a_kept_session_held_by_another_run_says_to_try_again_later() {
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
         let (place, kept) = kept_place(dir.path()).unwrap();
@@ -1061,7 +1108,7 @@ mod state_tests {
         let text = refusal.to_string();
         assert_eq!(
             text,
-            "別の umayado がこの記録を処理中です。終わってから再開してください。"
+            "別の umayado がこのセッションを処理中です。終わってから再開してください。"
         );
         assert_eq!(refusal.exit_code(), 2);
         let kept_name = kept.to_string_lossy();
@@ -1108,6 +1155,23 @@ mod state_tests {
             diarization: None,
         };
         (input, output, dll, models)
+    }
+
+    #[test]
+    fn a_journal_made_with_one_thread_count_is_refused_with_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let pinned = pin_models(models).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let two = compute_key(&input, &pinned, &output, &dll, &exe, 2).unwrap();
+        let four = compute_key(&input, &pinned, &output, &dll, &exe, 4).unwrap();
+        assert_ne!(two, four);
+        let state = state_path(&output);
+        drop(Journal::open(state.clone(), two).unwrap());
+        assert!(matches!(
+            Journal::open(state, four),
+            Err(StateError::Unusable(_))
+        ));
     }
 
     #[test]
@@ -1352,7 +1416,7 @@ mod state_tests {
         use umayado_ui_model::protocol::JobPath;
 
         let dir = tempfile::tempdir().unwrap();
-        let kept = dir.path().join("records/1/recognition.rsm");
+        let kept = dir.path().join("sessions/1/recognition.rsm");
         let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
         let (input, output, dll, models, state) = settle_ready_job_at(dir.path(), &place).unwrap();
         assert_eq!(state, kept);
@@ -1410,7 +1474,7 @@ mod state_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (input, output, dll, models) = prepare_job(dir.path());
-        let kept = dir.path().join("records/1/recognition.rsm");
+        let kept = dir.path().join("sessions/1/recognition.rsm");
         fs::create_dir_all(kept.parent().unwrap()).unwrap();
         let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).unwrap());
         let key = job_key(
@@ -1462,7 +1526,7 @@ mod state_tests {
         let (input, output, dll, models) = prepare_job(dir.path());
         let exe = std::env::current_exe().unwrap();
         let key = job_key(&input, &models, &output, &dll, &exe);
-        let journal_path = dir.path().join("records/1/recognition.rsm");
+        let journal_path = dir.path().join("sessions/1/recognition.rsm");
         fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
         drop(Journal::open(journal_path.clone(), key).unwrap());
         let moved = dir.path().join("renamed.wav");

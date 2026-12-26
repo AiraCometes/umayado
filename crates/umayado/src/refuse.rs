@@ -34,14 +34,14 @@ pub enum Refusal {
     /// The state file beside the transcript cannot be used for this run, and
     /// is left where it is.
     StateUnusable { path: PathBuf, reason: String },
-    /// Another run holds a record's kept journal.
-    RecordBusy,
-    /// A record's kept journal belongs to different input, model, or run
+    /// Another run holds a session's kept journal.
+    SessionBusy,
+    /// A session's kept journal belongs to different input, model, or run
     /// conditions.
-    RecordConditionsChanged,
-    /// A record's kept journal is damaged or does not match the replay. The
+    SessionConditionsChanged,
+    /// A session's kept journal is damaged or does not match the replay. The
     /// message leaves the reason out.
-    RecordUnusable { reason: String },
+    SessionUnusable { reason: String },
     /// The transcript could not be written or moved into place.
     OutputFailed { path: PathBuf, detail: String },
     /// A model folder or managed model could not be used.
@@ -143,7 +143,7 @@ impl Refusal {
             JournalPlace::BesideOutput => Self::StateBusy {
                 path: path.to_path_buf(),
             },
-            JournalPlace::Kept(_) => Self::RecordBusy,
+            JournalPlace::Kept(_) => Self::SessionBusy,
         }
     }
 
@@ -155,10 +155,10 @@ impl Refusal {
                 reason: reason.to_string(),
             },
             (JournalPlace::Kept(_), UnusableReason::OtherConditions) => {
-                Self::RecordConditionsChanged
+                Self::SessionConditionsChanged
             }
             (JournalPlace::Kept(_), UnusableReason::Unusable(reason)) => {
-                Self::RecordUnusable { reason }
+                Self::SessionUnusable { reason }
             }
         }
     }
@@ -185,9 +185,9 @@ impl Refusal {
             | Self::PartExists { .. }
             | Self::StateBusy { .. }
             | Self::StateUnusable { .. }
-            | Self::RecordBusy
-            | Self::RecordConditionsChanged
-            | Self::RecordUnusable { .. }
+            | Self::SessionBusy
+            | Self::SessionConditionsChanged
+            | Self::SessionUnusable { .. }
             | Self::Model(_) => 2,
             Self::OutputFailed { .. }
             | Self::Engine { .. }
@@ -255,15 +255,15 @@ impl fmt::Display for Refusal {
                 "再開用のファイルを使えません: {}\n  理由: {reason}\n  このファイルは変更せずに残しています。最初から書き起こすときは、このファイルを別の名前に変えて（移動して）から、もう一度実行してください。",
                 path.display()
             ),
-            Self::RecordBusy => write!(
+            Self::SessionBusy => write!(
                 formatter,
-                "別の umayado がこの記録を処理中です。終わってから再開してください。"
+                "別の umayado がこのセッションを処理中です。終わってから再開してください。"
             ),
-            Self::RecordConditionsChanged => write!(
+            Self::SessionConditionsChanged => write!(
                 formatter,
                 "続きから再開できません。アプリ、録音、モデルのどれかが変わっています。"
             ),
-            Self::RecordUnusable { .. } => write!(
+            Self::SessionUnusable { .. } => write!(
                 formatter,
                 "続きから再開できません。保存された進捗を使えません。"
             ),
@@ -423,14 +423,14 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_journal_refusal_uses_record_variants_and_hides_the_path() {
+    fn a_kept_journal_refusal_uses_session_variants_and_hides_the_path() {
         let path = Path::new("records/1/recognition.rsm");
         let place = JournalPlace::Kept(umayado_ui_model::protocol::JobPath::from(
             path.to_string_lossy().into_owned(),
         ));
         let changed = Refusal::unusable(&place, path, UnusableReason::OtherConditions);
         assert!(
-            matches!(changed, Refusal::RecordConditionsChanged),
+            matches!(changed, Refusal::SessionConditionsChanged),
             "{changed:?}"
         );
         let damaged = Refusal::unusable(
@@ -439,11 +439,11 @@ mod tests {
             UnusableReason::Unusable(String::from("復旧ファイルのレコード長が不正です")),
         );
         assert!(
-            matches!(damaged, Refusal::RecordUnusable { .. }),
+            matches!(damaged, Refusal::SessionUnusable { .. }),
             "{damaged:?}"
         );
         let busy = Refusal::busy(&place, path);
-        assert!(matches!(busy, Refusal::RecordBusy), "{busy:?}");
+        assert!(matches!(busy, Refusal::SessionBusy), "{busy:?}");
         for refusal in [changed, damaged, busy] {
             let text = refusal.to_string();
             assert!(!text.contains("recognition.rsm"), "{text}");

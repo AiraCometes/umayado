@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::num::NonZeroU32;
 
 use proptest::prelude::*;
 
@@ -35,14 +36,17 @@ fn command() -> impl Strategy<Value = HostCommand> {
     prop_oneof![
         Just(HostCommand::Pause),
         Just(HostCommand::Cancel),
-        (path(), path(), models, journal()).prop_map(|(input, output, models, journal)| {
-            HostCommand::Start(Box::new(JobSpec {
-                input,
-                output,
-                models,
-                journal,
-            }))
-        }),
+        (path(), path(), models, any::<u32>(), journal()).prop_map(
+            |(input, output, models, threads, journal)| {
+                HostCommand::Start(Box::new(JobSpec {
+                    input,
+                    output,
+                    models,
+                    threads: NonZeroU32::new(threads.max(1)).unwrap(),
+                    journal,
+                }))
+            }
+        ),
     ]
 }
 
@@ -249,6 +253,7 @@ fn a_corrupt_payload_says_what_is_wrong() {
             vad: ModelChoice::File(JobPath::from(String::new())),
             diarization: None,
         },
+        threads: NonZeroU32::MIN,
         journal: JournalPlace::BesideOutput,
     })))
     .unwrap();
@@ -262,6 +267,44 @@ fn a_corrupt_payload_says_what_is_wrong() {
             "tag {tag}"
         );
     }
+}
+
+#[test]
+fn a_start_with_zero_threads_is_refused() {
+    use super::wire::Wire;
+
+    let spec = JobSpec {
+        input: JobPath::from("input.wav".to_owned()),
+        output: JobPath::from("output.txt".to_owned()),
+        models: ModelSelection {
+            asr: ModelChoice::File(JobPath::from("asr.gguf".to_owned())),
+            vad: ModelChoice::File(JobPath::from("vad.gguf".to_owned())),
+            diarization: None,
+        },
+        threads: NonZeroU32::MIN,
+        journal: JournalPlace::BesideOutput,
+    };
+    let mut payload = vec![1];
+    spec.input.write(&mut payload).unwrap();
+    spec.output.write(&mut payload).unwrap();
+    spec.models.write(&mut payload).unwrap();
+    0_u32.write(&mut payload).unwrap();
+    spec.journal.write(&mut payload).unwrap();
+    assert_eq!(
+        decode_frame::<HostCommand>(&framed(&payload)),
+        Err(DecodeError::Invalid(Invalid::Value))
+    );
+    let mut payload = vec![1];
+    spec.input.write(&mut payload).unwrap();
+    spec.output.write(&mut payload).unwrap();
+    spec.models.write(&mut payload).unwrap();
+    spec.threads.write(&mut payload).unwrap();
+    spec.journal.write(&mut payload).unwrap();
+    let frame = framed(&payload);
+    assert_eq!(
+        decode_frame::<HostCommand>(&frame),
+        Ok((HostCommand::Start(Box::new(spec)), frame.len()))
+    );
 }
 
 #[test]

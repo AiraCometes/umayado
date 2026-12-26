@@ -1,728 +1,1033 @@
-//! What the user and the worker can do to a job, and what must follow.
-//!
-//! A job is active from the moment its worker is started until the worker has
-//! exited. What the worker says last decides where the job goes then, so no
-//! second worker can start while the first still holds the journal.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::NonZeroU32;
+use std::str::FromStr;
 
-use std::mem;
-use std::path::{Path, PathBuf};
+use umayado_core::SamplePos;
 
-use crate::protocol::{
-    HostCommand, JobPath, JobSpec, JournalPlace, ModelSelection, Summary, WorkerEvent,
-};
-use crate::record::{Record, RecordStatus};
+use crate::jobs::Failure;
+use crate::projection::RowKey;
+use crate::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
+use crate::settings::RunModels;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct JobId(pub u64);
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputNameError {
-    Empty,
-    TooLong,
-    ReservedName,
-    ForbiddenChar,
-    TrailingDot,
+pub enum SessionIdError {
+    Invalid,
+    Random,
 }
 
-impl OutputNameError {
+impl SessionIdError {
     #[must_use]
     pub const fn japanese(&self) -> &'static str {
         match self {
-            Self::Empty => "出力ファイル名を入力してください。",
-            Self::TooLong => "出力ファイル名が長すぎます。",
-            Self::ReservedName => {
-                "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
-            }
-            Self::ForbiddenChar => "ファイル名に扱えない文字が含まれています。",
-            Self::TrailingDot => "ファイル名の末尾に . や空白は置けません。",
+            Self::Invalid => "セッション ID の形式が正しくありません。",
+            Self::Random => "セッション ID を作れませんでした。",
         }
     }
 }
 
-/// Leaves 5 UTF-16 code units for the `.rsm` and `.part` sidecar suffixes
-/// within Windows' 255-unit file name component limit.
-const MAX_OUTPUT_NAME_UTF16: usize = 250;
-
-/// Joins a user-typed file name onto `dir` after checking it is a plain file
-/// name that Windows and the worker can both open.
-pub fn compose_output_path(dir: &Path, file_name: &str) -> Result<PathBuf, OutputNameError> {
-    if file_name.chars().any(|ch| ch <= '\u{001F}') {
-        return Err(OutputNameError::ForbiddenChar);
+impl fmt::Display for SessionIdError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
     }
-    let trimmed = file_name.trim();
-    if trimmed.is_empty() {
-        return Err(OutputNameError::Empty);
-    }
-    if trimmed.encode_utf16().count() > MAX_OUTPUT_NAME_UTF16 {
-        return Err(OutputNameError::TooLong);
-    }
-    if trimmed == "." || trimmed == ".." {
-        return Err(OutputNameError::ReservedName);
-    }
-    if file_name.trim_end().len() != file_name.len() || trimmed.ends_with('.') {
-        return Err(OutputNameError::TrailingDot);
-    }
-    if trimmed
-        .chars()
-        .any(|ch| matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-    {
-        return Err(OutputNameError::ForbiddenChar);
-    }
-    if is_reserved_device_name(trimmed) {
-        return Err(OutputNameError::ReservedName);
-    }
-    Ok(dir.join(trimmed))
 }
 
-fn is_reserved_device_name(name: &str) -> bool {
-    let (stem, _) = name.split_once('.').unwrap_or((name, ""));
-    let stem = stem.trim_end().to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
+impl std::error::Error for SessionIdError {}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn parse(text: &str) -> Result<Self, SessionIdError> {
+        if text.len() == 32
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Ok(Self(text.to_owned()));
+        }
+        Err(SessionIdError::Invalid)
     }
-    let Some(rest) = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-    else {
-        return false;
-    };
-    matches!(
-        rest,
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{00B9}" | "\u{00B2}" | "\u{00B3}"
-    )
+
+    pub fn generate() -> Result<Self, SessionIdError> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| SessionIdError::Random)?;
+        let mut text = String::with_capacity(32);
+        for byte in bytes {
+            text.push(HEX[usize::from(byte >> 4)] as char);
+            text.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+        Ok(Self(text))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum UiAction {
-    DropFiles(Vec<PathBuf>),
-    PickFile(PathBuf),
-    SetOutput(PathBuf),
-    SelectModels(ModelSelection),
-    Start(JournalPlace),
-    /// Opens a saved job without starting a worker.
-    OpenRecord {
-        record: Box<Record>,
-        journal: JobPath,
-        journal_exists: bool,
-    },
-    /// Leaves a failed job on the transcript screen for the setup screen,
-    /// keeping its recording and settings as the starting point.
-    SetupAgain,
-    /// Closes the open job and returns to idle without touching any file.
-    Close,
-    Pause,
-    Resume,
-    /// A second one, while the worker is still stopping, kills it.
-    Cancel,
-    /// The host's deadline for a cooperative cancel passed. Kills the worker
-    /// if it is still the job that was stopping.
-    CancelTimedOut(JobId),
-    WorkerEvent(WorkerEvent),
-    /// The worker is gone, or could not be started. The supervisor sends this
-    /// after the last event it could read from the pipe.
-    WorkerExited {
-        code: Option<i32>,
-        journal_exists: bool,
-    },
-    JournalDiscarded(Result<(), String>),
-    DismissBanner,
+impl fmt::Display for SessionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
 }
 
-/// What the shell must do, in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionEffect {
-    SpawnWorker(JobId),
-    SendCommand(HostCommand),
-    ForceKillWorker,
-    DiscardJournal(JobSpec),
-    SetSleepInhibit(bool),
+impl FromStr for SessionId {
+    type Err = SessionIdError;
+
+    fn from_str(text: &str) -> Result<Self, SessionIdError> {
+        Self::parse(text)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LabelId(u64);
+
+impl LabelId {
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for LabelId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Banner {
-    Busy,
-    OpenBusy,
-    ManyFiles,
-    PathNotUnicode,
-    NoInput,
-    NoModels,
+pub enum LabelError {
+    EmptyName,
+    DuplicateName,
+    SameLabel,
+    UnknownLabel,
+    LastLabel,
+    OutOfRange,
+    TooMany,
+    Damaged,
 }
 
-impl Banner {
+impl LabelError {
     #[must_use]
-    pub const fn japanese(self) -> &'static str {
+    pub const fn japanese(&self) -> &'static str {
         match self {
-            Self::Busy => {
-                "処理中のためファイルを読み込めません。実行中の文字起こし処理は継続しています。"
-            }
-            Self::OpenBusy => "文字起こしが終わるか一時停止すると、別の記録を開けます。",
-            Self::ManyFiles => "ファイルは 1 つずつ指定してください。",
-            Self::PathNotUnicode => {
-                "ファイル名が扱えない文字を含んでいます。名前を変えてからもう一度指定してください。"
-            }
-            Self::NoInput => "音声ファイルを指定してください。",
-            Self::NoModels => "モデルを選んでください。",
+            Self::EmptyName => "ラベル名を入力してください。",
+            Self::DuplicateName => "同じ名前のラベルがあります。",
+            Self::SameLabel => "引き継ぎ先に同じラベルは選べません。",
+            Self::UnknownLabel => "ラベルが見つかりません。",
+            Self::LastLabel => "最後のラベルは削除できません。",
+            Self::OutOfRange => "ラベルの位置が正しくありません。",
+            Self::TooMany => "ラベルが多すぎます。",
+            Self::Damaged => "ラベルファイルの内容を読み取れません。",
         }
     }
 }
 
+impl fmt::Display for LabelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
+    }
+}
+
+impl std::error::Error for LabelError {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Ending {
-    Paused,
-    Cancelled,
-    Finished(Summary),
-    Refused(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    LoadingModels,
-    Transcribing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cancellation {
-    Waiting,
-    Killing,
+pub struct Label {
+    pub id: LabelId,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveJob {
-    id: JobId,
-    pub spec: JobSpec,
-    pub stage: Stage,
-    pub ending: Option<Ending>,
+pub struct Labels {
+    entries: Vec<Label>,
+    next_id: u64,
 }
 
-impl ActiveJob {
+impl Default for Labels {
+    fn default() -> Self {
+        Self {
+            entries: vec![
+                Label {
+                    id: LabelId::new(1),
+                    name: "未着手".to_owned(),
+                },
+                Label {
+                    id: LabelId::new(2),
+                    name: "修正中".to_owned(),
+                },
+                Label {
+                    id: LabelId::new(3),
+                    name: "仕上げ済み".to_owned(),
+                },
+            ],
+            next_id: 4,
+        }
+    }
+}
+
+impl Labels {
     #[must_use]
-    pub fn id(&self) -> JobId {
-        self.id
+    pub fn rebuilt(ids: impl IntoIterator<Item = LabelId>) -> Self {
+        let mut all: BTreeSet<u64> = ids.into_iter().map(LabelId::value).collect();
+        all.extend([1, 2, 3]);
+        let entries: Vec<Label> = all
+            .into_iter()
+            .map(|id| {
+                let name = match id {
+                    1 => "未着手".to_owned(),
+                    2 => "修正中".to_owned(),
+                    3 => "仕上げ済み".to_owned(),
+                    _ => format!("ラベル {id}"),
+                };
+                Label {
+                    id: LabelId::new(id),
+                    name,
+                }
+            })
+            .collect();
+        let max_id = entries
+            .iter()
+            .map(|label| label.id.value())
+            .max()
+            .unwrap_or(0);
+        Self {
+            entries,
+            next_id: max_id.saturating_add(1),
+        }
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[Label] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    #[must_use]
+    pub fn first(&self) -> &Label {
+        &self.entries[0]
+    }
+
+    #[must_use]
+    pub fn get(&self, id: &LabelId) -> Option<&Label> {
+        self.entries.iter().find(|label| label.id == *id)
+    }
+
+    #[must_use]
+    pub fn contains(&self, id: &LabelId) -> bool {
+        self.get(id).is_some()
+    }
+
+    #[must_use]
+    pub fn resolve(&self, id: &LabelId) -> LabelId {
+        if self.contains(id) {
+            *id
+        } else {
+            self.first().id
+        }
+    }
+
+    #[must_use]
+    pub fn name_of(&self, id: &LabelId) -> &str {
+        match self.get(id) {
+            Some(label) => &label.name,
+            None => &self.first().name,
+        }
+    }
+
+    fn checked_name(&self, name: &str, own: Option<LabelId>) -> Result<String, LabelError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(LabelError::EmptyName);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|label| label.name == trimmed && own != Some(label.id))
+        {
+            return Err(LabelError::DuplicateName);
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    pub fn add(&mut self, name: &str) -> Result<LabelId, LabelError> {
+        let name = self.checked_name(name, None)?;
+        let max_id = self
+            .entries
+            .iter()
+            .map(|label| label.id.value())
+            .max()
+            .unwrap_or(0);
+        if self.next_id <= max_id {
+            return Err(LabelError::TooMany);
+        }
+        let id = LabelId::new(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        self.entries.push(Label { id, name });
+        Ok(id)
+    }
+
+    pub fn rename(&mut self, id: &LabelId, name: &str) -> Result<(), LabelError> {
+        let name = self.checked_name(name, Some(*id))?;
+        let Some(entry) = self.entries.iter_mut().find(|label| label.id == *id) else {
+            return Err(LabelError::UnknownLabel);
+        };
+        entry.name = name;
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, id: &LabelId, to: usize) -> Result<(), LabelError> {
+        if to >= self.entries.len() {
+            return Err(LabelError::OutOfRange);
+        }
+        let Some(index) = self.entries.iter().position(|label| label.id == *id) else {
+            return Err(LabelError::UnknownLabel);
+        };
+        if index == to {
+            return Ok(());
+        }
+        let label = self.entries.remove(index);
+        self.entries.insert(to, label);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: &LabelId, to: &LabelId) -> Result<(), LabelError> {
+        let Some(index) = self.entries.iter().position(|label| label.id == *id) else {
+            return Err(LabelError::UnknownLabel);
+        };
+        if self.entries.len() == 1 {
+            return Err(LabelError::LastLabel);
+        }
+        if *id == *to {
+            return Err(LabelError::SameLabel);
+        }
+        if !self.contains(to) {
+            return Err(LabelError::UnknownLabel);
+        }
+        self.entries.remove(index);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut body = String::new();
+        push_line(&mut body, "version", "1");
+        push_line(&mut body, "count", &self.entries.len().to_string());
+        push_line(&mut body, "next_id", &self.next_id.to_string());
+        for (index, label) in self.entries.iter().enumerate() {
+            push_line(
+                &mut body,
+                &format!("label.{index}.id"),
+                &label.id.value().to_string(),
+            );
+            push_line(
+                &mut body,
+                &format!("label.{index}.name"),
+                &escape(&label.name),
+            );
+        }
+        sign(body)
+    }
+
+    pub fn decode(text: &str) -> Result<Self, LabelError> {
+        let (body, _) = split_signed(text).map_err(|()| LabelError::Damaged)?;
+        let mut fields = parse_fields(body).map_err(|()| LabelError::Damaged)?;
+        match take(&mut fields, "version").map_err(|_| LabelError::Damaged)? {
+            "1" => {}
+            _ => return Err(LabelError::Damaged),
+        }
+        let count = parse_usize(take(&mut fields, "count").map_err(|_| LabelError::Damaged)?)
+            .ok_or(LabelError::Damaged)?;
+        if count == 0 {
+            return Err(LabelError::Damaged);
+        }
+        let next_id = parse_u64(take(&mut fields, "next_id").map_err(|_| LabelError::Damaged)?)
+            .ok_or(LabelError::Damaged)?;
+        let mut entries: Vec<Label> = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for index in 0..count {
+            let id_text =
+                take(&mut fields, &format!("label.{index}.id")).map_err(|_| LabelError::Damaged)?;
+            let id_value = parse_u64(id_text).ok_or(LabelError::Damaged)?;
+            let id = LabelId::new(id_value);
+            if !ids.insert(id) {
+                return Err(LabelError::Damaged);
+            }
+            let name_text = take(&mut fields, &format!("label.{index}.name"))
+                .map_err(|_| LabelError::Damaged)?;
+            let name = unescape(name_text).map_err(|()| LabelError::Damaged)?;
+            if name.trim() != name || name.is_empty() || !names.insert(name.clone()) {
+                return Err(LabelError::Damaged);
+            }
+            entries.push(Label { id, name });
+        }
+        let max_id = entries
+            .iter()
+            .map(|label| label.id.value())
+            .max()
+            .unwrap_or(0);
+        if next_id <= max_id && !(max_id == u64::MAX && next_id == u64::MAX) {
+            return Err(LabelError::Damaged);
+        }
+        Ok(Self { entries, next_id })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// The worker gave this reason.
-    Refused(String),
-    /// The worker exited without saying how the job ended, whatever its exit
-    /// code: a worker killed with its job object exits with 0.
-    Crashed { code: Option<i32> },
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum SessionState {
-    #[default]
-    Idle,
-    Running(ActiveJob),
-    Pausing(ActiveJob),
-    Paused(JobSpec),
-    Discarding(JobSpec),
-    Cancelling {
-        job: ActiveJob,
-        cancellation: Cancellation,
-    },
-    Completed {
-        spec: JobSpec,
-        summary: Summary,
+pub enum SessionStatus {
+    Interrupted {
+        reached: SamplePos,
+        settled: SamplePos,
     },
     Failed {
-        spec: JobSpec,
         failure: Failure,
-        resumable: bool,
+        reached: SamplePos,
+        settled: SamplePos,
+    },
+    Done {
+        lines: u64,
+        length: SamplePos,
+        skipped: Option<SkippedAudio>,
     },
 }
 
-impl SessionState {
-    #[must_use]
-    pub fn active_job(&self) -> Option<&ActiveJob> {
-        match self {
-            Self::Running(job) | Self::Pausing(job) | Self::Cancelling { job, .. } => Some(job),
-            Self::Idle
-            | Self::Paused(_)
-            | Self::Discarding(_)
-            | Self::Completed { .. }
-            | Self::Failed { .. } => None,
-        }
-    }
-
-    fn active_job_mut(&mut self) -> Option<&mut ActiveJob> {
-        match self {
-            Self::Running(job) | Self::Pausing(job) | Self::Cancelling { job, .. } => Some(job),
-            Self::Idle
-            | Self::Paused(_)
-            | Self::Discarding(_)
-            | Self::Completed { .. }
-            | Self::Failed { .. } => None,
-        }
-    }
-
-    /// The job that can go on with the settings it had. A failed job can go on
-    /// whenever its journal is still there, whatever made it fail.
-    #[must_use]
-    pub fn resumable_job(&self) -> Option<&JobSpec> {
-        match self {
-            Self::Paused(spec)
-            | Self::Failed {
-                spec,
-                resumable: true,
-                ..
-            } => Some(spec),
-            _ => None,
-        }
-    }
-
-    fn after_exit(self, code: Option<i32>, journal_exists: bool) -> (Self, Vec<SessionEffect>) {
-        let (job, cancelled) = match self {
-            Self::Running(job) | Self::Pausing(job) => (job, false),
-            Self::Cancelling { job, .. } => (job, true),
-            other => return (other, Vec::new()),
-        };
-        let ActiveJob { spec, ending, .. } = job;
-        if cancelled {
-            return match ending {
-                Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
-                Some(Ending::Refused(reason)) => (
-                    Self::Failed {
-                        spec,
-                        failure: Failure::Refused(reason),
-                        resumable: journal_exists,
-                    },
-                    Vec::new(),
-                ),
-                _ => {
-                    let discard = SessionEffect::DiscardJournal(spec.clone());
-                    (Self::Discarding(spec), vec![discard])
-                }
-            };
-        }
-        match ending {
-            Some(Ending::Finished(summary)) => (Self::Completed { spec, summary }, Vec::new()),
-            Some(Ending::Cancelled) if !journal_exists => (Self::Idle, Vec::new()),
-            Some(Ending::Cancelled) => {
-                let discard = SessionEffect::DiscardJournal(spec.clone());
-                (Self::Discarding(spec), vec![discard])
-            }
-            Some(Ending::Paused) => (Self::Paused(spec), Vec::new()),
-            Some(Ending::Refused(reason)) => (
-                Self::Failed {
-                    spec,
-                    failure: Failure::Refused(reason),
-                    resumable: journal_exists,
-                },
-                Vec::new(),
-            ),
-            None => (
-                Self::Failed {
-                    spec,
-                    failure: Failure::Crashed { code },
-                    resumable: journal_exists,
-                },
-                Vec::new(),
-            ),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ChosenPaths {
-    input: JobPath,
-    output: JobPath,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
-    state: SessionState,
-    next_job_id: u64,
-    chosen: Option<ChosenPaths>,
-    models: Option<ModelSelection>,
-    banner: Option<Banner>,
+    pub name: String,
+    pub recording: String,
+    pub output: String,
+    pub models: ModelSelection,
+    pub model_ids: RunModels,
+    pub created: u64,
+    pub edited: u64,
+    pub length: Option<SamplePos>,
+    pub label: LabelId,
+    pub archived: bool,
+    pub threads: Option<NonZeroU32>,
+    pub unseen: bool,
+    pub last_viewed_row: Option<RowKey>,
+    pub last_top_row: Option<RowKey>,
+    pub status: SessionStatus,
 }
 
 impl Session {
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn state(&self) -> &SessionState {
-        &self.state
-    }
-
-    #[must_use]
-    pub fn input(&self) -> Option<&JobPath> {
-        self.chosen.as_ref().map(|chosen| &chosen.input)
-    }
-
-    #[must_use]
-    pub fn output(&self) -> Option<&JobPath> {
-        self.chosen.as_ref().map(|chosen| &chosen.output)
-    }
-
-    /// The chosen recording when a job can be set up: the session is idle, or
-    /// the last job failed and cannot simply go on.
-    #[must_use]
-    pub fn setup_input(&self) -> Option<&JobPath> {
-        match &self.state {
-            SessionState::Idle | SessionState::Failed { .. }
-                if self.state.resumable_job().is_none() =>
-            {
-                self.input()
-            }
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn setup_output(&self) -> Option<&JobPath> {
-        self.setup_input()?;
-        self.output()
-    }
-
-    #[must_use]
-    pub fn models(&self) -> Option<&ModelSelection> {
-        self.models.as_ref()
-    }
-
-    #[must_use]
-    pub fn banner(&self) -> Option<Banner> {
-        self.banner
-    }
-
-    /// Takes one action and returns what the shell must do for it. An action
-    /// that makes no sense in the current state changes nothing.
-    pub fn handle(&mut self, action: UiAction) -> Vec<SessionEffect> {
-        self.handle_with_acceptance(action).0
-    }
-
-    /// Like [`Self::handle`], and also says whether a `PickFile`, `DropFiles`
-    /// or `OpenRecord` action replaced the chosen recording. Other actions
-    /// report `false`.
-    pub fn handle_with_acceptance(&mut self, action: UiAction) -> (Vec<SessionEffect>, bool) {
-        let was_active = self.state.active_job().is_some();
-        let (mut effects, accepted) = self.step(action);
-        let is_active = self.state.active_job().is_some();
-        if was_active != is_active {
-            effects.insert(0, SessionEffect::SetSleepInhibit(is_active));
-        }
-        (effects, accepted)
-    }
-
-    fn step(&mut self, action: UiAction) -> (Vec<SessionEffect>, bool) {
-        match action {
-            UiAction::DropFiles(mut paths) => match (paths.pop(), paths.is_empty()) {
-                (None, _) => (Vec::new(), false),
-                (Some(path), true) => self.choose(path),
-                (Some(_), false) if self.is_busy() => (self.refuse(Banner::Busy), false),
-                (Some(_), false) => (self.refuse(Banner::ManyFiles), false),
-            },
-            UiAction::PickFile(path) => self.choose(path),
-            UiAction::SetOutput(path) => (self.set_output(path), false),
-            UiAction::SelectModels(models) => {
-                self.models = Some(models);
-                self.banner = self.banner.filter(|banner| *banner != Banner::NoModels);
-                (Vec::new(), false)
-            }
-            UiAction::Start(journal) => (self.start(journal), false),
-            UiAction::OpenRecord {
-                record,
-                journal,
-                journal_exists,
-            } => self.open_record(record, journal, journal_exists),
-            UiAction::SetupAgain => (self.setup_again(), false),
-            UiAction::Close => (self.close(), false),
-            UiAction::Resume => match self.state.resumable_job().cloned() {
-                Some(spec) => (self.run(spec), false),
-                None => (Vec::new(), false),
-            },
-            UiAction::Pause => match mem::take(&mut self.state) {
-                SessionState::Running(job) => {
-                    self.state = SessionState::Pausing(job);
-                    (vec![SessionEffect::SendCommand(HostCommand::Pause)], false)
-                }
-                other => (self.stay(other), false),
-            },
-            UiAction::Cancel => (self.cancel(), false),
-            UiAction::CancelTimedOut(id) => (self.cancel_timed_out(id), false),
-            UiAction::WorkerEvent(event) => {
-                if let Some(job) = self.state.active_job_mut() {
-                    hear(job, event);
-                }
-                (Vec::new(), false)
-            }
-            UiAction::WorkerExited {
-                code,
-                journal_exists,
-            } => {
-                let was_active = self.state.active_job().is_some();
-                let (state, effects) = mem::take(&mut self.state).after_exit(code, journal_exists);
-                self.state = state;
-                if was_active && matches!(self.banner, Some(Banner::Busy | Banner::OpenBusy)) {
-                    self.banner = None;
-                }
-                (effects, false)
-            }
-            UiAction::JournalDiscarded(result) => match mem::take(&mut self.state) {
-                SessionState::Discarding(spec) => {
-                    if matches!(self.banner, Some(Banner::Busy | Banner::OpenBusy)) {
-                        self.banner = None;
-                    }
-                    match result {
-                        Ok(()) => {
-                            self.state = SessionState::Idle;
-                        }
-                        Err(reason) => {
-                            self.state = SessionState::Failed {
-                                spec,
-                                failure: Failure::Refused(reason),
-                                resumable: true,
-                            };
-                        }
-                    }
-                    (Vec::new(), false)
-                }
-                other => (self.stay(other), false),
-            },
-            UiAction::DismissBanner => {
-                self.banner = None;
-                (Vec::new(), false)
-            }
-        }
-    }
-
-    fn refuse(&mut self, banner: Banner) -> Vec<SessionEffect> {
-        self.banner = Some(banner);
-        Vec::new()
-    }
-
-    fn stay(&mut self, state: SessionState) -> Vec<SessionEffect> {
-        self.state = state;
-        Vec::new()
-    }
-
-    /// Whether a job still holds the session, so a new file would be refused.
-    #[must_use]
-    pub fn is_busy(&self) -> bool {
-        self.state.active_job().is_some() || matches!(self.state, SessionState::Discarding(_))
-    }
-
-    fn choose(&mut self, path: PathBuf) -> (Vec<SessionEffect>, bool) {
-        if self.is_busy() {
-            return (self.refuse(Banner::Busy), false);
-        }
-        match JobPath::try_from(path) {
-            Err(_) => (self.refuse(Banner::PathNotUnicode), false),
-            Ok(input) => {
-                let output = input.default_output();
-                self.chosen = Some(ChosenPaths { input, output });
-                self.banner = None;
-                (self.stay(SessionState::Idle), true)
-            }
-        }
-    }
-
-    fn set_output(&mut self, path: PathBuf) -> Vec<SessionEffect> {
-        if self.is_busy() {
-            return self.refuse(Banner::Busy);
-        }
-        let Some(chosen) = self.chosen.as_mut() else {
-            return Vec::new();
-        };
-        match JobPath::try_from(path) {
-            Err(_) => self.refuse(Banner::PathNotUnicode),
-            Ok(output) => {
-                chosen.output = output;
-                self.banner = self
-                    .banner
-                    .filter(|banner| !matches!(banner, Banner::PathNotUnicode | Banner::NoInput));
-                Vec::new()
-            }
-        }
-    }
-
-    fn start(&mut self, journal: JournalPlace) -> Vec<SessionEffect> {
-        if self.is_busy() {
-            return Vec::new();
-        }
-        let Some(chosen) = self.chosen.clone() else {
-            return self.refuse(Banner::NoInput);
-        };
-        let Some(models) = self.models.clone() else {
-            return self.refuse(Banner::NoModels);
-        };
-        self.run(JobSpec {
-            input: chosen.input,
-            output: chosen.output,
-            models,
-            journal,
-        })
-    }
-
-    fn open_record(
-        &mut self,
-        record: Box<Record>,
-        journal: JobPath,
-        journal_exists: bool,
-    ) -> (Vec<SessionEffect>, bool) {
-        if self.is_busy() {
-            return (self.refuse(Banner::OpenBusy), false);
-        }
-        let Record {
+    pub fn new(
+        recording: impl Into<String>,
+        output: impl Into<String>,
+        models: ModelSelection,
+        model_ids: RunModels,
+        label: LabelId,
+        now_ms: u64,
+    ) -> Self {
+        let recording = recording.into();
+        let name = name_from_recording(&recording);
+        Self {
+            name,
             recording,
-            output,
+            output: output.into(),
             models,
-            status,
-            ..
-        } = *record;
-        let spec = JobSpec {
-            input: JobPath::from(recording),
-            output: JobPath::from(output),
-            models: models.clone(),
-            journal: JournalPlace::Kept(journal),
-        };
-        self.chosen = Some(ChosenPaths {
-            input: spec.input.clone(),
-            output: spec.output.clone(),
-        });
-        self.models = Some(models);
-        self.banner = None;
-        self.state = match status {
-            RecordStatus::Interrupted { .. } => SessionState::Paused(spec),
-            RecordStatus::Failed { failure, .. } => SessionState::Failed {
-                spec,
-                failure,
-                resumable: journal_exists,
+            model_ids,
+            created: now_ms,
+            edited: now_ms,
+            length: None,
+            label,
+            archived: false,
+            threads: None,
+            unseen: false,
+            last_viewed_row: None,
+            last_top_row: None,
+            status: SessionStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
             },
-            RecordStatus::Done {
+        }
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut body = String::new();
+        push_line(&mut body, "version", "1");
+        push_line(&mut body, "name", &escape(&self.name));
+        push_line(&mut body, "recording", &escape(&self.recording));
+        push_line(&mut body, "output", &escape(&self.output));
+        encode_choice(&mut body, "models.asr", &self.models.asr);
+        encode_choice(&mut body, "models.vad", &self.models.vad);
+        match &self.models.diarization {
+            Some(choice) => encode_choice(&mut body, "models.diarization", choice),
+            None => push_line(&mut body, "models.diarization.kind", "none"),
+        }
+        push_line(&mut body, "model.asr", &escape(&self.model_ids.asr));
+        push_line(&mut body, "model.vad", &escape(&self.model_ids.vad));
+        let (diarization_present, diarization_id) = match &self.model_ids.diarization {
+            Some(id) => ("true", id.as_str()),
+            None => ("false", ""),
+        };
+        push_line(&mut body, "model.diarization.present", diarization_present);
+        push_line(&mut body, "model.diarization", &escape(diarization_id));
+        push_line(&mut body, "created", &self.created.to_string());
+        push_line(&mut body, "edited", &self.edited.to_string());
+        let (length_present, length) = match self.length {
+            Some(length) => ("true", length.index().to_string()),
+            None => ("false", String::new()),
+        };
+        push_line(&mut body, "length.present", length_present);
+        push_line(&mut body, "length", &length);
+        push_line(&mut body, "label", &self.label.value().to_string());
+        push_line(&mut body, "archived", bool_word(self.archived));
+        if let Some(threads) = self.threads {
+            push_line(&mut body, "threads", &threads.get().to_string());
+        }
+        push_line(&mut body, "unseen", bool_word(self.unseen));
+        let (row_present, region, line) = match self.last_viewed_row {
+            Some(row) => ("true", row.region.to_string(), row.line.to_string()),
+            None => ("false", String::new(), String::new()),
+        };
+        push_line(&mut body, "last_row.present", row_present);
+        push_line(&mut body, "last_row.region", &region);
+        push_line(&mut body, "last_row.line", &line);
+        let (top_present, top_region, top_line) = match self.last_top_row {
+            Some(row) => ("true", row.region.to_string(), row.line.to_string()),
+            None => ("false", String::new(), String::new()),
+        };
+        push_line(&mut body, "last_top.present", top_present);
+        push_line(&mut body, "last_top.region", &top_region);
+        push_line(&mut body, "last_top.line", &top_line);
+        match &self.status {
+            SessionStatus::Interrupted { reached, settled } => {
+                push_line(&mut body, "status", "interrupted");
+                push_line(
+                    &mut body,
+                    "interrupted.reached",
+                    &reached.index().to_string(),
+                );
+                push_line(
+                    &mut body,
+                    "interrupted.settled",
+                    &settled.index().to_string(),
+                );
+            }
+            SessionStatus::Failed {
+                failure,
+                reached,
+                settled,
+            } => {
+                push_line(&mut body, "status", "failed");
+                match failure {
+                    Failure::Refused(reason) => {
+                        push_line(&mut body, "failed.kind", "refused");
+                        push_line(&mut body, "failed.reason", &escape(reason));
+                    }
+                    Failure::Crashed { code } => {
+                        push_line(&mut body, "failed.kind", "crashed");
+                        let (present, text) = match code {
+                            Some(code) => ("true", code.to_string()),
+                            None => ("false", String::new()),
+                        };
+                        push_line(&mut body, "failed.code.present", present);
+                        push_line(&mut body, "failed.code", &text);
+                    }
+                }
+                push_line(&mut body, "failed.reached", &reached.index().to_string());
+                push_line(&mut body, "failed.settled", &settled.index().to_string());
+            }
+            SessionStatus::Done {
                 lines,
                 length,
                 skipped,
-            } => SessionState::Completed {
-                spec,
-                summary: Summary {
+            } => {
+                push_line(&mut body, "status", "done");
+                push_line(&mut body, "done.lines", &lines.to_string());
+                push_line(&mut body, "done.length", &length.index().to_string());
+                let (present, count, first_at) = match skipped {
+                    Some(skipped) => (
+                        "true",
+                        skipped.count.to_string(),
+                        skipped.first_at.index().to_string(),
+                    ),
+                    None => ("false", String::new(), String::new()),
+                };
+                push_line(&mut body, "done.skipped.present", present);
+                if skipped.is_some() {
+                    push_line(&mut body, "done.skipped.count", &count);
+                    push_line(&mut body, "done.skipped.first_at", &first_at);
+                }
+            }
+        }
+        sign(body)
+    }
+
+    pub fn decode(text: &str) -> Result<Self, SessionError> {
+        let (body, _) = split_signed(text).map_err(|()| SessionError::Damaged)?;
+        let mut fields = parse_fields(body).map_err(|()| SessionError::Damaged)?;
+        match take(&mut fields, "version")? {
+            "1" => {}
+            _ => return Err(SessionError::UnsupportedVersion),
+        }
+        let name = take_string(&mut fields, "name")?;
+        let recording = take_string(&mut fields, "recording")?;
+        let output = take_string(&mut fields, "output")?;
+        let asr = decode_choice(&mut fields, "models.asr", false)?.ok_or(SessionError::Damaged)?;
+        let vad = decode_choice(&mut fields, "models.vad", false)?.ok_or(SessionError::Damaged)?;
+        let diarization = decode_choice(&mut fields, "models.diarization", true)?;
+        let asr_id = take_string(&mut fields, "model.asr")?;
+        let vad_id = take_string(&mut fields, "model.vad")?;
+        let diarization_present = take_bool(&mut fields, "model.diarization.present")?;
+        let diarization_value = take_string(&mut fields, "model.diarization")?;
+        if !diarization_present && !diarization_value.is_empty() {
+            return Err(SessionError::Damaged);
+        }
+        let diarization_id = if diarization_present {
+            Some(diarization_value)
+        } else {
+            None
+        };
+        let created = take_number(&mut fields, "created")?;
+        let edited = take_number(&mut fields, "edited")?;
+        let length_present = take_bool(&mut fields, "length.present")?;
+        let length_text = take(&mut fields, "length")?;
+        let length = if length_present {
+            Some(SamplePos::new(
+                parse_u64(length_text).ok_or(SessionError::Damaged)?,
+            ))
+        } else {
+            if !length_text.is_empty() {
+                return Err(SessionError::Damaged);
+            }
+            None
+        };
+        let label = LabelId::new(take_number(&mut fields, "label")?);
+        let archived = take_bool(&mut fields, "archived")?;
+        let threads = match fields.remove("threads") {
+            None => None,
+            Some(text) => Some(
+                parse_u64(text)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .and_then(NonZeroU32::new)
+                    .ok_or(SessionError::Damaged)?,
+            ),
+        };
+        let unseen = match fields.remove("unseen") {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(SessionError::Damaged),
+        };
+        let row_present = take_bool(&mut fields, "last_row.present")?;
+        let region_text = take(&mut fields, "last_row.region")?;
+        let line_text = take(&mut fields, "last_row.line")?;
+        let last_viewed_row = if row_present {
+            Some(RowKey {
+                region: parse_usize(region_text).ok_or(SessionError::Damaged)?,
+                line: parse_usize(line_text).ok_or(SessionError::Damaged)?,
+            })
+        } else {
+            if !region_text.is_empty() || !line_text.is_empty() {
+                return Err(SessionError::Damaged);
+            }
+            None
+        };
+        let top_present = take_bool(&mut fields, "last_top.present")?;
+        let top_region_text = take(&mut fields, "last_top.region")?;
+        let top_line_text = take(&mut fields, "last_top.line")?;
+        let last_top_row = if top_present {
+            Some(RowKey {
+                region: parse_usize(top_region_text).ok_or(SessionError::Damaged)?,
+                line: parse_usize(top_line_text).ok_or(SessionError::Damaged)?,
+            })
+        } else {
+            if !top_region_text.is_empty() || !top_line_text.is_empty() {
+                return Err(SessionError::Damaged);
+            }
+            None
+        };
+        let status = match take(&mut fields, "status")? {
+            "interrupted" => SessionStatus::Interrupted {
+                reached: SamplePos::new(take_number(&mut fields, "interrupted.reached")?),
+                settled: SamplePos::new(take_number(&mut fields, "interrupted.settled")?),
+            },
+            "failed" => {
+                let failure = match take(&mut fields, "failed.kind")? {
+                    "refused" => Failure::Refused(take_string(&mut fields, "failed.reason")?),
+                    "crashed" => {
+                        let present = take_bool(&mut fields, "failed.code.present")?;
+                        let code_text = take(&mut fields, "failed.code")?;
+                        let code = if present {
+                            Some(parse_i32(code_text).ok_or(SessionError::Damaged)?)
+                        } else {
+                            if !code_text.is_empty() {
+                                return Err(SessionError::Damaged);
+                            }
+                            None
+                        };
+                        Failure::Crashed { code }
+                    }
+                    _ => return Err(SessionError::Damaged),
+                };
+                let reached = SamplePos::new(take_number(&mut fields, "failed.reached")?);
+                let settled = SamplePos::new(take_number(&mut fields, "failed.settled")?);
+                SessionStatus::Failed {
+                    failure,
+                    reached,
+                    settled,
+                }
+            }
+            "done" => {
+                let lines = take_number(&mut fields, "done.lines")?;
+                let length = SamplePos::new(take_number(&mut fields, "done.length")?);
+                let skipped_present = take_bool(&mut fields, "done.skipped.present")?;
+                let skipped = if skipped_present {
+                    Some(SkippedAudio {
+                        count: take_number(&mut fields, "done.skipped.count")?,
+                        first_at: SamplePos::new(take_number(
+                            &mut fields,
+                            "done.skipped.first_at",
+                        )?),
+                    })
+                } else {
+                    None
+                };
+                SessionStatus::Done {
                     lines,
                     length,
                     skipped,
-                },
-            },
+                }
+            }
+            _ => return Err(SessionError::Damaged),
         };
-        (Vec::new(), true)
+        Ok(Self {
+            name,
+            recording,
+            output,
+            models: ModelSelection {
+                asr,
+                vad,
+                diarization,
+            },
+            model_ids: RunModels {
+                asr: asr_id,
+                vad: vad_id,
+                diarization: diarization_id,
+            },
+            created,
+            edited,
+            length,
+            label,
+            archived,
+            threads,
+            unseen,
+            last_viewed_row,
+            last_top_row,
+            status,
+        })
     }
+}
 
-    fn setup_again(&mut self) -> Vec<SessionEffect> {
-        match mem::take(&mut self.state) {
-            SessionState::Failed {
-                spec,
-                resumable: true,
-                ..
-            } => {
-                self.chosen = Some(ChosenPaths {
-                    input: spec.input,
-                    output: spec.output,
-                });
-                self.models = Some(spec.models);
-                self.banner = None;
-                self.state = SessionState::Idle;
-                Vec::new()
-            }
-            other => self.stay(other),
+#[must_use]
+pub fn encode_queue(order: &[SessionId]) -> String {
+    let mut body = String::new();
+    push_line(&mut body, "version", "1");
+    push_line(&mut body, "count", &order.len().to_string());
+    for (index, id) in order.iter().enumerate() {
+        push_line(&mut body, &format!("id.{index}"), id.as_str());
+    }
+    sign(body)
+}
+
+/// Reads the waiting order written by [`encode_queue`].
+///
+/// # Errors
+///
+/// Returns [`SessionError::Damaged`] for damaged text or repeated ids, and
+/// [`SessionError::UnsupportedVersion`] for another format version.
+pub fn decode_queue(text: &str) -> Result<Vec<SessionId>, SessionError> {
+    let (body, _) = split_signed(text).map_err(|()| SessionError::Damaged)?;
+    let mut fields = parse_fields(body).map_err(|()| SessionError::Damaged)?;
+    match take(&mut fields, "version")? {
+        "1" => {}
+        _ => return Err(SessionError::UnsupportedVersion),
+    }
+    let count = parse_usize(take(&mut fields, "count")?).ok_or(SessionError::Damaged)?;
+    let mut seen = BTreeSet::new();
+    let mut order = Vec::new();
+    for index in 0..count {
+        let text = take(&mut fields, &format!("id.{index}"))?;
+        let id = SessionId::parse(text).map_err(|_| SessionError::Damaged)?;
+        if !seen.insert(id.clone()) {
+            return Err(SessionError::Damaged);
         }
+        order.push(id);
     }
-
-    pub fn clear_setup(&mut self) {
-        if matches!(self.state, SessionState::Idle) {
-            self.chosen = None;
-            self.banner = None;
-        }
+    if fields.keys().any(|key| key.starts_with("id.")) {
+        return Err(SessionError::Damaged);
     }
+    Ok(order)
+}
 
-    fn close(&mut self) -> Vec<SessionEffect> {
-        if matches!(
-            &self.state,
-            SessionState::Paused(_) | SessionState::Completed { .. } | SessionState::Failed { .. }
-        ) {
-            self.state = SessionState::Idle;
-            self.chosen = None;
-            self.banner = None;
-        }
-        Vec::new()
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionError {
+    Damaged,
+    UnsupportedVersion,
+}
 
-    fn run(&mut self, spec: JobSpec) -> Vec<SessionEffect> {
-        self.banner = None;
-        self.next_job_id = self.next_job_id.saturating_add(1);
-        let id = JobId(self.next_job_id);
-        self.state = SessionState::Running(ActiveJob {
-            id,
-            spec: spec.clone(),
-            stage: Stage::LoadingModels,
-            ending: None,
-        });
-        vec![
-            SessionEffect::SpawnWorker(id),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec))),
-        ]
-    }
-
-    fn cancel(&mut self) -> Vec<SessionEffect> {
-        match mem::take(&mut self.state) {
-            SessionState::Running(job) | SessionState::Pausing(job) => {
-                self.state = SessionState::Cancelling {
-                    job,
-                    cancellation: Cancellation::Waiting,
-                };
-                vec![SessionEffect::SendCommand(HostCommand::Cancel)]
-            }
-            SessionState::Cancelling { job, cancellation } => self.kill(job, cancellation),
-            SessionState::Paused(spec) => {
-                self.state = SessionState::Discarding(spec.clone());
-                vec![SessionEffect::DiscardJournal(spec)]
-            }
-            other => self.stay(other),
-        }
-    }
-
-    fn cancel_timed_out(&mut self, id: JobId) -> Vec<SessionEffect> {
-        match mem::take(&mut self.state) {
-            SessionState::Cancelling { job, cancellation } if job.id == id => {
-                self.kill(job, cancellation)
-            }
-            other => self.stay(other),
-        }
-    }
-
-    fn kill(&mut self, job: ActiveJob, cancellation: Cancellation) -> Vec<SessionEffect> {
-        match cancellation {
-            Cancellation::Waiting => {
-                self.state = SessionState::Cancelling {
-                    job,
-                    cancellation: Cancellation::Killing,
-                };
-                vec![SessionEffect::ForceKillWorker]
-            }
-            Cancellation::Killing => self.stay(SessionState::Cancelling { job, cancellation }),
+impl SessionError {
+    #[must_use]
+    pub const fn japanese(&self) -> &'static str {
+        match self {
+            Self::Damaged => "セッションファイルの内容を読み取れません。",
+            Self::UnsupportedVersion => "セッションファイルの形式に対応していません。",
         }
     }
 }
 
-fn hear(job: &mut ActiveJob, event: WorkerEvent) {
-    let ending = match event {
-        WorkerEvent::Ready => {
-            if job.stage == Stage::LoadingModels {
-                job.stage = Stage::Transcribing;
+impl fmt::Display for SessionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+#[must_use]
+pub fn name_from_recording(recording: &str) -> String {
+    let file = recording.rsplit(['/', '\\']).next().unwrap_or(recording);
+    match file.rfind('.') {
+        Some(0) | None => file.to_owned(),
+        Some(index) => file[..index].to_owned(),
+    }
+}
+
+fn bool_word(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+fn job_path_text(path: &JobPath) -> String {
+    path.as_path().to_string_lossy().into_owned()
+}
+
+fn encode_choice(out: &mut String, prefix: &str, choice: &ModelChoice) {
+    match choice {
+        ModelChoice::File(path) => {
+            push_line(out, &format!("{prefix}.kind"), "file");
+            push_line(
+                out,
+                &format!("{prefix}.path"),
+                &escape(&job_path_text(path)),
+            );
+        }
+        ModelChoice::Managed { folder, selector } => {
+            push_line(out, &format!("{prefix}.kind"), "managed");
+            push_line(
+                out,
+                &format!("{prefix}.path"),
+                &escape(&job_path_text(folder)),
+            );
+            push_line(out, &format!("{prefix}.selector"), &escape(selector));
+        }
+    }
+}
+
+fn decode_choice<'a>(
+    fields: &mut BTreeMap<&'a str, &'a str>,
+    prefix: &str,
+    allow_none: bool,
+) -> Result<Option<ModelChoice>, SessionError> {
+    let kind_key = format!("{prefix}.kind");
+    let kind = take(fields, &kind_key)?;
+    if kind == "none" {
+        return if allow_none {
+            Ok(None)
+        } else {
+            Err(SessionError::Damaged)
+        };
+    }
+    let path_key = format!("{prefix}.path");
+    let path = JobPath::from(take_string(fields, &path_key)?);
+    match kind {
+        "file" => Ok(Some(ModelChoice::File(path))),
+        "managed" => {
+            let selector_key = format!("{prefix}.selector");
+            let selector = take_string(fields, &selector_key)?;
+            Ok(Some(ModelChoice::Managed {
+                folder: path,
+                selector,
+            }))
+        }
+        _ => Err(SessionError::Damaged),
+    }
+}
+
+fn push_line(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(value);
+    out.push('\n');
+}
+
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '%' || ch.is_control() {
+            let mut buffer = [0_u8; 4];
+            for byte in ch.encode_utf8(&mut buffer).as_bytes() {
+                out.push('%');
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0x0f)] as char);
             }
-            return;
+        } else {
+            out.push(ch);
         }
-        WorkerEvent::Progress(_) | WorkerEvent::RegionHeard(_) | WorkerEvent::TurnsSettled(_) => {
-            return;
+    }
+    out
+}
+
+fn unescape(value: &str) -> Result<String, ()> {
+    let mut bytes = value.as_bytes().iter().copied();
+    let mut out = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(hex_value).ok_or(())?;
+            let low = bytes.next().and_then(hex_value).ok_or(())?;
+            out.push((high << 4) + low);
+        } else {
+            out.push(byte);
         }
-        WorkerEvent::Paused => Ending::Paused,
-        WorkerEvent::Cancelled => Ending::Cancelled,
-        WorkerEvent::Finished(summary) => Ending::Finished(summary),
-        WorkerEvent::Refused(reason) => Ending::Refused(reason),
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn checksum_hex(body: &str) -> String {
+    let mut low: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut high: u64 = 0x8422_2325_cbf2_9ce4;
+    for byte in body.bytes() {
+        low ^= u64::from(byte);
+        low = low.wrapping_mul(0x0000_0100_0000_01b3);
+        high ^= u64::from(byte).rotate_left(1);
+        high = high.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut out = String::with_capacity(32);
+    for value in [low, high] {
+        for shift in (0..16).rev() {
+            out.push(HEX[((value >> (shift * 4)) & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn sign(body: String) -> String {
+    let checksum = checksum_hex(&body);
+    let mut out = body;
+    out.push_str("checksum=");
+    out.push_str(&checksum);
+    out.push('\n');
+    out
+}
+
+fn split_signed(text: &str) -> Result<(&str, &str), ()> {
+    let end = text.strip_suffix('\n').map_or(text.len(), str::len);
+    let content = &text[..end];
+    let split = content.rfind('\n').ok_or(())?;
+    let checksum_line = &content[split + 1..];
+    let checksum = checksum_line.strip_prefix("checksum=").ok_or(())?;
+    let body = &text[..=split];
+    if checksum_hex(body) != checksum {
+        return Err(());
+    }
+    Ok((body, checksum))
+}
+
+fn parse_fields(body: &str) -> Result<BTreeMap<&str, &str>, ()> {
+    let body = body.strip_suffix('\n').ok_or(())?;
+    if body.is_empty() {
+        return Err(());
+    }
+    let mut fields = BTreeMap::new();
+    for line in body.split('\n') {
+        if line.is_empty() {
+            return Err(());
+        }
+        let (key, value) = line.split_once('=').ok_or(())?;
+        if key.is_empty() || fields.insert(key, value).is_some() {
+            return Err(());
+        }
+    }
+    Ok(fields)
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_i32(text: &str) -> Option<i32> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
     };
-    job.ending.get_or_insert(ending);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: i64 = digits.parse().ok()?;
+    let signed = if negative { -value } else { value };
+    i32::try_from(signed).ok()
+}
+
+fn parse_usize(text: &str) -> Option<usize> {
+    let value = parse_u64(text)?;
+    usize::try_from(value).ok()
+}
+
+fn take<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<&'a str, SessionError> {
+    fields.remove(key).ok_or(SessionError::Damaged)
+}
+
+fn take_string<'a>(
+    fields: &mut BTreeMap<&'a str, &'a str>,
+    key: &str,
+) -> Result<String, SessionError> {
+    unescape(take(fields, key)?).map_err(|()| SessionError::Damaged)
+}
+
+fn take_number<'a>(
+    fields: &mut BTreeMap<&'a str, &'a str>,
+    key: &str,
+) -> Result<u64, SessionError> {
+    parse_u64(take(fields, key)?).ok_or(SessionError::Damaged)
+}
+
+fn take_bool<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<bool, SessionError> {
+    match take(fields, key)? {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(SessionError::Damaged),
+    }
 }
 
 #[cfg(test)]

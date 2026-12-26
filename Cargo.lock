@@ -785,10 +785,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "umayado-records"
+name = "umayado-sessions"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "proptest",
  "tempfile",
  "umayado",
  "umayado-core",

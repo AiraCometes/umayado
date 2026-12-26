@@ -1,1478 +1,1169 @@
+use std::num::NonZeroU32;
+
 use proptest::prelude::*;
 use umayado_core::SamplePos;
 
-use super::*;
-use crate::protocol::ModelChoice;
-use crate::record::{LabelId, RecordStatus};
-use crate::settings::RunModels;
-
-fn path(name: &str) -> JobPath {
-    JobPath::from(name.to_owned())
-}
-
-fn models() -> ModelSelection {
-    ModelSelection {
-        asr: ModelChoice::File(path("asr.gguf")),
-        vad: ModelChoice::File(path("vad.gguf")),
-        diarization: None,
-    }
-}
-
-fn spec() -> JobSpec {
-    JobSpec {
-        input: path("会議.wav"),
-        output: path("会議.txt"),
-        models: models(),
-        journal: JournalPlace::BesideOutput,
-    }
-}
-
-const SUMMARY: Summary = Summary {
-    lines: 3,
-    length: SamplePos::ZERO,
-    skipped: None,
+use super::{
+    Label, LabelError, LabelId, Labels, ModelChoice, ModelSelection, RowKey, RunModels, Session,
+    SessionError, SessionId, SessionStatus, SkippedAudio, decode_queue, encode_queue, escape,
+    name_from_recording, unescape,
 };
+use crate::jobs::Failure;
+use crate::protocol::JobPath;
+use crate::test_config;
 
-fn drop_files(names: &[&str]) -> UiAction {
-    UiAction::DropFiles(names.iter().map(PathBuf::from).collect())
+fn path(text: &str) -> JobPath {
+    JobPath::from(text.to_owned())
 }
 
-fn start() -> UiAction {
-    UiAction::Start(JournalPlace::BesideOutput)
+fn text() -> impl Strategy<Value = String> {
+    let arbitrary = proptest::collection::vec(any::<char>(), 0..if cfg!(miri) { 4 } else { 32 })
+        .prop_map(|chars| chars.into_iter().collect::<String>());
+    prop_oneof![
+        Just(String::new()),
+        Just("line\nbreak".to_owned()),
+        Just("carriage\rreturn".to_owned()),
+        Just("back\\slash".to_owned()),
+        Just("quote\"'=`".to_owned()),
+        Just("emoji😀と日本語".to_owned()),
+        Just("percent%25%0A".to_owned()),
+        Just("controls\u{0000}\u{0001}\u{007f}\u{0085}".to_owned()),
+        arbitrary,
+    ]
 }
 
-fn kept_spec() -> JobSpec {
-    JobSpec {
-        input: path("会議.wav"),
-        output: path("会議.txt"),
-        models: models(),
-        journal: JournalPlace::Kept(path("records/meeting/recognition.rsm")),
+fn choice() -> impl Strategy<Value = ModelChoice> {
+    prop_oneof![
+        text().prop_map(|path| ModelChoice::File(path.into())),
+        (text(), text()).prop_map(|(folder, selector)| ModelChoice::Managed {
+            folder: folder.into(),
+            selector,
+        }),
+    ]
+}
+
+fn selection() -> impl Strategy<Value = ModelSelection> {
+    (choice(), choice(), prop::option::of(choice())).prop_map(|(asr, vad, diarization)| {
+        ModelSelection {
+            asr,
+            vad,
+            diarization,
+        }
+    })
+}
+
+fn run_models() -> impl Strategy<Value = RunModels> {
+    (text(), text(), prop::option::of(text())).prop_map(|(asr, vad, diarization)| RunModels {
+        asr,
+        vad,
+        diarization,
+    })
+}
+
+fn failure() -> impl Strategy<Value = Failure> {
+    prop_oneof![
+        text().prop_map(Failure::Refused),
+        prop::option::of(any::<i32>()).prop_map(|code| Failure::Crashed { code }),
+    ]
+}
+
+fn status() -> impl Strategy<Value = SessionStatus> {
+    prop_oneof![
+        (any::<u64>(), any::<u64>()).prop_map(|(reached, settled)| {
+            SessionStatus::Interrupted {
+                reached: SamplePos::new(reached),
+                settled: SamplePos::new(settled),
+            }
+        }),
+        (failure(), any::<u64>(), any::<u64>()).prop_map(|(failure, reached, settled)| {
+            SessionStatus::Failed {
+                failure,
+                reached: SamplePos::new(reached),
+                settled: SamplePos::new(settled),
+            }
+        }),
+        (
+            any::<u64>(),
+            any::<u64>(),
+            prop::option::of((any::<u64>(), any::<u64>())),
+        )
+            .prop_map(|(lines, length, skipped)| SessionStatus::Done {
+                lines,
+                length: SamplePos::new(length),
+                skipped: skipped.map(|(count, first_at)| SkippedAudio {
+                    count,
+                    first_at: SamplePos::new(first_at),
+                }),
+            }),
+    ]
+}
+
+fn session() -> impl Strategy<Value = Session> {
+    (
+        text(),
+        text(),
+        text(),
+        selection(),
+        run_models(),
+        any::<u64>(),
+        any::<u64>(),
+        prop::option::of(any::<u64>()),
+        any::<u64>(),
+        (
+            any::<bool>(),
+            prop::option::of(any::<u32>().prop_map(|value| value.saturating_add(1))),
+            any::<bool>(),
+        ),
+        (
+            prop::option::of((any::<usize>(), any::<usize>())),
+            prop::option::of((any::<usize>(), any::<usize>())),
+        ),
+        status(),
+    )
+        .prop_map(
+            |(
+                name,
+                recording,
+                output,
+                models,
+                model_ids,
+                created,
+                edited,
+                length,
+                label,
+                (archived, threads, unseen),
+                (row, top),
+                status,
+            )| Session {
+                name,
+                recording,
+                output,
+                models,
+                model_ids,
+                created,
+                edited,
+                length: length.map(SamplePos::new),
+                label: LabelId::new(label),
+                archived,
+                threads: threads.and_then(NonZeroU32::new),
+                unseen,
+                last_viewed_row: row.map(|(region, line)| RowKey { region, line }),
+                last_top_row: top.map(|(region, line)| RowKey { region, line }),
+                status,
+            },
+        )
+}
+
+fn queue_order() -> impl Strategy<Value = Vec<SessionId>> {
+    proptest::collection::vec(any::<u64>(), 0..if cfg!(miri) { 3 } else { 8 }).prop_map(|values| {
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                SessionId::parse(&format!(
+                    "{:032x}",
+                    (u128::try_from(index).unwrap_or(0) << 64) | u128::from(value)
+                ))
+                .unwrap()
+            })
+            .collect()
+    })
+}
+
+fn labels() -> impl Strategy<Value = Labels> {
+    (any::<u64>(), prop::collection::vec(text(), 1..8)).prop_map(|(base, values)| {
+        let entries: Vec<Label> = values
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let trimmed = value.trim();
+                let name = if trimmed.is_empty() {
+                    format!("label-{index}")
+                } else {
+                    format!("{index}-{trimmed}")
+                };
+                Label {
+                    id: LabelId::new(base.wrapping_add(index as u64)),
+                    name,
+                }
+            })
+            .collect();
+        let max_id = entries
+            .iter()
+            .map(|label| label.id.value())
+            .max()
+            .unwrap_or(0);
+        Labels {
+            entries,
+            next_id: max_id.saturating_add(1),
+        }
+    })
+}
+
+fn session_config() -> proptest::test_runner::Config {
+    let mut config = test_config();
+    if cfg!(miri) {
+        config.cases = 1;
+    }
+    config
+}
+
+fn decode_bytes(bytes: &[u8]) -> Result<Session, ()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    Session::decode(text).map_err(|_| ())
+}
+
+#[test]
+fn session_round_trips_through_text() {
+    let session = Session {
+        name: "名前\nline\\\"😀%".to_owned(),
+        recording: "C:\\録音\\a\nb.flac".to_owned(),
+        output: "/out/結果 1.txt".to_owned(),
+        models: ModelSelection {
+            asr: ModelChoice::Managed {
+                folder: path("C:\\models\\a=b"),
+                selector: "asr\nid".to_owned(),
+            },
+            vad: ModelChoice::File(path("v ad\\path")),
+            diarization: Some(ModelChoice::File(path("d\rd"))),
+        },
+        model_ids: RunModels {
+            asr: "asr😀".to_owned(),
+            vad: "vad\\".to_owned(),
+            diarization: Some(String::new()),
+        },
+        created: 1_700_000_000_000,
+        edited: 1_700_000_000_001,
+        length: Some(SamplePos::new(48_000)),
+        label: LabelId::new(2),
+        archived: true,
+        threads: Some(NonZeroU32::new(3).unwrap()),
+        unseen: true,
+        last_viewed_row: Some(RowKey { region: 7, line: 3 }),
+        last_top_row: Some(RowKey { region: 2, line: 1 }),
+        status: SessionStatus::Done {
+            lines: 12,
+            length: SamplePos::new(48_000),
+            skipped: Some(SkippedAudio {
+                count: 3,
+                first_at: SamplePos::new(1_000),
+            }),
+        },
+    };
+    assert_eq!(Session::decode(&session.encode()), Ok(session));
+}
+
+proptest! {
+    #![proptest_config(session_config())]
+
+    #[test]
+    fn any_session_round_trips(session in session()) {
+        let encoded = session.encode();
+        prop_assert_eq!(Session::decode(&encoded), Ok(session));
+    }
+
+    #[test]
+    fn any_labels_round_trip(labels in labels()) {
+        let encoded = labels.encode();
+        prop_assert_eq!(Labels::decode(&encoded), Ok(labels));
+    }
+
+    #[test]
+    fn any_string_escapes_and_unescapes(value in text()) {
+        prop_assert_eq!(unescape(&escape(&value)), Ok(value));
+    }
+
+    #[test]
+    fn any_queue_reads_back_as_written(order in queue_order()) {
+        prop_assert_eq!(decode_queue(&encode_queue(&order)), Ok(order));
+    }
+
+    #[test]
+    fn any_queue_cut_or_changed_byte_is_refused_or_the_same_order(
+        order in queue_order(),
+        cut in any::<usize>(),
+        index in any::<usize>(),
+        xor in 1_u8..=255,
+        cut_file in any::<bool>(),
+    ) {
+        let encoded = encode_queue(&order);
+        let bytes = encoded.as_bytes();
+        let changed = if cut_file {
+            bytes[..cut % bytes.len()].to_vec()
+        } else {
+            let mut altered = bytes.to_vec();
+            let at = index % altered.len();
+            altered[at] ^= xor;
+            altered
+        };
+        let decoded = std::str::from_utf8(&changed)
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue);
+        if let Ok(decoded) = decoded {
+            prop_assert_eq!(decoded, order);
+        }
+    }
+
+    #[test]
+    fn any_session_saved_before_threads_and_unseen_still_opens(session in session()) {
+        let encoded = session.encode();
+        let (body, _) = super::split_signed(&encoded).expect("signed");
+        let old_body: String = body
+            .lines()
+            .filter(|line| !line.starts_with("threads=") && !line.starts_with("unseen="))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut expected = session;
+        expected.threads = None;
+        expected.unseen = false;
+        prop_assert_eq!(Session::decode(&super::sign(old_body)), Ok(expected));
     }
 }
 
-fn saved_record(status: RecordStatus) -> Record {
-    let mut record = Record::new(
-        "保存.wav",
-        "保存.txt",
-        models(),
+#[test]
+fn session_threads_and_unseen_read_back_and_bad_values_are_refused() {
+    let mut session = session_for_interrupted();
+    session.threads = Some(NonZeroU32::new(6).unwrap());
+    session.unseen = true;
+    let encoded = session.encode();
+    assert!(encoded.contains("threads=6\n"));
+    assert!(encoded.contains("unseen=true\n"));
+    assert_eq!(Session::decode(&encoded), Ok(session.clone()));
+
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    for (from, to) in [
+        ("threads=6", "threads=0"),
+        ("threads=6", "threads=x"),
+        ("threads=6", "threads=4294967296"),
+        ("threads=6", "threads=-1"),
+        ("unseen=true", "unseen=yes"),
+        ("unseen=true", "unseen="),
+    ] {
+        let changed = super::sign(body.replace(from, to));
+        assert_eq!(Session::decode(&changed), Err(SessionError::Damaged));
+    }
+}
+
+#[test]
+fn a_shipped_reader_still_reads_a_session_with_the_new_keys() {
+    let mut session = session_for_interrupted();
+    session.threads = Some(NonZeroU32::new(4).unwrap());
+    session.unseen = true;
+    let encoded = session.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    let old_body: String = body
+        .lines()
+        .filter(|line| !line.starts_with("threads=") && !line.starts_with("unseen="))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    for line in old_body.lines() {
+        assert!(encoded.contains(line), "{line}");
+    }
+    let mut expected = session.clone();
+    expected.threads = None;
+    expected.unseen = false;
+    assert_eq!(Session::decode(&super::sign(old_body)), Ok(expected));
+}
+
+#[test]
+fn the_queue_has_the_labels_format_and_refuses_damage() {
+    let order = vec![
+        SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        SessionId::parse("fedcba9876543210fedcba9876543210").unwrap(),
+    ];
+    let encoded = encode_queue(&order);
+    let (body, _) = super::split_signed(&encoded).expect("signed queue");
+    let fields: std::collections::BTreeMap<&str, &str> = body
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    assert_eq!(fields.get("version"), Some(&"1"));
+    assert_eq!(fields.get("count"), Some(&"2"));
+    assert_eq!(
+        fields.get("id.0"),
+        Some(&"0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(
+        fields.get("id.1"),
+        Some(&"fedcba9876543210fedcba9876543210")
+    );
+    assert_eq!(decode_queue(&encoded), Ok(order.clone()));
+    assert_eq!(decode_queue(&encode_queue(&[])), Ok(Vec::new()));
+    let repeated = encode_queue(&[
+        SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        SessionId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+    ]);
+    assert_eq!(decode_queue(&repeated), Err(SessionError::Damaged));
+    let (body, _) = super::split_signed(&encoded).expect("signed queue");
+    let newer = super::sign(body.replace("version=1", "version=2"));
+    assert_eq!(decode_queue(&newer), Err(SessionError::UnsupportedVersion));
+    for (from, to) in [
+        ("count=2", "count=3"),
+        ("count=2", "count=x"),
+        ("count=2", "count=0"),
+        ("id.0=0123456789abcdef0123456789abcdef", "id.0=not-an-id"),
+        (
+            "id.0=0123456789abcdef0123456789abcdef",
+            "id.0=FEDCBA9876543210FEDCBA9876543210",
+        ),
+    ] {
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body, "{from}");
+        assert!(
+            decode_queue(&super::sign(changed)).is_err(),
+            "{from} -> {to}"
+        );
+    }
+    let bytes = encoded.as_bytes();
+    for cut in 0..bytes.len() {
+        if let Ok(decoded) = std::str::from_utf8(&bytes[..cut])
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue)
+        {
+            assert_eq!(decoded, order, "cut at {cut}");
+        }
+    }
+    for index in 0..bytes.len() {
+        let mut altered = bytes.to_vec();
+        altered[index] ^= 0xff;
+        let decoded = std::str::from_utf8(&altered)
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue);
+        assert!(decoded.is_err(), "altering byte {index} decoded");
+    }
+}
+
+#[test]
+fn labels_start_with_three_japanese_defaults() {
+    let labels = Labels::default();
+    let names: Vec<&str> = labels
+        .entries()
+        .iter()
+        .map(|label| label.name.as_str())
+        .collect();
+    assert_eq!(names, ["未着手", "修正中", "仕上げ済み"]);
+    assert_eq!(labels.first().id, LabelId::new(1));
+    assert_eq!(labels.len(), 3);
+    assert!(!labels.is_empty());
+}
+
+#[test]
+fn labels_operations_validate_names_ids_and_order() {
+    let mut labels = Labels::default();
+    let added = labels.add("  確認中 \n").expect("valid name");
+    assert_eq!(added, LabelId::new(4));
+    assert_eq!(
+        labels.get(&added).map(|label| label.name.as_str()),
+        Some("確認中")
+    );
+    assert_eq!(labels.add("   "), Err(LabelError::EmptyName));
+    assert_eq!(labels.add(""), Err(LabelError::EmptyName));
+    assert_eq!(labels.add("未着手"), Err(LabelError::DuplicateName));
+    assert_eq!(
+        labels.rename(&LabelId::new(99), "x"),
+        Err(LabelError::UnknownLabel)
+    );
+    assert_eq!(
+        labels.rename(&added, "未着手"),
+        Err(LabelError::DuplicateName)
+    );
+    assert_eq!(labels.rename(&added, "  "), Err(LabelError::EmptyName));
+    labels
+        .rename(&added, "  確認中 ")
+        .expect("same trimmed name");
+    labels.rename(&added, " 校正中 ").expect("rename");
+    assert_eq!(labels.name_of(&added), "校正中");
+    assert_eq!(labels.name_of(&LabelId::new(99)), "未着手");
+    assert_eq!(labels.resolve(&LabelId::new(99)), LabelId::new(1));
+    assert_eq!(labels.resolve(&added), added);
+
+    labels.move_to(&added, 0).expect("move to front");
+    let order: Vec<u64> = labels
+        .entries()
+        .iter()
+        .map(|label| label.id.value())
+        .collect();
+    assert_eq!(order, [4, 1, 2, 3]);
+    labels.move_to(&added, 0).expect("same place");
+    labels.move_to(&added, 3).expect("move to back");
+    let order: Vec<u64> = labels
+        .entries()
+        .iter()
+        .map(|label| label.id.value())
+        .collect();
+    assert_eq!(order, [1, 2, 3, 4]);
+    assert_eq!(labels.move_to(&added, 4), Err(LabelError::OutOfRange));
+    assert_eq!(
+        labels.move_to(&LabelId::new(99), 0),
+        Err(LabelError::UnknownLabel)
+    );
+
+    assert_eq!(
+        labels.remove(&LabelId::new(99), &LabelId::new(1)),
+        Err(LabelError::UnknownLabel)
+    );
+    assert_eq!(
+        labels.remove(&LabelId::new(2), &LabelId::new(2)),
+        Err(LabelError::SameLabel)
+    );
+    assert_eq!(
+        labels.remove(&LabelId::new(2), &LabelId::new(99)),
+        Err(LabelError::UnknownLabel)
+    );
+    let order: Vec<u64> = labels
+        .entries()
+        .iter()
+        .map(|label| label.id.value())
+        .collect();
+    assert_eq!(order, [1, 2, 3, 4]);
+    assert_eq!(labels.remove(&LabelId::new(2), &LabelId::new(1)), Ok(()));
+    let order: Vec<u64> = labels
+        .entries()
+        .iter()
+        .map(|label| label.id.value())
+        .collect();
+    assert_eq!(order, [1, 3, 4]);
+
+    let mut single = Labels {
+        entries: vec![Label {
+            id: LabelId::new(5),
+            name: "only".to_owned(),
+        }],
+        next_id: 6,
+    };
+    assert_eq!(
+        single.remove(&LabelId::new(5), &LabelId::new(5)),
+        Err(LabelError::LastLabel)
+    );
+    assert_eq!(single.len(), 1);
+
+    let mut full = Labels {
+        entries: vec![Label {
+            id: LabelId::new(u64::MAX),
+            name: "last".to_owned(),
+        }],
+        next_id: u64::MAX,
+    };
+    assert_eq!(full.add("another"), Err(LabelError::TooMany));
+}
+
+#[test]
+fn label_errors_explain_themselves_in_japanese() {
+    for (error, expected) in [
+        (LabelError::EmptyName, "ラベル名を入力してください。"),
+        (LabelError::DuplicateName, "同じ名前のラベルがあります。"),
+        (
+            LabelError::SameLabel,
+            "引き継ぎ先に同じラベルは選べません。",
+        ),
+        (LabelError::UnknownLabel, "ラベルが見つかりません。"),
+        (LabelError::LastLabel, "最後のラベルは削除できません。"),
+        (LabelError::OutOfRange, "ラベルの位置が正しくありません。"),
+        (LabelError::TooMany, "ラベルが多すぎます。"),
+        (
+            LabelError::Damaged,
+            "ラベルファイルの内容を読み取れません。",
+        ),
+    ] {
+        assert_eq!(error.japanese(), expected);
+        assert_eq!(error.to_string(), expected);
+    }
+    assert_eq!(LabelId::new(7).to_string(), "7");
+    assert_eq!(
+        super::SessionIdError::Invalid.to_string(),
+        "セッション ID の形式が正しくありません。"
+    );
+    assert_eq!(
+        super::SessionIdError::Random.japanese(),
+        "セッション ID を作れませんでした。"
+    );
+    assert_eq!(
+        SessionError::Damaged.japanese(),
+        "セッションファイルの内容を読み取れません。"
+    );
+    assert_eq!(
+        SessionError::UnsupportedVersion.to_string(),
+        "セッションファイルの形式に対応していません。"
+    );
+    assert_eq!(
+        SessionError::Damaged.to_string(),
+        "セッションファイルの内容を読み取れません。"
+    );
+}
+
+#[test]
+fn session_ids_reject_unsafe_folder_names() {
+    assert!(SessionId::parse("0123456789abcdef0123456789abcdef").is_ok());
+    for bad in [
+        "",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "0123456789ABCDEF0123456789abcdef",
+        "../0123456789abcdef0123456789ab",
+        "CON",
+        "0123456789abcdef0123456789abcde/",
+        "0123456789abcdef0123456789abcde.",
+        "0123456789abcdef0123456789abcdeg",
+    ] {
+        assert_eq!(SessionId::parse(bad), Err(super::SessionIdError::Invalid));
+    }
+    let id: SessionId = "0123456789abcdef0123456789abcdef".parse().expect("parse");
+    assert_eq!(id.as_str(), "0123456789abcdef0123456789abcdef");
+    assert_eq!(id.to_string(), "0123456789abcdef0123456789abcdef");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn generated_session_ids_are_unique_and_parse() {
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..128 {
+        let id = SessionId::generate().expect("random id");
+        assert_eq!(SessionId::parse(id.as_str()), Ok(id.clone()));
+        assert!(seen.insert(id), "generated id repeated");
+    }
+}
+
+#[test]
+fn names_come_from_the_recording_file_name() {
+    assert_eq!(name_from_recording("C:\\dir\\recording.flac"), "recording");
+    assert_eq!(name_from_recording("/dir/a.tar.gz"), "a.tar");
+    assert_eq!(name_from_recording("noext"), "noext");
+    assert_eq!(name_from_recording("/dir/.hidden"), ".hidden");
+    assert_eq!(name_from_recording("/dir/name."), "name");
+    assert_eq!(name_from_recording("/dir/録音😀.mp3"), "録音😀");
+    assert_eq!(name_from_recording(""), "");
+}
+
+#[test]
+fn new_session_derives_its_name_and_defaults() {
+    let session = Session::new(
+        "/audio/会議 2026.wav",
+        "/out/会議 2026.txt",
+        ModelSelection {
+            asr: ModelChoice::File(path("/m/asr.gguf")),
+            vad: ModelChoice::File(path("/m/vad.gguf")),
+            diarization: None,
+        },
         RunModels {
             asr: "asr".to_owned(),
             vad: "vad".to_owned(),
             diarization: None,
         },
         LabelId::new(1),
-        0,
+        123,
     );
-    record.status = status;
-    record
+    assert_eq!(session.name, "会議 2026");
+    assert_eq!(session.created, 123);
+    assert_eq!(session.edited, 123);
+    assert_eq!(
+        session.status,
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(0),
+            settled: SamplePos::new(0),
+        }
+    );
+    assert_eq!(session.length, None);
+    assert!(!session.archived);
+    assert_eq!(session.threads, None);
+    assert!(!session.unseen);
+    assert_eq!(session.last_viewed_row, None);
+    assert_eq!(session.last_top_row, None);
+    assert_eq!(Session::decode(&session.encode()), Ok(session));
 }
 
-fn saved_journal() -> JobPath {
-    path("records/saved/recognition.rsm")
-}
-
-fn saved_spec() -> JobSpec {
-    JobSpec {
-        input: path("保存.wav"),
-        output: path("保存.txt"),
-        models: models(),
-        journal: JournalPlace::Kept(saved_journal()),
-    }
-}
-
-fn open_saved(status: RecordStatus) -> UiAction {
-    open_saved_with_journal(status, true)
-}
-
-fn open_saved_with_journal(status: RecordStatus, journal_exists: bool) -> UiAction {
-    UiAction::OpenRecord {
-        record: Box::new(saved_record(status)),
-        journal: saved_journal(),
-        journal_exists,
-    }
-}
-
-fn saved_interrupted() -> RecordStatus {
-    RecordStatus::Interrupted {
-        reached: SamplePos::new(32_000),
-        settled: SamplePos::new(16_000),
-    }
-}
-
-fn saved_failed() -> RecordStatus {
-    RecordStatus::Failed {
-        failure: Failure::Refused("理由".to_owned()),
-        reached: SamplePos::new(32_000),
-        settled: SamplePos::new(16_000),
-    }
-}
-
-fn saved_done() -> RecordStatus {
-    RecordStatus::Done {
-        lines: SUMMARY.lines,
-        length: SUMMARY.length,
-        skipped: SUMMARY.skipped,
-    }
-}
-
-fn exited(code: i32) -> UiAction {
-    UiAction::WorkerExited {
-        code: Some(code),
-        journal_exists: true,
-    }
-}
-
-fn says(event: WorkerEvent) -> UiAction {
-    UiAction::WorkerEvent(event)
-}
-
-#[cfg(windows)]
-fn non_unicode_path() -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    std::ffi::OsString::from_wide(&[0xd800, 0x2e]).into()
-}
-
-#[cfg(unix)]
-fn non_unicode_path() -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    std::ffi::OsString::from_vec(vec![0xff]).into()
-}
-
-fn after(actions: impl IntoIterator<Item = UiAction>) -> Session {
-    let mut session = Session::new();
-    for action in actions {
-        session.handle(action);
-    }
+fn session_for_interrupted() -> Session {
+    let mut session = Session::new(
+        "/a/interrupted.wav",
+        "/a/interrupted.txt",
+        ModelSelection {
+            asr: ModelChoice::File(path("/m/asr")),
+            vad: ModelChoice::File(path("/m/vad")),
+            diarization: None,
+        },
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(1),
+        10,
+    );
+    session.status = SessionStatus::Interrupted {
+        reached: SamplePos::new(48_000),
+        settled: SamplePos::new(32_000),
+    };
     session
 }
 
-fn running() -> Session {
-    after([
-        drop_files(&["会議.wav"]),
-        UiAction::SelectModels(models()),
-        start(),
-    ])
-}
-
-fn active() -> [Session; 3] {
-    [None, Some(UiAction::Pause), Some(UiAction::Cancel)].map(|action| {
-        let mut session = running();
-        if let Some(action) = action {
-            session.handle(action);
+#[test]
+fn interrupted_status_keeps_reached_and_settled() {
+    let session = session_for_interrupted();
+    let decoded = Session::decode(&session.encode()).expect("decode interrupted");
+    assert_eq!(decoded, session);
+    assert_eq!(
+        decoded.status,
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(48_000),
+            settled: SamplePos::new(32_000),
         }
-        session
-    })
-}
-
-const AWAKE: SessionEffect = SessionEffect::SetSleepInhibit(true);
-const MAY_SLEEP: SessionEffect = SessionEffect::SetSleepInhibit(false);
-
-#[test]
-fn starting_spawns_a_worker_and_hands_it_the_job() {
-    let mut session = after([drop_files(&["会議.wav"]), UiAction::SelectModels(models())]);
-    assert_eq!(
-        session.handle(start()),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
-    );
-    let stage = |session: &Session| session.state().active_job().map(|job| job.stage);
-    assert_eq!(stage(&session), Some(Stage::LoadingModels));
-    session.handle(says(WorkerEvent::Ready));
-    assert_eq!(stage(&session), Some(Stage::Transcribing));
-    assert_eq!(session.handle(start()), []);
-}
-
-#[test]
-fn starting_without_a_recording_or_models_says_which_is_missing() {
-    let mut session = Session::new();
-    assert_eq!(session.handle(start()), []);
-    assert_eq!(session.banner(), Some(Banner::NoInput));
-    session.handle(UiAction::PickFile("会議.wav".into()));
-    assert_eq!(session.banner(), None);
-    assert_eq!(session.handle(start()), []);
-    assert_eq!(session.banner(), Some(Banner::NoModels));
-    session.handle(UiAction::SelectModels(models()));
-    assert_eq!(session.banner(), None);
-    assert_eq!(session.state(), &SessionState::Idle);
-}
-
-#[test]
-fn starting_uses_the_journal_place_it_is_given() {
-    let mut session = after([drop_files(&["会議.wav"]), UiAction::SelectModels(models())]);
-    let place = JournalPlace::Kept(path("records/meeting/recognition.rsm"));
-    assert_eq!(
-        session.handle(UiAction::Start(place)),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(kept_spec()))),
-        ]
-    );
-    assert_eq!(
-        session.state().active_job().map(|job| &job.spec),
-        Some(&kept_spec())
     );
 }
 
 #[test]
-fn output_names_are_trimmed_and_joined_under_the_folder() {
-    let dir = Path::new("保存先");
-    assert_eq!(
-        compose_output_path(dir, "会議.txt"),
-        Ok(dir.join("会議.txt"))
-    );
-    assert_eq!(
-        compose_output_path(dir, "  会議.txt"),
-        Ok(dir.join("会議.txt"))
-    );
-    assert_eq!(
-        compose_output_path(dir, "\u{3000}会議.txt"),
-        Ok(dir.join("会議.txt"))
-    );
-    assert_eq!(
-        compose_output_path(dir, "a b(1).txt"),
-        Ok(dir.join("a b(1).txt"))
-    );
-    assert_eq!(compose_output_path(dir, ".hidden"), Ok(dir.join(".hidden")));
-    for name in [
-        "console.txt",
-        "com0.txt",
-        "com10.txt",
-        "lpt0.txt",
-        "lpt10.txt",
-        "aux_notes.txt",
-        "prn2.txt",
-        "COM¹0.txt",
+fn failed_status_keeps_how_it_failed_and_how_far_it_got() {
+    let mut session = session_for_interrupted();
+    for failure in [
+        Failure::Refused("理由\n".to_owned()),
+        Failure::Crashed { code: Some(3) },
+        Failure::Crashed { code: Some(-1) },
+        Failure::Crashed { code: None },
     ] {
+        session.status = SessionStatus::Failed {
+            failure: failure.clone(),
+            reached: SamplePos::new(48_000),
+            settled: SamplePos::new(32_000),
+        };
+        let decoded = Session::decode(&session.encode()).expect("decode failed");
+        assert_eq!(decoded, session);
         assert_eq!(
-            compose_output_path(dir, name),
-            Ok(dir.join(name)),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_empty_or_reserved_words_are_refused() {
-    let dir = Path::new("出力");
-    for name in ["", "   "] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::Empty),
-            "{name:?}"
-        );
-    }
-    for name in [".", "..", " . ", " .. "] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::ReservedName),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_reserved_windows_device_names_are_refused() {
-    let dir = Path::new("出力");
-    let mut reserved: Vec<String> = [
-        "CON",
-        "con",
-        "Con.txt",
-        "PRN",
-        "prn.log",
-        "AUX",
-        "aux.txt",
-        "NUL",
-        "nul.txt",
-        "CoM¹.log",
-        "com²",
-        "COM³.txt",
-        "lpt³",
-        "LPT¹.txt",
-        "LPT²",
-        "CON .txt",
-        "nul .log",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    for digit in 1..=9 {
-        reserved.push(format!("COM{digit}"));
-        reserved.push(format!("com{digit}.txt"));
-        reserved.push(format!("LPT{digit}"));
-        reserved.push(format!("lpt{digit}.log"));
-    }
-    for name in &reserved {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::ReservedName),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_path_separators_or_windows_forbidden_characters_are_refused() {
-    let dir = Path::new("出力");
-    for name in [
-        "a/b.txt",
-        "a\\b.txt",
-        "/",
-        "\\",
-        "a\0b",
-        "a<b",
-        "a>b",
-        "a:b",
-        "a\"b",
-        "a|b",
-        "a?b",
-        "a*b",
-        "a\tb.txt",
-        "\tfoo.txt",
-        "a\nb.txt",
-        "a\rb.txt",
-        "\u{001F}",
-        "a\u{001F}b",
-    ] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::ForbiddenChar),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_names_with_a_trailing_dot_or_space_are_refused() {
-    let dir = Path::new("出力");
-    for name in [
-        "foo.",
-        "foo. ",
-        "foo .",
-        "...",
-        "foo ",
-        " foo ",
-        "foo.\u{3000}",
-        "\u{3000}foo ",
-    ] {
-        assert_eq!(
-            compose_output_path(dir, name),
-            Err(OutputNameError::TrailingDot),
-            "{name:?}"
-        );
-    }
-}
-
-#[test]
-fn output_name_errors_explain_themselves_in_japanese() {
-    assert_eq!(
-        OutputNameError::Empty.japanese(),
-        "出力ファイル名を入力してください。"
-    );
-    assert_eq!(
-        OutputNameError::ReservedName.japanese(),
-        "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
-    );
-    assert_eq!(
-        OutputNameError::ForbiddenChar.japanese(),
-        "ファイル名に扱えない文字が含まれています。"
-    );
-    assert_eq!(
-        OutputNameError::TrailingDot.japanese(),
-        "ファイル名の末尾に . や空白は置けません。"
-    );
-}
-
-#[test]
-fn a_new_input_resets_the_output_to_its_default() {
-    let mut session = Session::new();
-    assert_eq!(session.output(), None);
-    assert_eq!(session.setup_output(), None);
-    assert_eq!(session.handle(drop_files(&["会議.wav"])), []);
-    assert_eq!(session.output(), Some(&path("会議.txt")));
-    assert_eq!(session.setup_output(), Some(&path("会議.txt")));
-    assert_eq!(session.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(session.output(), Some(&path("別名.txt")));
-    assert_eq!(session.input(), Some(&path("会議.wav")));
-    assert_eq!(session.setup_output(), Some(&path("別名.txt")));
-    assert_eq!(session.handle(UiAction::PickFile("次.m4a".into())), []);
-    assert_eq!(session.input(), Some(&path("次.m4a")));
-    assert_eq!(session.output(), Some(&path("次.txt")));
-    assert_eq!(session.setup_output(), Some(&path("次.txt")));
-}
-
-#[test]
-fn setting_the_output_without_an_input_changes_nothing() {
-    let mut session = Session::new();
-    assert_eq!(session.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(session.output(), None);
-    assert_eq!(session.banner(), None);
-}
-
-#[test]
-fn setting_the_output_changes_where_the_job_writes() {
-    let mut session = after([
-        drop_files(&["会議.wav"]),
-        UiAction::SetOutput("メモ.txt".into()),
-        UiAction::SelectModels(models()),
-    ]);
-    let mut expected = spec();
-    expected.output = path("メモ.txt");
-    assert_eq!(
-        session.handle(start()),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
-    );
-}
-
-#[test]
-fn setting_the_output_while_a_job_is_active_or_discarding_is_refused() {
-    let mut discarding = running();
-    discarding.handle(says(WorkerEvent::Paused));
-    discarding.handle(exited(0));
-    discarding.handle(UiAction::Cancel);
-    assert_eq!(discarding.state(), &SessionState::Discarding(spec()));
-    for mut session in active().into_iter().chain(std::iter::once(discarding)) {
-        let before = session.output().cloned();
-        assert_eq!(session.handle(UiAction::SetOutput("別名.txt".into())), []);
-        assert_eq!(session.banner(), Some(Banner::Busy));
-        assert_eq!(session.output(), before.as_ref());
-    }
-}
-
-#[test]
-fn setting_the_output_clears_output_notices_and_leaves_other_notices() {
-    let mut session = after([drop_files(&["会議.wav"])]);
-    session.handle(drop_files(&["a.wav", "b.wav"]));
-    assert_eq!(session.banner(), Some(Banner::ManyFiles));
-    assert_eq!(session.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(session.banner(), Some(Banner::ManyFiles));
-    assert_eq!(session.output(), Some(&path("別名.txt")));
-
-    let mut no_input = Session::new();
-    no_input.chosen = Some(ChosenPaths {
-        input: path("会議.wav"),
-        output: path("会議.txt"),
-    });
-    no_input.banner = Some(Banner::NoInput);
-    assert_eq!(no_input.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(no_input.banner(), None);
-}
-
-#[cfg(any(windows, unix))]
-#[test]
-fn setting_the_output_to_a_non_unicode_path_is_refused_until_a_valid_one_is_set() {
-    let mut session = after([drop_files(&["会議.wav"])]);
-    assert_eq!(session.handle(UiAction::SetOutput(non_unicode_path())), []);
-    assert_eq!(session.banner(), Some(Banner::PathNotUnicode));
-    assert_eq!(session.output(), Some(&path("会議.txt")));
-    assert_eq!(session.input(), Some(&path("会議.wav")));
-    assert_eq!(session.handle(UiAction::SetOutput("別名.txt".into())), []);
-    assert_eq!(session.banner(), None);
-    assert_eq!(session.output(), Some(&path("別名.txt")));
-}
-
-#[test]
-fn files_dropped_on_an_active_job_are_refused_and_change_nothing_else() {
-    for before in active() {
-        for names in [&["次.wav"][..], &["次.wav", "その次.wav"]] {
-            let mut session = before.clone();
-            assert_eq!(session.handle(drop_files(names)), []);
-            assert_eq!(session.banner(), Some(Banner::Busy));
-            session.handle(UiAction::DismissBanner);
-            assert_eq!(session, before);
-        }
-    }
-}
-
-#[test]
-fn many_files_at_once_are_refused_and_the_choice_stays() {
-    let mut session = after([drop_files(&["会議.wav"])]);
-    session.handle(drop_files(&["a.wav", "b.wav"]));
-    assert_eq!(session.banner(), Some(Banner::ManyFiles));
-    assert_eq!(session.input(), Some(&path("会議.wav")));
-    let before = session.clone();
-    session.handle(drop_files(&[]));
-    assert_eq!(session, before);
-}
-
-#[cfg(any(windows, unix))]
-#[test]
-fn a_name_that_unicode_cannot_spell_is_refused() {
-    let session = after([UiAction::PickFile(non_unicode_path())]);
-    assert_eq!(session.banner(), Some(Banner::PathNotUnicode));
-    assert_eq!(session.input(), None);
-    assert_eq!(session.output(), None);
-}
-
-#[test]
-fn a_paused_job_goes_on_with_the_same_files_and_models() {
-    let mut session = running();
-    assert_eq!(
-        session.handle(UiAction::Pause),
-        [SessionEffect::SendCommand(HostCommand::Pause)]
-    );
-    session.handle(says(WorkerEvent::Paused));
-    assert!(matches!(session.state(), SessionState::Pausing(_)));
-    assert_eq!(
-        session.handle(UiAction::Resume),
-        [],
-        "the worker still holds the journal"
-    );
-    assert_eq!(session.handle(exited(0)), [MAY_SLEEP]);
-    assert_eq!(session.state(), &SessionState::Paused(spec()));
-
-    let mut other = models();
-    other.diarization = Some(ModelChoice::File(path("diar.gguf")));
-    session.handle(UiAction::SelectModels(other.clone()));
-    assert_eq!(session.models(), Some(&other));
-    assert_eq!(
-        session.handle(UiAction::Resume),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
-    );
-}
-
-#[test]
-fn another_recording_takes_the_place_of_a_paused_one() {
-    let mut session = running();
-    session.handle(says(WorkerEvent::Paused));
-    session.handle(exited(0));
-    assert_eq!(session.handle(drop_files(&["次.wav"])), []);
-    assert_eq!(session.state(), &SessionState::Idle);
-    assert_eq!(session.input(), Some(&path("次.wav")));
-}
-
-#[test]
-fn a_worker_that_says_nothing_has_crashed_whatever_its_exit_code() {
-    for mut session in [running(), active()[1].clone()] {
-        assert_eq!(session.handle(exited(0)), [MAY_SLEEP]);
-        assert_eq!(
-            session.state(),
-            &SessionState::Failed {
-                spec: spec(),
-                failure: Failure::Crashed { code: Some(0) },
-                resumable: true,
-            }
-        );
-        assert_eq!(session.state().resumable_job(), Some(&spec()));
-    }
-}
-
-#[test]
-fn a_killed_cancel_with_a_journal_discards_it_before_returning_idle() {
-    let mut session = running();
-    session.handle(UiAction::Cancel);
-    session.handle(UiAction::Cancel);
-    assert_eq!(
-        session.handle(exited(0)),
-        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
-    );
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
-    assert_eq!(session.state(), &SessionState::Idle);
-}
-
-#[test]
-fn a_crash_before_the_journal_cannot_be_resumed() {
-    let mut session = running();
-    session.handle(UiAction::WorkerExited {
-        code: None,
-        journal_exists: false,
-    });
-    assert_eq!(session.state().resumable_job(), None);
-    assert_eq!(session.handle(UiAction::Resume), []);
-    assert_eq!(session.handle(start()).len(), 3);
-}
-
-#[test]
-fn a_refusal_shows_the_reason_the_worker_gave() {
-    let mut session = running();
-    session.handle(says(WorkerEvent::Refused("理由".to_owned())));
-    session.handle(exited(2));
-    assert!(matches!(
-        session.state(),
-        SessionState::Failed { failure: Failure::Refused(reason), .. } if reason == "理由"
-    ));
-}
-
-#[test]
-fn a_finished_job_is_complete_even_when_it_was_being_stopped() {
-    for mut session in active() {
-        session.handle(says(WorkerEvent::Finished(SUMMARY)));
-        assert_eq!(session.handle(exited(0)), [MAY_SLEEP]);
-        assert_eq!(
-            session.state(),
-            &SessionState::Completed {
-                spec: spec(),
-                summary: SUMMARY,
+            decoded.status,
+            SessionStatus::Failed {
+                failure,
+                reached: SamplePos::new(48_000),
+                settled: SamplePos::new(32_000),
             }
         );
     }
-}
-
-#[test]
-fn a_cancel_is_asked_for_once_and_then_forced_once() {
-    for code in [0, 1] {
-        let mut session = running();
-        assert_eq!(
-            session.handle(UiAction::Cancel),
-            [SessionEffect::SendCommand(HostCommand::Cancel)]
-        );
-        assert_eq!(
-            session.handle(UiAction::Cancel),
-            [SessionEffect::ForceKillWorker]
-        );
-        assert_eq!(session.handle(UiAction::Cancel), []);
-        assert_eq!(
-            session.handle(exited(code)),
-            [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
-        );
-        assert_eq!(session.state(), &SessionState::Discarding(spec()));
-        assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
-        assert_eq!(session.state(), &SessionState::Idle);
-    }
-}
-
-#[test]
-fn a_cancel_timeout_force_kills_once_and_its_exit_discards_the_journal() {
-    for code in [0, 1] {
-        let mut session = running();
-        assert_eq!(
-            session.handle(UiAction::Cancel),
-            [SessionEffect::SendCommand(HostCommand::Cancel)]
-        );
-        let id = session.state().active_job().map(|job| job.id()).unwrap();
-        assert_eq!(
-            session.handle(UiAction::CancelTimedOut(id)),
-            [SessionEffect::ForceKillWorker]
-        );
-        assert_eq!(session.handle(UiAction::CancelTimedOut(id)), []);
-        assert_eq!(session.handle(UiAction::Cancel), []);
-        assert_eq!(
-            session.handle(exited(code)),
-            [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
-        );
-        assert_eq!(session.state(), &SessionState::Discarding(spec()));
-        assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
-        assert_eq!(session.state(), &SessionState::Idle);
-    }
-}
-
-#[test]
-fn a_cancel_whose_worker_exits_without_a_journal_still_discards() {
-    let mut session = running();
-    session.handle(UiAction::Cancel);
-    assert_eq!(
-        session.handle(UiAction::WorkerExited {
-            code: Some(0),
-            journal_exists: false,
-        }),
-        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
-    );
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
-    assert_eq!(session.state(), &SessionState::Idle);
-}
-
-#[test]
-fn a_cancel_refused_by_the_worker_keeps_the_reason_and_journal_resumable() {
-    let mut session = running();
-    session.handle(UiAction::Cancel);
-    session.handle(says(WorkerEvent::Refused("理由".to_owned())));
-    assert_eq!(session.handle(exited(2)), [MAY_SLEEP]);
-    assert_eq!(
-        session.state(),
-        &SessionState::Failed {
-            spec: spec(),
-            failure: Failure::Refused("理由".to_owned()),
-            resumable: true,
-        }
-    );
-}
-
-#[test]
-fn a_cancel_timeout_before_any_cancel_changes_nothing() {
-    let mut session = running();
-    assert_eq!(session.handle(UiAction::CancelTimedOut(JobId(1))), []);
-    assert!(matches!(session.state(), SessionState::Running(_)));
-}
-
-#[test]
-fn a_stale_cancel_timeout_from_an_older_job_does_not_kill_the_new_one() {
-    let mut session = running();
-    let first = session.state().active_job().map(|job| job.id()).unwrap();
-    session.handle(says(WorkerEvent::Paused));
-    session.handle(exited(0));
-    assert_eq!(session.state(), &SessionState::Paused(spec()));
-    assert_eq!(
-        session.handle(UiAction::Resume),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
-    );
-    let second = session.state().active_job().map(|job| job.id()).unwrap();
-    assert_ne!(first, second);
-    assert_eq!(
-        session.handle(UiAction::Cancel),
-        [SessionEffect::SendCommand(HostCommand::Cancel)]
-    );
-    assert_eq!(session.handle(UiAction::CancelTimedOut(first)), []);
-    assert!(matches!(
-        session.state(),
-        SessionState::Cancelling {
-            cancellation: Cancellation::Waiting,
-            ..
-        }
-    ));
-    assert_eq!(
-        session.handle(UiAction::CancelTimedOut(second)),
-        [SessionEffect::ForceKillWorker]
-    );
-    assert!(matches!(
-        session.state(),
-        SessionState::Cancelling {
-            cancellation: Cancellation::Killing,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn a_busy_banner_clears_when_the_worker_exits() {
-    for mut session in active() {
-        session.handle(drop_files(&["次.wav"]));
-        assert_eq!(session.banner(), Some(Banner::Busy));
-        session.handle(exited(0));
-        assert_eq!(session.banner(), None);
-        assert!(session.state().active_job().is_none());
-    }
-}
-
-#[test]
-fn a_cancel_wins_over_a_pause_already_under_way() {
-    let mut session = running();
-    session.handle(UiAction::Pause);
-    session.handle(UiAction::Cancel);
-    session.handle(says(WorkerEvent::Paused));
-    assert_eq!(
-        session.handle(exited(0)),
-        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
-    );
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
-    assert_eq!(session.state(), &SessionState::Idle);
-}
-
-#[test]
-fn a_paused_job_can_be_given_up_without_a_worker() {
-    let mut session = running();
-    session.handle(says(WorkerEvent::Paused));
-    session.handle(exited(0));
-    assert_eq!(
-        session.handle(UiAction::Cancel),
-        [SessionEffect::DiscardJournal(spec())]
-    );
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
-    assert_eq!(session.state(), &SessionState::Idle);
-}
-
-#[test]
-fn discarding_refuses_files_and_ignores_job_controls_until_done() {
-    let mut session = running();
-    session.handle(says(WorkerEvent::Paused));
-    session.handle(exited(0));
-    session.handle(UiAction::Cancel);
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-    assert_eq!(session.handle(start()), []);
-    assert_eq!(session.handle(UiAction::Resume), []);
-    assert_eq!(session.handle(UiAction::Pause), []);
-    assert_eq!(session.handle(UiAction::Cancel), []);
-    assert_eq!(session.handle(UiAction::CancelTimedOut(JobId(1))), []);
-    assert_eq!(session.handle(drop_files(&["次.wav"])), []);
-    assert_eq!(session.banner(), Some(Banner::Busy));
-    session.handle(UiAction::DismissBanner);
-    assert_eq!(session.handle(UiAction::PickFile("次.wav".into())), []);
-    assert_eq!(session.banner(), Some(Banner::Busy));
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-    assert_eq!(session.handle(UiAction::JournalDiscarded(Ok(()))), []);
-    assert_eq!(session.banner(), None);
-    assert_eq!(session.state(), &SessionState::Idle);
-}
-
-#[test]
-fn a_failed_discard_can_be_retried_or_set_up_again_and_says_the_reason() {
-    let mut session = running();
-    session.handle(says(WorkerEvent::Paused));
-    session.handle(exited(0));
-    session.handle(UiAction::Cancel);
-    assert_eq!(
-        session.handle(UiAction::JournalDiscarded(Err("消せません".to_owned()))),
-        []
-    );
-    assert_eq!(
-        session.state(),
-        &SessionState::Failed {
-            spec: spec(),
-            failure: Failure::Refused("消せません".to_owned()),
-            resumable: true,
-        }
-    );
-    assert_eq!(
-        session.handle(UiAction::Resume),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
-    );
-    let mut failed = running();
-    failed.handle(says(WorkerEvent::Paused));
-    failed.handle(exited(0));
-    failed.handle(UiAction::Cancel);
-    failed.handle(UiAction::JournalDiscarded(Err("消せません".to_owned())));
-    assert_eq!(failed.handle(UiAction::SetupAgain), []);
-    assert_eq!(failed.state(), &SessionState::Idle);
-    assert_eq!(
-        failed.handle(start()),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
-        ]
-    );
-}
-
-#[test]
-fn opening_a_saved_record_restores_its_state_without_a_worker() {
-    for (status, expected) in [
-        (saved_interrupted(), SessionState::Paused(saved_spec())),
-        (
-            saved_failed(),
-            SessionState::Failed {
-                spec: saved_spec(),
-                failure: Failure::Refused("理由".to_owned()),
-                resumable: true,
-            },
-        ),
-        (
-            saved_done(),
-            SessionState::Completed {
-                spec: saved_spec(),
-                summary: SUMMARY,
-            },
-        ),
-    ] {
-        let mut session = Session::new();
-        let action = open_saved(status);
-        let (effects, accepted) = session.handle_with_acceptance(action);
-        assert_eq!(effects, []);
-        assert!(accepted);
-        assert_eq!(session.state(), &expected);
-        assert_eq!(session.input(), Some(&path("保存.wav")));
-        assert_eq!(session.output(), Some(&path("保存.txt")));
-        assert_eq!(session.models(), Some(&models()));
-    }
-}
-
-#[test]
-fn an_opened_paused_record_resumes_with_its_own_journal() {
-    let mut session = Session::new();
-    assert_eq!(session.handle(open_saved(saved_interrupted())), []);
-    assert_eq!(session.state(), &SessionState::Paused(saved_spec()));
-    assert_eq!(session.state().resumable_job(), Some(&saved_spec()));
-    assert_eq!(
-        session.handle(UiAction::Resume),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
-        ]
-    );
-}
-
-#[test]
-fn an_opened_failed_record_keeps_the_transcript_and_offers_resume_and_setup_again() {
-    let mut session = Session::new();
-    assert_eq!(session.handle(open_saved(saved_failed())), []);
-    assert_eq!(
-        session.state(),
-        &SessionState::Failed {
-            spec: saved_spec(),
-            failure: Failure::Refused("理由".to_owned()),
-            resumable: true,
-        }
-    );
-    assert_eq!(session.setup_input(), None);
-    assert_eq!(session.setup_output(), None);
-    assert_eq!(
-        session.handle(UiAction::Resume),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(saved_spec()))),
-        ]
-    );
-    session.handle(says(WorkerEvent::Refused("また理由".to_owned())));
-    session.handle(exited(0));
-    assert_eq!(
-        session.state(),
-        &SessionState::Failed {
-            spec: saved_spec(),
-            failure: Failure::Refused("また理由".to_owned()),
-            resumable: true,
-        }
-    );
-    assert_eq!(session.handle(UiAction::SetupAgain), []);
-    assert_eq!(session.state(), &SessionState::Idle);
-    assert_eq!(session.setup_input(), Some(&path("保存.wav")));
-    assert_eq!(session.setup_output(), Some(&path("保存.txt")));
-    assert_eq!(session.models(), Some(&models()));
-    let mut expected = saved_spec();
-    expected.journal = JournalPlace::BesideOutput;
-    assert_eq!(
-        session.handle(start()),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
-    );
-}
-
-#[test]
-fn an_opened_failed_record_without_a_journal_opens_the_setup_with_its_chosen_job() {
-    let mut session = Session::new();
-    assert_eq!(
-        session.handle(open_saved_with_journal(saved_failed(), false)),
-        []
-    );
-    assert_eq!(
-        session.state(),
-        &SessionState::Failed {
-            spec: saved_spec(),
-            failure: Failure::Refused("理由".to_owned()),
-            resumable: false,
-        }
-    );
-    assert_eq!(session.setup_input(), Some(&path("保存.wav")));
-    assert_eq!(session.setup_output(), Some(&path("保存.txt")));
-    assert_eq!(session.handle(UiAction::Resume), []);
-    let mut expected = saved_spec();
-    expected.journal = JournalPlace::BesideOutput;
-    assert_eq!(
-        session.handle(start()),
-        [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(1)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(expected))),
-        ]
-    );
-}
-
-#[test]
-fn opening_a_failed_record_keeps_whether_it_refused_or_crashed() {
-    let crashed = RecordStatus::Failed {
-        failure: Failure::Crashed { code: Some(9) },
-        reached: SamplePos::new(4),
+    let mut crashed = session_for_interrupted();
+    crashed.status = SessionStatus::Failed {
+        failure: Failure::Crashed { code: Some(7) },
+        reached: SamplePos::new(1),
         settled: SamplePos::new(2),
     };
-    let mut session = Session::new();
-    session.handle(open_saved_with_journal(crashed, true));
-    assert_eq!(
-        session.state(),
-        &SessionState::Failed {
-            spec: saved_spec(),
-            failure: Failure::Crashed { code: Some(9) },
-            resumable: true,
-        }
-    );
-}
-
-#[test]
-fn setup_again_only_leaves_a_failed_job_with_a_journal() {
-    let mut paused = Session::new();
-    paused.handle(open_saved(saved_interrupted()));
-    let before = paused.clone();
-    assert_eq!(paused.handle(UiAction::SetupAgain), []);
-    assert_eq!(paused, before);
-
-    let mut fresh = running();
-    fresh.handle(UiAction::WorkerExited {
-        code: None,
-        journal_exists: false,
-    });
-    let before = fresh.clone();
-    assert_eq!(fresh.handle(UiAction::SetupAgain), []);
-    assert_eq!(fresh, before);
-}
-
-#[test]
-fn opening_a_saved_record_is_refused_while_a_job_is_active_or_discarding() {
-    let mut discarding = running();
-    discarding.handle(says(WorkerEvent::Paused));
-    discarding.handle(exited(0));
-    discarding.handle(UiAction::Cancel);
-    assert_eq!(discarding.state(), &SessionState::Discarding(spec()));
-    for mut session in active().into_iter().chain(std::iter::once(discarding)) {
-        let before = session.clone();
-        assert_eq!(session.handle(open_saved(saved_done())), []);
-        assert_eq!(session.banner(), Some(Banner::OpenBusy));
-        session.handle(UiAction::DismissBanner);
-        assert_eq!(session, before);
-    }
-    assert_ne!(Banner::OpenBusy.japanese(), Banner::Busy.japanese());
-    assert!(Banner::OpenBusy.japanese().contains("一時停止"));
-    assert!(Banner::Busy.japanese().contains("ファイル"));
-}
-
-#[test]
-fn the_open_busy_banner_clears_when_the_worker_exits_or_the_discard_ends() {
-    for mut session in active() {
-        session.handle(open_saved(saved_done()));
-        assert_eq!(session.banner(), Some(Banner::OpenBusy));
-        session.handle(exited(0));
-        assert_eq!(session.banner(), None);
-    }
-    let mut discarding = running();
-    discarding.handle(says(WorkerEvent::Paused));
-    discarding.handle(exited(0));
-    discarding.handle(UiAction::Cancel);
-    discarding.handle(open_saved(saved_done()));
-    assert_eq!(discarding.banner(), Some(Banner::OpenBusy));
-    discarding.handle(UiAction::JournalDiscarded(Ok(())));
-    assert_eq!(discarding.banner(), None);
-}
-
-#[test]
-fn closing_the_open_job_returns_idle_without_touching_its_journal() {
-    for status in [saved_interrupted(), saved_failed(), saved_done()] {
-        let mut session = Session::new();
-        session.handle(open_saved(status));
-        assert_eq!(session.handle(UiAction::Close), []);
-        assert_eq!(session.state(), &SessionState::Idle);
-        assert_eq!(session.input(), None);
-        assert_eq!(session.output(), None);
-        assert_eq!(session.setup_input(), None);
-    }
-    for mut session in active() {
-        let before = session.clone();
-        assert_eq!(session.handle(UiAction::Close), []);
-        assert_eq!(session, before);
-    }
-    let mut discarding = running();
-    discarding.handle(says(WorkerEvent::Paused));
-    discarding.handle(exited(0));
-    discarding.handle(UiAction::Cancel);
-    let before = discarding.clone();
-    assert_eq!(discarding.handle(UiAction::Close), []);
-    assert_eq!(discarding, before);
-    let mut idle = after([drop_files(&["会議.wav"])]);
-    let before = idle.clone();
-    assert_eq!(idle.handle(UiAction::Close), []);
-    assert_eq!(idle, before);
-}
-
-#[test]
-fn opening_another_saved_record_replaces_an_open_one_without_discard() {
-    let mut session = Session::new();
-    session.handle(open_saved(saved_interrupted()));
-    assert_eq!(session.handle(open_saved(saved_done())), []);
-    assert_eq!(
-        session.state(),
-        &SessionState::Completed {
-            spec: saved_spec(),
-            summary: SUMMARY,
-        }
-    );
-}
-
-#[test]
-fn only_cancel_discards_a_journal_from_an_open_saved_record() {
-    let mut session = Session::new();
-    session.handle(open_saved(saved_interrupted()));
-    for action in [
-        UiAction::Close,
-        open_saved(saved_done()),
-        UiAction::PickFile("次.wav".into()),
-        UiAction::DismissBanner,
+    let encoded = crashed.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    for (from, to) in [
+        ("failed.kind=crashed", "failed.kind=other"),
+        ("failed.code.present=true", "failed.code.present=false"),
+        ("failed.code=7", "failed.code=x"),
+        ("failed.code=7", "failed.code=999999999999"),
+        ("failed.reached=1", "failed.reached=x"),
+        ("failed.settled=2\n", ""),
     ] {
-        let mut copy = session.clone();
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body, "{from}");
         assert!(
-            !copy
-                .handle(action)
-                .iter()
-                .any(|effect| matches!(effect, SessionEffect::DiscardJournal(_)))
+            Session::decode(&super::sign(changed)).is_err(),
+            "{from} -> {to} decoded"
         );
     }
-    let mut cancelled = session.clone();
-    assert_eq!(
-        cancelled.handle(UiAction::Cancel),
-        [SessionEffect::DiscardJournal(saved_spec())]
-    );
-    assert_eq!(cancelled.state(), &SessionState::Discarding(saved_spec()));
+    let changed = body.replace("failed.kind=crashed", "failed.kind=refused");
+    assert!(Session::decode(&super::sign(changed)).is_err());
+    assert_eq!(super::parse_i32(""), None);
+    assert_eq!(super::parse_i32("-"), None);
+    assert_eq!(super::parse_i32("+1"), None);
+    assert_eq!(super::parse_i32("1a"), None);
+    assert_eq!(super::parse_i32("2147483648"), None);
+    assert_eq!(super::parse_i32("12"), Some(12));
+    assert_eq!(super::parse_i32("-12"), Some(-12));
+    assert_eq!(super::parse_i32("-2147483648"), Some(i32::MIN));
 }
 
 #[test]
-fn unexpected_cancelled_event_while_running_respects_journal_presence() {
-    let mut session = running();
-    session.handle(says(WorkerEvent::Cancelled));
+fn rebuilt_labels_keep_defaults_session_ids_and_next_id() {
+    let labels = Labels::rebuilt([
+        LabelId::new(7),
+        LabelId::new(4),
+        LabelId::new(0),
+        LabelId::new(1),
+    ]);
+    let entries: Vec<(u64, &str)> = labels
+        .entries()
+        .iter()
+        .map(|label| (label.id.value(), label.name.as_str()))
+        .collect();
     assert_eq!(
-        session.handle(UiAction::WorkerExited {
-            code: Some(0),
-            journal_exists: false,
-        }),
-        [MAY_SLEEP]
-    );
-    assert_eq!(session.state(), &SessionState::Idle);
-
-    let mut session = running();
-    session.handle(says(WorkerEvent::Cancelled));
-    assert_eq!(
-        session.handle(UiAction::WorkerExited {
-            code: Some(0),
-            journal_exists: true,
-        }),
-        [MAY_SLEEP, SessionEffect::DiscardJournal(spec())]
-    );
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-}
-
-#[test]
-fn spurious_worker_exit_while_discarding_keeps_busy_banner() {
-    let mut session = running();
-    session.handle(says(WorkerEvent::Paused));
-    session.handle(exited(0));
-    session.handle(UiAction::Cancel);
-    assert_eq!(session.state(), &SessionState::Discarding(spec()));
-
-    session.handle(drop_files(&["別.wav"]));
-    assert_eq!(session.banner(), Some(Banner::Busy));
-
-    assert!(session.handle(exited(0)).is_empty());
-    assert_eq!(session.banner(), Some(Banner::Busy));
-}
-
-#[test]
-fn setup_input_is_the_chosen_file_only_when_a_job_can_be_set_up() {
-    let input = path("会議.wav");
-    let default_output = path("会議.txt");
-    let mut idle = Session::new();
-    assert_eq!(idle.setup_input(), None, "idle without a file");
-    assert_eq!(idle.setup_output(), None, "idle without a file");
-    idle.handle(UiAction::PickFile(input.as_path().to_path_buf()));
-    assert_eq!(idle.setup_input(), Some(&input));
-    assert_eq!(idle.setup_output(), Some(&default_output));
-
-    let running = running();
-    assert_eq!(running.setup_input(), None, "running");
-    assert_eq!(running.setup_output(), None, "running");
-
-    let mut pausing = running.clone();
-    pausing.handle(UiAction::Pause);
-    assert_eq!(pausing.setup_input(), None, "pausing");
-    assert_eq!(pausing.setup_output(), None, "pausing");
-
-    let mut cancelling = running.clone();
-    cancelling.handle(UiAction::Cancel);
-    assert_eq!(cancelling.setup_input(), None, "cancelling");
-    assert_eq!(cancelling.setup_output(), None, "cancelling");
-
-    let mut paused = running.clone();
-    paused.handle(says(WorkerEvent::Paused));
-    paused.handle(exited(0));
-    assert_eq!(paused.state(), &SessionState::Paused(spec()));
-    assert_eq!(paused.setup_input(), None, "paused");
-    assert_eq!(paused.setup_output(), None, "paused");
-
-    let mut discarding = paused.clone();
-    discarding.handle(UiAction::Cancel);
-    assert_eq!(discarding.state(), &SessionState::Discarding(spec()));
-    assert_eq!(discarding.setup_input(), None, "discarding");
-    assert_eq!(discarding.setup_output(), None, "discarding");
-
-    let mut completed = running.clone();
-    completed.handle(says(WorkerEvent::Finished(SUMMARY)));
-    completed.handle(exited(0));
-    assert_eq!(completed.setup_input(), None, "completed");
-    assert_eq!(completed.setup_output(), None, "completed");
-
-    let mut resumable = running.clone();
-    resumable.handle(exited(0));
-    assert!(matches!(
-        resumable.state(),
-        SessionState::Failed {
-            resumable: true,
-            ..
-        }
-    ));
-    assert_eq!(resumable.setup_input(), None, "crashed but resumable");
-    assert_eq!(resumable.setup_output(), None, "crashed but resumable");
-
-    let mut refused = running.clone();
-    refused.handle(says(WorkerEvent::Refused("話者分離が違います".into())));
-    refused.handle(exited(0));
-    assert!(matches!(
-        refused.state(),
-        SessionState::Failed {
-            resumable: true,
-            ..
-        }
-    ));
-    assert_eq!(
-        refused.setup_input(),
-        None,
-        "refused with a journal keeps the transcript"
-    );
-    assert_eq!(
-        refused.setup_output(),
-        None,
-        "refused with a journal keeps the transcript"
-    );
-    assert_eq!(
-        refused.handle(UiAction::Resume),
+        entries,
         [
-            AWAKE,
-            SessionEffect::SpawnWorker(JobId(2)),
-            SessionEffect::SendCommand(HostCommand::Start(Box::new(spec()))),
+            (0, "ラベル 0"),
+            (1, "未着手"),
+            (2, "修正中"),
+            (3, "仕上げ済み"),
+            (4, "ラベル 4"),
+            (7, "ラベル 7"),
         ]
     );
-    let mut refused = running.clone();
-    refused.handle(says(WorkerEvent::Refused("話者分離が違います".into())));
-    refused.handle(exited(0));
-    assert_eq!(refused.handle(UiAction::SetupAgain), []);
-    assert_eq!(refused.setup_input(), Some(&input));
-    assert_eq!(refused.setup_output(), Some(&default_output));
-
-    let mut fresh = running;
-    fresh.handle(UiAction::WorkerExited {
-        code: None,
-        journal_exists: false,
-    });
-    assert!(matches!(
-        fresh.state(),
-        SessionState::Failed {
-            resumable: false,
-            ..
-        }
-    ));
-    assert_eq!(fresh.setup_input(), Some(&input), "failed with no journal");
+    assert_eq!(labels.next_id, 8);
+    let mut next = labels;
+    assert_eq!(next.add("追加").expect("add"), LabelId::new(8));
     assert_eq!(
-        fresh.setup_output(),
-        Some(&default_output),
-        "failed with no journal"
+        Labels::rebuilt(std::iter::empty::<LabelId>()),
+        Labels::default()
     );
+    let highest = Labels {
+        entries: vec![Label {
+            id: LabelId::new(u64::MAX),
+            name: "last".to_owned(),
+        }],
+        next_id: u64::MAX,
+    };
+    assert_eq!(Labels::decode(&highest.encode()), Ok(highest));
+    let invalid_high = Labels {
+        entries: vec![Label {
+            id: LabelId::new(u64::MAX),
+            name: "last".to_owned(),
+        }],
+        next_id: u64::MAX - 1,
+    };
+    assert_eq!(
+        Labels::decode(&invalid_high.encode()),
+        Err(LabelError::Damaged)
+    );
+    assert_eq!(Labels::rebuilt([LabelId::new(u64::MAX)]).next_id, u64::MAX);
+
+    let mut near_max = Labels {
+        entries: vec![Label {
+            id: LabelId::new(u64::MAX - 1),
+            name: "near".to_owned(),
+        }],
+        next_id: u64::MAX,
+    };
+    assert_eq!(Labels::decode(&near_max.encode()), Ok(near_max.clone()));
+    assert_eq!(
+        near_max.add("last").expect("last id"),
+        LabelId::new(u64::MAX)
+    );
+    assert_eq!(near_max.add("none"), Err(LabelError::TooMany));
 }
 
 #[test]
-fn output_names_longer_than_250_utf16_units_are_refused() {
-    let dir = Path::new("保存先");
-    let at_limit = format!("{}.txt", "a".repeat(246));
-    assert_eq!(at_limit.encode_utf16().count(), 250);
-    assert_eq!(compose_output_path(dir, &at_limit), Ok(dir.join(&at_limit)));
-
-    let over_limit = format!("{}.txt", "a".repeat(247));
-    assert_eq!(over_limit.encode_utf16().count(), 251);
-    assert_eq!(
-        compose_output_path(dir, &over_limit),
-        Err(OutputNameError::TooLong)
-    );
-
-    let win_sidecar_overflow = format!("{}.txt", "a".repeat(248));
-    assert_eq!(win_sidecar_overflow.encode_utf16().count(), 252);
-    assert_eq!(
-        compose_output_path(dir, &win_sidecar_overflow),
-        Err(OutputNameError::TooLong)
-    );
-    assert!(!OutputNameError::TooLong.japanese().is_empty());
-
-    let surrogate_at_limit = format!("{}.txt", "\u{1F600}".repeat(123));
-    assert_eq!(surrogate_at_limit.encode_utf16().count(), 250);
-    assert_eq!(
-        compose_output_path(dir, &surrogate_at_limit),
-        Ok(dir.join(&surrogate_at_limit))
-    );
-    let surrogate_over = format!("{}a.txt", "\u{1F600}".repeat(123));
-    assert_eq!(surrogate_over.encode_utf16().count(), 251);
-    assert_eq!(
-        compose_output_path(dir, &surrogate_over),
-        Err(OutputNameError::TooLong)
-    );
+fn removed_label_ids_are_never_reused() {
+    let mut labels = Labels::default();
+    labels
+        .remove(&LabelId::new(3), &LabelId::new(1))
+        .expect("remove highest default");
+    assert_eq!(labels.add("新しい").expect("add"), LabelId::new(4));
+    let mut decoded = Labels::decode(&labels.encode()).expect("decode");
+    decoded
+        .remove(&LabelId::new(4), &LabelId::new(1))
+        .expect("remove added");
+    assert_eq!(decoded.add("次").expect("add next"), LabelId::new(5));
+    let mut reopened = Labels::decode(&decoded.encode()).expect("decode again");
+    reopened
+        .remove(&LabelId::new(5), &LabelId::new(1))
+        .expect("remove second added");
+    assert_eq!(reopened.add("その次").expect("add third"), LabelId::new(6));
 }
 
-fn action() -> impl Strategy<Value = UiAction> {
-    prop_oneof![
-        Just(drop_files(&["会議.wav"])),
-        Just(drop_files(&["a.wav", "b.wav"])),
-        Just(UiAction::PickFile("次.wav".into())),
-        Just(UiAction::SetOutput("別名.txt".into())),
-        Just(UiAction::SetOutput(PathBuf::new())),
-        Just(UiAction::SelectModels(models())),
-        Just(start()),
-        Just(UiAction::Start(JournalPlace::Kept(path(
-            "records/job/recognition.rsm",
-        )))),
-        Just(open_saved(saved_interrupted())),
-        Just(open_saved(saved_failed())),
-        Just(open_saved_with_journal(saved_failed(), false)),
-        Just(open_saved(saved_done())),
-        Just(UiAction::SetupAgain),
-        Just(UiAction::Close),
-        Just(UiAction::Pause),
-        Just(UiAction::Resume),
-        Just(UiAction::Cancel),
-        Just(UiAction::CancelTimedOut(JobId(1))),
-        Just(UiAction::CancelTimedOut(JobId(2))),
-        Just(UiAction::JournalDiscarded(Ok(()))),
-        Just(UiAction::JournalDiscarded(Err(String::new()))),
-        Just(UiAction::DismissBanner),
-        Just(says(WorkerEvent::Ready)),
-        Just(says(WorkerEvent::Paused)),
-        Just(says(WorkerEvent::Cancelled)),
-        Just(says(WorkerEvent::Finished(SUMMARY))),
-        Just(says(WorkerEvent::Refused(String::new()))),
-        (any::<Option<i32>>(), any::<bool>()).prop_map(|(code, journal_exists)| {
-            UiAction::WorkerExited {
-                code,
-                journal_exists,
-            }
-        }),
-    ]
+#[test]
+fn unknown_keys_are_ignored_after_the_checksum_is_kept_valid() {
+    let session = Session::new(
+        "/a/b.wav",
+        "/a/b.txt",
+        ModelSelection {
+            asr: ModelChoice::File(path("/m/a")),
+            vad: ModelChoice::File(path("/m/v")),
+            diarization: None,
+        },
+        RunModels {
+            asr: "a".to_owned(),
+            vad: "v".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(1),
+        1,
+    );
+    let encoded = session.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed session");
+    let extended = format!("{body}future.key=anything\n");
+    let signed = super::sign(extended);
+    assert_eq!(Session::decode(&signed), Ok(session));
+
+    let labels = Labels::default();
+    let encoded = labels.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed labels");
+    let extended = format!("{body}future.key=\n");
+    let signed = super::sign(extended);
+    assert_eq!(Labels::decode(&signed), Ok(labels));
 }
 
-proptest! {
-    #![proptest_config(crate::test_config())]
-
-    #[test]
-    fn one_worker_lives_at_a_time_and_the_machine_stays_awake_for_it(
-        actions in proptest::collection::vec(action(), 0..if cfg!(miri) { 8 } else { 60 }),
-    ) {
-        let mut session = after([
-            drop_files(&["会議.wav"]),
-            UiAction::SelectModels(models()),
-        ]);
-        let (mut alive, mut awake, mut cancel_seen) = (false, false, false);
-        for action in actions {
-            if matches!(
-                &action,
-                UiAction::Cancel | UiAction::WorkerEvent(WorkerEvent::Cancelled)
-            ) {
-                cancel_seen = true;
-            }
-            if matches!(&action, UiAction::WorkerExited { .. }) {
-                alive = false;
-            }
-            for effect in session.handle(action) {
-                match effect {
-                    SessionEffect::SpawnWorker(_) => {
-                        prop_assert!(!alive, "a second worker");
-                        alive = true;
-                    }
-                    SessionEffect::SendCommand(_) | SessionEffect::ForceKillWorker => {
-                        prop_assert!(alive, "nobody to tell");
-                    }
-                    SessionEffect::DiscardJournal(_) => {
-                        prop_assert!(cancel_seen, "a journal was discarded without a cancel");
-                        prop_assert!(!alive, "nobody to discard for");
-                    }
-                    SessionEffect::SetSleepInhibit(inhibit) => {
-                        prop_assert_ne!(inhibit, awake);
-                        awake = inhibit;
-                    }
-                }
-            }
-            prop_assert_eq!(session.state().active_job().is_some(), alive);
-            prop_assert_eq!(awake, alive);
-            prop_assert_eq!(session.input().is_some(), session.output().is_some());
-            prop_assert_eq!(
-                session.setup_input().is_some(),
-                session.setup_output().is_some()
+#[test]
+fn a_damaged_value_is_an_error_for_a_session() {
+    let session = Session::new(
+        "/a/b.wav",
+        "/a/b.txt",
+        ModelSelection {
+            asr: ModelChoice::File(path("/m/a")),
+            vad: ModelChoice::File(path("/m/v")),
+            diarization: None,
+        },
+        RunModels {
+            asr: "a".to_owned(),
+            vad: "v".to_owned(),
+            diarization: None,
+        },
+        LabelId::new(1),
+        1,
+    );
+    let encoded = session.encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    for (from, to) in [
+        ("version=1", "version=2"),
+        ("created=1", "created=x"),
+        ("archived=false", "archived=maybe"),
+        ("status=interrupted", "status=unknown"),
+        ("length.present=false", "length.present=true"),
+        (
+            "model.diarization.present=false",
+            "model.diarization.present=maybe",
+        ),
+        ("name=", "name=%"),
+        ("name=", "name=%ZZ"),
+        ("interrupted.reached=0", "interrupted.reached=x"),
+        ("interrupted.settled=0", "interrupted.settled=x"),
+        ("interrupted.settled=0\n", ""),
+        (
+            "last_row.region=\nlast_row.line=",
+            "last_row.region=1\nlast_row.line=",
+        ),
+        (
+            "last_row.region=\nlast_row.line=",
+            "last_row.region=\nlast_row.line=2",
+        ),
+        (
+            "last_top.region=\nlast_top.line=",
+            "last_top.region=1\nlast_top.line=",
+        ),
+        (
+            "last_top.region=\nlast_top.line=",
+            "last_top.region=\nlast_top.line=2",
+        ),
+        ("models.diarization.kind=none", "models.asr.kind=none"),
+        (
+            "models.asr.kind=file",
+            "models.asr.kind=file\nmodels.asr.kind=file",
+        ),
+        ("version=1\n", ""),
+        ("archived=false\n", "archived=false\narchived=true\n"),
+        ("archived=false\n", "archived=false\nbroken\n"),
+    ] {
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body, "{from}");
+        assert!(
+            Session::decode(&super::sign(changed.clone())).is_err() || from == "version=1",
+            "{from} -> {to} decoded"
+        );
+        if from == "version=1" && to == "version=2" {
+            assert_eq!(
+                Session::decode(&super::sign(changed)),
+                Err(SessionError::UnsupportedVersion)
             );
         }
     }
+    assert!(!SessionError::Damaged.japanese().is_empty());
+    assert!(!SessionError::UnsupportedVersion.japanese().is_empty());
+    assert_eq!(super::parse_u64(""), None);
+    assert_eq!(super::parse_u64("+1"), None);
+    assert_eq!(super::parse_u64("12"), Some(12));
+    assert_eq!(super::parse_u64("1a"), None);
+}
 
-    #[test]
-    fn any_output_name_is_either_refused_or_a_plain_child_name(
-        name in proptest::collection::vec(any::<char>(), 0..24)
-            .prop_map(|chars| chars.into_iter().collect::<String>()),
-    ) {
-        let dir = Path::new("保存先");
-        match compose_output_path(dir, &name) {
-            Ok(path) => {
-                let trimmed = name.trim();
-                prop_assert_eq!(path.parent(), Some(dir));
-                prop_assert_eq!(path.file_name().and_then(|name| name.to_str()), Some(trimmed));
-                prop_assert!(!trimmed.is_empty());
-                prop_assert!(trimmed.encode_utf16().count() <= 250);
-                prop_assert!(trimmed != "." && trimmed != "..");
-                prop_assert!(!trimmed.ends_with('.'));
-                let has_control = name.chars().any(|ch| ch <= '\u{001F}');
-                prop_assert!(!has_control);
-                let has_trailing_space = name.trim_end() != name;
-                prop_assert!(!has_trailing_space);
-                prop_assert!(!is_reserved_device_name(trimmed));
-                prop_assert!(
-                    !trimmed.chars().any(|ch| matches!(
-                        ch,
-                        '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
-                    ))
-                );
-            }
-            Err(error) => prop_assert!(!error.japanese().is_empty()),
-        }
-    }
-
-    #[test]
-    fn plain_names_join_under_the_chosen_folder(
-        stem in proptest::collection::vec(proptest::char::range('a', 'z'), 1..12)
-            .prop_map(|chars| chars.into_iter().collect::<String>())
-            .prop_filter(
-                "unreserved device name",
-                |stem| !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul"),
-            ),
-        ext in proptest::collection::vec(proptest::char::range('a', 'z'), 1..5),
-    ) {
-        let ext: String = ext.into_iter().collect();
-        let name = format!(" {stem}.{ext}");
-        let dir = Path::new("保存先");
-        prop_assert_eq!(
-            compose_output_path(dir, &name),
-            Ok(dir.join(format!("{stem}.{ext}")))
+#[test]
+fn labels_reject_damaged_text() {
+    let encoded = Labels::default().encode();
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    for changed in [
+        body.replace("version=1", "version=2"),
+        body.replace("count=3", "count=0"),
+        body.replace("count=3", "count=x"),
+        body.replace("count=3", "count=1000000"),
+        body.replace("next_id=4", "next_id=3"),
+        body.replace("next_id=4", "next_id=0"),
+        body.replace("next_id=4", "next_id=x"),
+        body.replace("next_id=4\n", ""),
+        body.replace("label.0.id=1", "label.0.id=2"),
+        body.replace("label.0.name=", "label.0.name=%"),
+        body.replace("label.0.name=未着手", "label.0.name= 未着手"),
+        body.replace("label.0.name=未着手", "label.0.name=修正中"),
+        body.replace("label.2.id=3\n", ""),
+    ] {
+        assert_ne!(changed, body);
+        assert_eq!(
+            Labels::decode(&super::sign(changed)),
+            Err(LabelError::Damaged)
         );
     }
 }
 
 #[test]
-fn a_cancel_refused_without_a_journal_is_not_resumable() {
-    let mut session = running();
-    session.handle(UiAction::Cancel);
-    session.handle(says(WorkerEvent::Refused("理由".to_owned())));
+fn escaped_text_reports_bad_percent_sequences() {
+    assert_eq!(unescape("%"), Err(()));
+    assert_eq!(unescape("%2"), Err(()));
+    assert_eq!(unescape("%ZZ"), Err(()));
+    assert_eq!(unescape("%FF"), Err(()));
+    assert_eq!(unescape("%c3%a9"), Ok("é".to_owned()));
+    assert_eq!(unescape("%C2%85"), Ok("\u{0085}".to_owned()));
+    assert_eq!(unescape("%4A%6b"), Ok("Jk".to_owned()));
     assert_eq!(
-        session.handle(UiAction::WorkerExited {
-            code: Some(0),
-            journal_exists: false,
-        }),
-        [MAY_SLEEP]
+        escape("a\nb\\c\"d'e%f😀\u{0085}"),
+        "a%0ab\\c\"d'e%25f😀%c2%85"
+    );
+    assert_eq!(super::checksum_hex(""), "cbf29ce48422232584222325cbf29ce4");
+    assert_eq!(
+        super::checksum_hex("version=1\n"),
+        "c8a50055bca881f5bb44ef7b7fa56b2c"
     );
     assert_eq!(
-        session.state(),
-        &SessionState::Failed {
-            spec: spec(),
-            failure: Failure::Refused("理由".to_owned()),
-            resumable: false,
+        super::checksum_hex("a\n"),
+        "089bdc07b544e7b23396d4cb029c9fb2"
+    );
+    assert_eq!(
+        super::checksum_hex("version=1\nname=x\n"),
+        "40d4c83a2cac6e13937625b847ef82bc"
+    );
+}
+
+#[test]
+fn cut_or_altered_session_bytes_never_give_a_wrong_session() {
+    let session = Session {
+        name: "名前\nline\\\"😀%".to_owned(),
+        recording: "C:\\録音\\a\nb.flac".to_owned(),
+        output: "/out/結果 1.txt".to_owned(),
+        models: ModelSelection {
+            asr: ModelChoice::Managed {
+                folder: path("C:\\models\\a=b"),
+                selector: "asr\nid".to_owned(),
+            },
+            vad: ModelChoice::File(path("v ad\\path")),
+            diarization: Some(ModelChoice::File(path("d\rd"))),
+        },
+        model_ids: RunModels {
+            asr: "asr😀".to_owned(),
+            vad: "vad\\".to_owned(),
+            diarization: Some("di".to_owned()),
+        },
+        created: 1,
+        edited: 2,
+        length: Some(SamplePos::new(3)),
+        label: LabelId::new(2),
+        archived: true,
+        threads: Some(NonZeroU32::new(2).unwrap()),
+        unseen: true,
+        last_viewed_row: Some(RowKey { region: 7, line: 3 }),
+        last_top_row: Some(RowKey { region: 4, line: 2 }),
+        status: SessionStatus::Done {
+            lines: 12,
+            length: SamplePos::new(48_000),
+            skipped: Some(SkippedAudio {
+                count: 3,
+                first_at: SamplePos::new(1_000),
+            }),
+        },
+    };
+    let text = session.encode();
+    let bytes = text.as_bytes();
+    let indices: Vec<usize> = if cfg!(miri) {
+        vec![0, bytes.len() / 2, bytes.len() - 1]
+    } else {
+        (0..bytes.len()).collect()
+    };
+    for &cut in &indices {
+        if let Ok(decoded) = decode_bytes(&bytes[..cut]) {
+            assert_eq!(decoded, session, "cut at {cut} gave a different session");
         }
-    );
-    assert_eq!(session.state().resumable_job(), None);
+    }
+    assert_eq!(decode_bytes(bytes), Ok(session.clone()));
+    for &index in &indices {
+        let mut altered = bytes.to_vec();
+        altered[index] ^= 0xff;
+        assert!(
+            decode_bytes(&altered).is_err(),
+            "altering byte {index} still decoded"
+        );
+    }
+}
+
+#[test]
+fn cut_or_altered_session_text_never_gives_a_wrong_session() {
+    let session = Session {
+        name: "n\n\\\"😀%".to_owned(),
+        recording: "/a/録音.flac".to_owned(),
+        output: "/a/out.txt".to_owned(),
+        models: ModelSelection {
+            asr: ModelChoice::Managed {
+                folder: path("/m"),
+                selector: "s".to_owned(),
+            },
+            vad: ModelChoice::File(path("/m/v")),
+            diarization: None,
+        },
+        model_ids: RunModels {
+            asr: "a".to_owned(),
+            vad: "v".to_owned(),
+            diarization: Some(String::new()),
+        },
+        created: 1,
+        edited: 2,
+        length: None,
+        label: LabelId::new(1),
+        archived: false,
+        threads: Some(NonZeroU32::new(5).unwrap()),
+        unseen: false,
+        last_viewed_row: None,
+        last_top_row: None,
+        status: SessionStatus::Failed {
+            failure: Failure::Refused("理由\n".to_owned()),
+            reached: SamplePos::new(9),
+            settled: SamplePos::new(5),
+        },
+    };
+    let text = session.encode();
+    let bytes = text.as_bytes();
+    let indices: Vec<usize> = if cfg!(miri) {
+        vec![0, bytes.len() / 2, bytes.len() - 1]
+    } else {
+        (0..bytes.len()).collect()
+    };
+    for &cut in &indices {
+        if let Ok(decoded) = decode_bytes(&bytes[..cut]) {
+            assert_eq!(decoded, session, "cut at {cut} gave a different session");
+        }
+    }
+    for &index in &indices {
+        let mut altered = bytes.to_vec();
+        altered[index] ^= 0x55;
+        assert!(
+            decode_bytes(&altered).is_err(),
+            "altering byte {index} still decoded"
+        );
+    }
+}
+
+#[test]
+fn session_id_accepts_exactly_thirty_two_lowercase_hex_bytes() {
+    for length in 0..=64 {
+        let candidate = "a".repeat(length);
+        assert_eq!(SessionId::parse(&candidate).is_ok(), length == 32);
+    }
+    let positions: Vec<usize> = if cfg!(miri) {
+        vec![0, 15, 31]
+    } else {
+        (0..32).collect()
+    };
+    for pos in positions {
+        for byte in 0_u8..=127 {
+            let mut buf = [b'0'; 32];
+            buf[pos] = byte;
+            let text = std::str::from_utf8(&buf).expect("ascii");
+            let expected = byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+            match SessionId::parse(text) {
+                Ok(id) => {
+                    assert!(expected, "accepted byte {byte:#x} at {pos}");
+                    assert_eq!(id.as_str(), text);
+                }
+                Err(_) => assert!(!expected, "rejected byte {byte:#x} at {pos}"),
+            }
+        }
+    }
+    assert!(SessionId::parse(&format!("{}あ", "a".repeat(29))).is_err());
 }

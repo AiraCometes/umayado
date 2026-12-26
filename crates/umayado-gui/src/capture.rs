@@ -10,7 +10,6 @@ use rune::text::installed_families;
 use rune::{AppHandle, FramePixels, Key, KeyEvent, Mods, Tx, WindowHandle};
 use umayado_ui_model::layout::{FontConfig, ViewPreset};
 use umayado_ui_model::listen::Unplayable;
-use umayado_ui_model::session::UiAction;
 use umayado_ui_model::theme::{PaletteId, ThemeMode};
 
 use crate::app::{ActiveScreen, Probe, SettingsSection, UiState};
@@ -191,6 +190,41 @@ fn run_capture(
 
     update(handle, |state| {
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.load_completed_fixture();
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(190);
+    shot(
+        handle,
+        out_dir,
+        "w17-settings-transcript-light-1000x700.png",
+    )?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(170);
+    shot(handle, out_dir, "w18-settings-transcript-dark-1000x700.png")?;
+
+    resize(window, 640.0, 700.0);
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(190);
+    shot(handle, out_dir, "w19-settings-transcript-light-640x700.png")?;
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Dark, PaletteId::Standard);
+        state.set_screen(ActiveScreen::Settings(SettingsSection::Transcript));
+    });
+    settle(170);
+    shot(handle, out_dir, "w20-settings-transcript-dark-640x700.png")?;
+    resize(window, 1000.0, 700.0);
+
+    update(handle, |state| {
+        set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.set_drag_hover(false);
     });
     settle(120);
@@ -270,26 +304,31 @@ fn run_capture(
     check_scroll_behavior(handle, gate)?;
 
     update(handle, |state| {
-        state.dispatch(UiAction::DropFiles(vec![PathBuf::from(
-            "demo/別の録音.m4a",
-        )]));
+        state.drop_files(vec![PathBuf::from("demo/別の録音.m4a")]);
     });
-    wait_for(handle, Duration::from_secs(5), "busy banner", |probe| {
-        probe.banner
+    wait_for(handle, Duration::from_secs(5), "setup screen", |probe| {
+        probe.setup
     })?;
     settle(140);
-    shot(handle, out_dir, "05-refusal-banner-taku-light-1000x700.png")?;
+    shot(
+        handle,
+        out_dir,
+        "05-setup-while-running-taku-light-1000x700.png",
+    )?;
 
-    update(handle, |state| state.dispatch(UiAction::DismissBanner));
-    settle(100);
-    update(handle, |state| state.dispatch(UiAction::Pause));
+    update(handle, |state| {
+        state.leave_setup();
+        state.capture_clear_presence();
+    });
+    settle(140);
+    update(handle, |state| state.pause_view());
     wait_for(handle, Duration::from_secs(6), "paused state", |probe| {
         probe.paused && !probe.inhibited
     })?;
     settle(140);
     shot(handle, out_dir, "06-paused-taku-light-1000x700.png")?;
 
-    update(handle, |state| state.dispatch(UiAction::Resume));
+    update(handle, |state| state.resume_view());
     let resumed = wait_for(handle, Duration::from_secs(6), "resumed run", |probe| {
         probe.running && probe.rows >= 3 && probe.inhibited
     })?;
@@ -297,7 +336,7 @@ fn run_capture(
         "RESUME_OK rows={} provisional={} inhibited={}",
         resumed.rows, resumed.provisional, resumed.inhibited
     );
-    update(handle, |state| state.dispatch(UiAction::Cancel));
+    update(handle, |state| state.cancel_view());
     let stopped = wait_for(handle, Duration::from_secs(5), "cancelled run", |probe| {
         probe.idle && !probe.inhibited
     })?;
@@ -876,7 +915,7 @@ fn run_capture(
     update(handle, |state| {
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.set_screen(ActiveScreen::Workspace);
-        state.capture_load_records();
+        state.capture_load_sessions();
     });
     update_tx(handle, |_, tx| tx.blur());
     park_pointer(handle, window)?;
@@ -948,7 +987,7 @@ fn run_capture(
         state.capture_close_open();
     });
     settle(170);
-    shot_clean(handle, out_dir, "r13-no-record-open-light-1000x700.png")?;
+    shot_clean(handle, out_dir, "r13-no-session-open-light-1000x700.png")?;
 
     resize(window, 1000.0, 700.0);
     update(handle, |state| {
@@ -986,7 +1025,7 @@ fn run_capture(
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
         state.capture_set_folded(false);
         state.capture_set_work_open(true);
-        state.capture_load_records();
+        state.capture_load_sessions();
     });
     update_tx(handle, |_, tx| {
         tx.blur();
@@ -1055,7 +1094,7 @@ fn run_capture(
 
     update(handle, |state| {
         set_taku_appearance(state, ThemeMode::Light, PaletteId::Standard);
-        state.capture_set_filter(&[3], &[umayado_ui_model::shelf::RecordState::Paused]);
+        state.capture_set_filter(&[3], &[umayado_ui_model::shelf::SessionState::Paused]);
     });
     settle(240);
     shot_clean(handle, out_dir, "r26-filter-nothing-light-1000x700.png")?;
@@ -1095,7 +1134,7 @@ fn run_capture(
     settle(180);
 
     update(handle, |state| {
-        state.capture_load_records();
+        state.capture_load_sessions();
         state.capture_set_sidebar_width(Some(220));
     });
     update_tx(handle, |_, tx| {
@@ -1113,11 +1152,11 @@ fn run_capture(
 
     resize(window, 640.0, 700.0);
     update(handle, |state| {
-        state.capture_load_records();
-        let Some(id) = state.capture_record_id(long_name) else {
+        state.capture_load_sessions();
+        let Some(id) = state.capture_session_id(long_name) else {
             return;
         };
-        state.open_record(&id);
+        state.open_session(&id);
     });
     update_tx(handle, |_, tx| tx.scroll_to_y("transcript", 0.0));
     settle(260);
@@ -1133,7 +1172,7 @@ fn run_capture(
 
     resize(window, 1000.0, 700.0);
     update(handle, |state| {
-        state.capture_load_records();
+        state.capture_load_sessions();
         state.set_capture_view(
             ViewPreset::Taku,
             ThemeMode::Light,
@@ -1149,8 +1188,8 @@ fn run_capture(
     settle(220);
     let undo_name = "2026-12-19_読書会_第14回";
     update(handle, move |state| {
-        if let Some(id) = state.capture_record_id(undo_name) {
-            state.archive_record(&id);
+        if let Some(id) = state.capture_session_id(undo_name) {
+            state.archive_session(&id);
         }
     });
     settle(200);
@@ -1167,6 +1206,56 @@ fn run_capture(
             for (width, width_name) in [(1000.0, "1000"), (640.0, "640")] {
                 let name = format!("{prefix}-{mode_name}-{width_name}x700.png");
                 overlay_shot(handle, window, out_dir, kind, mode, width, &name)?;
+            }
+        }
+    }
+    capture_queue_shots(handle, window, out_dir)?;
+    Ok(())
+}
+
+type SceneSetup = fn(&mut UiState);
+
+fn capture_queue_shots(
+    handle: &AppHandle<UiState>,
+    window: &WindowHandle,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let scenes: [(&str, SceneSetup); 7] = [
+        ("q01-one-running-two-waiting", |state| {
+            state.capture_queue_one_running_two_waiting(false);
+        }),
+        ("q02-queue-hover", |state| {
+            state.capture_queue_one_running_two_waiting(true);
+        }),
+        ("q03-two-running", |state| {
+            state.capture_queue_two_running();
+        }),
+        ("q04-held-queue", |state| {
+            state.capture_queue_held();
+        }),
+        ("q05-searching-line", |state| {
+            state.capture_queue_searching();
+        }),
+        ("q06-folded-header", |state| {
+            state.capture_queue_folded();
+        }),
+        ("q07-waiting-open", |state| {
+            state.capture_queue_waiting_open();
+        }),
+    ];
+    for (prefix, setup) in scenes {
+        update(handle, setup);
+        for (mode, mode_name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            for (width, width_name) in [(1000.0, "1000"), (640.0, "640")] {
+                resize(window, width, 700.0);
+                update(handle, move |state| {
+                    set_taku_appearance(state, mode, PaletteId::Standard);
+                });
+                update_tx(handle, |_, tx| tx.blur());
+                park_pointer(handle, window)?;
+                settle(200);
+                let name = format!("{prefix}-{mode_name}-{width_name}x700.png");
+                shot(handle, out_dir, &name)?;
             }
         }
     }
@@ -1192,7 +1281,7 @@ fn overlay_shot(
 ) -> Result<(), String> {
     resize(window, width, 700.0);
     update(handle, move |state| {
-        state.capture_load_records();
+        state.capture_load_sessions();
         state.set_capture_view(
             ViewPreset::Taku,
             mode,

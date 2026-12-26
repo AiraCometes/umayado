@@ -7,7 +7,7 @@ mod bridge;
 mod capture;
 mod demo_data;
 mod flow;
-mod records;
+mod sessions;
 mod settings_file;
 
 use std::path::PathBuf;
@@ -46,10 +46,10 @@ fn main() {
     } else {
         settings_file::path()
     };
-    let records_origin = if demo || capture_requested {
-        records::RecordsOrigin::Temporary
+    let sessions_origin = if demo || capture_requested {
+        sessions::SessionsOrigin::Temporary
     } else {
-        records::RecordsOrigin::Default
+        sessions::SessionsOrigin::Default
     };
 
     let title = if capture_requested {
@@ -70,13 +70,13 @@ fn main() {
     let handle = app.handle();
     let init_handle = handle.clone();
     let app = app.init(move || {
-        app::UiState::with_records(
+        app::UiState::with_sessions(
             init_handle,
             host,
             models_folder,
             demo && !capture_requested,
             settings_path,
-            records_origin,
+            sessions_origin,
         )
     });
 

@@ -23,6 +23,10 @@ fn missing_job(directory: &Path) -> JobSpec {
             vad: model,
             diarization: None,
         },
+        threads: u32::try_from(umayado::engine::Engine::worker_threads())
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .unwrap_or(std::num::NonZeroU32::MIN),
         journal: JournalPlace::BesideOutput,
     }
 }

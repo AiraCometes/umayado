@@ -1,4 +1,4 @@
-//! The rules of the record list, without a window, a clock or a file.
+//! The rules of the session list, without a window, a clock or a file.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,10 +6,10 @@ use std::ops::Range;
 
 use umayado_core::{RATE, SamplePos};
 
-use crate::record::{LabelId, Labels, Record, RecordId, RecordStatus};
+use crate::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 
 /// A moment in the local calendar. The list never reads a clock: the caller
-/// gives these values for "now" and for each record's last edit.
+/// gives these values for "now" and for each session's last edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalTime {
     pub year: i32,
@@ -34,7 +34,7 @@ impl LocalTime {
     }
 }
 
-/// How a record's name is shortened to a time for the row's right edge.
+/// How a session's name is shortened to a time for the row's right edge.
 ///
 /// A future moment reads as today's clock on the same day or as its date
 /// later, never as a negative number of days.
@@ -99,20 +99,28 @@ pub fn duration_text(length: SamplePos) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RecordState {
+pub enum SessionState {
     Running,
+    Waiting,
     Paused,
     Failed,
     Done,
 }
 
-impl RecordState {
-    pub const ALL: [Self; 4] = [Self::Running, Self::Paused, Self::Failed, Self::Done];
+impl SessionState {
+    pub const ALL: [Self; 5] = [
+        Self::Running,
+        Self::Waiting,
+        Self::Paused,
+        Self::Failed,
+        Self::Done,
+    ];
 
     #[must_use]
     pub const fn japanese(self) -> &'static str {
         match self {
             Self::Running => "文字起こし中",
+            Self::Waiting => "キュー",
             Self::Paused => "一時停止",
             Self::Failed => "失敗",
             Self::Done => "文字起こし済み",
@@ -123,7 +131,7 @@ impl RecordState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filter {
     pub labels: BTreeSet<LabelId>,
-    pub states: BTreeSet<RecordState>,
+    pub states: BTreeSet<SessionState>,
     pub search: String,
 }
 
@@ -139,7 +147,7 @@ impl Filter {
         }
     }
 
-    pub fn toggle_state(&mut self, state: RecordState) {
+    pub fn toggle_state(&mut self, state: SessionState) {
         if !self.states.remove(&state) {
             self.states.insert(state);
         }
@@ -367,38 +375,49 @@ fn fold_with_sources(text: &str) -> (Vec<char>, Vec<(usize, usize)>) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Running {
-    pub id: RecordId,
-    pub percent: u8,
+pub enum Work {
+    Running { id: SessionId, percent: u8 },
+    Waiting { id: SessionId },
 }
 
-impl Running {
+impl Work {
     #[must_use]
-    pub fn new(id: RecordId, percent: u8) -> Self {
-        Self { id, percent }
+    pub fn id(&self) -> &SessionId {
+        match self {
+            Self::Running { id, .. } | Self::Waiting { id } => id,
+        }
     }
 }
 
-pub struct ShelfRecord<'a> {
-    pub id: &'a RecordId,
-    pub record: &'a Record,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkStanding {
+    Running { percent: u8 },
+    Waiting { place: usize },
+}
+
+pub struct ShelfSession<'a> {
+    pub id: &'a SessionId,
+    pub session: &'a Session,
     pub edited_local: LocalTime,
     pub recording_missing: bool,
+    pub unseen: bool,
 }
 
 pub struct ShelfData<'a> {
-    pub records: &'a [ShelfRecord<'a>],
+    pub sessions: &'a [ShelfSession<'a>],
     pub labels: &'a Labels,
-    pub open: Option<&'a RecordId>,
-    pub running: Option<&'a Running>,
+    pub open: Option<&'a SessionId>,
+    pub work: &'a [Work],
     pub now: LocalTime,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowEnd {
     Running { percent: u8 },
+    Waiting { place: usize },
     Paused,
     Failed,
+    Done,
     Time(String),
 }
 
@@ -407,8 +426,10 @@ impl RowEnd {
     pub fn japanese(&self) -> String {
         match self {
             Self::Running { percent } => format!("文字起こし中 {percent}%"),
+            Self::Waiting { place } => format!("キュー {place}"),
             Self::Paused => "一時停止".to_owned(),
             Self::Failed => "失敗".to_owned(),
+            Self::Done => "文字起こし済み".to_owned(),
             Self::Time(text) => text.clone(),
         }
     }
@@ -416,7 +437,7 @@ impl RowEnd {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    pub id: RecordId,
+    pub id: SessionId,
     pub name: String,
     pub marks: Vec<Range<usize>>,
     pub open: bool,
@@ -424,14 +445,14 @@ pub struct Row {
     pub label: String,
     pub length: Option<String>,
     pub recording_missing: bool,
-    pub state: RecordState,
+    pub state: SessionState,
     pub end: RowEnd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmptyList {
     None,
-    NoRecords,
+    NoSessions,
     NoMatches,
 }
 
@@ -445,21 +466,21 @@ pub struct ShelfView {
     pub narrowed: bool,
     pub search_active: bool,
     pub empty: EmptyList,
-    pub shown: Vec<RecordId>,
+    pub shown: Vec<SessionId>,
 }
 
 impl ShelfView {
     #[must_use]
-    pub fn next_record(&self, open: Option<&RecordId>) -> Option<&RecordId> {
+    pub fn next_session(&self, open: Option<&SessionId>) -> Option<&SessionId> {
         self.step(open, Step::Next)
     }
 
     #[must_use]
-    pub fn previous_record(&self, open: Option<&RecordId>) -> Option<&RecordId> {
+    pub fn previous_session(&self, open: Option<&SessionId>) -> Option<&SessionId> {
         self.step(open, Step::Previous)
     }
 
-    fn step(&self, open: Option<&RecordId>, step: Step) -> Option<&RecordId> {
+    fn step(&self, open: Option<&SessionId>, step: Step) -> Option<&SessionId> {
         let length = self.shown.len();
         if length == 0 {
             return None;
@@ -475,7 +496,7 @@ impl ShelfView {
     }
 
     #[must_use]
-    pub fn focus_after_leaving(&self, leaving: &RecordId, after: &ShelfView) -> Option<RecordId> {
+    pub fn focus_after_leaving(&self, leaving: &SessionId, after: &ShelfView) -> Option<SessionId> {
         focus_after_leaving(&self.shown, leaving, &after.shown)
     }
 }
@@ -491,10 +512,10 @@ enum Step {
 /// in `before`. `None` means the focus stays where it is.
 #[must_use]
 pub fn focus_after_leaving(
-    before: &[RecordId],
-    leaving: &RecordId,
-    after: &[RecordId],
-) -> Option<RecordId> {
+    before: &[SessionId],
+    leaving: &SessionId,
+    after: &[SessionId],
+) -> Option<SessionId> {
     if after.iter().any(|id| id == leaving) || after.is_empty() {
         return None;
     }
@@ -506,7 +527,7 @@ pub fn focus_after_leaving(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterCounts {
     pub labels: BTreeMap<LabelId, usize>,
-    pub states: BTreeMap<RecordState, usize>,
+    pub states: BTreeMap<SessionState, usize>,
 }
 
 impl FilterCounts {
@@ -516,7 +537,7 @@ impl FilterCounts {
     }
 
     #[must_use]
-    pub fn state(&self, state: RecordState) -> usize {
+    pub fn state(&self, state: SessionState) -> usize {
         self.states.get(&state).copied().unwrap_or(0)
     }
 }
@@ -542,15 +563,16 @@ impl Shelf {
             .iter()
             .map(|label| (label.id, 0))
             .collect();
-        let mut states: BTreeMap<RecordState, usize> =
-            RecordState::ALL.iter().map(|state| (*state, 0)).collect();
-        for entry in data.records {
-            if effective_archived(entry, data.running) {
+        let mut states: BTreeMap<SessionState, usize> =
+            SessionState::ALL.iter().map(|state| (*state, 0)).collect();
+        let standings = work_standings(data.work);
+        for entry in data.sessions {
+            if effective_archived(entry, &standings) {
                 continue;
             }
-            let state = state_of(entry, data.running);
-            let label = data.labels.resolve(&entry.record.label);
-            let (chars, _) = fold_with_sources(&entry.record.name);
+            let state = state_of(entry, &standings);
+            let label = data.labels.resolve(&entry.session.label);
+            let (chars, _) = fold_with_sources(&entry.session.name);
             if !matches_terms(&chars, &terms) {
                 continue;
             }
@@ -574,43 +596,33 @@ impl Shelf {
         let search_active = !terms.is_empty();
         let filtered = self.filter.is_filtered();
         let narrowed = filtered || search_active;
-        let mut live: Vec<&ShelfRecord<'_>> = data
-            .records
+        let standings = work_standings(data.work);
+        let mut live: Vec<&ShelfSession<'_>> = data
+            .sessions
             .iter()
-            .filter(|entry| !effective_archived(entry, data.running))
+            .filter(|entry| !effective_archived(entry, &standings))
             .collect();
-        let mut archived: Vec<&ShelfRecord<'_>> = data
-            .records
+        let mut archived: Vec<&ShelfSession<'_>> = data
+            .sessions
             .iter()
-            .filter(|entry| effective_archived(entry, data.running))
+            .filter(|entry| effective_archived(entry, &standings))
             .collect();
         live.sort_by(|left, right| recent(left, right));
         archived.sort_by(|left, right| recent(left, right));
-        let build = |entry: &ShelfRecord<'_>| {
-            make_row(
-                entry,
-                data.labels,
-                data.running,
-                data.now,
-                data.open,
-                &terms,
-            )
+        let build = |entry: &ShelfSession<'_>| {
+            make_row(entry, data.labels, &standings, data.now, data.open, &terms)
         };
         if narrowed {
             let main: Vec<Row> = live
                 .iter()
                 .copied()
-                .filter(|entry| {
-                    matches_entry(&self.filter, data.labels, &terms, entry, data.running)
-                })
+                .filter(|entry| matches_entry(&self.filter, data.labels, &terms, entry, &standings))
                 .map(build)
                 .collect();
-            let matching: Vec<&ShelfRecord<'_>> = archived
+            let matching: Vec<&ShelfSession<'_>> = archived
                 .iter()
                 .copied()
-                .filter(|entry| {
-                    matches_entry(&self.filter, data.labels, &terms, entry, data.running)
-                })
+                .filter(|entry| matches_entry(&self.filter, data.labels, &terms, entry, &standings))
                 .collect();
             let archive_count = matching.len();
             let archive_open = if search_active {
@@ -645,14 +657,17 @@ impl Shelf {
             let main: Vec<Row> = live
                 .iter()
                 .copied()
-                .filter(|entry| !is_running(entry.id, data.running))
+                .filter(|entry| !standings.contains_key(entry.id))
                 .map(build)
                 .collect();
+            let mut seen = BTreeSet::new();
             let work: Vec<Row> = data
-                .running
-                .and_then(|running| data.records.iter().find(|entry| entry.id == &running.id))
-                .map(|entry| vec![build(entry)])
-                .unwrap_or_default();
+                .work
+                .iter()
+                .filter(|item| seen.insert(item.id().clone()))
+                .filter_map(|item| data.sessions.iter().find(|entry| entry.id == item.id()))
+                .map(build)
+                .collect();
             let archive_count = archived.len();
             let archive_open = self.archive_open;
             let archive: Vec<Row> = if archive_open {
@@ -661,7 +676,7 @@ impl Shelf {
                 Vec::new()
             };
             let empty = if main.is_empty() && work.is_empty() {
-                EmptyList::NoRecords
+                EmptyList::NoSessions
             } else {
                 EmptyList::None
             };
@@ -681,7 +696,7 @@ impl Shelf {
     }
 }
 
-fn shown_ids(main: &[Row], work: &[Row], archive: &[Row]) -> Vec<RecordId> {
+fn shown_ids(main: &[Row], work: &[Row], archive: &[Row]) -> Vec<SessionId> {
     main.iter()
         .chain(work)
         .chain(archive)
@@ -689,63 +704,133 @@ fn shown_ids(main: &[Row], work: &[Row], archive: &[Row]) -> Vec<RecordId> {
         .collect()
 }
 
+fn work_standings(work: &[Work]) -> BTreeMap<SessionId, WorkStanding> {
+    let mut standings = BTreeMap::new();
+    let mut waiting = 0_usize;
+    for item in work {
+        match item {
+            Work::Running { id, percent } => {
+                standings
+                    .entry(id.clone())
+                    .or_insert(WorkStanding::Running {
+                        percent: (*percent).min(100),
+                    });
+            }
+            Work::Waiting { id } => {
+                waiting += 1;
+                standings
+                    .entry(id.clone())
+                    .or_insert(WorkStanding::Waiting { place: waiting });
+            }
+        }
+    }
+    standings
+}
+
+#[must_use]
+pub fn work_line(work: &[Work]) -> Option<String> {
+    let mut running = 0_usize;
+    let mut percent = 0_u8;
+    let mut waiting = 0_usize;
+    for item in work {
+        match item {
+            Work::Running {
+                percent: item_percent,
+                ..
+            } => {
+                running += 1;
+                if running == 1 {
+                    percent = (*item_percent).min(100);
+                }
+            }
+            Work::Waiting { .. } => waiting += 1,
+        }
+    }
+    let running_text = match running {
+        0 => None,
+        1 => Some(format!("文字起こし中 {percent}%")),
+        count => Some(format!("文字起こし中 {count} 件")),
+    };
+    let waiting_text = (waiting > 0).then(|| format!("キュー {waiting}"));
+    match (running_text, waiting_text) {
+        (None, None) => None,
+        (Some(running), None) => Some(running),
+        (None, Some(waiting)) => Some(waiting),
+        (Some(running), Some(waiting)) => Some(format!("{running}\u{3000}{waiting}")),
+    }
+}
+
 fn make_row(
-    entry: &ShelfRecord<'_>,
+    entry: &ShelfSession<'_>,
     labels: &Labels,
-    running: Option<&Running>,
+    standings: &BTreeMap<SessionId, WorkStanding>,
     now: LocalTime,
-    open: Option<&RecordId>,
+    open: Option<&SessionId>,
     terms: &[Vec<char>],
 ) -> Row {
-    let state = state_of(entry, running);
-    let label_id = labels.resolve(&entry.record.label);
-    let (chars, sources) = fold_with_sources(&entry.record.name);
+    let state = state_of(entry, standings);
+    let label_id = labels.resolve(&entry.session.label);
+    let (chars, sources) = fold_with_sources(&entry.session.name);
+    let is_open = open.is_some_and(|id| id == entry.id);
     let end = match state {
-        RecordState::Running => RowEnd::Running {
-            percent: running.map_or(0, |running| running.percent.min(100)),
+        SessionState::Running => RowEnd::Running {
+            percent: match standings.get(entry.id) {
+                Some(WorkStanding::Running { percent }) => *percent,
+                _ => 0,
+            },
         },
-        RecordState::Paused => RowEnd::Paused,
-        RecordState::Failed => RowEnd::Failed,
-        RecordState::Done => RowEnd::Time(time_text(now, entry.edited_local)),
+        SessionState::Waiting => RowEnd::Waiting {
+            place: match standings.get(entry.id) {
+                Some(WorkStanding::Waiting { place }) => *place,
+                _ => 0,
+            },
+        },
+        SessionState::Paused => RowEnd::Paused,
+        SessionState::Failed => RowEnd::Failed,
+        SessionState::Done if entry.unseen && !is_open => RowEnd::Done,
+        SessionState::Done => RowEnd::Time(time_text(now, entry.edited_local)),
     };
     Row {
         id: entry.id.clone(),
-        name: entry.record.name.clone(),
+        name: entry.session.name.clone(),
         marks: marks_from_sources(&chars, &sources, terms),
-        open: open.is_some_and(|id| id == entry.id),
+        open: is_open,
         label_id,
         label: labels.name_of(&label_id).to_owned(),
-        length: entry.record.length.map(duration_text),
+        length: entry.session.length.map(duration_text),
         recording_missing: entry.recording_missing,
         state,
         end,
     }
 }
 
-fn recent(left: &ShelfRecord<'_>, right: &ShelfRecord<'_>) -> Ordering {
+fn recent(left: &ShelfSession<'_>, right: &ShelfSession<'_>) -> Ordering {
     right
-        .record
+        .session
         .edited
-        .cmp(&left.record.edited)
+        .cmp(&left.session.edited)
         .then_with(|| left.id.cmp(right.id))
 }
 
-fn effective_archived(entry: &ShelfRecord<'_>, running: Option<&Running>) -> bool {
-    entry.record.archived && !is_running(entry.id, running)
+fn effective_archived(
+    entry: &ShelfSession<'_>,
+    standings: &BTreeMap<SessionId, WorkStanding>,
+) -> bool {
+    entry.session.archived && !standings.contains_key(entry.id)
 }
 
-fn is_running(id: &RecordId, running: Option<&Running>) -> bool {
-    running.is_some_and(|running| &running.id == id)
-}
-
-fn state_of(entry: &ShelfRecord<'_>, running: Option<&Running>) -> RecordState {
-    if is_running(entry.id, running) {
-        return RecordState::Running;
-    }
-    match entry.record.status {
-        RecordStatus::Interrupted { .. } => RecordState::Paused,
-        RecordStatus::Failed { .. } => RecordState::Failed,
-        RecordStatus::Done { .. } => RecordState::Done,
+fn state_of(
+    entry: &ShelfSession<'_>,
+    standings: &BTreeMap<SessionId, WorkStanding>,
+) -> SessionState {
+    match standings.get(entry.id) {
+        Some(WorkStanding::Running { .. }) => SessionState::Running,
+        Some(WorkStanding::Waiting { .. }) => SessionState::Waiting,
+        None => match entry.session.status {
+            SessionStatus::Interrupted { .. } => SessionState::Paused,
+            SessionStatus::Failed { .. } => SessionState::Failed,
+            SessionStatus::Done { .. } => SessionState::Done,
+        },
     }
 }
 
@@ -753,18 +838,18 @@ fn matches_entry(
     filter: &Filter,
     labels: &Labels,
     terms: &[Vec<char>],
-    entry: &ShelfRecord<'_>,
-    running: Option<&Running>,
+    entry: &ShelfSession<'_>,
+    standings: &BTreeMap<SessionId, WorkStanding>,
 ) -> bool {
-    let label = labels.resolve(&entry.record.label);
+    let label = labels.resolve(&entry.session.label);
     if !filter.labels.is_empty() && !filter.labels.contains(&label) {
         return false;
     }
-    let state = state_of(entry, running);
+    let state = state_of(entry, standings);
     if !filter.states.is_empty() && !filter.states.contains(&state) {
         return false;
     }
-    let (chars, _) = fold_with_sources(&entry.record.name);
+    let (chars, _) = fold_with_sources(&entry.session.name);
     matches_terms(&chars, terms)
 }
 
@@ -888,31 +973,47 @@ pub fn plan_label_delete(labels: &Labels, id: LabelId, in_use: bool) -> LabelDel
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceAction {
+    Pause,
+    Ask,
+}
+
+#[must_use]
+pub fn space_action(state: SessionState, recording_missing: bool) -> Option<SpaceAction> {
+    match state {
+        SessionState::Running => Some(SpaceAction::Pause),
+        SessionState::Paused | SessionState::Failed if !recording_missing => Some(SpaceAction::Ask),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoAction {
-    Archive { id: RecordId, archived: bool },
-    Label { id: RecordId, previous: LabelId },
+    Archive { id: SessionId, archived: bool },
+    Label { id: SessionId, previous: LabelId },
+    TakeOut { id: SessionId },
 }
 
 impl UndoAction {
     #[must_use]
-    pub fn record_id(&self) -> &RecordId {
+    pub fn session_id(&self) -> &SessionId {
         match self {
-            Self::Archive { id, .. } | Self::Label { id, .. } => id,
+            Self::Archive { id, .. } | Self::Label { id, .. } | Self::TakeOut { id } => id,
         }
     }
 
     #[must_use]
     pub fn previous_label(&self) -> Option<LabelId> {
         match self {
-            Self::Archive { .. } => None,
+            Self::Archive { .. } | Self::TakeOut { .. } => None,
             Self::Label { previous, .. } => Some(*previous),
         }
     }
 
     #[must_use]
-    pub fn touches_record(&self, id: &RecordId) -> bool {
-        self.record_id() == id
+    pub fn touches_session(&self, id: &SessionId) -> bool {
+        self.session_id() == id
     }
 
     #[must_use]
@@ -923,7 +1024,7 @@ impl UndoAction {
     #[must_use]
     pub fn applicable(&self, labels: &Labels) -> bool {
         match self {
-            Self::Archive { .. } => true,
+            Self::Archive { .. } | Self::TakeOut { .. } => true,
             Self::Label { previous, .. } => labels.contains(previous),
         }
     }
@@ -931,24 +1032,69 @@ impl UndoAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowMenu {
-    pub archived: bool,
-    pub running: bool,
+    state: SessionState,
+    archived: bool,
+    first: bool,
+    last: bool,
+    recording_missing: bool,
 }
 
 impl RowMenu {
     #[must_use]
-    pub const fn new(archived: bool, running: bool) -> Self {
-        Self { archived, running }
+    pub const fn new(
+        state: SessionState,
+        archived: bool,
+        first: bool,
+        last: bool,
+        recording_missing: bool,
+    ) -> Self {
+        Self {
+            state,
+            archived,
+            first,
+            last,
+            recording_missing,
+        }
     }
 
     #[must_use]
     pub const fn archive_disabled(self) -> bool {
-        !self.archived && self.running
+        !self.archived && matches!(self.state, SessionState::Running | SessionState::Waiting)
     }
 
     #[must_use]
     pub const fn delete_disabled(self) -> bool {
-        self.running
+        matches!(self.state, SessionState::Running)
+    }
+
+    #[must_use]
+    pub const fn pause_disabled(self) -> bool {
+        !matches!(self.state, SessionState::Running)
+    }
+
+    #[must_use]
+    pub const fn resume_disabled(self) -> bool {
+        self.recording_missing || !matches!(self.state, SessionState::Paused | SessionState::Failed)
+    }
+
+    #[must_use]
+    pub const fn cancel_disabled(self) -> bool {
+        !matches!(self.state, SessionState::Running)
+    }
+
+    #[must_use]
+    pub const fn move_up_disabled(self) -> bool {
+        !matches!(self.state, SessionState::Waiting) || self.first
+    }
+
+    #[must_use]
+    pub const fn move_down_disabled(self) -> bool {
+        !matches!(self.state, SessionState::Waiting) || self.last
+    }
+
+    #[must_use]
+    pub const fn take_out_disabled(self) -> bool {
+        !matches!(self.state, SessionState::Waiting)
     }
 
     #[must_use]
@@ -958,6 +1104,21 @@ impl RowMenu {
         } else {
             "アーカイブ"
         }
+    }
+
+    #[must_use]
+    pub const fn move_up_label(self) -> &'static str {
+        "順番を前へ"
+    }
+
+    #[must_use]
+    pub const fn move_down_label(self) -> &'static str {
+        "順番を後へ"
+    }
+
+    #[must_use]
+    pub const fn take_out_label(self) -> &'static str {
+        "キューから外す"
     }
 }
 

@@ -1,0 +1,2249 @@
+#![cfg(not(miri))]
+
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use proptest::prelude::*;
+use tempfile::TempDir;
+use umayado_core::SamplePos;
+use umayado_ui_model::jobs::Failure;
+use umayado_ui_model::projection::RowKey;
+use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
+use umayado_ui_model::session::{
+    LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError, SessionStatus,
+};
+use umayado_ui_model::settings::RunModels;
+
+use crate::{Library, LibraryError, QueueRead, data_root_from};
+
+const CHILD_MODE: &str = "UMAYADO_TEST_CHILD_MODE";
+const CHILD_ROOT: &str = "UMAYADO_TEST_CHILD_ROOT";
+const CHILD_ID: &str = "UMAYADO_TEST_CHILD_ID";
+const CHILD_ACK: &str = "UMAYADO_TEST_CHILD_ACK";
+const CHILD_READY: &str = "UMAYADO_TEST_CHILD_READY";
+const CHILD_GO: &str = "UMAYADO_TEST_CHILD_GO";
+const CHILD_DONE: &str = "UMAYADO_TEST_CHILD_DONE";
+const CHILD_SIDE: &str = "UMAYADO_TEST_CHILD_SIDE";
+
+fn path(text: &str) -> JobPath {
+    JobPath::from(text.to_owned())
+}
+
+fn selection() -> ModelSelection {
+    ModelSelection {
+        asr: ModelChoice::Managed {
+            folder: path("/models"),
+            selector: "asr-id".to_owned(),
+        },
+        vad: ModelChoice::File(path("/models/vad.gguf")),
+        diarization: Some(ModelChoice::File(path("/models/diar.gguf"))),
+    }
+}
+
+fn run_models() -> RunModels {
+    RunModels {
+        asr: "asr-name".to_owned(),
+        vad: "vad-name".to_owned(),
+        diarization: Some("diar-name".to_owned()),
+    }
+}
+
+fn sample_session(name: &str, label: LabelId) -> Session {
+    let mut session = Session::new(
+        format!("/audio/{name}.wav"),
+        format!("/out/{name}.txt"),
+        selection(),
+        run_models(),
+        label,
+        1_700_000_000_000,
+    );
+    session.name = name.to_owned();
+    session.edited = 1_700_000_000_001;
+    session.length = Some(SamplePos::new(16_000));
+    session.last_viewed_row = Some(RowKey { region: 2, line: 1 });
+    session.archived = true;
+    session.status = SessionStatus::Done {
+        lines: 12,
+        length: SamplePos::new(16_000),
+        skipped: Some(SkippedAudio {
+            count: 2,
+            first_at: SamplePos::new(400),
+        }),
+    };
+    session
+}
+
+fn open_temp() -> (TempDir, Library) {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let library = Library::open(&temp.path().join("data")).expect("open library");
+    (temp, library)
+}
+
+fn env_path(key: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(key).expect("child env path"))
+}
+
+fn env_text(key: &str) -> String {
+    std::env::var(key).expect("child env text")
+}
+
+fn raw_session(library: &Library, id: &SessionId) -> Session {
+    let path = library
+        .root()
+        .join("records")
+        .join(id.as_str())
+        .join("record");
+    let text = fs::read_to_string(path).expect("raw session");
+    Session::decode(&text).expect("raw session decodes")
+}
+
+fn temp_files(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return found;
+    };
+    for entry in entries {
+        let entry = entry.expect("folder entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.contains(".tmp") {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+fn damaged_label_files(root: &Path) -> Vec<PathBuf> {
+    damaged_files(root, "labels.damaged-")
+}
+
+fn damaged_queue_files(root: &Path) -> Vec<PathBuf> {
+    damaged_files(root, "queue.damaged-")
+}
+
+fn damaged_files(root: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(root)
+        .expect("read data root")
+        .map(|entry| entry.expect("data root entry"))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+fn wait_for_path(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_for_path_with_text(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(text) = fs::read_to_string(path)
+            && text.contains('\n')
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ack {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn data_root_prefers_override_then_local_app_data() {
+    assert_eq!(
+        data_root_from(
+            Some(OsStr::new("C:\\override")),
+            Some(OsStr::new("C:\\local"))
+        )
+        .ok(),
+        Some(PathBuf::from("C:\\override"))
+    );
+    assert_eq!(
+        data_root_from(None, Some(OsStr::new("C:\\local"))).ok(),
+        Some(PathBuf::from("C:\\local").join("umayado"))
+    );
+    assert_eq!(
+        data_root_from(Some(OsStr::new("")), Some(OsStr::new("C:\\local"))).ok(),
+        Some(PathBuf::from("C:\\local").join("umayado"))
+    );
+    assert!(matches!(
+        data_root_from(None, None),
+        Err(LibraryError::MissingDataRoot)
+    ));
+    assert!(matches!(
+        data_root_from(Some(OsStr::new("")), Some(OsStr::new(""))),
+        Err(LibraryError::MissingDataRoot)
+    ));
+}
+
+#[test]
+fn create_load_update_and_list_round_trip() {
+    let (temp, library) = open_temp();
+    let first = library
+        .create(sample_session("first", LabelId::new(2)))
+        .expect("create first");
+    let second = library
+        .create(sample_session("second", LabelId::new(3)))
+        .expect("create second");
+    assert_ne!(first, second);
+
+    let loaded = library.load(&first).expect("load first");
+    assert_eq!(loaded.name, "first");
+    assert_eq!(loaded.label, LabelId::new(2));
+    assert_eq!(
+        library.journal_path(&first),
+        temp.path()
+            .join("data")
+            .join("records")
+            .join(first.as_str())
+            .join("recognition.rsm")
+    );
+
+    let updated = library
+        .update(&second, |session| {
+            session.name = "renamed".to_owned();
+            session.archived = false;
+            session.status = SessionStatus::Failed {
+                failure: Failure::Refused("理由\n".to_owned()),
+                reached: SamplePos::new(160),
+                settled: SamplePos::new(80),
+            };
+            session.edited = 99;
+        })
+        .expect("update second");
+    assert_eq!(updated.name, "renamed");
+    assert!(!updated.archived);
+    assert_eq!(updated.label, LabelId::new(3));
+    assert_eq!(library.load(&second).expect("load updated"), updated);
+
+    let listing = library.list().expect("list");
+    assert!(listing.unreadable.is_empty());
+    let mut names: Vec<&str> = listing
+        .sessions
+        .iter()
+        .map(|item| item.session.name.as_str())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["first", "renamed"]);
+    assert!(listing.sessions.iter().any(|item| item.id == first));
+    assert!(listing.sessions.iter().any(|item| item.id == second));
+
+    assert!(matches!(
+        library.load(&SessionId::parse("00000000000000000000000000000000").expect("id")),
+        Err(LibraryError::NotFound(_))
+    ));
+    assert!(matches!(
+        library.update(
+            &SessionId::parse("00000000000000000000000000000000").expect("id"),
+            |_| {}
+        ),
+        Err(LibraryError::NotFound(_))
+    ));
+}
+
+#[test]
+fn list_ignores_damaged_sessions_and_reports_them_separately() {
+    let (_temp, library) = open_temp();
+    let good = library
+        .create(sample_session("good", LabelId::new(1)))
+        .expect("create good");
+    let bad_id = SessionId::parse("ffffffffffffffffffffffffffffffff").expect("id");
+    let bad_dir = library.root().join("records").join(bad_id.as_str());
+    fs::create_dir_all(&bad_dir).expect("bad dir");
+    fs::write(bad_dir.join("record"), b"not a session").expect("bad session");
+    let invalid_dir = library.root().join("records").join("not-a-session-id");
+    fs::create_dir_all(&invalid_dir).expect("invalid dir");
+    fs::write(invalid_dir.join("record"), b"whatever").expect("invalid session");
+
+    let listing = library.list().expect("list");
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].id, good);
+    assert!(
+        listing
+            .unreadable
+            .iter()
+            .any(|item| item.folder == bad_id.as_str())
+    );
+    assert!(
+        listing
+            .unreadable
+            .iter()
+            .any(|item| item.folder == "not-a-session-id")
+    );
+    assert!(matches!(
+        library.load(&bad_id),
+        Err(LibraryError::Session(_))
+    ));
+    assert_eq!(library.load(&good).expect("good loads").name, "good");
+}
+
+#[test]
+fn cut_or_altered_session_file_never_loads_a_wrong_session() {
+    let (_temp, library) = open_temp();
+    let session = sample_session("damaged", LabelId::new(1));
+    let id = library.create(session.clone()).expect("create");
+    let path = library
+        .root()
+        .join("records")
+        .join(id.as_str())
+        .join("record");
+    let original = fs::read(&path).expect("original session");
+    for cut in 0..original.len() {
+        fs::write(&path, &original[..cut]).expect("cut session");
+        if let Ok(decoded) = library.load(&id) {
+            assert_eq!(decoded, session, "cut at {cut} loaded a different session");
+        }
+    }
+    fs::write(&path, &original).expect("restore session");
+    assert_eq!(library.load(&id).expect("load restored"), session);
+    for index in 0..original.len() {
+        let mut altered = original.clone();
+        altered[index] ^= 0xff;
+        fs::write(&path, &altered).expect("alter session");
+        assert!(library.load(&id).is_err(), "altering byte {index} loaded");
+    }
+    fs::write(&path, &original).expect("restore original");
+    assert_eq!(library.load(&id).expect("load original"), session);
+}
+
+#[test]
+fn list_reads_only_the_small_session_file() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("only-session", LabelId::new(1)))
+        .expect("create");
+    let dir = library.root().join("records").join(id.as_str());
+    fs::create_dir_all(dir.join("recognition.rsm")).expect("journal placeholder");
+    fs::write(dir.join("recognition.rsm").join("junk"), vec![0_u8; 1024]).expect("junk");
+    let listing = library.list().expect("list");
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(listing.unreadable.is_empty());
+    assert_eq!(listing.sessions[0].session.name, "only-session");
+}
+
+#[test]
+fn unknown_label_ids_read_as_the_first_label() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("orphan", LabelId::new(999)))
+        .expect("create");
+    assert_eq!(library.load(&id).expect("load").label, LabelId::new(1));
+    let listing = library.list().expect("list");
+    assert_eq!(listing.sessions[0].session.label, LabelId::new(1));
+    let updated = library
+        .update(&id, |session| session.edited = 5)
+        .expect("update");
+    assert_eq!(updated.label, LabelId::new(1));
+    assert_eq!(library.load(&id).expect("load").label, LabelId::new(1));
+}
+
+#[test]
+fn labels_are_loaded_and_changed_atomically() {
+    let (_temp, library) = open_temp();
+    assert_eq!(library.labels().expect("labels"), Labels::default());
+    let (added, labels) = library.add_label("  確認中 ").expect("add");
+    assert_eq!(added, LabelId::new(4));
+    assert_eq!(labels.name_of(&added), "確認中");
+    assert_eq!(library.labels().expect("reload"), labels);
+
+    let renamed = library.rename_label(&added, "校正中").expect("rename");
+    assert_eq!(renamed.name_of(&added), "校正中");
+    let moved = library.move_label(&added, 0).expect("move");
+    assert_eq!(moved.entries()[0].id, added);
+    assert_eq!(library.labels().expect("reload moved"), moved);
+
+    let mut session = sample_session("labelled", added);
+    session.name = "labelled".to_owned();
+    let id = library.create(session).expect("create");
+    let after_remove = library
+        .remove_label(&added, &LabelId::new(1))
+        .expect("remove");
+    assert!(!after_remove.contains(&added));
+    assert_eq!(after_remove.entries()[0].id, LabelId::new(1));
+    assert_eq!(library.load(&id).expect("load").label, LabelId::new(1));
+    assert!(matches!(
+        library.remove_label(&added, &LabelId::new(1)),
+        Err(LibraryError::Labels(LabelError::UnknownLabel))
+    ));
+}
+
+#[test]
+fn removing_the_second_label_moves_its_sessions_to_the_first() {
+    let (_temp, library) = open_temp();
+    let first = library
+        .create(sample_session("one", LabelId::new(2)))
+        .expect("create");
+    let second = library
+        .create(sample_session("two", LabelId::new(3)))
+        .expect("create");
+    let labels = library
+        .remove_label(&LabelId::new(2), &LabelId::new(1))
+        .expect("remove");
+    assert_eq!(labels.first().id, LabelId::new(1));
+    assert_eq!(library.load(&first).expect("load").label, LabelId::new(1));
+    assert_eq!(library.load(&second).expect("load").label, LabelId::new(3));
+}
+
+#[test]
+fn removing_a_label_uses_the_chosen_takeover_and_validates_first() {
+    let (_temp, library) = open_temp();
+    let moving = library
+        .create(sample_session("moving", LabelId::new(2)))
+        .expect("create moving");
+    let other = library
+        .create(sample_session("other", LabelId::new(3)))
+        .expect("create other");
+    let labels_before = library.labels().expect("labels before");
+    let raw_before = raw_session(&library, &moving);
+
+    assert!(matches!(
+        library.remove_label(&LabelId::new(2), &LabelId::new(2)),
+        Err(LibraryError::Labels(LabelError::SameLabel))
+    ));
+    assert!(matches!(
+        library.remove_label(&LabelId::new(2), &LabelId::new(99)),
+        Err(LibraryError::Labels(LabelError::UnknownLabel))
+    ));
+    assert_eq!(raw_session(&library, &moving), raw_before);
+    assert_eq!(library.labels().expect("labels unchanged"), labels_before);
+
+    let labels = library
+        .remove_label(&LabelId::new(2), &LabelId::new(3))
+        .expect("remove to chosen");
+    assert!(!labels.contains(&LabelId::new(2)));
+    assert_eq!(raw_session(&library, &moving).label, LabelId::new(3));
+    assert_eq!(raw_session(&library, &other).label, LabelId::new(3));
+}
+
+#[test]
+fn removing_the_last_label_is_refused_and_changes_nothing() {
+    let (_temp, library) = open_temp();
+    library
+        .remove_label(&LabelId::new(2), &LabelId::new(1))
+        .expect("remove 2");
+    library
+        .remove_label(&LabelId::new(3), &LabelId::new(1))
+        .expect("remove 3");
+    assert_eq!(library.labels().expect("labels").len(), 1);
+    assert!(matches!(
+        library.remove_label(&LabelId::new(1), &LabelId::new(1)),
+        Err(LibraryError::Labels(LabelError::LastLabel))
+    ));
+    assert_eq!(library.labels().expect("labels").len(), 1);
+}
+
+#[test]
+fn label_removal_recovers_from_every_interrupted_session_move() {
+    for moved in 0..=3 {
+        let (_temp, library) = open_temp();
+        let moving: Vec<SessionId> = (0..3)
+            .map(|index| {
+                library
+                    .create(sample_session(&format!("moving-{index}"), LabelId::new(2)))
+                    .expect("create")
+            })
+            .collect();
+        let kept = library
+            .create(sample_session("kept", LabelId::new(3)))
+            .expect("create kept");
+        for id in moving.iter().take(moved) {
+            library
+                .update(id, |session| session.label = LabelId::new(1))
+                .expect("simulate step");
+        }
+        let before = library.labels().expect("labels before");
+        assert!(before.contains(&LabelId::new(2)));
+        let listing = library.list().expect("list before");
+        assert_eq!(listing.sessions.len(), 4);
+        assert!(
+            listing
+                .sessions
+                .iter()
+                .all(|item| before.contains(&item.session.label))
+        );
+
+        let labels = library
+            .remove_label(&LabelId::new(2), &LabelId::new(1))
+            .expect("finish removal");
+        assert!(!labels.contains(&LabelId::new(2)));
+        for id in moving.iter().chain(std::iter::once(&kept)) {
+            let session = library.load(id).expect("load");
+            assert!(labels.contains(&session.label), "session lost its label");
+        }
+        for id in &moving {
+            assert_eq!(raw_session(&library, id).label, LabelId::new(1));
+        }
+        assert_eq!(raw_session(&library, &kept).label, LabelId::new(3));
+    }
+}
+
+#[test]
+fn label_removal_finishes_with_another_takeover_after_interruption() {
+    let (_temp, library) = open_temp();
+    let moving: Vec<SessionId> = (0..3)
+        .map(|index| {
+            library
+                .create(sample_session(&format!("moving-{index}"), LabelId::new(2)))
+                .expect("create")
+        })
+        .collect();
+    let kept = library
+        .create(sample_session("kept", LabelId::new(3)))
+        .expect("create kept");
+    for id in moving.iter().take(2) {
+        library
+            .update(id, |session| session.label = LabelId::new(1))
+            .expect("simulate step");
+    }
+
+    let labels = library
+        .remove_label(&LabelId::new(2), &LabelId::new(3))
+        .expect("finish with another takeover");
+    assert!(!labels.contains(&LabelId::new(2)));
+    for id in moving.iter().take(2) {
+        assert_eq!(raw_session(&library, id).label, LabelId::new(1));
+    }
+    assert_eq!(raw_session(&library, &moving[2]).label, LabelId::new(3));
+    assert_eq!(raw_session(&library, &kept).label, LabelId::new(3));
+    for id in moving.iter().chain(std::iter::once(&kept)) {
+        let session = library.load(id).expect("load");
+        assert!(labels.contains(&session.label), "session lost its label");
+    }
+}
+
+#[test]
+fn label_ids_are_not_reused_after_removal_and_reopen() {
+    let (temp, library) = open_temp();
+    let (added, _) = library.add_label("一時").expect("add");
+    assert_eq!(added, LabelId::new(4));
+    library
+        .remove_label(&added, &LabelId::new(1))
+        .expect("remove added");
+    let (next, _) = library.add_label("次").expect("add next");
+    assert_eq!(next, LabelId::new(5));
+    library
+        .remove_label(&next, &LabelId::new(1))
+        .expect("remove next");
+    drop(library);
+
+    let reopened = Library::open(&temp.path().join("data")).expect("reopen");
+    let (after_reopen, _) = reopened.add_label("再").expect("add after reopen");
+    assert_eq!(after_reopen, LabelId::new(6));
+}
+
+#[test]
+fn damaged_labels_are_kept_and_rebuilt_from_readable_sessions() {
+    let (_temp, library) = open_temp();
+    let two = library
+        .create(sample_session("two", LabelId::new(2)))
+        .expect("create two");
+    let four = library
+        .create(sample_session("four", LabelId::new(4)))
+        .expect("create four");
+    let seven = library
+        .create(sample_session("seven", LabelId::new(7)))
+        .expect("create seven");
+    let bad_id = SessionId::parse("ffffffffffffffffffffffffffffffff").expect("id");
+    let bad_dir = library.root().join("records").join(bad_id.as_str());
+    fs::create_dir_all(&bad_dir).expect("bad dir");
+    fs::write(bad_dir.join("record"), b"not a session").expect("bad session");
+    let damaged = b"labels damaged \xff".to_vec();
+    let labels_path = library.root().join("labels");
+    fs::write(&labels_path, &damaged).expect("damage labels");
+
+    let listing = library.list().expect("list does not hide sessions");
+    assert!(listing.labels_rebuilt);
+    let names: Vec<(u64, &str)> = listing
+        .labels
+        .entries()
+        .iter()
+        .map(|label| (label.id.value(), label.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (1, "未着手"),
+            (2, "修正中"),
+            (3, "仕上げ済み"),
+            (4, "ラベル 4"),
+            (7, "ラベル 7"),
+        ]
+    );
+    assert_eq!(listing.sessions.len(), 3);
+    assert!(
+        listing
+            .unreadable
+            .iter()
+            .any(|item| item.folder == bad_id.as_str())
+    );
+    for (id, expected) in [(&two, 2), (&four, 4), (&seven, 7)] {
+        let item = listing
+            .sessions
+            .iter()
+            .find(|item| item.id == *id)
+            .expect("session listed");
+        assert_eq!(item.session.label, LabelId::new(expected));
+    }
+    let kept = damaged_label_files(library.root());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).expect("kept damaged"), damaged);
+    assert_eq!(library.labels().expect("labels now valid"), listing.labels);
+
+    assert_eq!(
+        library.load(&four).expect("load after rebuild").label,
+        LabelId::new(4)
+    );
+    let updated = library
+        .update(&two, |session| session.name = "updated".to_owned())
+        .expect("update after rebuild");
+    assert_eq!(updated.name, "updated");
+    assert_eq!(updated.label, LabelId::new(2));
+    let moved = library
+        .move_label(&LabelId::new(7), 0)
+        .expect("move after rebuild");
+    assert_eq!(moved.entries()[0].id, LabelId::new(7));
+    let renamed = library
+        .rename_label(&LabelId::new(4), "四")
+        .expect("rename after rebuild");
+    assert_eq!(renamed.name_of(&LabelId::new(4)), "四");
+    let (added, labels) = library.add_label("追加").expect("add after rebuild");
+    assert_eq!(added, LabelId::new(8));
+    assert_eq!(labels.name_of(&added), "追加");
+    let labels = library
+        .remove_label(&added, &LabelId::new(1))
+        .expect("remove after rebuild");
+    assert!(!labels.contains(&added));
+
+    let second = b"second damage".to_vec();
+    fs::write(&labels_path, &second).expect("damage labels again");
+    let second_listing = library.list().expect("list after second damage");
+    assert!(second_listing.labels_rebuilt);
+    let kept = damaged_label_files(library.root());
+    assert_eq!(kept.len(), 2);
+    let kept_bytes: Vec<Vec<u8>> = kept
+        .iter()
+        .map(|path| fs::read(path).expect("kept damaged labels"))
+        .collect();
+    assert!(kept_bytes.contains(&damaged));
+    assert!(kept_bytes.contains(&second));
+    let ids: Vec<u64> = second_listing
+        .labels
+        .entries()
+        .iter()
+        .map(|label| label.id.value())
+        .collect();
+    assert_eq!(ids, [1, 2, 3, 4, 7]);
+}
+
+#[test]
+fn each_entry_point_recovers_damaged_labels() {
+    for entry in ["list", "load", "update", "labels", "rename"] {
+        let (_temp, library) = open_temp();
+        let id = library
+            .create(sample_session("entry", LabelId::new(2)))
+            .expect("create");
+        let labels_path = library.root().join("labels");
+        fs::write(&labels_path, b"damaged labels").expect("damage labels");
+        match entry {
+            "list" => {
+                let listing = library.list().expect("list recovers");
+                assert!(listing.labels_rebuilt);
+                assert_eq!(listing.sessions[0].session.label, LabelId::new(2));
+            }
+            "load" => {
+                assert_eq!(
+                    library.load(&id).expect("load recovers").label,
+                    LabelId::new(2)
+                );
+            }
+            "update" => {
+                let updated = library
+                    .update(&id, |session| session.edited = 99)
+                    .expect("update recovers");
+                assert_eq!(updated.label, LabelId::new(2));
+            }
+            "labels" => {
+                let labels = library.labels().expect("labels recovers");
+                assert!(labels.contains(&LabelId::new(2)));
+            }
+            _ => {
+                let labels = library
+                    .rename_label(&LabelId::new(2), "変更")
+                    .expect("rename recovers");
+                assert_eq!(labels.name_of(&LabelId::new(2)), "変更");
+            }
+        }
+        let text = fs::read_to_string(&labels_path).expect("rebuilt labels file");
+        assert!(Labels::decode(&text).is_ok(), "{entry}");
+        assert_eq!(damaged_label_files(library.root()).len(), 1, "{entry}");
+    }
+}
+
+#[test]
+fn the_queue_file_saves_reads_and_replaces_the_whole_order() {
+    let (temp, library) = open_temp();
+    assert_eq!(library.queue(), QueueRead::Missing);
+    let one = library
+        .create(sample_session("one", LabelId::new(1)))
+        .expect("create one");
+    let two = library
+        .create(sample_session("two", LabelId::new(1)))
+        .expect("create two");
+    let three = library
+        .create(sample_session("three", LabelId::new(1)))
+        .expect("create three");
+    library
+        .save_queue(&[two.clone(), one.clone(), three.clone()])
+        .expect("save queue");
+    assert_eq!(
+        library.queue(),
+        QueueRead::Order(vec![two.clone(), one.clone(), three.clone()])
+    );
+    let queue_path = library.root().join("queue");
+    let saved = fs::read_to_string(&queue_path).expect("queue text");
+    assert_eq!(
+        umayado_ui_model::session::decode_queue(&saved).expect("queue decodes"),
+        vec![two.clone(), one.clone(), three.clone()]
+    );
+    library
+        .save_queue(&[three.clone(), two.clone()])
+        .expect("replace queue");
+    assert_eq!(
+        library.queue(),
+        QueueRead::Order(vec![three.clone(), two.clone()])
+    );
+    library.save_queue(&[]).expect("save empty queue");
+    assert_eq!(library.queue(), QueueRead::Order(Vec::new()));
+    let leftover = library.root().join("queue.tmp");
+    fs::write(&leftover, b"leftover queue temp").expect("leftover queue temp");
+    library
+        .save_queue(std::slice::from_ref(&one))
+        .expect("replace leftover");
+    assert!(!leftover.exists());
+    assert_eq!(library.queue(), QueueRead::Order(vec![one.clone()]));
+    drop(library);
+    let reopened = Library::open(&temp.path().join("data")).expect("reopen");
+    assert_eq!(reopened.queue(), QueueRead::Order(vec![one]));
+}
+
+#[test]
+fn a_damaged_or_unreadable_queue_is_kept_and_reported() {
+    let (_temp, library) = open_temp();
+    let queue_path = library.root().join("queue");
+    let first = b"damaged queue \xff".to_vec();
+    fs::write(&queue_path, &first).expect("damage queue");
+    assert_eq!(library.queue(), QueueRead::Unreadable);
+    let kept = damaged_queue_files(library.root());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).expect("kept damaged queue"), first);
+    assert!(!queue_path.exists(), "damaged queue stayed in place");
+    assert_eq!(library.queue(), QueueRead::Missing);
+
+    let second = b"newer queue version".to_vec();
+    fs::write(&queue_path, &second).expect("damage queue again");
+    assert_eq!(library.queue(), QueueRead::Unreadable);
+    let kept = damaged_queue_files(library.root());
+    assert_eq!(kept.len(), 2);
+    let kept_bytes: Vec<Vec<u8>> = kept
+        .iter()
+        .map(|path| fs::read(path).expect("kept damaged queue"))
+        .collect();
+    assert!(kept_bytes.contains(&first));
+    assert!(kept_bytes.contains(&second));
+
+    let blocker = library.root().join("queue");
+    fs::create_dir(&blocker).expect("directory blocks queue");
+    assert_eq!(library.queue(), QueueRead::Unreadable);
+    assert!(blocker.is_dir());
+    assert!(library.save_queue(&[]).is_err());
+    assert!(blocker.is_dir());
+}
+
+#[test]
+fn writes_replace_a_leftover_temporary_file() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("temp", LabelId::new(1)))
+        .expect("create");
+    let dir = library.root().join("records").join(id.as_str());
+    let session_temp = dir.join("record.tmp");
+    fs::write(&session_temp, b"leftover session temp").expect("leftover session temp");
+    let updated = library
+        .update(&id, |session| session.edited = 42)
+        .expect("update replaces temp");
+    assert_eq!(updated.edited, 42);
+    assert!(!session_temp.exists());
+    assert!(temp_files(&dir).is_empty());
+
+    let labels_temp = library.root().join("labels.tmp");
+    fs::write(&labels_temp, b"leftover labels temp").expect("leftover labels temp");
+    library.add_label("追加").expect("add replaces temp");
+    assert!(!labels_temp.exists());
+    assert!(temp_files(library.root()).is_empty());
+}
+
+#[test]
+fn delete_refuses_while_the_journal_is_locked_and_leaves_the_session_usable() {
+    let (temp, library) = open_temp();
+    let media = temp.path().join("audio.wav");
+    let output = temp.path().join("output.txt");
+    fs::write(&media, b"audio bytes").expect("media");
+    fs::write(&output, b"transcript bytes").expect("output");
+    let mut session = sample_session("busy", LabelId::new(1));
+    session.recording = media.to_string_lossy().into_owned();
+    session.output = output.to_string_lossy().into_owned();
+    let id = library.create(session).expect("create");
+    let other = library
+        .create(sample_session("other", LabelId::new(1)))
+        .expect("create other");
+
+    let journal_path = library.journal_path(&id);
+    fs::write(&journal_path, b"journal").expect("journal");
+    let journal = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&journal_path)
+        .expect("open journal");
+    fs2::FileExt::lock_exclusive(&journal).expect("lock journal");
+
+    assert!(matches!(
+        library.delete(&id),
+        Err(LibraryError::JournalBusy)
+    ));
+    assert_eq!(
+        library.load(&id).expect("session still usable").name,
+        "busy"
+    );
+    assert_eq!(library.list().expect("list").sessions.len(), 2);
+
+    fs2::FileExt::unlock(&journal).expect("unlock journal");
+    drop(journal);
+    library.delete(&id).expect("delete after unlock");
+    assert!(!library.root().join("records").join(id.as_str()).exists());
+    assert_eq!(fs::read(&media).expect("media intact"), b"audio bytes");
+    assert_eq!(
+        fs::read(&output).expect("output intact"),
+        b"transcript bytes"
+    );
+    assert_eq!(library.load(&other).expect("other intact").name, "other");
+    assert_eq!(library.list().expect("list").sessions.len(), 1);
+    library.delete(&id).expect("delete is idempotent");
+    assert!(matches!(library.load(&id), Err(LibraryError::NotFound(_))));
+}
+
+#[test]
+fn delete_rejects_a_non_folder_at_the_session_path() {
+    let (_temp, library) = open_temp();
+    let id = SessionId::parse("0123456789abcdef0123456789abcdef").expect("id");
+    let path = library.root().join("records").join(id.as_str());
+    fs::write(&path, b"not a folder").expect("file");
+    assert!(matches!(library.delete(&id), Err(LibraryError::UnsafePath)));
+    assert!(path.exists());
+}
+
+#[test]
+fn open_removes_leftover_tombstones_and_list_ignores_them() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let id = library
+        .create(sample_session("kept", LabelId::new(1)))
+        .expect("create");
+    let leftover = root
+        .join("records")
+        .join(format!(".deleting-{}-0-0", id.as_str()));
+    fs::create_dir_all(leftover.join("nested")).expect("leftover");
+    fs::write(leftover.join("nested").join("file"), b"left").expect("leftover file");
+    assert_eq!(library.list().expect("list").sessions.len(), 1);
+    assert!(library.list().expect("list").unreadable.is_empty());
+    drop(library);
+
+    let reopened = Library::open(&root).expect("reopen");
+    assert!(!leftover.exists());
+    assert_eq!(reopened.list().expect("list").sessions.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_is_done_once_renamed_even_when_removal_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let id = library
+        .create(sample_session("locked", LabelId::new(1)))
+        .expect("create");
+    let dir = root.join("records").join(id.as_str());
+    let nested = dir.join("nested");
+    fs::create_dir(&nested).expect("nested");
+    fs::write(nested.join("file"), b"held").expect("nested file");
+    let mut permissions = fs::metadata(&nested).expect("meta").permissions();
+    permissions.set_mode(0o500);
+    fs::set_permissions(&nested, permissions).expect("lock nested");
+
+    library.delete(&id).expect("delete returns after rename");
+    assert!(!dir.exists());
+    let mut leftovers: Vec<PathBuf> = fs::read_dir(root.join("records"))
+        .expect("sessions root")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".deleting-"))
+        })
+        .collect();
+    for leftover in &leftovers {
+        let nested = leftover.join("nested");
+        if nested.exists() {
+            let mut permissions = fs::metadata(&nested).expect("meta").permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(&nested, permissions).expect("unlock nested");
+        }
+    }
+    let reopened = Library::open(&root).expect("reopen");
+    for leftover in leftovers.drain(..) {
+        assert!(!leftover.exists());
+    }
+    assert!(reopened.list().expect("list").sessions.is_empty());
+}
+
+#[test]
+fn open_survives_a_leftover_it_cannot_remove_and_retries() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    library
+        .create(sample_session("kept", LabelId::new(1)))
+        .expect("create kept");
+    let leftover = root.join("records").join(".deleting-leftover-held");
+    let nested = leftover.join("nested");
+    fs::create_dir_all(&nested).expect("leftover");
+    let held_path = nested.join("held");
+    fs::write(&held_path, b"held").expect("held file");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let held = options.open(&held_path).expect("open held file");
+    drop(library);
+
+    let reopened = Library::open(&root).expect("open with held leftover");
+    let listing = reopened.list().expect("list with held leftover");
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(listing.unreadable.is_empty());
+    #[cfg(windows)]
+    assert!(leftover.exists());
+    #[cfg(not(windows))]
+    assert!(!leftover.exists());
+    drop(held);
+
+    let reopened_again = Library::open(&root).expect("open after release");
+    assert!(!leftover.exists());
+    assert_eq!(
+        reopened_again
+            .list()
+            .expect("list after release")
+            .sessions
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn list_500_sessions_within_the_budget() {
+    let (_temp, library) = open_temp();
+    for index in 0..500 {
+        let mut session = sample_session(&format!("session-{index:03}"), LabelId::new(1));
+        session.created = index;
+        library.create(session).expect("create session");
+    }
+    let mut times = Vec::new();
+    let mut listing = None;
+    for _ in 0..5 {
+        let started = Instant::now();
+        listing = Some(library.list().expect("list"));
+        times.push(started.elapsed());
+    }
+    let listing = listing.expect("listed");
+    assert_eq!(listing.sessions.len(), 500);
+    assert!(listing.unreadable.is_empty());
+    eprintln!(
+        "listing 500 sessions took {:?} ms",
+        times
+            .iter()
+            .map(|time| time.as_secs_f64() * 1000.0)
+            .collect::<Vec<_>>()
+    );
+    times.sort();
+    let elapsed = times[times.len() / 2];
+    if !cfg!(debug_assertions) {
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "listing 500 sessions took {:?}",
+            elapsed
+        );
+    }
+}
+
+#[test]
+fn child_helper() {
+    let Ok(mode) = std::env::var(CHILD_MODE) else {
+        return;
+    };
+    match mode.as_str() {
+        "update" => child_update(),
+        "field" => child_field(&env_text(CHILD_SIDE)),
+        "labels" => child_labels(&env_text(CHILD_SIDE)),
+        "root" => child_root(),
+        "create_blocked" => child_create_blocked(),
+        other => assert_eq!(other, "update", "unknown child mode"),
+    }
+}
+
+fn child_root() {
+    let ack = env_path(CHILD_ACK);
+    let text = match crate::default_data_root() {
+        Ok(path) => format!("ok:{}", path.display()),
+        Err(LibraryError::MissingDataRoot) => "missing".to_owned(),
+        Err(error) => format!("err:{error}"),
+    };
+    fs::write(ack, text).expect("write root ack");
+}
+
+fn child_create_blocked() {
+    let root = env_path(CHILD_ROOT);
+    let ack = env_path(CHILD_ACK);
+    let result = Library::open(&root).and_then(|library| {
+        let records = library.root().join("records");
+        fs::remove_dir_all(&records)?;
+        fs::write(&records, b"blocked")?;
+        library.create(sample_session("blocked", LabelId::new(1)))
+    });
+    let text = match result {
+        Ok(_) => "ok".to_owned(),
+        Err(error) => format!("err:{error}"),
+    };
+    fs::write(ack, text).expect("write create ack");
+}
+
+fn child_update() {
+    let root = env_path(CHILD_ROOT);
+    let id = SessionId::parse(&env_text(CHILD_ID)).expect("id");
+    let ack = env_path(CHILD_ACK);
+    let library = Library::open(&root).expect("open");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ack)
+        .expect("ack file");
+    loop {
+        let mut acked = 0_u64;
+        library
+            .update(&id, |session| {
+                let next = session
+                    .last_viewed_row
+                    .map_or(1, |row| row.region.saturating_add(1));
+                session.last_viewed_row = Some(RowKey {
+                    region: next,
+                    line: 0,
+                });
+                session.edited = session.edited.saturating_add(1);
+                acked = u64::try_from(next).unwrap_or(u64::MAX);
+            })
+            .expect("update");
+        writeln!(file, "{acked}").expect("write ack");
+        file.flush().expect("flush ack");
+    }
+}
+
+fn child_field(side: &str) {
+    let root = env_path(CHILD_ROOT);
+    let id = SessionId::parse(&env_text(CHILD_ID)).expect("id");
+    let ready = env_path(CHILD_READY);
+    let go = env_path(CHILD_GO);
+    let done = env_path(CHILD_DONE);
+    let library = Library::open(&root).expect("open");
+    fs::write(&ready, b"ready").expect("ready");
+    wait_for_path(&go, Duration::from_secs(5));
+    for step in 1..=80_u64 {
+        if side == "a" {
+            library
+                .update(&id, |session| {
+                    session.edited = step;
+                    session.name = format!("A-{step}");
+                })
+                .expect("field a");
+        } else {
+            library
+                .update(&id, |session| {
+                    session.length = Some(SamplePos::new(step));
+                    session.archived = step & 1 == 0;
+                })
+                .expect("field b");
+        }
+    }
+    fs::write(&done, b"done").expect("done");
+}
+
+fn child_labels(side: &str) {
+    let root = env_path(CHILD_ROOT);
+    let ready = env_path(CHILD_READY);
+    let go = env_path(CHILD_GO);
+    let done = env_path(CHILD_DONE);
+    let library = Library::open(&root).expect("open");
+    fs::write(&ready, b"ready").expect("ready");
+    wait_for_path(&go, Duration::from_secs(5));
+    for step in 1..=20_u64 {
+        library
+            .add_label(&format!("{side}-{step}"))
+            .expect("add label");
+    }
+    fs::write(&done, b"done").expect("done");
+}
+
+fn spawn_child(mode: &str, side: Option<&str>, env: &[(&str, String)]) -> std::process::Child {
+    let mut command = Command::new(std::env::current_exe().expect("current exe"));
+    command
+        .args(["tests::child_helper", "--exact", "--nocapture"])
+        .env(CHILD_MODE, mode)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(side) = side {
+        command.env(CHILD_SIDE, side);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.spawn().expect("spawn child")
+}
+
+#[test]
+fn two_processes_update_different_fields_without_loss() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let mut session = sample_session("shared", LabelId::new(1));
+    session.name = "start".to_owned();
+    session.edited = 0;
+    session.length = None;
+    session.archived = false;
+    session.last_viewed_row = None;
+    let id = library.create(session).expect("create");
+    let go = temp.path().join("go");
+    let ready_a = temp.path().join("ready-a");
+    let ready_b = temp.path().join("ready-b");
+    let done_a = temp.path().join("done-a");
+    let done_b = temp.path().join("done-b");
+    let common = [
+        (CHILD_ROOT, root.to_string_lossy().into_owned()),
+        (CHILD_ID, id.to_string()),
+        (CHILD_GO, go.to_string_lossy().into_owned()),
+    ];
+    let env_a: Vec<(&str, String)> = common
+        .iter()
+        .cloned()
+        .chain([
+            (CHILD_READY, ready_a.to_string_lossy().into_owned()),
+            (CHILD_DONE, done_a.to_string_lossy().into_owned()),
+        ])
+        .collect();
+    let env_b: Vec<(&str, String)> = common
+        .iter()
+        .cloned()
+        .chain([
+            (CHILD_READY, ready_b.to_string_lossy().into_owned()),
+            (CHILD_DONE, done_b.to_string_lossy().into_owned()),
+        ])
+        .collect();
+    let mut child_a = spawn_child("field", Some("a"), &env_a);
+    let mut child_b = spawn_child("field", Some("b"), &env_b);
+    wait_for_path(&ready_a, Duration::from_secs(5));
+    wait_for_path(&ready_b, Duration::from_secs(5));
+    fs::write(&go, b"go").expect("go");
+    assert!(child_a.wait().expect("wait a").success());
+    assert!(child_b.wait().expect("wait b").success());
+    wait_for_path(&done_a, Duration::from_secs(5));
+    wait_for_path(&done_b, Duration::from_secs(5));
+
+    let stored = library.load(&id).expect("load");
+    assert_eq!(stored.edited, 80);
+    assert_eq!(stored.name, "A-80");
+    assert_eq!(stored.length, Some(SamplePos::new(80)));
+    assert!(stored.archived);
+}
+
+#[test]
+fn two_processes_adding_labels_without_loss() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let _library = Library::open(&root).expect("open");
+    let go = temp.path().join("go");
+    let ready_a = temp.path().join("ready-a");
+    let ready_b = temp.path().join("ready-b");
+    let done_a = temp.path().join("done-a");
+    let done_b = temp.path().join("done-b");
+    let common = [
+        (CHILD_ROOT, root.to_string_lossy().into_owned()),
+        (CHILD_GO, go.to_string_lossy().into_owned()),
+    ];
+    let env_a: Vec<(&str, String)> = common
+        .iter()
+        .cloned()
+        .chain([
+            (CHILD_READY, ready_a.to_string_lossy().into_owned()),
+            (CHILD_DONE, done_a.to_string_lossy().into_owned()),
+        ])
+        .collect();
+    let env_b: Vec<(&str, String)> = common
+        .iter()
+        .cloned()
+        .chain([
+            (CHILD_READY, ready_b.to_string_lossy().into_owned()),
+            (CHILD_DONE, done_b.to_string_lossy().into_owned()),
+        ])
+        .collect();
+    let mut child_a = spawn_child("labels", Some("A"), &env_a);
+    let mut child_b = spawn_child("labels", Some("B"), &env_b);
+    wait_for_path(&ready_a, Duration::from_secs(5));
+    wait_for_path(&ready_b, Duration::from_secs(5));
+    fs::write(&go, b"go").expect("go");
+    assert!(child_a.wait().expect("wait a").success());
+    assert!(child_b.wait().expect("wait b").success());
+    wait_for_path(&done_a, Duration::from_secs(5));
+    wait_for_path(&done_b, Duration::from_secs(5));
+
+    let library = Library::open(&root).expect("reopen");
+    let labels = library.labels().expect("labels");
+    assert_eq!(labels.len(), 43);
+    let names: std::collections::BTreeSet<String> = labels
+        .entries()
+        .iter()
+        .map(|label| label.name.clone())
+        .collect();
+    for step in 1..=20 {
+        assert!(names.contains(&format!("A-{step}")));
+        assert!(names.contains(&format!("B-{step}")));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for label in labels.entries() {
+        assert!(ids.insert(label.id), "duplicate label id");
+    }
+}
+
+#[test]
+fn killed_child_keeps_every_acknowledged_update() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let mut session = sample_session("killed", LabelId::new(1));
+    session.edited = 0;
+    session.last_viewed_row = None;
+    session.status = SessionStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    };
+    let id = library.create(session).expect("create");
+    let ack = temp.path().join("acks");
+    let mut seed = 0x5eed_1234_u64;
+
+    for trial in 0..200 {
+        let _ = fs::remove_file(&ack);
+        let env = vec![
+            (CHILD_ROOT, root.to_string_lossy().into_owned()),
+            (CHILD_ID, id.to_string()),
+            (CHILD_ACK, ack.to_string_lossy().into_owned()),
+        ];
+        let mut child = spawn_child("update", None, &env);
+        wait_for_path_with_text(&ack, Duration::from_secs(5));
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        std::thread::sleep(Duration::from_millis(seed % 4));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let text = fs::read_to_string(&ack).unwrap_or_default();
+        let last_ack = text
+            .split_inclusive('\n')
+            .filter_map(|line| line.strip_suffix('\n'))
+            .filter_map(|line| line.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        let stored = library.load(&id).expect("stored session decodes");
+        assert!(last_ack > 0, "trial {trial}: no update was acknowledged");
+        let stored_region = stored
+            .last_viewed_row
+            .map_or(0, |row| u64::try_from(row.region).unwrap_or(u64::MAX));
+        assert!(
+            stored_region >= last_ack,
+            "trial {trial}: acked {last_ack} but stored {stored_region}"
+        );
+        assert_eq!(
+            stored.edited, stored_region,
+            "trial {trial}: fields were not updated together"
+        );
+        let session_dir = root.join("records").join(id.as_str());
+        assert!(
+            temp_files(&session_dir).len() <= 1,
+            "trial {trial}: more than one temporary file in the session folder"
+        );
+        assert!(
+            temp_files(&root).len() <= 1,
+            "trial {trial}: more than one temporary file in the data root"
+        );
+    }
+}
+
+#[test]
+fn labels_io_error_still_lists_sessions_and_preserves_their_labels() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("kept", LabelId::new(2)))
+        .expect("create");
+    let labels_path = library.root().join("labels");
+    fs::create_dir(&labels_path).expect("directory blocks labels");
+
+    let listing = library.list().expect("list with unreadable labels");
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].session.label, LabelId::new(2));
+    assert_eq!(
+        library
+            .load(&id)
+            .expect("load with unreadable labels")
+            .label,
+        LabelId::new(2)
+    );
+    let updated = library
+        .update(&id, |session| session.name = "changed".to_owned())
+        .expect("update with unreadable labels");
+    assert_eq!(updated.name, "changed");
+    assert_eq!(updated.label, LabelId::new(2));
+    let raw = raw_session(&library, &id);
+    assert_eq!(raw.name, "changed");
+    assert_eq!(raw.label, LabelId::new(2));
+    library
+        .create(sample_session("new", LabelId::new(1)))
+        .expect("create with unreadable labels");
+    assert!(matches!(
+        library.remove_label(&LabelId::new(2), &LabelId::new(1)),
+        Err(LibraryError::Io(_))
+    ));
+    assert!(damaged_label_files(library.root()).is_empty());
+    assert!(labels_path.is_dir());
+
+    fs::remove_dir(&labels_path).expect("remove blocker");
+    let listing = library.list().expect("list after removing blocker");
+    assert!(!listing.labels_rebuilt);
+    assert_eq!(listing.sessions.len(), 2);
+    assert_eq!(
+        library.load(&id).expect("load after").label,
+        LabelId::new(2)
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn labels_held_by_another_process_do_not_hide_sessions_and_return_afterwards() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_temp, library) = open_temp();
+    let (added, labels) = library.add_label("確認中").expect("add label");
+    let id = library
+        .create(sample_session("kept", added))
+        .expect("create session");
+    let labels_path = library.root().join("labels");
+    let before = fs::read(&labels_path).expect("labels before");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&labels_path)
+        .expect("hold labels");
+    let listing = library.list().expect("list while labels are held");
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].session.label, added);
+    let updated = library
+        .update(&id, |session| session.name = "changed".to_owned())
+        .expect("update while labels are held");
+    assert_eq!(updated.name, "changed");
+    assert_eq!(raw_session(&library, &id).label, added);
+    library
+        .create(sample_session("new", LabelId::new(1)))
+        .expect("create while labels are held");
+    drop(held);
+
+    let listing = library.list().expect("list after labels are released");
+    assert_eq!(listing.sessions.len(), 2);
+    assert_eq!(listing.labels, labels);
+    assert_eq!(listing.labels.name_of(&added), "確認中");
+    assert_eq!(fs::read(&labels_path).expect("labels unchanged"), before);
+}
+
+#[test]
+#[cfg(windows)]
+fn damaged_read_only_labels_are_not_overwritten_and_sessions_stay_visible() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("kept", LabelId::new(1)))
+        .expect("create");
+    let session_path = library
+        .root()
+        .join("records")
+        .join(id.as_str())
+        .join("record");
+    let before_session = fs::read(&session_path).expect("session before");
+    let labels = library.root().join("labels");
+    fs::write(&labels, [0xff]).expect("damage labels");
+    let permissions = fs::metadata(&labels)
+        .expect("labels metadata")
+        .permissions();
+    let mut read_only = permissions.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&labels, read_only).expect("make labels read only");
+
+    let result = library.list();
+    let after_labels = fs::read(&labels).expect("labels after");
+    fs::set_permissions(&labels, permissions).expect("restore labels permissions");
+    assert_eq!(after_labels, [0xff]);
+    assert_eq!(
+        fs::read(&session_path).expect("session after"),
+        before_session
+    );
+    let listing = result.expect("list with damaged read-only labels");
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(!listing.labels_rebuilt);
+    assert_eq!(listing.sessions[0].session.label, LabelId::new(1));
+    let updated = library
+        .update(&id, |session| session.name = "changed".to_owned())
+        .expect("update with damaged read-only labels");
+    assert_eq!(updated.name, "changed");
+    assert_eq!(raw_session(&library, &id).label, LabelId::new(1));
+    library
+        .create(sample_session("new", LabelId::new(1)))
+        .expect("create with damaged read-only labels");
+}
+
+#[test]
+fn deleting_the_first_label_moves_sessions_with_unknown_labels_to_the_chosen_target() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("orphan", LabelId::new(999)))
+        .expect("create");
+    assert_eq!(
+        library.list().expect("list before").sessions[0]
+            .session
+            .label,
+        LabelId::new(1)
+    );
+    library
+        .remove_label(&LabelId::new(1), &LabelId::new(3))
+        .expect("remove first label");
+    assert_eq!(raw_session(&library, &id).label, LabelId::new(3));
+    assert_eq!(
+        library.load(&id).expect("load after").label,
+        LabelId::new(3)
+    );
+    assert_eq!(
+        library.list().expect("list after").sessions[0]
+            .session
+            .label,
+        LabelId::new(3)
+    );
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create fixture copy");
+    for entry in fs::read_dir(from).expect("read fixture source") {
+        let entry = entry.expect("fixture entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("fixture entry type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("copy fixture file");
+        }
+    }
+}
+
+#[test]
+fn a_library_written_by_the_shipped_app_lists_and_opens_the_same_sessions() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("shipped-library");
+    let temp = tempfile::tempdir().expect("temp dir");
+    copy_tree(&fixture, temp.path());
+    let library = Library::open(temp.path()).expect("open fixture");
+    let listing = library.list().expect("list fixture");
+    assert!(listing.unreadable.is_empty());
+    assert_eq!(listing.sessions.len(), 4);
+    assert_eq!(listing.labels.entries().len(), 5);
+    assert_eq!(listing.labels.name_of(&LabelId::new(4)), "顧客");
+    assert_eq!(listing.labels.name_of(&LabelId::new(5)), "復習");
+
+    let mut sessions = listing.sessions.clone();
+    sessions.sort_by(|left, right| left.session.name.cmp(&right.session.name));
+    let names: Vec<&str> = sessions
+        .iter()
+        .map(|stored| stored.session.name.as_str())
+        .collect();
+    assert_eq!(names, ["会議A", "会議B", "会議C", "会議D"]);
+
+    let done = &sessions[0].session;
+    assert_eq!(done.label, LabelId::new(4));
+    assert!(!done.archived);
+    assert_eq!(
+        done.status,
+        SessionStatus::Done {
+            lines: 3,
+            length: SamplePos::new(192_000),
+            skipped: Some(SkippedAudio {
+                count: 1,
+                first_at: SamplePos::new(400),
+            }),
+        }
+    );
+    assert_eq!(done.last_viewed_row, Some(RowKey { region: 2, line: 3 }));
+    assert_eq!(done.last_top_row, Some(RowKey { region: 1, line: 1 }));
+
+    let interrupted = &sessions[1].session;
+    assert_eq!(interrupted.label, LabelId::new(5));
+    assert!(!interrupted.archived);
+    assert_eq!(
+        interrupted.status,
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(80_000),
+            settled: SamplePos::new(64_000),
+        }
+    );
+    assert_eq!(
+        interrupted.last_viewed_row,
+        Some(RowKey { region: 1, line: 2 })
+    );
+    assert_eq!(interrupted.last_top_row, None);
+
+    let failed = &sessions[2].session;
+    assert_eq!(failed.label, LabelId::new(2));
+    assert!(!failed.archived);
+    assert_eq!(
+        failed.status,
+        SessionStatus::Failed {
+            failure: Failure::Refused("モデルのファイルが見つかりません".to_owned()),
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::new(16_000),
+        }
+    );
+    assert_eq!(failed.last_viewed_row, None);
+    assert_eq!(failed.last_top_row, Some(RowKey { region: 0, line: 1 }));
+
+    let archived = &sessions[3].session;
+    assert_eq!(archived.label, LabelId::new(4));
+    assert!(archived.archived);
+    assert_eq!(
+        archived.status,
+        SessionStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }
+    );
+    assert_eq!(
+        archived.last_viewed_row,
+        Some(RowKey { region: 0, line: 0 })
+    );
+    assert_eq!(archived.last_top_row, Some(RowKey { region: 0, line: 0 }));
+
+    for stored in &listing.sessions {
+        assert_eq!(stored.session.threads, None);
+        assert!(!stored.session.unseen);
+        assert_eq!(
+            library.load(&stored.id).expect("open fixture"),
+            stored.session
+        );
+    }
+    assert_eq!(library.queue(), QueueRead::Missing);
+}
+
+fn storage_config() -> proptest::test_runner::Config {
+    proptest::test_runner::Config {
+        cases: 32,
+        failure_persistence: None,
+        ..Default::default()
+    }
+}
+
+fn session_from_bytes(bytes: &[u8]) -> Session {
+    let byte = |index: usize| bytes.get(index).copied().unwrap_or(0);
+    let number = |start: usize| -> u64 {
+        (0..8).fold(0_u64, |value, offset| {
+            (value << 8) | u64::from(byte(start + offset))
+        })
+    };
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    let special = format!("\n\r\t\\\"'=`%😀{text}");
+    let model = |flag: u8, path: &str| {
+        if flag & 1 == 0 {
+            ModelChoice::File(JobPath::from(path.to_owned()))
+        } else {
+            ModelChoice::Managed {
+                folder: JobPath::from(format!("{path}/folder")),
+                selector: format!("sel-{text}"),
+            }
+        }
+    };
+    let failure = if byte(1) & 1 == 0 {
+        Failure::Refused(special.clone())
+    } else {
+        Failure::Crashed {
+            code: (byte(2) & 1 == 0).then(|| i32::from(byte(3)) - 128),
+        }
+    };
+    let status = match byte(0) % 3 {
+        0 => SessionStatus::Interrupted {
+            reached: SamplePos::new(number(4)),
+            settled: SamplePos::new(number(12)),
+        },
+        1 => SessionStatus::Failed {
+            failure,
+            reached: SamplePos::new(number(4)),
+            settled: SamplePos::new(number(12)),
+        },
+        _ => SessionStatus::Done {
+            lines: number(4),
+            length: SamplePos::new(number(12)),
+            skipped: (byte(7) & 1 == 1).then(|| SkippedAudio {
+                count: number(8),
+                first_at: SamplePos::new(number(16)),
+            }),
+        },
+    };
+    let threads = if byte(31) & 1 == 0 {
+        std::num::NonZeroU32::new(u32::from(byte(32)) + 1)
+    } else {
+        None
+    };
+    Session {
+        name: special.clone(),
+        recording: format!("/missing/{text}"),
+        output: format!("/missing/{text}"),
+        models: ModelSelection {
+            asr: model(byte(24), "/m/asr"),
+            vad: model(byte(25), "/m/vad"),
+            diarization: (byte(26) & 1 == 0).then(|| model(byte(27), "/m/diar")),
+        },
+        model_ids: RunModels {
+            asr: special.clone(),
+            vad: text.clone(),
+            diarization: (byte(28) & 1 == 1).then(|| special.clone()),
+        },
+        created: number(33),
+        edited: number(41),
+        length: (byte(49) & 1 == 0).then(|| SamplePos::new(number(50))),
+        label: LabelId::new(1 + u64::from(byte(58) % 3)),
+        archived: byte(59) & 1 == 1,
+        threads,
+        unseen: byte(60) & 1 == 1,
+        last_viewed_row: (byte(61) & 1 == 0).then(|| RowKey {
+            region: usize::from(byte(62)),
+            line: usize::from(byte(63)),
+        }),
+        last_top_row: (byte(7) & 1 == 1).then(|| RowKey {
+            region: usize::from(byte(5)),
+            line: usize::from(byte(6)),
+        }),
+        status,
+    }
+}
+
+proptest! {
+    #![proptest_config(storage_config())]
+
+    #[test]
+    fn any_saved_session_loads_back_unchanged(
+        first_bytes in proptest::collection::vec(any::<u8>(), 0..64),
+        second_bytes in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let first = session_from_bytes(&first_bytes);
+        let second = session_from_bytes(&second_bytes);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let library = Library::open(&temp.path().join("data")).expect("open library");
+        let created = library.create(first.clone()).expect("create session");
+        prop_assert_eq!(library.load(&created).expect("load created"), first);
+        let updated = library
+            .update(&created, |session| *session = second.clone())
+            .expect("update session");
+        prop_assert_eq!(&updated, &second);
+        prop_assert_eq!(&library.load(&created).expect("load updated"), &second);
+        let listing = library.list().expect("list sessions");
+        prop_assert_eq!(listing.sessions.len(), 1);
+        prop_assert!(listing.unreadable.is_empty());
+        prop_assert_eq!(&listing.sessions[0].session, &second);
+        prop_assert_eq!(&listing.sessions[0].id, &created);
+    }
+
+    #[test]
+    fn any_bytes_in_the_queue_never_lose_a_session_and_keep_damage(
+        bytes in proptest::collection::vec(any::<u8>(), 0..96),
+    ) {
+        let (_temp, library) = open_temp();
+        let one = library
+            .create(sample_session("one", LabelId::new(1)))
+            .expect("create one");
+        let two = library
+            .create(sample_session("two", LabelId::new(2)))
+            .expect("create two");
+        let before = library.list().expect("list before");
+        let queue_path = library.root().join("queue");
+        fs::write(&queue_path, &bytes).expect("write queue bytes");
+        let read = library.queue();
+        if read == QueueRead::Unreadable {
+            let kept = damaged_queue_files(library.root());
+            prop_assert_eq!(kept.len(), 1);
+            let kept_bytes = fs::read(&kept[0]).expect("kept damaged queue");
+            prop_assert_eq!(kept_bytes.as_slice(), bytes.as_slice());
+            prop_assert!(!queue_path.exists());
+            prop_assert_eq!(library.queue(), QueueRead::Missing);
+        } else {
+            prop_assert!(matches!(read, QueueRead::Order(_)));
+            prop_assert!(damaged_queue_files(library.root()).is_empty());
+        }
+        prop_assert_eq!(library.list().expect("list after"), before);
+        prop_assert_eq!(library.load(&one).expect("load one").name, "one");
+        prop_assert_eq!(library.load(&two).expect("load two").name, "two");
+    }
+
+    #[test]
+    fn any_cut_or_changed_queue_file_is_kept_and_loses_no_session(
+        picks in proptest::collection::vec(0_u8..4, 1..=4),
+        cut_seed in any::<usize>(),
+        flip_seed in any::<usize>(),
+        xor in 1_u8..=255,
+        cut_file in any::<bool>(),
+    ) {
+        let (_temp, library) = open_temp();
+        let ids: Vec<SessionId> = (0..4_u8)
+            .map(|index| {
+                library
+                    .create(sample_session(&format!("saved-{index}"), LabelId::new(1)))
+                    .expect("create session")
+            })
+            .collect();
+        let mut order: Vec<SessionId> = Vec::new();
+        for pick in picks {
+            let id = ids[usize::from(pick % 4)].clone();
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        library.save_queue(&order).expect("save queue");
+        let before = library.list().expect("list before");
+        let queue_path = library.root().join("queue");
+        let original = fs::read(&queue_path).expect("saved queue bytes");
+        let damaged = if cut_file {
+            original[..cut_seed % original.len()].to_vec()
+        } else {
+            let mut changed = original.clone();
+            let at = flip_seed % changed.len();
+            changed[at] ^= xor;
+            changed
+        };
+        fs::write(&queue_path, &damaged).expect("damage queue");
+        match library.queue() {
+            QueueRead::Order(read) => {
+                prop_assert_eq!(read, order);
+                prop_assert!(damaged_queue_files(library.root()).is_empty());
+            }
+            QueueRead::Unreadable => {
+                let kept = damaged_queue_files(library.root());
+                prop_assert_eq!(kept.len(), 1);
+                prop_assert_eq!(fs::read(&kept[0]).expect("kept damaged queue"), damaged);
+                prop_assert!(!queue_path.exists());
+                prop_assert_eq!(library.queue(), QueueRead::Missing);
+            }
+            QueueRead::Missing => prop_assert!(false, "queue disappeared"),
+        }
+        prop_assert_eq!(library.list().expect("list after"), before);
+        for id in &ids {
+            prop_assert!(library.load(id).is_ok());
+        }
+    }
+}
+
+#[test]
+fn library_errors_explain_themselves_and_keep_their_cause() {
+    let id = SessionId::parse("0123456789abcdef0123456789abcdef").expect("id");
+    let cases: Vec<(LibraryError, &str, bool)> = vec![
+        (
+            LibraryError::Io(std::io::Error::other("disk")),
+            "ファイル操作に失敗しました",
+            true,
+        ),
+        (LibraryError::MissingDataRoot, "保存先のフォルダー", false),
+        (
+            LibraryError::NotFound(id),
+            "セッションが見つかりません",
+            false,
+        ),
+        (
+            LibraryError::JournalBusy,
+            "処理中のセッションは削除できません",
+            false,
+        ),
+        (LibraryError::UnsafePath, "パス", false),
+        (
+            LibraryError::SessionId(SessionIdError::Invalid),
+            "セッション ID",
+            true,
+        ),
+        (
+            LibraryError::Session(SessionError::Damaged),
+            "セッションファイル",
+            true,
+        ),
+        (
+            LibraryError::Labels(LabelError::Damaged),
+            "ラベルファイル",
+            true,
+        ),
+    ];
+    for (error, expected, has_source) in cases {
+        let message = error.japanese();
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(error.to_string(), message);
+        assert_eq!(
+            std::error::Error::source(&error).is_some(),
+            has_source,
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn default_data_root_uses_the_override_then_local_app_data() {
+    let temp = tempfile::tempdir().expect("temp");
+    let override_dir = temp.path().join("override");
+    let local_dir = temp.path().join("local");
+    let override_text = override_dir.to_string_lossy().into_owned();
+    let local_text = local_dir.to_string_lossy().into_owned();
+    let expected_override = format!("ok:{}", override_dir.display());
+    let expected_local = format!("ok:{}", local_dir.join("umayado").display());
+    for (index, (override_root, local, expected)) in [
+        (
+            override_text.as_str(),
+            local_text.as_str(),
+            expected_override.as_str(),
+        ),
+        ("", local_text.as_str(), expected_local.as_str()),
+        ("", "", "missing"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ack = temp.path().join(format!("ack-{index}"));
+        let env = [
+            (CHILD_ACK, ack.to_string_lossy().into_owned()),
+            ("UMAYADO_RECORDS", override_root.to_owned()),
+            ("LOCALAPPDATA", local.to_owned()),
+        ];
+        let mut child = spawn_child("root", None, &env);
+        assert!(child.wait().expect("wait root child").success());
+        assert_eq!(
+            fs::read_to_string(&ack).expect("read root child ack"),
+            expected
+        );
+    }
+}
+
+#[cfg(windows)]
+fn link_directory(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+#[cfg(unix)]
+fn link_directory(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[test]
+fn open_leaves_a_session_symlink_alone() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let target = root.join("linked-target");
+    fs::create_dir(&target).expect("target directory");
+    fs::write(target.join("cancel"), b"1").expect("target cancel mark");
+    let id = SessionId::parse("0123456789abcdef0123456789abcdef").expect("id");
+    let link = root.join("records").join(id.as_str());
+    if link_directory(&target, &link).is_err() {
+        return;
+    }
+    drop(library);
+    let reopened = Library::open(&root).expect("reopen");
+    let metadata = fs::symlink_metadata(&link).expect("session symlink kept");
+    assert!(metadata.file_type().is_symlink());
+    assert_eq!(
+        fs::read(target.join("cancel")).expect("target cancel mark kept"),
+        b"1"
+    );
+    assert!(reopened.list().expect("list").sessions.is_empty());
+}
+
+#[test]
+fn open_removes_leftover_tombstone_files_and_directories() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let kept = library
+        .create(sample_session("kept", LabelId::new(1)))
+        .expect("create");
+    let leftover_file = root.join("records").join(".deleting-leftover-file-0");
+    fs::write(&leftover_file, b"file tombstone").expect("file tombstone");
+    drop(library);
+    let reopened = Library::open(&root).expect("reopen");
+    assert!(!leftover_file.exists());
+    assert_eq!(reopened.load(&kept).expect("load kept").name, "kept");
+}
+
+#[test]
+fn a_cancelled_session_leaves_the_list_and_clear_keeps_it() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let clear = library
+        .create(sample_session("clear", LabelId::new(1)))
+        .expect("create clear");
+    library.mark_cancelled(&clear).expect("mark clear");
+    library.clear_cancelled(&clear).expect("clear cancel");
+    library
+        .clear_cancelled(&clear)
+        .expect("clear missing cancel");
+    let cancelled = library
+        .create(sample_session("cancelled", LabelId::new(1)))
+        .expect("create cancelled");
+    library.mark_cancelled(&cancelled).expect("mark cancelled");
+    assert!(
+        !library
+            .list()
+            .expect("list with cancel mark")
+            .sessions
+            .iter()
+            .any(|stored| stored.id == cancelled)
+    );
+    let bad = SessionId::parse("ffffffffffffffffffffffffffffffff").expect("bad id");
+    fs::write(root.join("records").join(bad.as_str()), b"not a folder").expect("bad path");
+    assert!(matches!(
+        library.mark_cancelled(&bad),
+        Err(LibraryError::UnsafePath)
+    ));
+    let missing = SessionId::parse("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").expect("missing id");
+    library
+        .mark_cancelled(&missing)
+        .expect("marking a missing session is harmless");
+    let blocked_clear = library
+        .create(sample_session("blocked-clear", LabelId::new(1)))
+        .expect("create blocked clear");
+    fs::create_dir(
+        root.join("records")
+            .join(blocked_clear.as_str())
+            .join("cancel"),
+    )
+    .expect("block cancel path");
+    assert!(library.clear_cancelled(&blocked_clear).is_err());
+    drop(library);
+    let reopened = Library::open(&root).expect("reopen");
+    assert!(!root.join("records").join(cancelled.as_str()).exists());
+    assert!(
+        !reopened
+            .list()
+            .expect("list after reopen")
+            .sessions
+            .iter()
+            .any(|stored| stored.id == cancelled)
+    );
+    assert_eq!(reopened.load(&clear).expect("clear kept").name, "clear");
+    assert!(matches!(
+        reopened.load(&cancelled),
+        Err(LibraryError::NotFound(_))
+    ));
+    assert!(matches!(
+        reopened.load(&blocked_clear),
+        Err(LibraryError::NotFound(_))
+    ));
+}
+
+#[test]
+fn damaged_labels_recover_only_when_the_sessions_folder_can_be_read() {
+    for blocked in [false, true] {
+        let (_temp, library) = open_temp();
+        let records = library.root().join("records");
+        fs::remove_dir_all(&records).expect("remove records");
+        if blocked {
+            fs::write(&records, b"blocked").expect("block records");
+        }
+        let damaged = b"damaged labels".to_vec();
+        let labels_path = library.root().join("labels");
+        fs::write(&labels_path, &damaged).expect("damage labels");
+        let labels = library.labels().expect("labels");
+        assert_eq!(labels, Labels::default());
+        if blocked {
+            assert!(damaged_label_files(library.root()).is_empty());
+            assert_eq!(fs::read(&labels_path).expect("labels kept"), damaged);
+        } else {
+            assert_eq!(damaged_label_files(library.root()).len(), 1);
+            let text = fs::read_to_string(&labels_path).expect("rebuilt labels");
+            assert!(Labels::decode(&text).is_ok());
+        }
+    }
+}
+
+#[test]
+fn removing_a_label_handles_a_missing_or_blocked_sessions_folder() {
+    for blocked in [false, true] {
+        let (_temp, library) = open_temp();
+        let records = library.root().join("records");
+        fs::remove_dir_all(&records).expect("remove records");
+        if blocked {
+            fs::write(&records, b"blocked").expect("block records");
+        }
+        let result = library.remove_label(&LabelId::new(2), &LabelId::new(1));
+        if blocked {
+            assert!(result.is_err());
+            assert!(library.labels().expect("labels").contains(&LabelId::new(2)));
+        } else {
+            let labels = result.expect("remove with missing sessions folder");
+            assert!(!labels.contains(&LabelId::new(2)));
+            assert!(
+                !library
+                    .labels()
+                    .expect("labels after removal")
+                    .contains(&LabelId::new(2))
+            );
+        }
+    }
+}
+
+#[test]
+fn removing_a_label_reports_a_session_that_cannot_be_locked() {
+    let (_temp, library) = open_temp();
+    let moving = library
+        .create(sample_session("moving", LabelId::new(2)))
+        .expect("create moving");
+    let dir = library.root().join("records").join(moving.as_str());
+    fs::create_dir(dir.join("record.lock")).expect("block session lock");
+    let result = library.remove_label(&LabelId::new(2), &LabelId::new(1));
+    assert!(result.is_err());
+    assert!(library.labels().expect("labels").contains(&LabelId::new(2)));
+    assert_eq!(raw_session(&library, &moving).label, LabelId::new(2));
+    let updated = library.update(&moving, |session| session.name = "changed".to_owned());
+    assert!(matches!(updated, Err(LibraryError::Io(_))));
+    assert_eq!(raw_session(&library, &moving).name, "moving");
+}
+
+#[test]
+fn delete_succeeds_without_a_journal_and_reports_an_unopenable_journal() {
+    let (_temp, library) = open_temp();
+    let plain = library
+        .create(sample_session("plain", LabelId::new(1)))
+        .expect("create plain");
+    library.delete(&plain).expect("delete without journal");
+    assert!(matches!(
+        library.load(&plain),
+        Err(LibraryError::NotFound(_))
+    ));
+
+    let blocked = library
+        .create(sample_session("blocked-journal", LabelId::new(1)))
+        .expect("create blocked");
+    fs::create_dir(library.journal_path(&blocked)).expect("block journal path");
+    let result = library.delete(&blocked);
+    assert!(matches!(result, Err(LibraryError::Io(_))), "{result:?}");
+    assert_eq!(
+        library.load(&blocked).expect("session kept").name,
+        "blocked-journal"
+    );
+
+    let blocked_lock = library
+        .create(sample_session("blocked-lock", LabelId::new(1)))
+        .expect("create blocked lock");
+    let dir = library.root().join("records").join(blocked_lock.as_str());
+    fs::create_dir(dir.join("record.lock")).expect("block record lock");
+    let result = library.delete(&blocked_lock);
+    assert!(matches!(result, Err(LibraryError::Io(_))), "{result:?}");
+    assert!(dir.exists());
+}
+
+#[test]
+#[cfg(windows)]
+fn delete_treats_a_held_journal_handle_as_busy() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("held-journal", LabelId::new(1)))
+        .expect("create");
+    let journal_path = library.journal_path(&id);
+    fs::write(&journal_path, b"journal").expect("journal");
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&journal_path)
+        .expect("hold journal");
+    let result = library.delete(&id);
+    drop(held);
+    assert!(
+        matches!(result, Err(LibraryError::JournalBusy)),
+        "{result:?}"
+    );
+    assert!(library.root().join("records").join(id.as_str()).exists());
+}
+
+#[test]
+fn list_ignores_regular_files_and_explains_unreadable_folders() {
+    let (_temp, library) = open_temp();
+    let good = library
+        .create(sample_session("good", LabelId::new(1)))
+        .expect("create good");
+    let records = library.root().join("records");
+    let regular = records.join("0123456789abcdef0123456789abcdef");
+    fs::write(&regular, b"not a folder").expect("regular entry");
+    let invalid = records.join("not-a-session-id");
+    fs::create_dir_all(&invalid).expect("invalid folder");
+    let missing_record = records.join("ffffffffffffffffffffffffffffffff");
+    fs::create_dir_all(&missing_record).expect("missing record folder");
+    let listing = library.list().expect("list");
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].id, good);
+    let reasons: Vec<(&str, &str)> = listing
+        .unreadable
+        .iter()
+        .map(|item| (item.folder.as_str(), item.reason.as_str()))
+        .collect();
+    let regular_file_reported = reasons
+        .iter()
+        .any(|(folder, _)| *folder == "0123456789abcdef0123456789abcdef");
+    assert!(
+        !regular_file_reported,
+        "regular file was reported: {reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|(folder, reason)| *folder == "not-a-session-id"
+                && reason.contains("セッション ID")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|(folder, reason)| {
+            *folder == "ffffffffffffffffffffffffffffffff" && reason.contains("record")
+        }),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn load_and_list_report_a_record_that_cannot_be_read() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("blocked-record", LabelId::new(1)))
+        .expect("create");
+    let record = library
+        .root()
+        .join("records")
+        .join(id.as_str())
+        .join("record");
+    fs::remove_file(&record).expect("remove record");
+    fs::create_dir(&record).expect("block record");
+    assert!(matches!(library.load(&id), Err(LibraryError::Io(_))));
+    let listing = library.list().expect("list");
+    assert_eq!(listing.sessions.len(), 0);
+    assert_eq!(listing.unreadable.len(), 1);
+    assert!(!listing.unreadable[0].reason.is_empty());
+    assert!(!listing.unreadable[0].reason.contains("xyzzy"));
+}
+
+#[test]
+fn listing_handles_a_missing_or_blocked_sessions_folder() {
+    for blocked in [false, true] {
+        let (_temp, library) = open_temp();
+        let records = library.root().join("records");
+        fs::remove_dir_all(&records).expect("remove records");
+        if blocked {
+            fs::write(&records, b"blocked").expect("block records");
+        }
+        let result = library.list();
+        if blocked {
+            assert!(result.is_err());
+        } else {
+            let listing = result.expect("list with missing sessions folder");
+            assert!(listing.sessions.is_empty());
+            assert!(listing.unreadable.is_empty());
+        }
+    }
+}
+
+#[test]
+fn labels_blocked_by_a_directory_are_reported_unreadable() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("kept", LabelId::new(2)))
+        .expect("create");
+    fs::create_dir(library.root().join("labels")).expect("block labels");
+    let listing = library.list().expect("list with blocked labels");
+    assert!(listing.labels_unreadable);
+    assert!(!listing.labels_rebuilt);
+    assert_eq!(listing.labels, Labels::default());
+    assert_eq!(listing.sessions.len(), 1);
+    assert_eq!(listing.sessions[0].id, id);
+}
+
+#[test]
+fn create_reports_a_blocked_records_folder_without_hanging() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let ack = temp.path().join("create-ack");
+    let env = [
+        (CHILD_ROOT, root.to_string_lossy().into_owned()),
+        (CHILD_ACK, ack.to_string_lossy().into_owned()),
+    ];
+    let mut child = spawn_child("create_blocked", None, &env);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut timed_out = false;
+    let mut success = false;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait create child") {
+            success = status.success();
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !timed_out,
+        "create did not return when the records folder was blocked"
+    );
+    assert!(success, "create child failed");
+    let text = fs::read_to_string(&ack).expect("create ack");
+    assert!(text.starts_with("err:"), "{text}");
+}

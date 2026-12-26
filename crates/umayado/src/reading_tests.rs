@@ -690,7 +690,7 @@ fn a_flipped_byte_in_every_frame_is_damaged_and_carries_the_prefix() {
 #[test]
 fn a_kept_journal_survives_publishing_and_settling_twice() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("records/id/recognition.rsm");
+    let path = dir.path().join("sessions/id/recognition.rsm");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let output = dir.path().join("out/audio.txt");
     fs::create_dir_all(output.parent().unwrap()).unwrap();
@@ -781,7 +781,7 @@ fn reading_a_locked_journal_reports_busy_or_reads_it() {
 #[test]
 fn a_kept_journal_is_discarded_on_no_speech_and_mismatch_stays_private() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("records/id/recognition.rsm");
+    let path = dir.path().join("sessions/id/recognition.rsm");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let place =
         umayado_ui_model::protocol::JournalPlace::Kept(JobPath::try_from(path.clone()).unwrap());
@@ -814,10 +814,10 @@ fn a_kept_journal_is_discarded_on_no_speech_and_mismatch_stays_private() {
         Err(PipelineError::Output(mismatch("bad record"))),
     );
     assert!(
-        matches!(refused, Err(crate::refuse::Refusal::RecordUnusable { .. })),
+        matches!(refused, Err(crate::refuse::Refusal::SessionUnusable { .. })),
         "{refused:?}"
     );
-    if let Err(crate::refuse::Refusal::RecordUnusable { reason }) = refused {
+    if let Err(crate::refuse::Refusal::SessionUnusable { reason }) = refused {
         assert!(reason.contains("bad record"), "{reason}");
     }
     assert!(path.exists());
@@ -829,7 +829,7 @@ fn measure_reading_four_thousand_speaker_regions() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("records/id/recognition.rsm");
+    let path = dir.path().join("sessions/id/recognition.rsm");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let output = dir.path().join("out/audio.txt");
     fs::create_dir_all(output.parent().unwrap()).unwrap();

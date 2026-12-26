@@ -3,12 +3,13 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use umayado_core::{RATE, SamplePos};
-use umayado_ui_model::eta::ProgressSnapshot;
-use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection};
-use umayado_ui_model::record::{LabelId, Record, RecordId, RecordStatus};
-use umayado_ui_model::session::Failure;
-use umayado_ui_model::settings::RunModels;
-use umayado_ui_model::shelf::{LocalTime, RecordState};
+use umayado_ui_model::eta::Progress;
+use umayado_ui_model::jobs::Failure;
+use umayado_ui_model::projection::Fact;
+use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, WorkerEvent};
+use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus};
+use umayado_ui_model::settings::{Limit, RunModels};
+use umayado_ui_model::shelf::{LocalTime, SessionState};
 
 use super::*;
 
@@ -322,27 +323,40 @@ fn write_journal(
     writer.write(path)
 }
 
+#[derive(Default)]
+struct FixtureHost;
+
+impl WorkerHost for FixtureHost {
+    fn spawn(&mut self, _job: JobId, _spec: JobSpec, _sink: WorkerSink) {}
+
+    fn send(&mut self, _job: JobId, _stop: Stop) {}
+
+    fn kill(&mut self, _job: JobId) {}
+
+    fn forget(&mut self, _job: JobId) {}
+}
+
 impl UiState {
-    pub(crate) fn capture_load_records(&mut self) -> Vec<RecordId> {
+    pub(crate) fn capture_load_sessions(&mut self) -> Vec<SessionId> {
         self.capture_close_overlays();
         self.undo_note = None;
-        self.session = Session::new();
-        self.open_record = None;
-        self.open_busy = false;
+        self.jobs = Jobs::reopened(self.settings.job.at_once, Vec::new());
+        self.view = InView::Nothing;
         self.recording_missing = false;
-        self.record_notice = None;
+        self.session_notice = None;
         self.transient_error = None;
+        self.queue_stopped_notice = false;
         self.selected = None;
-        self.last_progress_save = None;
+        self.live.clear();
         self.reset_transcript(Mode::Plain);
-        let existing: Vec<RecordId> = self
-            .records
-            .records()
+        let existing: Vec<SessionId> = self
+            .sessions
+            .sessions()
             .iter()
             .map(|stored| stored.id.clone())
             .collect();
         for id in existing {
-            let _ = self.records.delete(&id);
+            let _ = self.sessions.delete(&id);
         }
         let Ok(media) = tempfile::tempdir() else {
             return Vec::new();
@@ -350,7 +364,6 @@ impl UiState {
         let media_root = media.path().to_path_buf();
         self.fixture_media = Some(media);
         self.shelf_now_override = Some(at(2026, 12, 24, 15, 10));
-        self.setup_open = false;
         self.folded = false;
         self.settings.sidebar.folded = false;
         self.settings.sidebar.width = None;
@@ -361,11 +374,11 @@ impl UiState {
         self.shelf.filter.search.clear();
         self.search_edit.replace_text(String::new());
         self.search_focused = false;
-        self.record_filter_menu_open = false;
+        self.session_filter_menu_open = false;
         self.flow.reset();
         self.failure_hidden = true;
         let checking = self
-            .records
+            .sessions
             .add_label("確認待ち")
             .map(|(id, _)| id)
             .unwrap_or(LabelId::new(4));
@@ -506,13 +519,13 @@ impl UiState {
                 SeedStatus::Done => (total, SamplePos::ZERO),
             };
             let status = match seed.status {
-                SeedStatus::Done => RecordStatus::Done {
+                SeedStatus::Done => SessionStatus::Done {
                     lines: seed.lines.len() as u64,
                     length: total,
                     skipped: None,
                 },
-                SeedStatus::Running => RecordStatus::Interrupted { reached, settled },
-                SeedStatus::Failed => RecordStatus::Failed {
+                SeedStatus::Running => SessionStatus::Interrupted { reached, settled },
+                SeedStatus::Failed => SessionStatus::Failed {
                     failure: Failure::Refused(
                         "音声ファイルを開けませんでした（デモ）。".to_owned(),
                     ),
@@ -520,7 +533,7 @@ impl UiState {
                     settled,
                 },
             };
-            let mut record = Record::new(
+            let mut session = Session::new(
                 recording.to_string_lossy().into_owned(),
                 media_root
                     .join(format!("out-{index}.txt"))
@@ -531,16 +544,16 @@ impl UiState {
                 seed.label,
                 edited_at(seed.edited, now_local, now),
             );
-            record.name = seed.name.to_owned();
-            record.edited = edited_at(seed.edited, now_local, now);
-            record.created = record.edited;
-            record.length = Some(total);
-            record.archived = seed.archived;
-            record.status = status;
-            let Ok(id) = self.records.create(record) else {
+            session.name = seed.name.to_owned();
+            session.edited = edited_at(seed.edited, now_local, now);
+            session.created = session.edited;
+            session.length = Some(total);
+            session.archived = seed.archived;
+            session.status = status;
+            let Ok(id) = self.sessions.create(session) else {
                 continue;
             };
-            if let Some(journal) = self.records.journal_path(&id) {
+            if let Some(journal) = self.sessions.journal_path(&id) {
                 let ending = match seed.status {
                     SeedStatus::Done => Some((seed.lines.len() as u64, seed.length_s)),
                     SeedStatus::Running | SeedStatus::Failed => None,
@@ -554,7 +567,7 @@ impl UiState {
         self.wait_for_presence();
         self.bump_shelf();
         if let Some(first) = ids.first().cloned() {
-            self.open_record(&first);
+            self.open_session(&first);
         }
         self.request_presence_all();
         self.wait_for_presence();
@@ -565,64 +578,330 @@ impl UiState {
         ids
     }
 
+    fn fixture_begin_job(&mut self, id: &SessionId, reached: SamplePos, total: SamplePos) -> bool {
+        let restore_view = if self.open_session_id() == Some(id) {
+            self.view = InView::Nothing;
+            true
+        } else {
+            false
+        };
+        let original = std::mem::replace(&mut self.host, Box::new(FixtureHost));
+        let effects = self.jobs.ask(id.clone());
+        self.apply_effects(effects);
+        self.host = original;
+        if restore_view {
+            self.view = InView::Session(id.clone());
+        }
+        let Some(job_id) = self
+            .jobs
+            .running()
+            .iter()
+            .find(|job| &job.session == id)
+            .map(|job| job.id)
+        else {
+            return false;
+        };
+        self.jobs.hear(job_id, &WorkerEvent::Ready);
+        let settled_watermark = self
+            .saved_session(id)
+            .and_then(|session| match &session.status {
+                SessionStatus::Interrupted { settled, .. }
+                | SessionStatus::Failed { settled, .. } => Some(*settled),
+                SessionStatus::Done { .. } => None,
+            });
+        if let Some(live) = self.live.get_mut(id) {
+            let start = SamplePos::new(reached.index().saturating_sub(10 * u64::from(RATE)));
+            live.hear(
+                vec![WorkerEvent::Progress(Progress {
+                    decoded: start,
+                    total: Some(total),
+                    replayed: false,
+                })],
+                0,
+            );
+            live.hear(
+                vec![WorkerEvent::Progress(Progress {
+                    decoded: reached,
+                    total: Some(total),
+                    replayed: false,
+                })],
+                1_000,
+            );
+            if let Some(journal) = self.sessions.journal_path(id)
+                && let Ok(recognised) = umayado::read_recognition(&journal)
+            {
+                let events: Vec<WorkerEvent> = recognised
+                    .facts
+                    .into_iter()
+                    .filter_map(|fact| match fact {
+                        Fact::RegionHeard(region) => Some(WorkerEvent::RegionHeard(region)),
+                        Fact::TurnsSettled(settled) => Some(WorkerEvent::TurnsSettled(settled)),
+                        Fact::Finished => None,
+                    })
+                    .collect();
+                live.hear(events, 1_000);
+            }
+            if let Some(watermark) = settled_watermark
+                && watermark > SamplePos::ZERO
+            {
+                live.hear(
+                    vec![WorkerEvent::TurnsSettled(SettledTurns {
+                        turns: Vec::new(),
+                        watermark,
+                    })],
+                    1_000,
+                );
+            }
+        }
+        self.failure_hidden = true;
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.refresh_shown();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        true
+    }
+
     pub(crate) fn capture_present_running(
         &mut self,
-        id: &RecordId,
+        id: &SessionId,
         percent: u16,
         reached_s: u64,
         eta_s: u64,
     ) {
-        self.open_record(id);
-        let _ = self.session.handle(UiAction::Resume);
-        let _ = self
-            .session
-            .handle(UiAction::WorkerEvent(WorkerEvent::Ready));
-        let length = self
-            .records
-            .records()
-            .iter()
-            .find(|stored| &stored.id == id)
-            .and_then(|stored| stored.record.length);
+        let _ = (percent, eta_s);
+        self.open_session(id);
+        let saved = self.saved_session(id).cloned();
+        let total = saved
+            .as_ref()
+            .and_then(|session| session.length)
+            .unwrap_or_else(|| SamplePos::new(reached_s * u64::from(RATE)));
         let reached = SamplePos::new(reached_s * u64::from(RATE));
-        self.reached = reached;
-        self.length = length;
-        self.progress = ProgressSnapshot {
-            fraction_permille: Some(percent.saturating_mul(10)),
-            decoded: reached,
-            total: length,
-            eta_seconds: Some(eta_s),
-        };
+        if !matches!(self.jobs.standing(id), Some(Standing::Running(_))) {
+            self.fixture_begin_job(id, reached, total);
+        } else if let Some(job_id) = self
+            .jobs
+            .running()
+            .iter()
+            .find(|job| &job.session == id)
+            .map(|job| job.id)
+        {
+            self.jobs.hear(job_id, &WorkerEvent::Ready);
+        }
         self.failure_hidden = true;
         self.bump_shelf();
         self.sync_shelf_focus();
     }
 
-    pub(crate) fn capture_present_paused(&mut self, id: &RecordId) {
-        self.open_record(id);
+    pub(crate) fn capture_add_waiting_sessions(&mut self) -> Vec<SessionId> {
+        let Some(media) = self.fixture_media.as_ref() else {
+            return Vec::new();
+        };
+        let media_root = media.path().to_path_buf();
+        let (models, model_ids) = plain_selection();
+        let now_local = umayado::app::local_time(now_ms());
+        let now = now_ms();
+        let seeds: [(&str, u64); 2] = [
+            ("2026-12-22_著者インタビュー_前編", 3_487),
+            ("2026-12-22_著者インタビュー_後編", 4_286),
+        ];
+        let mut ids = Vec::new();
+        for (index, (name, length_s)) in seeds.iter().enumerate() {
+            let audio = media_root.join(format!("waiting-{index}.wav"));
+            let _ = fs::write(&audio, b"audio");
+            let total = SamplePos::new(length_s * u64::from(RATE));
+            let edited = edited_at(at(2026, 12, 24, 14, 31), now_local, now);
+            let mut session = Session::new(
+                audio.to_string_lossy().into_owned(),
+                media_root
+                    .join(format!("waiting-out-{index}.txt"))
+                    .to_string_lossy()
+                    .into_owned(),
+                models.clone(),
+                model_ids.clone(),
+                LabelId::new(1),
+                edited,
+            );
+            session.name = (*name).to_owned();
+            session.edited = edited;
+            session.created = edited;
+            session.length = Some(total);
+            session.status = SessionStatus::Interrupted {
+                reached: SamplePos::ZERO,
+                settled: SamplePos::ZERO,
+            };
+            let Ok(id) = self.sessions.create(session) else {
+                continue;
+            };
+            if let Some(journal) = self.sessions.journal_path(&id) {
+                let lines = meet_from(4);
+                let _ = write_journal(&journal, &lines, 3, None);
+            }
+            ids.push(id);
+        }
+        self.request_presence_all();
+        self.wait_for_presence();
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        ids
+    }
+
+    fn capture_queue_state(&mut self, running: &[(&str, u64)], waiting: &[&str]) -> Vec<SessionId> {
+        self.capture_load_sessions();
+        let waiting_ids = self.capture_add_waiting_sessions();
+        for name in [
+            "2026-12-22_著者インタビュー_前編",
+            "2026-12-22_著者インタビュー_後編",
+        ] {
+            let needed = running
+                .iter()
+                .any(|(running_name, _)| *running_name == name)
+                || waiting.contains(&name);
+            if !needed && let Some(id) = self.capture_session_id(name) {
+                let _ = self.sessions.delete(&id);
+            }
+        }
+        let limit = Limit::new(u8::try_from(running.len().max(1)).unwrap_or(1)).unwrap_or_default();
+        self.jobs = Jobs::reopened(limit, Vec::new());
+        self.live.clear();
+        for (index, (name, reached_s)) in running.iter().enumerate() {
+            let Some(id) = self.capture_session_id(name) else {
+                continue;
+            };
+            if index == 0 {
+                self.open_session(&id);
+            }
+            let total = self
+                .saved_session(&id)
+                .and_then(|session| session.length)
+                .unwrap_or_else(|| SamplePos::new(reached_s * u64::from(RATE)));
+            self.fixture_begin_job(&id, SamplePos::new(reached_s * u64::from(RATE)), total);
+        }
+        for name in waiting {
+            let Some(id) = self.capture_session_id(name) else {
+                continue;
+            };
+            let effects = self.jobs.ask(id);
+            self.apply_effects(effects);
+        }
+        self.bump_shelf();
+        self.sync_shelf_focus();
+        let mut ids = waiting_ids;
+        for (name, _) in running {
+            if let Some(id) = self.capture_session_id(name) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn capture_queue_one_running_two_waiting(&mut self, hover: bool) {
+        self.capture_queue_state(
+            &[("2026-12-23_編集会議", 3_092)],
+            &[
+                "2026-12-22_著者インタビュー_前編",
+                "2026-12-22_著者インタビュー_後編",
+            ],
+        );
+        if hover {
+            self.capture_set_hover("2026-12-22_著者インタビュー_前編", true);
+        }
+    }
+
+    pub(crate) fn capture_queue_two_running(&mut self) {
+        self.capture_queue_state(
+            &[
+                ("2026-12-23_編集会議", 3_092),
+                ("2026-12-22_著者インタビュー_前編", 1_220),
+            ],
+            &[],
+        );
+        if let Some(id) = self.capture_session_id("2026-12-23_編集会議") {
+            self.open_session(&id);
+        }
+    }
+
+    pub(crate) fn capture_queue_held(&mut self) {
+        self.capture_load_sessions();
+        self.capture_add_waiting_sessions();
+        let front = self.capture_session_id("2026-12-22_著者インタビュー_前編");
+        let back = self.capture_session_id("2026-12-22_著者インタビュー_後編");
+        let waiting: Vec<SessionId> = front.into_iter().chain(back).collect();
+        self.jobs = Jobs::reopened(self.settings.job.at_once, waiting);
+        self.live.clear();
+        self.work_open = true;
+        self.bump_shelf();
+        self.sync_shelf_focus();
+    }
+
+    pub(crate) fn capture_queue_searching(&mut self) {
+        self.capture_queue_state(
+            &[("2026-12-23_編集会議", 3_092)],
+            &[
+                "2026-12-22_著者インタビュー_前編",
+                "2026-12-22_著者インタビュー_後編",
+            ],
+        );
+        self.capture_set_search("2026-12-1");
+    }
+
+    pub(crate) fn capture_queue_folded(&mut self) {
+        self.capture_queue_state(
+            &[("2026-12-23_編集会議", 3_092)],
+            &[
+                "2026-12-22_著者インタビュー_前編",
+                "2026-12-22_著者インタビュー_後編",
+            ],
+        );
+        if let Some(id) = self.capture_session_id("2026-12-19_読書会_第14回") {
+            self.open_session(&id);
+        }
+        self.capture_set_folded(true);
+    }
+
+    pub(crate) fn capture_queue_waiting_open(&mut self) {
+        self.capture_queue_state(
+            &[("2026-12-23_編集会議", 3_092)],
+            &[
+                "2026-12-22_著者インタビュー_前編",
+                "2026-12-22_著者インタビュー_後編",
+            ],
+        );
+        if let Some(id) = self.capture_session_id("2026-12-22_著者インタビュー_前編") {
+            self.open_session(&id);
+        }
+    }
+
+    pub(crate) fn capture_present_paused(&mut self, id: &SessionId) {
+        self.open_session(id);
         self.failure_hidden = true;
         self.bump_shelf();
     }
 
-    pub(crate) fn capture_present_failed(&mut self, id: &RecordId) {
-        self.open_record(id);
+    pub(crate) fn capture_present_failed(&mut self, id: &SessionId) {
+        self.open_session(id);
         self.failure_hidden = false;
         self.bump_shelf();
     }
 
     pub(crate) fn capture_close_open(&mut self) {
-        if let Some(id) = self.open_record.clone() {
+        if let Some(id) = self.open_session_id().cloned() {
             self.save_last_viewed_row(Some(&id));
         }
-        let _ = self.session.handle(UiAction::Close);
-        self.open_record = None;
+        self.view = InView::Nothing;
+        self.live.clear();
         self.recording_missing = false;
-        self.record_notice = None;
+        self.session_notice = None;
         self.selected = None;
         self.reset_transcript(Mode::Plain);
-        self.setup_open = false;
         self.failure_hidden = true;
         self.bump_shelf();
         self.sync_shelf_focus();
+    }
+
+    pub(crate) fn capture_clear_presence(&mut self) {
+        self.wait_for_presence();
+        self.known_presence.clear();
+        self.update_open_missing();
     }
 
     pub(crate) fn capture_set_folded(&mut self, folded: bool) {
@@ -647,18 +926,18 @@ impl UiState {
     }
 
     pub(crate) fn capture_set_hover(&mut self, name: &str, hovered: bool) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
-        let key = format!("record-{}", id.as_str());
+        let key = format!("session-{}", id.as_str());
         self.flow.hover_changed(&key, hovered);
     }
 
     pub(crate) fn capture_set_pressed(&mut self, name: &str) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
-        let key = format!("record-{}", id.as_str());
+        let key = format!("session-{}", id.as_str());
         self.flow.set_pressed(Some(&key));
     }
 
@@ -667,35 +946,35 @@ impl UiState {
     }
 
     pub(crate) fn capture_open_row_menu(&mut self, name: &str, tx: &mut Tx) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
         self.open_row_menu(&id, MenuAnchor::Key(super::sidebar::row_more_key(&id)), tx);
     }
 
     pub(crate) fn capture_open_label_menu(&mut self, name: &str, tx: &mut Tx) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
         self.open_label_menu(
             &id,
             MenuAnchor::Key(super::sidebar::row_label_key(&id)),
-            super::sidebar::record_widget_key(&id),
+            super::sidebar::session_widget_key(&id),
             tx,
         );
     }
 
     pub(crate) fn capture_open_delete_dialog(&mut self, name: &str, tx: &mut Tx) {
-        let Some(id) = self.capture_record_id(name) else {
+        let Some(id) = self.capture_session_id(name) else {
             return;
         };
-        self.open_delete_dialog(&id, super::sidebar::record_widget_key(&id), tx);
+        self.open_delete_dialog(&id, super::sidebar::session_widget_key(&id), tx);
     }
 
     pub(crate) fn capture_open_labels_dialog(&mut self, ask: Option<&str>, tx: &mut Tx) {
         self.open_label_dialog(None, tx);
         if let Some(name) = ask {
-            let labels = self.records.labels().clone();
+            let labels = self.sessions.labels().clone();
             if let Some(id) = labels
                 .entries()
                 .iter()
@@ -738,7 +1017,7 @@ impl UiState {
         self.flow.invalidate_rest();
     }
 
-    pub(crate) fn capture_set_filter(&mut self, labels: &[u64], states: &[RecordState]) {
+    pub(crate) fn capture_set_filter(&mut self, labels: &[u64], states: &[SessionState]) {
         self.shelf.filter.labels.clear();
         self.shelf.filter.states.clear();
         for &label in labels {
@@ -753,7 +1032,7 @@ impl UiState {
     }
 
     pub(crate) fn capture_set_filter_menu(&mut self, open: bool) {
-        self.record_filter_menu_open = open;
+        self.session_filter_menu_open = open;
     }
 
     pub(crate) fn capture_dismiss_failure_notice(&mut self) {
@@ -770,17 +1049,17 @@ impl UiState {
         self.work_open = open;
     }
 
-    pub(crate) fn capture_record_id(&self, name: &str) -> Option<RecordId> {
-        self.records
-            .records()
+    pub(crate) fn capture_session_id(&self, name: &str) -> Option<SessionId> {
+        self.sessions
+            .sessions()
             .iter()
-            .find(|stored| stored.record.name == name)
+            .find(|stored| stored.session.name == name)
             .map(|stored| stored.id.clone())
     }
 
     pub(crate) fn capture_open_named(&mut self, name: &str) {
-        if let Some(id) = self.capture_record_id(name) {
-            self.open_record(&id);
+        if let Some(id) = self.capture_session_id(name) {
+            self.open_session(&id);
             self.failure_hidden = true;
         }
     }
@@ -792,19 +1071,19 @@ impl UiState {
         reached_s: u64,
         eta_s: u64,
     ) {
-        if let Some(id) = self.capture_record_id(name) {
+        if let Some(id) = self.capture_session_id(name) {
             self.capture_present_running(&id, percent, reached_s, eta_s);
         }
     }
 
     pub(crate) fn capture_paused_named(&mut self, name: &str) {
-        if let Some(id) = self.capture_record_id(name) {
+        if let Some(id) = self.capture_session_id(name) {
             self.capture_present_paused(&id);
         }
     }
 
     pub(crate) fn capture_failed_named(&mut self, name: &str) {
-        if let Some(id) = self.capture_record_id(name) {
+        if let Some(id) = self.capture_session_id(name) {
             self.capture_present_failed(&id);
         }
     }

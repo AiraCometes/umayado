@@ -1,10 +1,11 @@
 # Settings
 
-詳細設定 changes how transcripts look, which way `j` and `k` move, and where models are read from. Changes apply at once and are remembered the next time the app starts.
+詳細設定 changes how many transcriptions run at once, how transcripts look, which way `j` and `k` move, and where models are read from. Changes apply at once and are remembered the next time the app starts.
 
 ## Sub-features
 
-- `settings-look` changes layout (卓, 標準, 対談), light or dark, color theme, font, size and line spacing, with a preview.
+- `settings-transcript` sets 同時に進める数 (1 to 8) with − and +; it applies at once and is saved.
+- `settings-look` changes layout (卓, 標準, 対談), theme mode (システム, ライト, ダーク), color theme, font, size and line spacing, with a preview.
 - `settings-keys` swaps the `j`/`k` direction.
 - `settings-models` lists the models found and changes or rescans the folder.
 - `settings-remember` keeps every choice, and the last models used, after a restart.
@@ -12,7 +13,7 @@
 
 ## How to get to it (user POV)
 
-- Press 詳細設定 at the bottom of the record list, at the top right of the start screen, or on the transcript header.
+- Press 詳細設定 at the bottom of the session list or at the top right of the start screen.
 - Press `1`, `2` or `3` over a transcript to change only the layout.
 - Leave with ← 戻る or Esc.
 
@@ -22,16 +23,18 @@ Preconditions:
 
 - The baseline in [README](./README.md).
 
-- **Open.** Run `click -Run <id> -Id settings-trigger`, then `wait -Run <id> -Id settings-back`. `#settings-nav-appearance` is selected.
+- **Open.** Run `click -Run <id> -Id settings-trigger`, then `wait -Run <id> -Id settings-back`. `#settings-nav-appearance` is selected. `#settings-nav-transcript` is first in the section list.
+- **Transcript count.** Run `click -Run <id> -Id settings-nav-transcript`. `#transcript-settings` shows 「同時に進める数」 with `#at-once-value` between `#at-once-dec` and `#at-once-inc`; − is disabled at 1 and + at 8. Run `click -Run <id> -Id at-once-inc`, wait for `#at-once-value` to read `2 件`, and check `at_once=2` in `work\settings.txt` (or `settings.txt` next to the app's data root when launched with `UMAYADO_SETTINGS`). With a waiting session and a non-held queue, raising the number starts it at once; lowering it stops nothing.
 - **Look.** Save `shot -Label look-before`. Run `click -Run <id> -Id mode-light` and `click -Run <id> -Id preset-taidan`. Both turn `selected` in `tree -Id preset-row` and `tree -Id theme-row`. `shot -Label look-after` shows the light theme.
 - **Keys.** Run `click -Run <id> -Id settings-nav-controls`, then `click -Run <id> -Id jk-down-up`. `tree -Id jk-row` shows `j で下、k で上` selected.
 - **Models.** Run `click -Run <id> -Id settings-nav-models`. `tree -Id models-settings` lists the ASR, VAD and diarization models with their counts, and `#models-folder-source` says where the folder came from.
 - **Leave.** Run `click -Run <id> -Id settings-back`, then `wait -Run <id> -Id settings-back -Gone`.
 - **Leave with Esc.** Open settings again, run `key -Run <id> -Text "{ESC}"`, then `wait -Run <id> -Id settings-back -Gone -Timeout 5`.
-- **Remembered.** Run `quit` and `launch`. `work\settings.txt` has `mode=light`, `preset=taidan` and `jk_direction=j-down`. Open settings: the same choices are selected. Copy `settings.txt` into `evidence`.
+- **Remembered.** Run `quit` and `launch`. `work\settings.txt` has `mode=light`, `preset=taidan` and `jk_direction=j-down` (and `at_once=2` if changed). Open settings: the same choices are selected. Copy `settings.txt` into `evidence`.
 
 ## Gotchas
 
 - `tree` without `-Id` prints every installed font here. Use `-Id preset-row`, `-Id theme-row`, `-Id palette-row` or `-Id size-row`.
 - Dark is not a fixed default. `mode=system` follows Windows, so choose `mode-light` or `mode-dark` before comparing screenshots.
-- 変更… for the models folder opens a folder dialog, which `open` does not drive.
+- フォルダーを変更… (`models-change-folder`) opens a native folder dialog, which `open` does not drive. `models-rescan` (再読み込み) and `models-reset-folder` (既定に戻す, shown only when custom) are clickable buttons.
+- `settings.txt` is written on the next frame after a change, so wait for the updated control text or run another UI action before reading the file.

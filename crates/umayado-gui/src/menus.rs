@@ -1,6 +1,7 @@
 use rune::{Align, Cursor, El, Side, Tx, col, el, row, text};
-use umayado_ui_model::record::{LabelId, RecordId};
-use umayado_ui_model::shelf::{RecordState, RowMenu};
+use umayado_ui_model::jobs::Shift;
+use umayado_ui_model::session::{LabelId, SessionId};
+use umayado_ui_model::shelf::{RowMenu, SessionState};
 use umayado_ui_model::theme::{Interaction, ResolvedTheme};
 
 use super::*;
@@ -13,8 +14,8 @@ pub(crate) enum MenuAnchor {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PopupKind {
-    Row { id: RecordId },
-    Label { id: RecordId },
+    Row { id: SessionId },
+    Label { id: SessionId },
 }
 
 #[derive(Clone, Debug)]
@@ -24,18 +25,19 @@ pub(crate) struct PopupMenuState {
     pub(crate) opener: String,
 }
 
-fn record_filter_label_key(label: LabelId) -> String {
-    format!("record-filter-label-{}", label.value())
+fn session_filter_label_key(label: LabelId) -> String {
+    format!("session-filter-label-{}", label.value())
 }
 
-fn record_filter_state_key(state: RecordState) -> String {
+fn session_filter_state_key(state: SessionState) -> String {
     format!(
-        "record-filter-state-{}",
+        "session-filter-state-{}",
         match state {
-            RecordState::Running => "running",
-            RecordState::Paused => "paused",
-            RecordState::Failed => "failed",
-            RecordState::Done => "done",
+            SessionState::Running => "running",
+            SessionState::Waiting => "waiting",
+            SessionState::Paused => "paused",
+            SessionState::Failed => "failed",
+            SessionState::Done => "done",
         }
     )
 }
@@ -44,7 +46,7 @@ fn label_menu_key(label: LabelId) -> String {
     format!("label-menu-{}", label.value())
 }
 
-fn record_filter_option_el(
+fn session_filter_option_el(
     key: &str,
     label: &str,
     checked: bool,
@@ -115,25 +117,25 @@ fn record_filter_option_el(
     option
 }
 
-pub(crate) fn record_filter_scrim_el() -> El {
-    el().key("record-filter-scrim")
+pub(crate) fn session_filter_scrim_el() -> El {
+    el().key("session-filter-scrim")
         .role("none")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .anchored_backdrop("record-filter-trigger")
-        .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_record_filter_menu(tx))
+        .anchored_backdrop("session-filter-trigger")
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_session_filter_menu(tx))
         .on_secondary_press_local(|state: &mut UiState, _event, tx: &mut Tx| {
-            state.dismiss_record_filter_menu(tx);
+            state.dismiss_session_filter_menu(tx);
         })
 }
 
-pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
+pub(crate) fn session_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     let counts = s.with_shelf_data(|data| s.shelf.counts(data));
-    let labels = s.records.labels().entries();
+    let labels = s.sessions.labels().entries();
     let mut options = col()
-        .key("record-filter-options")
+        .key("session-filter-options")
         .w_full()
         .min_h(0.0)
         .max_h(320.0)
@@ -151,20 +153,20 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
         );
     let mut first = true;
     for label in labels {
-        let key = record_filter_label_key(label.id);
+        let key = session_filter_label_key(label.id);
         let checked = s.shelf.filter.labels.contains(&label.id);
         let count = counts.label(&label.id);
         let id = label.id;
         options = options.child(
-            record_filter_option_el(&key, &label.name, checked, count, first, &t, resolved)
-                .on_press(move |state: &mut UiState| state.toggle_record_label_filter(id)),
+            session_filter_option_el(&key, &label.name, checked, count, first, &t, resolved)
+                .on_press(move |state: &mut UiState| state.toggle_session_label_filter(id)),
         );
         first = false;
     }
     options = options.child(
         menu_item_el(
             MenuItemSpec {
-                key: "record-filter-edit-labels".to_owned(),
+                key: "session-filter-edit-labels".to_owned(),
                 label: "ラベルを編集…".to_owned(),
                 hint: None,
                 checked: None,
@@ -177,8 +179,8 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
             resolved,
         )
         .on_press(|state: &mut UiState, tx: &mut Tx| {
-            state.record_filter_menu_open = false;
-            state.open_label_dialog(Some("record-filter-trigger".to_owned()), tx);
+            state.session_filter_menu_open = false;
+            state.open_label_dialog(Some("session-filter-trigger".to_owned()), tx);
         }),
     );
     options = options
@@ -190,26 +192,26 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
                     .color(color(t.ink_secondary)),
             ),
         );
-    for record_state in RecordState::ALL {
-        let key = record_filter_state_key(record_state);
-        let checked = s.shelf.filter.states.contains(&record_state);
-        let count = counts.state(record_state);
+    for session_state in SessionState::ALL {
+        let key = session_filter_state_key(session_state);
+        let checked = s.shelf.filter.states.contains(&session_state);
+        let count = counts.state(session_state);
         options = options.child(
-            record_filter_option_el(
+            session_filter_option_el(
                 &key,
-                record_state.japanese(),
+                session_state.japanese(),
                 checked,
                 count,
                 first,
                 &t,
                 resolved,
             )
-            .on_press(move |state: &mut UiState| state.toggle_record_state_filter(record_state)),
+            .on_press(move |state: &mut UiState| state.toggle_session_state_filter(session_state)),
         );
         first = false;
     }
     col()
-        .key("record-filter-menu")
+        .key("session-filter-menu")
         .role("menu")
         .label("絞り込み")
         .focus_group()
@@ -218,7 +220,7 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
             if matches!(ev.key, Key::Tab)
                 && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
             {
-                state.dismiss_record_filter_menu(tx);
+                state.dismiss_session_filter_menu(tx);
                 return true;
             }
             false
@@ -228,11 +230,11 @@ pub(crate) fn record_filter_panel_el(s: &UiState, resolved: &ResolvedTheme) -> E
         .radius(4.0)
         .fill(color(t.bg_elevated))
         .border(1.0, color(t.border_strong))
-        .focus_return("record-filter-trigger")
+        .focus_return("session-filter-trigger")
         .on_escape(|state: &mut UiState, tx: &mut Tx| {
-            state.dismiss_record_filter_menu(tx);
+            state.dismiss_session_filter_menu(tx);
         })
-        .anchored_fit("record-filter-trigger", Side::Bottom, Align::Start, 8.0)
+        .anchored_fit("session-filter-trigger", Side::Bottom, Align::Start, 8.0)
         .anchored_round()
         .child(options)
 }
@@ -360,7 +362,18 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     };
     let (title, sealed, body): (&str, bool, El) = match &menu.kind {
         PopupKind::Row { id } => {
-            let menu = RowMenu::new(s.record_archived(id), s.record_running(id));
+            let state = s.session_state(id);
+            let waiting_at = s.jobs.waiting().iter().position(|other| other == id);
+            let waiting_len = s.jobs.waiting().len();
+            let first = waiting_at == Some(0);
+            let last = waiting_at.is_some_and(|at| at + 1 == waiting_len);
+            let menu = RowMenu::new(
+                state,
+                s.session_archived(id),
+                first,
+                last,
+                s.session_recording_missing(id),
+            );
             let open_id = id.clone();
             let archive_id = id.clone();
             let delete_id = id.clone();
@@ -381,7 +394,7 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     resolved,
                 )
                 .on_press(move |state: &mut UiState, tx: &mut Tx| {
-                    state.menu_open_record(&open_id, tx);
+                    state.menu_open_session(&open_id, tx);
                 }),
             );
             items = items.child(
@@ -403,6 +416,164 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     state.switch_to_label_menu(tx);
                 }),
             );
+            let needs_work_separator = !menu.pause_disabled()
+                || !menu.resume_disabled()
+                || !menu.cancel_disabled()
+                || !menu.take_out_disabled();
+            if needs_work_separator {
+                items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
+            }
+            if !menu.pause_disabled() {
+                let pause_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-pause".to_owned(),
+                            label: "一時停止".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.pause_session(&pause_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
+            if !menu.resume_disabled() {
+                let resume_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-resume".to_owned(),
+                            label: "再開".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.resume_session(&resume_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
+            if !menu.cancel_disabled() {
+                let cancel_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-cancel".to_owned(),
+                            label: "中止".to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: true,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.cancel_session(&cancel_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
+            if !menu.take_out_disabled() {
+                items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
+                let up_id = id.clone();
+                let up_disabled = menu.move_up_disabled();
+                let up = menu_item_el(
+                    MenuItemSpec {
+                        key: "row-menu-up".to_owned(),
+                        label: menu.move_up_label().to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: up_disabled,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                );
+                let up = if up_disabled {
+                    up
+                } else {
+                    up.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.move_waiting(&up_id, Shift::Up, tx);
+                    })
+                };
+                items = items.child(up);
+                let down_id = id.clone();
+                let down_disabled = menu.move_down_disabled();
+                let down = menu_item_el(
+                    MenuItemSpec {
+                        key: "row-menu-down".to_owned(),
+                        label: menu.move_down_label().to_owned(),
+                        hint: None,
+                        checked: None,
+                        destructive: false,
+                        disabled: down_disabled,
+                        autofocus: false,
+                        reserve_check: false,
+                    },
+                    &t,
+                    resolved,
+                );
+                let down = if down_disabled {
+                    down
+                } else {
+                    down.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.move_waiting(&down_id, Shift::Down, tx);
+                    })
+                };
+                items = items.child(down);
+                let out_id = id.clone();
+                items = items.child(
+                    menu_item_el(
+                        MenuItemSpec {
+                            key: "row-menu-take-out".to_owned(),
+                            label: menu.take_out_label().to_owned(),
+                            hint: None,
+                            checked: None,
+                            destructive: false,
+                            disabled: false,
+                            autofocus: false,
+                            reserve_check: false,
+                        },
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.popup_menu = None;
+                        state.take_out_waiting(&out_id);
+                        state.focus_session_list(tx);
+                        tx.instant();
+                    }),
+                );
+            }
             items = items.child(el().w_full().h(1.0).my(3.0).fill(color(t.border_subtle)));
             let archive_disabled = menu.archive_disabled();
             let archive_item = menu_item_el(
@@ -449,17 +620,17 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 })
             };
             items = items.child(delete_item);
-            ("記録の操作", false, items)
+            ("セッションの操作", false, items)
         }
         PopupKind::Label { id } => {
             let current = s
-                .records
-                .records()
+                .sessions
+                .sessions()
                 .iter()
                 .find(|stored| &stored.id == id)
-                .map(|stored| stored.record.label);
+                .map(|stored| stored.session.label);
             let mut items = col().w_full().gap(1.0);
-            for label in s.records.labels().entries() {
+            for label in s.sessions.labels().entries() {
                 let checked = current == Some(label.id);
                 let choose_id = id.clone();
                 let label_id = label.id;
@@ -479,7 +650,7 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         resolved,
                     )
                     .on_press(move |state: &mut UiState, tx: &mut Tx| {
-                        state.choose_record_label(&choose_id, label_id, tx);
+                        state.choose_session_label(&choose_id, label_id, tx);
                     }),
                 );
             }
@@ -540,58 +711,58 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 }
 
 impl UiState {
-    pub(crate) fn record_filter_menu_shown(&self) -> bool {
-        self.record_filter_menu_open
+    pub(crate) fn session_filter_menu_shown(&self) -> bool {
+        self.session_filter_menu_open
             && !self.folded
-            && !self.setup_open
+            && !self.shows_workbench()
             && self.screen == ActiveScreen::Workspace
     }
 
-    fn first_record_filter_key(&self) -> String {
-        self.records
+    fn first_session_filter_key(&self) -> String {
+        self.sessions
             .labels()
             .entries()
             .first()
-            .map(|label| record_filter_label_key(label.id))
-            .unwrap_or_else(|| record_filter_state_key(RecordState::ALL[0]))
+            .map(|label| session_filter_label_key(label.id))
+            .unwrap_or_else(|| session_filter_state_key(SessionState::ALL[0]))
     }
 
-    pub(crate) fn toggle_record_filter_menu(&mut self, tx: &mut Tx) {
-        if self.record_filter_menu_shown() {
-            self.dismiss_record_filter_menu(tx);
+    pub(crate) fn toggle_session_filter_menu(&mut self, tx: &mut Tx) {
+        if self.session_filter_menu_shown() {
+            self.dismiss_session_filter_menu(tx);
             return;
         }
-        if self.folded || self.setup_open || self.screen != ActiveScreen::Workspace {
+        if self.folded || self.shows_workbench() || self.screen != ActiveScreen::Workspace {
             return;
         }
         self.filter_menu_open = false;
-        self.record_filter_menu_open = true;
-        tx.focus(self.first_record_filter_key(), tx.by_keys());
+        self.session_filter_menu_open = true;
+        tx.focus(self.first_session_filter_key(), tx.by_keys());
     }
 
-    pub(crate) fn dismiss_record_filter_menu(&mut self, tx: &mut Tx) {
-        if !self.record_filter_menu_open {
+    pub(crate) fn dismiss_session_filter_menu(&mut self, tx: &mut Tx) {
+        if !self.session_filter_menu_open {
             return;
         }
-        self.record_filter_menu_open = false;
-        tx.focus("record-filter-trigger", tx.by_keys());
+        self.session_filter_menu_open = false;
+        tx.focus("session-filter-trigger", tx.by_keys());
     }
 
-    pub(crate) fn toggle_record_label_filter(&mut self, label: LabelId) {
+    pub(crate) fn toggle_session_label_filter(&mut self, label: LabelId) {
         self.shelf.filter.toggle_label(label);
         self.bump_shelf();
         self.sync_shelf_focus();
         self.flow.invalidate_rest();
     }
 
-    pub(crate) fn toggle_record_state_filter(&mut self, state: RecordState) {
+    pub(crate) fn toggle_session_state_filter(&mut self, state: SessionState) {
         self.shelf.filter.toggle_state(state);
         self.bump_shelf();
         self.sync_shelf_focus();
         self.flow.invalidate_rest();
     }
 
-    pub(crate) fn clear_record_filter(&mut self) {
+    pub(crate) fn clear_session_filter(&mut self) {
         self.shelf.filter.labels.clear();
         self.shelf.filter.states.clear();
         self.bump_shelf();
@@ -599,43 +770,47 @@ impl UiState {
         self.flow.invalidate_rest();
     }
 
-    pub(crate) fn held_record(&self) -> Option<RecordId> {
+    pub(crate) fn held_session(&self) -> Option<SessionId> {
         self.popup_menu.as_ref().map(|menu| match &menu.kind {
             PopupKind::Row { id } | PopupKind::Label { id } => id.clone(),
         })
     }
 
-    pub(crate) fn record_archived(&self, id: &RecordId) -> bool {
-        self.records
-            .records()
+    pub(crate) fn session_archived(&self, id: &SessionId) -> bool {
+        self.sessions
+            .sessions()
             .iter()
             .find(|stored| &stored.id == id)
-            .is_some_and(|stored| stored.record.archived)
+            .is_some_and(|stored| stored.session.archived)
     }
 
-    pub(crate) fn record_running(&self, id: &RecordId) -> bool {
-        self.shelf_running_id().as_ref() == Some(id)
+    fn session_recording_missing(&self, id: &SessionId) -> bool {
+        self.sessions
+            .sessions()
+            .iter()
+            .find(|stored| &stored.id == id)
+            .is_some_and(|stored| self.missing_for(id, &stored.session.recording))
     }
 
     fn open_popup(&mut self, menu: PopupMenuState, tx: &mut Tx) {
-        self.record_filter_menu_open = false;
+        self.session_filter_menu_open = false;
         self.filter_menu_open = false;
         self.flow.clear_pressed();
         self.popup_menu = Some(menu);
         tx.instant();
     }
 
-    pub(crate) fn open_row_menu(&mut self, id: &RecordId, anchor: MenuAnchor, tx: &mut Tx) {
+    pub(crate) fn open_row_menu(&mut self, id: &SessionId, anchor: MenuAnchor, tx: &mut Tx) {
         if self.dialog.is_some() {
             return;
         }
-        self.focus_record = Some(id.clone());
+        self.focus_session = Some(id.clone());
         self.list_focus_active = true;
         self.open_popup(
             PopupMenuState {
                 kind: PopupKind::Row { id: id.clone() },
                 anchor,
-                opener: sidebar::record_widget_key(id),
+                opener: sidebar::session_widget_key(id),
             },
             tx,
         );
@@ -644,7 +819,7 @@ impl UiState {
 
     pub(crate) fn open_label_menu(
         &mut self,
-        id: &RecordId,
+        id: &SessionId,
         anchor: MenuAnchor,
         opener: String,
         tx: &mut Tx,
@@ -652,7 +827,7 @@ impl UiState {
         if self.dialog.is_some() {
             return;
         }
-        self.focus_record = Some(id.clone());
+        self.focus_session = Some(id.clone());
         self.list_focus_active = true;
         self.open_popup(
             PopupMenuState {
@@ -663,11 +838,11 @@ impl UiState {
             tx,
         );
         if let Some(current) = self
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| &stored.id == id)
-            .map(|stored| stored.record.label)
+            .map(|stored| stored.session.label)
         {
             tx.focus_when_shown(format!("label-menu-{}", current.value()), true);
         }
@@ -683,14 +858,14 @@ impl UiState {
         self.popup_menu = Some(PopupMenuState {
             kind: PopupKind::Label { id: id.clone() },
             anchor: menu.anchor,
-            opener: sidebar::record_widget_key(&id),
+            opener: sidebar::session_widget_key(&id),
         });
         if let Some(current) = self
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
             .find(|stored| stored.id == id)
-            .map(|stored| stored.record.label)
+            .map(|stored| stored.session.label)
         {
             tx.focus_when_shown(format!("label-menu-{}", current.value()), true);
         }
@@ -711,56 +886,56 @@ impl UiState {
         };
         let shown = self.shelf_view_cached().shown.clone();
         if shown.contains(&id) {
-            self.focus_record = Some(id.clone());
+            self.focus_session = Some(id.clone());
             self.list_focus_active = true;
-            let key = sidebar::record_widget_key(&id);
+            let key = sidebar::session_widget_key(&id);
             tx.focus(key.clone(), true);
             tx.scroll_into_view(key);
             return;
         }
-        if menu.opener == "strip-label-button" || menu.opener == "record-filter-trigger" {
+        if menu.opener == "strip-label-button" || menu.opener == "session-filter-trigger" {
             tx.focus(menu.opener.clone(), true);
             return;
         }
-        self.focus_record_list(tx);
+        self.focus_session_list(tx);
     }
 
-    pub(super) fn focus_record_list(&mut self, tx: &mut Tx) {
+    pub(super) fn focus_session_list(&mut self, tx: &mut Tx) {
         let shown = self.shelf_view_cached().shown.clone();
-        if let Some(id) = self.focus_record.clone().filter(|id| shown.contains(id)) {
+        if let Some(id) = self.focus_session.clone().filter(|id| shown.contains(id)) {
             self.list_focus_active = true;
-            let key = sidebar::record_widget_key(&id);
+            let key = sidebar::session_widget_key(&id);
             tx.focus(key.clone(), true);
             tx.scroll_into_view(key);
         }
     }
 
-    pub(crate) fn menu_open_record(&mut self, id: &RecordId, tx: &mut Tx) {
+    pub(crate) fn menu_open_session(&mut self, id: &SessionId, tx: &mut Tx) {
         self.popup_menu = None;
-        self.open_record(id);
+        self.open_session(id);
         tx.instant();
     }
 
-    pub(crate) fn menu_archive(&mut self, id: &RecordId, tx: &mut Tx) {
+    pub(crate) fn menu_archive(&mut self, id: &SessionId, tx: &mut Tx) {
         self.popup_menu = None;
-        if self.record_archived(id) {
-            self.unarchive_record(id);
+        if self.session_archived(id) {
+            self.unarchive_session(id);
         } else {
-            self.archive_record(id);
+            self.archive_session(id);
         }
-        self.focus_record_list(tx);
+        self.focus_session_list(tx);
         tx.instant();
     }
 
-    pub(crate) fn menu_delete(&mut self, id: &RecordId, tx: &mut Tx) {
+    pub(crate) fn menu_delete(&mut self, id: &SessionId, tx: &mut Tx) {
         self.popup_menu = None;
-        self.open_delete_dialog(id, sidebar::record_widget_key(id), tx);
+        self.open_delete_dialog(id, sidebar::session_widget_key(id), tx);
     }
 
-    pub(crate) fn choose_record_label(&mut self, id: &RecordId, label: LabelId, tx: &mut Tx) {
+    pub(crate) fn choose_session_label(&mut self, id: &SessionId, label: LabelId, tx: &mut Tx) {
         self.popup_menu = None;
-        self.set_record_label(id, label);
-        self.focus_record_list(tx);
+        self.set_session_label(id, label);
+        self.focus_session_list(tx);
         tx.instant();
     }
 }

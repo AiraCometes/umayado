@@ -2,8 +2,9 @@ use rune::{
     Color, Cursor, El, FocusGroupMove, GridTrack, GrowthSpec, HasPopup, JustifyItems, JustifySelf,
     LineCap, ScrollSpec, Shape, TextHighlight, Tx, canvas, col, el, row, spacer, text, text_input,
 };
-use umayado_ui_model::record::RecordId;
-use umayado_ui_model::shelf::{EmptyList, RecordState, Row, RowEnd};
+use umayado_ui_model::jobs::Stage;
+use umayado_ui_model::session::SessionId;
+use umayado_ui_model::shelf::{EmptyList, Row, RowEnd, SessionState};
 use umayado_ui_model::theme::{Interaction, ResolvedTheme};
 
 use super::*;
@@ -69,16 +70,40 @@ pub(crate) fn grip_el(s: &UiState, resolved: &ResolvedTheme, window_width: f32) 
         .child(el().w(1.0).h_full().ml(3.0).fill(line).a11y_hidden())
 }
 
-pub(crate) fn record_widget_key(id: &RecordId) -> String {
-    format!("record-{}", id.as_str())
+pub(crate) fn session_widget_key(id: &SessionId) -> String {
+    format!("session-{}", id.as_str())
 }
 
-pub(crate) fn row_more_key(id: &RecordId) -> String {
-    format!("record-more-{}", id.as_str())
+pub(crate) fn row_more_key(id: &SessionId) -> String {
+    format!("session-more-{}", id.as_str())
 }
 
-pub(crate) fn row_label_key(id: &RecordId) -> String {
-    format!("record-label-{}", id.as_str())
+pub(crate) fn row_label_key(id: &SessionId) -> String {
+    format!("session-label-{}", id.as_str())
+}
+
+pub(crate) fn work_pause_key(id: &SessionId) -> String {
+    format!("work-pause-{}", id.as_str())
+}
+
+pub(crate) fn work_stop_key(id: &SessionId) -> String {
+    format!("work-stop-{}", id.as_str())
+}
+
+pub(crate) fn work_state_key(id: &SessionId) -> String {
+    format!("work-state-{}", id.as_str())
+}
+
+pub(crate) fn work_up_key(id: &SessionId) -> String {
+    format!("work-up-{}", id.as_str())
+}
+
+pub(crate) fn work_down_key(id: &SessionId) -> String {
+    format!("work-down-{}", id.as_str())
+}
+
+pub(crate) fn work_take_out_key(id: &SessionId) -> String {
+    format!("work-take-out-{}", id.as_str())
 }
 
 fn icon_button(key: &str, label: &str, icon: El, t: &SemanticTokens) -> El {
@@ -156,7 +181,6 @@ fn chevron(open: bool, t: &SemanticTokens) -> El {
 
 fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let busy = s.session.is_busy();
     let fold = icon_button("fold-sidebar", "一覧をたたむ", fold_icon(&t), &t)
         .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx));
     let search_box = row()
@@ -231,11 +255,11 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     );
     let filter_on = s.shelf.filter.is_filtered();
     let filter_button = el()
-        .key("record-filter-trigger")
+        .key("session-filter-trigger")
         .role("button")
         .label("絞り込み")
         .has_popup(HasPopup::Menu)
-        .expanded(s.record_filter_menu_shown())
+        .expanded(s.session_filter_menu_shown())
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w(28.0)
@@ -246,21 +270,13 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .press_fill(color(t.press_surface()))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
         .help("絞り込み（F）")
-        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_record_filter_menu(tx))
+        .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_session_filter_menu(tx))
         .child(filter_icon(filter_on, &t));
-    let mut new_button = icon_button("new-recording", "新しい録音", plus_icon(&t), &t);
-    if busy {
-        new_button = new_button
-            .aria_disabled(true)
-            .cursor(Cursor::Default)
-            .hover_fill(Color::TRANSPARENT)
-            .press_fill(Color::TRANSPARENT)
-            .opacity(0.45);
-    } else {
-        new_button = new_button.on_press(|state: &mut UiState, tx: &mut Tx| {
+    let new_button = icon_button("new-recording", "新しい録音", plus_icon(&t), &t).on_press(
+        |state: &mut UiState, tx: &mut Tx| {
             state.new_recording(tx);
-        });
-    }
+        },
+    );
     row()
         .key("sidebar-top")
         .w_full()
@@ -280,14 +296,14 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     }
     let t = resolved.tokens;
     let names: Vec<String> = s
-        .records
+        .sessions
         .labels()
         .entries()
         .iter()
         .filter(|label| s.shelf.filter.labels.contains(&label.id))
         .map(|label| label.name.clone())
         .chain(
-            RecordState::ALL
+            SessionState::ALL
                 .iter()
                 .filter(|state| s.shelf.filter.states.contains(state))
                 .map(|state| state.japanese().to_owned()),
@@ -296,7 +312,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let names = names.join("、");
     let count = s.shelf_view_cached().main.len();
     let clear = el()
-        .key("record-filter-clear")
+        .key("session-filter-clear")
         .role("button")
         .label("解除")
         .focusable(true)
@@ -309,8 +325,8 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
         .press_fill(color(t.press_surface()))
         .focus_ring(2.0, -2.0, color(t.focus_ring))
         .on_press(|state: &mut UiState, tx: &mut Tx| {
-            state.clear_record_filter();
-            tx.focus("record-filter-trigger", false);
+            state.clear_session_filter();
+            tx.focus("session-filter-trigger", false);
         })
         .child(
             text("解除")
@@ -318,7 +334,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                 .color(color(t.accent_primary)),
         );
     Some(
-        col().key("record-filter-line").w_full().shrink().child(
+        col().key("session-filter-line").w_full().shrink().child(
             row().w_full().h(26.0).px(8.0).items_center().child(
                 row()
                     .w_full()
@@ -329,7 +345,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                     .items_center()
                     .child(
                         text(names)
-                            .key("record-filter-names")
+                            .key("session-filter-names")
                             .font(TextStyle::new(12.0, 400.0).lh(18.0))
                             .color(color(t.ink_primary))
                             .min_w(0.0)
@@ -338,7 +354,7 @@ fn filter_line_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                     )
                     .child(
                         text(format!("{count} 件"))
-                            .key("record-filter-count")
+                            .key("session-filter-count")
                             .font(TextStyle::new(12.0, 400.0).lh(18.0))
                             .color(color(t.ink_secondary)),
                     )
@@ -397,6 +413,16 @@ fn end_text(row: &Row, t: &SemanticTokens) -> Option<El> {
             text(format!("文字起こし中 {percent}%"))
                 .font(TextStyle::new(12.0, 600.0).lh(18.0))
                 .color(color(t.accent_primary)),
+        ),
+        RowEnd::Waiting { place } => Some(
+            text(format!("キュー {place}"))
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_secondary)),
+        ),
+        RowEnd::Done => Some(
+            text("文字起こし済み")
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.success)),
         ),
     }
 }
@@ -509,38 +535,38 @@ fn flow_name_el(
     viewport.child(content).child(left).child(right)
 }
 
-fn row_key_action(state: &mut UiState, id: &RecordId, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn row_key_action(state: &mut UiState, id: &SessionId, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
         return false;
     }
     match &ev.key {
         Key::Enter => {
-            state.focus_record = Some(id.clone());
-            state.open_record(id);
+            state.focus_session = Some(id.clone());
+            state.open_session(id);
             true
         }
         Key::Text(label) if label.eq_ignore_ascii_case("l") => {
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
-            let row_key = record_widget_key(id);
+            let row_key = session_widget_key(id);
             state.open_label_menu(id, MenuAnchor::Key(row_key.clone()), row_key, tx);
             true
         }
         Key::Text(label) if label.eq_ignore_ascii_case("a") => {
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
-            if state.record_archived(id) {
-                state.unarchive_record(id);
+            if state.session_archived(id) {
+                state.unarchive_session(id);
             } else {
-                state.archive_record(id);
+                state.archive_session(id);
             }
             true
         }
         Key::Delete => {
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
-            if !state.record_running(id) {
-                state.open_delete_dialog(id, record_widget_key(id), tx);
+            if !state.session_running(id) {
+                state.open_delete_dialog(id, session_widget_key(id), tx);
             }
             true
         }
@@ -548,13 +574,13 @@ fn row_key_action(state: &mut UiState, id: &RecordId, ev: &KeyEvent, tx: &mut Tx
     }
 }
 
-fn row_more_button(id: &RecordId, t: &SemanticTokens) -> El {
+fn row_more_button(id: &SessionId, t: &SemanticTokens) -> El {
     let key = row_more_key(id);
     let id = id.clone();
     let anchor = key.clone();
     el().key(key)
         .role("button")
-        .label("この記録の操作")
+        .label("このセッションの操作")
         .focusable(false)
         .cursor(Cursor::Pointer)
         .h(20.0)
@@ -567,7 +593,7 @@ fn row_more_button(id: &RecordId, t: &SemanticTokens) -> El {
         .press_fill(color(t.press_surface()))
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
             state.open_row_menu(&id, MenuAnchor::Key(anchor.clone()), tx);
         })
@@ -600,12 +626,12 @@ fn row_label_button(item: &Row, t: &SemanticTokens) -> El {
         .press_fill(color(t.press_surface()))
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(id.clone());
+            state.focus_session = Some(id.clone());
             state.list_focus_active = true;
             state.open_label_menu(
                 &id,
                 MenuAnchor::Key(anchor.clone()),
-                record_widget_key(&id),
+                session_widget_key(&id),
                 tx,
             );
         })
@@ -664,10 +690,10 @@ fn list_row_el(
     narrow: bool,
 ) -> El {
     let t = resolved.tokens;
-    let key = record_widget_key(&item.id);
+    let key = session_widget_key(&item.id);
     let (_, hover, press) = row_surface(item.open, &t);
     let background = row_background(state, &key, item.open, &t);
-    let held = state.held_record().as_ref() == Some(&item.id) || state.flow.hovered(&key);
+    let held = state.held_session().as_ref() == Some(&item.id) || state.flow.hovered(&key);
     let name = flow_name_el(
         state,
         resolved,
@@ -765,18 +791,18 @@ fn list_row_el(
             state.flow.forget(&unmount_key);
         })
         .on_secondary_press(move |state: &mut UiState, point, tx: &mut Tx| {
-            state.focus_record = Some(context_id.clone());
+            state.focus_session = Some(context_id.clone());
             state.list_focus_active = true;
             state.open_row_menu(&context_id, MenuAnchor::Point(point.x, point.y), tx);
         })
         .on_focus_change(move |state: &mut UiState, focused, tx: &mut Tx| {
             if focused {
-                state.focus_record = Some(focus_id.clone());
+                state.focus_session = Some(focus_id.clone());
                 state.list_focus_active = true;
                 let visible = tx.focus_visible();
                 state.flow_focus(&focus_flow, visible, tx);
             } else {
-                if state.focus_record.as_ref() == Some(&blur_id) {
+                if state.focus_session.as_ref() == Some(&blur_id) {
                     state.list_focus_active = false;
                 }
                 state.flow_focus(&focus_flow, false, tx);
@@ -784,8 +810,8 @@ fn list_row_el(
         })
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(press_id.clone());
-            state.open_record(&press_id);
+            state.focus_session = Some(press_id.clone());
+            state.open_session(&press_id);
             tx.focus(press_key.clone(), false);
         })
         .on_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
@@ -810,7 +836,7 @@ enum ListSection {
 
 fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let t = resolved.tokens;
-    let key = record_widget_key(&item.id);
+    let key = session_widget_key(&item.id);
     let (_, hover, press) = row_surface(item.open, &t);
     let id = item.id.clone();
     let focus_id = id.clone();
@@ -823,20 +849,24 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     let unmount_key = key.clone();
     let context_id = id.clone();
     let background = row_background(state, &key, item.open, &t);
-    let held = state.held_record().as_ref() == Some(&item.id) || state.flow.hovered(&key);
-    let status = match &item.end {
-        RowEnd::Running { percent } => format!("文字起こし中 {percent}%"),
-        RowEnd::Paused => "一時停止".to_owned(),
-        RowEnd::Failed => "失敗".to_owned(),
-        RowEnd::Time(_) => String::new(),
+    let held = state.held_session().as_ref() == Some(&item.id) || state.flow.hovered(&key);
+    let status = item.end.japanese();
+    let status_color = match &item.end {
+        RowEnd::Running { .. } => t.accent_primary,
+        RowEnd::Waiting { .. } => t.ink_secondary,
+        _ => t.accent_primary,
     };
-    let eta = state.progress.eta_seconds.map(fmt_eta).unwrap_or_default();
-    let running = matches!(state.session.state(), SessionState::Running(_));
-    let pausing = matches!(state.session.state(), SessionState::Pausing(_));
+    let job = match state.jobs.standing(&item.id) {
+        Some(umayado_ui_model::jobs::Standing::Running(job)) => Some(job),
+        _ => None,
+    };
+    let waiting = matches!(item.end, RowEnd::Waiting { .. });
+    let pausing = job.is_some_and(|job| job.phase == umayado_ui_model::jobs::Phase::Pausing);
     let mut acts = row().gap(2.0).items_center();
-    if running || pausing {
+    if let Some(job) = job {
+        let running = job.phase == umayado_ui_model::jobs::Phase::Running;
         let pause = el()
-            .key("work-pause")
+            .key(work_pause_key(&item.id))
             .role("button")
             .label("一時停止")
             .focusable(true)
@@ -857,43 +887,137 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
                     .font(TextStyle::new(12.0, 500.0).lh(18.0))
                     .color(color(if running { t.ink_primary } else { t.ink_muted })),
             );
+        let pause_id = item.id.clone();
         let pause = if running {
-            pause.on_press(|state: &mut UiState| state.dispatch(UiAction::Pause))
+            pause.on_press(move |state: &mut UiState| state.pause_session(&pause_id))
         } else {
             pause.aria_disabled(true)
         };
         acts = acts.child(pause);
+        let stop_id = item.id.clone();
+        let stop = el()
+            .key(work_stop_key(&item.id))
+            .role("button")
+            .label("中止")
+            .focusable(true)
+            .focus_group_item(false)
+            .cursor(Cursor::Pointer)
+            .h(20.0)
+            .px(5.0)
+            .radius(3.0)
+            .center()
+            .hover_fill(color(t.bg_elevated.mix(t.ink_primary, 5)))
+            .focus_ring(2.0, -2.0, color(t.focus_ring))
+            .child(
+                text("中止")
+                    .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                    .color(color(t.danger)),
+            )
+            .on_press(move |state: &mut UiState| state.cancel_session(&stop_id));
+        acts = acts.child(stop);
+    } else if waiting {
+        let place = match item.end {
+            RowEnd::Waiting { place } => place,
+            _ => 1,
+        };
+        let first = place <= 1;
+        let last = place >= state.jobs.waiting().len();
+        for (shift, up) in [
+            (umayado_ui_model::jobs::Shift::Up, true),
+            (umayado_ui_model::jobs::Shift::Down, false),
+        ] {
+            let disabled = if up { first } else { last };
+            let label = if up {
+                "順番を前へ"
+            } else {
+                "順番を後へ"
+            };
+            let button_key = if up {
+                work_up_key(&item.id)
+            } else {
+                work_down_key(&item.id)
+            };
+            let glyph = if up { "↑" } else { "↓" };
+            let button_id = item.id.clone();
+            let mut button = el()
+                .key(button_key)
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .focus_group_item(false)
+                .cursor(if disabled {
+                    Cursor::Default
+                } else {
+                    Cursor::Pointer
+                })
+                .h(20.0)
+                .min_w(22.0)
+                .px(5.0)
+                .radius(3.0)
+                .center()
+                .hover_fill(color(if disabled {
+                    t.bg_surface
+                } else {
+                    t.bg_elevated.mix(t.ink_primary, 5)
+                }))
+                .focus_ring(2.0, -2.0, color(t.focus_ring))
+                .child(
+                    text(glyph)
+                        .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                        .color(color(if disabled { t.ink_muted } else { t.ink_primary })),
+                );
+            if disabled {
+                button = button.aria_disabled(true).opacity(0.45);
+            } else {
+                button = button.on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.move_waiting(&button_id, shift, tx);
+                });
+            }
+            acts = acts.child(button);
+        }
+        let take_id = item.id.clone();
+        let take = el()
+            .key(work_take_out_key(&item.id))
+            .role("button")
+            .label("キューから外す")
+            .focusable(true)
+            .focus_group_item(false)
+            .cursor(Cursor::Pointer)
+            .h(20.0)
+            .px(5.0)
+            .radius(3.0)
+            .center()
+            .hover_fill(color(t.bg_elevated.mix(t.ink_primary, 5)))
+            .focus_ring(2.0, -2.0, color(t.focus_ring))
+            .child(
+                text("キューから外す")
+                    .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                    .color(color(t.ink_primary)),
+            )
+            .on_press(move |state: &mut UiState| {
+                state.take_out_waiting(&take_id);
+            });
+        acts = acts.child(take);
     }
-    let stop = el()
-        .key("work-stop")
-        .role("button")
-        .label("中止")
-        .focusable(true)
-        .focus_group_item(false)
-        .cursor(Cursor::Pointer)
-        .h(20.0)
-        .px(5.0)
-        .radius(3.0)
-        .center()
-        .hover_fill(color(t.bg_elevated.mix(t.ink_primary, 5)))
-        .focus_ring(2.0, -2.0, color(t.focus_ring))
-        .child(
-            text("中止")
-                .font(TextStyle::new(12.0, 500.0).lh(18.0))
-                .color(color(t.danger)),
-        )
-        .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
-    acts = acts.child(stop);
     acts = acts.child(row_more_button(&item.id, &t));
-    let end = overlay_end(
-        Some(
-            text(eta)
+    let rest = if waiting {
+        item.length.clone().map(|length| {
+            text(length)
                 .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                .color(color(t.ink_secondary)),
-        ),
-        acts,
-        held,
-    );
+                .color(color(t.ink_secondary))
+        })
+    } else {
+        state
+            .progress_for(&item.id)
+            .eta_seconds
+            .map(fmt_eta)
+            .map(|eta| {
+                text(eta)
+                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                    .color(color(t.ink_secondary))
+            })
+    };
+    let end = overlay_end(rest, acts, held);
     let second = row()
         .w_full()
         .h(18.0)
@@ -902,30 +1026,13 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         .items_center()
         .child(
             text(status)
-                .key("work-state")
-                .font(TextStyle::new(12.0, 600.0).lh(18.0))
-                .color(color(t.accent_primary))
+                .key(work_state_key(&item.id))
+                .font(TextStyle::new(12.0, if waiting { 400.0 } else { 600.0 }).lh(18.0))
+                .color(color(status_color))
                 .a11y_hidden(),
         )
         .child(spacer())
         .child(end);
-    let fraction = state
-        .progress
-        .fraction_permille
-        .map_or(0.0, |permille| f32::from(permille) / 1000.0)
-        .clamp(0.0, 1.0);
-    let track_fill = if pausing {
-        t.ink_muted
-    } else {
-        t.accent_primary
-    };
-    let track = el()
-        .w_full()
-        .h(2.0)
-        .mt(4.0)
-        .fill(color(t.border_subtle))
-        .a11y_hidden()
-        .child(el().w_frac(fraction).h(2.0).fill(color(track_fill)));
     let name = flow_name_el(
         state,
         resolved,
@@ -942,12 +1049,27 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
     .min_w(0.0)
     .mr(5.0)
     .a11y_hidden();
-    let content = col()
-        .w_full()
-        .min_w(0.0)
-        .child(name)
-        .child(second)
-        .child(track);
+    let mut content = col().w_full().min_w(0.0).child(name).child(second);
+    if !waiting {
+        let fraction = state
+            .progress_for(&item.id)
+            .fraction_permille
+            .map_or(0.0, |permille| f32::from(permille) / 1000.0)
+            .clamp(0.0, 1.0);
+        let track_fill = if pausing {
+            t.ink_muted
+        } else {
+            t.accent_primary
+        };
+        content = content.child(
+            el().w_full()
+                .h(2.0)
+                .mt(4.0)
+                .fill(color(t.border_subtle))
+                .a11y_hidden()
+                .child(el().w_frac(fraction).h(2.0).fill(color(track_fill))),
+        );
+    }
     col()
         .key(key)
         .role("option")
@@ -985,18 +1107,18 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
             state.flow.forget(&unmount_key);
         })
         .on_secondary_press(move |state: &mut UiState, point, tx: &mut Tx| {
-            state.focus_record = Some(context_id.clone());
+            state.focus_session = Some(context_id.clone());
             state.list_focus_active = true;
             state.open_row_menu(&context_id, MenuAnchor::Point(point.x, point.y), tx);
         })
         .on_focus_change(move |state: &mut UiState, focused, tx: &mut Tx| {
             if focused {
-                state.focus_record = Some(focus_id.clone());
+                state.focus_session = Some(focus_id.clone());
                 state.list_focus_active = true;
                 let visible = tx.focus_visible();
                 state.flow_focus(&focus_flow, visible, tx);
             } else {
-                if state.focus_record.as_ref() == Some(&blur_id) {
+                if state.focus_session.as_ref() == Some(&blur_id) {
                     state.list_focus_active = false;
                 }
                 state.flow_focus(&focus_flow, false, tx);
@@ -1004,8 +1126,8 @@ fn work_row_el(state: &UiState, resolved: &ResolvedTheme, item: &Row) -> El {
         })
         .on_press(move |state: &mut UiState, tx: &mut Tx| {
             state.flow.clear_pressed();
-            state.focus_record = Some(press_id.clone());
-            state.open_record(&press_id);
+            state.focus_session = Some(press_id.clone());
+            state.open_session(&press_id);
             tx.focus(press_key.clone(), false);
         })
         .on_key(move |state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
@@ -1030,18 +1152,18 @@ fn section_header(label: String, count: Option<usize>, open: bool, t: &SemanticT
     content.child(chevron(open, t))
 }
 
-fn active_key(s: &UiState, ids: &[RecordId]) -> String {
-    if let Some(focus) = &s.focus_record
+fn active_key(s: &UiState, ids: &[SessionId]) -> String {
+    if let Some(focus) = &s.focus_session
         && ids.contains(focus)
     {
-        return record_widget_key(focus);
+        return session_widget_key(focus);
     }
-    if let Some(open) = &s.open_record
+    if let Some(open) = s.open_session_id()
         && ids.contains(open)
     {
-        return record_widget_key(open);
+        return session_widget_key(open);
     }
-    ids.first().map(record_widget_key).unwrap_or_default()
+    ids.first().map(session_widget_key).unwrap_or_default()
 }
 
 fn list_focus_handler(
@@ -1056,8 +1178,8 @@ fn list_focus_handler(
         };
         drop(view);
         if let Some(id) = id {
-            state.focus_record = Some(id.clone());
-            tx.scroll_into_view(record_widget_key(&id));
+            state.focus_session = Some(id.clone());
+            tx.scroll_into_view(session_widget_key(&id));
         }
     }
 }
@@ -1071,8 +1193,8 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     let archive_open = view.archive_open;
     let search_active = view.search_active;
     let empty = view.empty;
-    let ids: Vec<RecordId> = view.main.iter().map(|row| row.id.clone()).collect();
-    let archive_ids: Vec<RecordId> = if archive_in_main && archive_open {
+    let ids: Vec<SessionId> = view.main.iter().map(|row| row.id.clone()).collect();
+    let archive_ids: Vec<SessionId> = if archive_in_main && archive_open {
         view.archive.iter().map(|row| row.id.clone()).collect()
     } else {
         Vec::new()
@@ -1080,13 +1202,13 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     drop(view);
     if count == 0 && !archive_in_main {
         let message = match empty {
-            EmptyList::NoMatches => "当てはまる記録はありません",
-            EmptyList::NoRecords | EmptyList::None => "記録はありません",
+            EmptyList::NoMatches => "当てはまるセッションはありません",
+            EmptyList::NoSessions | EmptyList::None => "セッションはありません",
         };
         let mut empty_el = col()
-            .key("record-list")
+            .key("session-list")
             .role("listbox")
-            .label("記録")
+            .label("セッション")
             .focusable(true)
             .w_full()
             .px(18.0)
@@ -1101,7 +1223,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
             );
         if empty == EmptyList::NoMatches && search_active && s.shelf.filter.is_filtered() {
             empty_el = empty_el.child(
-                el().key("record-filter-reset")
+                el().key("session-filter-reset")
                     .role("button")
                     .label("検索と絞り込みを解除")
                     .focusable(true)
@@ -1129,12 +1251,12 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     }
     let active = active_key(s, &ids);
     let resolved = *resolved;
-    let mut scroll_content = col().key("record-list-content").w_full().shrink();
+    let mut scroll_content = col().key("session-list-content").w_full().shrink();
     if count > 0 {
         let rows = col()
-            .key("record-list")
+            .key("session-list")
             .role("listbox")
-            .label("記録")
+            .label("セッション")
             .focus_group()
             .focus_group_active(active)
             .focus_group_wrap(false)
@@ -1147,8 +1269,8 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
                 ROW_STEP,
                 |state: &UiState, index| {
                     state.shelf_view_cached().main.get(index).map_or_else(
-                        || Cow::Borrowed("record-missing"),
-                        |row| Cow::Owned(record_widget_key(&row.id)),
+                        || Cow::Borrowed("session-missing"),
+                        |row| Cow::Owned(session_widget_key(&row.id)),
                     )
                 },
                 move |state: &UiState, index| {
@@ -1237,7 +1359,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
         scroll_content = scroll_content.child(archive);
     }
     col()
-        .key("record-list-scroll")
+        .key("session-list-scroll")
         .w_full()
         .grow(1.0)
         .min_h(90.0)
@@ -1247,51 +1369,104 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
         .child(scroll_content)
 }
 
+fn work_line_parts(line: &str) -> (&str, Option<&str>) {
+    match line.split_once('\u{3000}') {
+        Some((running, waiting)) => (running, Some(waiting)),
+        None => (line, None),
+    }
+}
+
+fn work_line_children(
+    line: &str,
+    first_key: &str,
+    second_key: &str,
+    t: &SemanticTokens,
+) -> Vec<El> {
+    let (running, waiting) = work_line_parts(line);
+    let mut children = vec![
+        text(running.to_owned())
+            .key(first_key.to_owned())
+            .font(TextStyle::new(12.0, 600.0).lh(16.0))
+            .color(color(t.accent_primary))
+            .min_w(0.0)
+            .truncate_fade()
+            .a11y_hidden(),
+    ];
+    if let Some(waiting) = waiting {
+        children.push(
+            text(waiting.to_owned())
+                .key(second_key.to_owned())
+                .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                .color(color(t.ink_secondary))
+                .min_w(0.0)
+                .truncate_fade()
+                .a11y_hidden(),
+        );
+    }
+    children
+}
+
+fn queue_start_el(resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    el().key("queue-start")
+        .role("button")
+        .label("キューを開始")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(24.0)
+        .px(8.0)
+        .radius(4.0)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(color(t.hover_surface()))
+        .press_fill(color(t.press_surface()))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .on_press(|state: &mut UiState| state.release_queue())
+        .child(
+            text("キューを開始")
+                .font(TextStyle::new(12.0, 600.0).lh(16.0))
+                .color(color(t.accent_primary)),
+        )
+}
+
 fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
     let t = resolved.tokens;
+    let work = s.work_items();
+    if work.is_empty() {
+        return None;
+    }
+    let line = s.work_line().unwrap_or_default();
     let view = s.shelf_view_cached();
     let narrowed = view.narrowed;
     if narrowed {
         drop(view);
-        s.shelf_running_id()?;
-        let label = format!("文字起こし中 {}%", s.shelf_percent());
+        let mut line_row = row()
+            .key("work-collapsed")
+            .w_full()
+            .h(28.0)
+            .px(10.0)
+            .gap(8.0)
+            .items_center();
+        for child in work_line_children(&line, "work-collapsed-label", "work-collapsed-queue", &t) {
+            line_row = line_row.child(child);
+        }
+        if s.jobs.is_held() {
+            line_row = line_row.child(spacer()).child(queue_start_el(resolved));
+        }
         return Some(
-            col().key("work-section").w_full().shrink().child(
-                row().w_full().px(8.0).child(
-                    row()
-                        .key("work-collapsed")
-                        .w_full()
-                        .h(28.0)
-                        .px(10.0)
-                        .items_center()
-                        .a11y_hidden()
-                        .child(
-                            text(label)
-                                .key("work-collapsed-label")
-                                .font(TextStyle::new(12.0, 600.0).lh(16.0))
-                                .color(color(t.accent_primary)),
-                        ),
-                ),
-            ),
+            col()
+                .key("work-section")
+                .w_full()
+                .shrink()
+                .child(row().w_full().px(8.0).child(line_row)),
         );
     }
-    if view.work.is_empty() {
-        return None;
-    }
-    let ids: Vec<RecordId> = view.work.iter().map(|row| row.id.clone()).collect();
+    let ids: Vec<SessionId> = view.work.iter().map(|row| row.id.clone()).collect();
     let count = view.work.len();
-    let status_text = view
-        .work
-        .first()
-        .map(|row| row.end.japanese())
-        .unwrap_or_default();
     drop(view);
-    let header_inner = if s.work_open {
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .a11y_hidden()
+    let mut header_inner = row().w_full().gap(8.0).items_center().a11y_hidden();
+    if s.work_open {
+        header_inner = header_inner
             .child(
                 text("文字起こし")
                     .font(TextStyle::new(12.0, 400.0).lh(16.0))
@@ -1303,34 +1478,26 @@ fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
                     .font(TextStyle::new(12.0, 400.0).lh(16.0))
                     .color(color(t.ink_secondary)),
             )
-            .child(chevron(true, &t))
+            .child(chevron(true, &t));
     } else {
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .a11y_hidden()
-            .child(
-                text(&status_text)
-                    .key("work-state")
-                    .font(TextStyle::new(12.0, 600.0).lh(16.0))
-                    .color(color(t.accent_primary)),
-            )
-            .child(spacer())
-            .child(chevron(false, &t))
-    };
+        for child in work_line_children(&line, "work-collapsed-label", "work-collapsed-queue", &t) {
+            header_inner = header_inner.child(child);
+        }
+        header_inner = header_inner.child(spacer()).child(chevron(false, &t));
+    }
     let header = el()
         .key("work-toggle")
         .role("button")
         .label(if s.work_open {
             format!("文字起こし {count} 件")
         } else {
-            format!("文字起こしを開く {}", status_text)
+            format!("文字起こしを開く {line}")
         })
         .expanded(s.work_open)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
         .h(28.0)
         .px(10.0)
         .radius(4.0)
@@ -1341,11 +1508,15 @@ fn work_section_el(s: &UiState, resolved: &ResolvedTheme) -> Option<El> {
             state.work_open = !state.work_open;
         })
         .child(header_inner);
+    let mut header_row = row().w_full().px(8.0).gap(4.0).items_center().child(header);
+    if s.jobs.is_held() {
+        header_row = header_row.child(queue_start_el(resolved));
+    }
     let mut section = col()
         .key("work-section")
         .w_full()
         .shrink()
-        .child(row().w_full().px(8.0).child(header));
+        .child(header_row);
     if s.work_open {
         let active = active_key(s, &ids);
         let view = s.shelf_view_cached();
@@ -1373,7 +1544,7 @@ fn archive_section_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El
     let view = s.shelf_view_cached();
     let count = view.archive_count;
     let open = view.archive_open;
-    let ids: Vec<RecordId> = view.archive.iter().map(|row| row.id.clone()).collect();
+    let ids: Vec<SessionId> = view.archive.iter().map(|row| row.id.clone()).collect();
     drop(view);
     let header = el()
         .key("archive-toggle")
@@ -1481,7 +1652,7 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
     let mut sidebar = col()
         .key("sidebar")
         .role("region")
-        .label("記録の一覧")
+        .label("セッションの一覧")
         .w(width)
         .h_full()
         .min_h(0.0)
@@ -1493,7 +1664,7 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
         sidebar = sidebar.child(line);
     }
     let mut list_area = col()
-        .key("record-list-area")
+        .key("session-list-area")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1570,16 +1741,16 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx)),
         );
     }
-    let open_id = s.open_record.clone();
+    let open_id = s.open_session_id().cloned();
     if let Some(id) = &open_id
-        && let Some(record) = s.records.records().iter().find(|stored| &stored.id == id)
+        && let Some(session) = s.saved_session(id)
     {
         bar = bar.child(
             flow_name_el(
                 s,
                 resolved,
                 "header-title",
-                &record.record.name,
+                &session.name,
                 TextStyle::new(14.0, 600.0).lh(19.0),
                 color(t.ink_primary),
                 color(t.bg_base),
@@ -1591,7 +1762,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             .min_w(0.0)
             .mr(if small { 6.0 } else { 10.0 }),
         );
-    } else if let Some(input) = s.session.input() {
+    } else if let Some(input) = s.setup_input() {
         bar = bar.child(
             flow_name_el(
                 s,
@@ -1612,98 +1783,151 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     } else {
         bar = bar.child(spacer());
     }
-    let controls =
-        open_id.is_some() || s.session.input().is_some() || !s.projection.rows().is_empty();
-    if controls {
-        let playing = s.listening.is_playing();
-        let play_label = if playing {
-            "⏸ 止める"
-        } else {
-            "▶ 再生"
-        };
-        let play_width = if small {
-            PLAY_BUTTON_WIDTH_SMALL
-        } else {
-            PLAY_BUTTON_WIDTH
-        };
-        let play = if s.recording_missing {
-            el().key("play-button")
-                .role("button")
-                .label("再生")
-                .focusable(true)
-                .aria_disabled(true)
-                .cursor(Cursor::Default)
-                .w(play_width)
-                .h(28.0)
-                .center()
-                .radius(4.0)
-                .child(
-                    text(play_label)
-                        .key("play-button-label")
-                        .font(text_style(MASTER_FONT))
-                        .color(color(t.ink_muted))
-                        .opacity(0.45),
-                )
-        } else {
-            el().key("play-button")
-                .role("button")
-                .label(play_label)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .w(play_width)
-                .h(28.0)
-                .center()
-                .radius(4.0)
-                .fill(Color::TRANSPARENT)
-                .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
-                .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
-                .focus_ring(2.0, -2.0, color(t.focus_ring))
-                .on_press(|state: &mut UiState| state.request_playback(Intent::Toggle))
-                .child(
-                    text(play_label)
-                        .key("play-button-label")
-                        .font(text_style(MASTER_FONT))
-                        .color(color(t.ink_primary)),
-                )
-        };
-        bar = bar.child(play);
-        if let Some(reason) = playback_notice(s) {
-            bar = bar.child(
-                text(reason)
-                    .key("playback-notice")
-                    .font(text_style((12.0, 400.0)))
-                    .color(color(t.danger))
-                    .max_w(240.0)
-                    .min_w(0.0)
-                    .truncate_fade(),
+    if s.folded
+        && s.view_job().is_none()
+        && let Some(line) = s.work_line()
+    {
+        let label = format!("{line} 一覧で見る");
+        let mut button = el()
+            .key("work-show")
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .h(28.0)
+            .px(if small { 6.0 } else { 9.0 })
+            .radius(4.0)
+            .center()
+            .gap(4.0)
+            .fill(Color::TRANSPARENT)
+            .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
+            .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
+            .focus_ring(2.0, -2.0, color(t.focus_ring))
+            .on_press(|state: &mut UiState, tx: &mut Tx| state.show_work(tx));
+        let (running, waiting) = work_line_parts(&line);
+        button = button.child(
+            text(running.to_owned())
+                .key("work-show-label")
+                .font(TextStyle::new(12.0, 600.0).lh(18.0))
+                .color(color(t.accent_primary)),
+        );
+        if let Some(waiting) = waiting {
+            button = button.child(
+                text(waiting.to_owned())
+                    .key("work-show-queue")
+                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                    .color(color(t.ink_secondary)),
             );
         }
-        if s.filter_control_visible() {
-            bar = bar.child(filter_trigger_el_inline(s, &t, small));
+        bar = bar.child(button);
+    }
+    let controls = open_id.is_some()
+        || s.setup_input().is_some()
+        || !s.transcript().rows().is_empty()
+        || !s.speaker_filter.is_all();
+    let waiting = s.view_waiting_place().is_some();
+    if controls {
+        if !waiting || !s.transcript().rows().is_empty() {
+            let playing = s.listening.is_playing();
+            let play_label = if playing {
+                "⏸ 止める"
+            } else {
+                "▶ 再生"
+            };
+            let play_width = if small {
+                PLAY_BUTTON_WIDTH_SMALL
+            } else {
+                PLAY_BUTTON_WIDTH
+            };
+            let play = if s.recording_missing {
+                el().key("play-button")
+                    .role("button")
+                    .label("再生")
+                    .focusable(true)
+                    .aria_disabled(true)
+                    .cursor(Cursor::Default)
+                    .w(play_width)
+                    .h(28.0)
+                    .center()
+                    .radius(4.0)
+                    .child(
+                        text(play_label)
+                            .key("play-button-label")
+                            .font(text_style(MASTER_FONT))
+                            .color(color(t.ink_muted))
+                            .opacity(0.45),
+                    )
+            } else {
+                el().key("play-button")
+                    .role("button")
+                    .label(play_label)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w(play_width)
+                    .h(28.0)
+                    .center()
+                    .radius(4.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(color(t.bg_base.mix(t.ink_primary, 5)))
+                    .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
+                    .focus_ring(2.0, -2.0, color(t.focus_ring))
+                    .on_press(|state: &mut UiState| state.request_playback(Intent::Toggle))
+                    .child(
+                        text(play_label)
+                            .key("play-button-label")
+                            .font(text_style(MASTER_FONT))
+                            .color(color(t.ink_primary)),
+                    )
+            };
+            bar = bar.child(play);
+            if let Some(reason) = playback_notice(s) {
+                bar = bar.child(
+                    text(reason)
+                        .key("playback-notice")
+                        .font(text_style((12.0, 400.0)))
+                        .color(color(t.danger))
+                        .max_w(240.0)
+                        .min_w(0.0)
+                        .truncate_fade(),
+                );
+            }
+            if s.filter_control_visible() {
+                bar = bar.child(filter_trigger_el_inline(s, &t, small));
+            }
         }
-        let state = s.session.state();
-        let primary = match state {
-            SessionState::Running(_) => Some(("一時停止", Some(UiAction::Pause))),
-            SessionState::Pausing(_) => Some(("一時停止中…", None)),
-            SessionState::Paused(_) => Some((
-                "再開",
-                if s.recording_missing {
-                    None
-                } else {
-                    Some(UiAction::Resume)
-                },
-            )),
-            SessionState::Discarding(_) => Some(("一時データを破棄中…", None)),
-            SessionState::Cancelling { .. } => Some(("中止しています…", None)),
-            SessionState::Failed { .. } if state.resumable_job().is_some() => Some((
-                "再開",
-                if s.recording_missing {
-                    None
-                } else {
-                    Some(UiAction::Resume)
-                },
-            )),
-            _ => None,
+        let job = s.view_job();
+        let primary: Option<(String, Option<&'static str>)> = if let Some(job) = job {
+            match job.phase {
+                Phase::Running => Some(("一時停止".to_owned(), Some("pause"))),
+                Phase::Pausing => Some(("一時停止中…".to_owned(), None)),
+                Phase::Cancelling { .. } => Some(("中止しています…".to_owned(), None)),
+            }
+        } else if waiting {
+            Some(("キューから外す".to_owned(), Some("take_out")))
+        } else {
+            let status = open_id
+                .as_ref()
+                .and_then(|id| s.saved_session(id))
+                .map(|session| session.status.clone());
+            match status {
+                Some(SessionStatus::Interrupted { .. }) => Some((
+                    "再開".to_owned(),
+                    if s.recording_missing {
+                        None
+                    } else {
+                        Some("resume")
+                    },
+                )),
+                Some(SessionStatus::Failed { .. }) => Some((
+                    "再開".to_owned(),
+                    if s.recording_missing {
+                        None
+                    } else {
+                        Some("resume")
+                    },
+                )),
+                _ => None,
+            }
         };
         if let Some((label, action)) = primary {
             let rest = resolved.filled(t.accent_primary, t.accent_on_primary, Interaction::Rest);
@@ -1714,7 +1938,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             let mut button = el()
                 .key("primary-action")
                 .role("button")
-                .label(label)
+                .label(label.clone())
                 .focusable(true)
                 .h(28.0)
                 .px(pad_x)
@@ -1722,18 +1946,38 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                 .radius(4.0)
                 .center();
             if let Some(action) = action {
+                let (base_fill, hover_fill, press_fill, ink) = if action == "take_out" {
+                    (
+                        Color::TRANSPARENT,
+                        color(t.bg_base.mix(t.ink_primary, 5)),
+                        color(t.bg_base.mix(t.ink_primary, 9)),
+                        t.ink_primary,
+                    )
+                } else {
+                    (
+                        color(rest.fill),
+                        color(hover.fill),
+                        color(press.fill),
+                        rest.ink,
+                    )
+                };
                 button = button
                     .cursor(Cursor::Pointer)
-                    .fill(color(rest.fill))
-                    .hover_fill(color(hover.fill))
-                    .press_fill(color(press.fill))
+                    .fill(base_fill)
+                    .hover_fill(hover_fill)
+                    .press_fill(press_fill)
                     .focus_ring(2.0, -2.0, color(t.focus_ring))
-                    .on_press(move |state: &mut UiState| state.dispatch(action.clone()))
-                    .child(
-                        text(label)
-                            .font(text_style(MASTER_FONT))
-                            .color(color(rest.ink)),
-                    );
+                    .on_press(move |state: &mut UiState| match action {
+                        "pause" => state.pause_view(),
+                        "resume" => state.resume_view(),
+                        "take_out" => {
+                            if let Some(id) = state.open_session_id().cloned() {
+                                state.take_out_waiting(&id);
+                            }
+                        }
+                        _ => {}
+                    })
+                    .child(text(label).font(text_style(MASTER_FONT)).color(color(ink)));
             } else {
                 button = button
                     .aria_disabled(true)
@@ -1748,15 +1992,14 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             }
             bar = bar.child(button);
         }
-        let active_job = state.active_job().is_some();
-        if active_job {
-            let cancel_label = if matches!(state, SessionState::Cancelling { .. }) {
+        if let Some(job) = s.view_job() {
+            let cancel_label = if matches!(job.phase, Phase::Cancelling { .. }) {
                 "強制終了"
             } else {
                 "中止"
             };
             let cancel = header_danger_button(cancel_label, &t, small)
-                .on_press(|state: &mut UiState| state.dispatch(UiAction::Cancel));
+                .on_press(|state: &mut UiState| state.cancel_view());
             bar = bar.child(cancel);
         }
         if s.recording_missing {
@@ -1827,8 +2070,8 @@ fn filter_trigger_el_inline(s: &UiState, t: &SemanticTokens, small: bool) -> El 
         )
 }
 
-pub(crate) fn record_in_list(s: &UiState, id: &RecordId) -> bool {
-    if s.folded || s.setup_open {
+pub(crate) fn session_in_list(s: &UiState, id: &SessionId) -> bool {
+    if s.folded || s.shows_workbench() {
         return false;
     }
     let view = s.shelf_view_cached();
@@ -1839,60 +2082,72 @@ pub(crate) fn record_in_list(s: &UiState, id: &RecordId) -> bool {
 pub(crate) fn strip_row_el(
     s: &UiState,
     resolved: &ResolvedTheme,
-    id: &RecordId,
+    id: &SessionId,
     main_width: f32,
 ) -> Option<El> {
     let t = resolved.tokens;
     let small = main_width < 480.0;
-    let record = s.records.records().iter().find(|stored| &stored.id == id)?;
-    let state = s.session.state();
-    let (label, label_color) = match state {
-        SessionState::Running(job) => (
-            match job.stage {
-                Stage::LoadingModels => "モデルを読み込み中",
-                Stage::Transcribing => "文字起こし中",
-            },
-            t.accent_primary,
-        ),
-        SessionState::Pausing(_) => ("一時停止中…", t.warning),
-        SessionState::Paused(_) => ("一時停止", t.warning),
-        SessionState::Failed { .. } => ("失敗", t.danger),
-        SessionState::Completed { .. } => ("文字起こし済み", t.success),
-        SessionState::Discarding(_) => ("一時データを破棄中…", t.warning),
-        SessionState::Cancelling { .. } => ("中止しています…", t.warning),
-        SessionState::Idle => ("待機中", t.ink_secondary),
-    };
-    let (decoded_text, total_text) = match state {
-        SessionState::Completed { summary, .. } => {
-            let total = fmt_elapsed(summary.length.index() / u64::from(RATE));
-            (total.clone(), total)
+    let session = s.saved_session(id)?;
+    let job = s.view_job();
+    let waiting_place = s.view_waiting_place();
+    let (label, label_color) = if let Some(job) = job {
+        match job.phase {
+            Phase::Running => (
+                match job.stage {
+                    Stage::LoadingModels => "モデルを読み込み中",
+                    Stage::Transcribing => "文字起こし中",
+                },
+                t.accent_primary,
+            ),
+            Phase::Pausing => ("一時停止中…", t.warning),
+            Phase::Cancelling { .. } => ("中止しています…", t.warning),
         }
-        _ => {
-            let times = progress_times(&s.progress);
-            match times.split_once(" / ") {
-                Some((decoded, total)) => (decoded.to_owned(), total.to_owned()),
-                None => (times, String::new()),
-            }
-        }
-    };
-    let times = if small || total_text.is_empty() {
-        decoded_text
+    } else if let Some(place) = waiting_place {
+        (&format!("キュー {place}")[..], t.ink_secondary)
     } else {
-        format!("{decoded_text} / {total_text}")
+        match &session.status {
+            SessionStatus::Interrupted { .. } => ("一時停止", t.warning),
+            SessionStatus::Failed { .. } => ("失敗", t.danger),
+            SessionStatus::Done { .. } => ("文字起こし済み", t.success),
+        }
     };
-    let fraction = match state {
-        SessionState::Completed { .. } => 1.0,
-        _ => s
-            .progress
+    let view_progress = s.view_progress();
+    let full_times = progress_times(&view_progress);
+    let times = if small {
+        full_times
+            .split_once(" / ")
+            .map_or_else(|| full_times.clone(), |(decoded, _)| decoded.to_owned())
+    } else {
+        full_times
+    };
+    let fraction = match (&job, &session.status) {
+        (Some(job), _) if job.phase == Phase::Running => view_progress
+            .fraction_permille
+            .map_or(0.0, |permille| f32::from(permille) / 1000.0)
+            .clamp(0.0, 1.0),
+        (Some(_), _) => view_progress
+            .fraction_permille
+            .map_or(0.0, |permille| f32::from(permille) / 1000.0)
+            .clamp(0.0, 1.0),
+        (None, SessionStatus::Done { .. }) if waiting_place.is_none() => 1.0,
+        _ => view_progress
             .fraction_permille
             .map_or(0.0, |permille| f32::from(permille) / 1000.0)
             .clamp(0.0, 1.0),
     };
-    let bar_fill = match state {
-        SessionState::Running(_) => t.accent_primary,
-        SessionState::Failed { .. } => t.danger,
-        SessionState::Completed { .. } => t.success,
-        _ => t.ink_muted,
+    let bar_fill = if let Some(job) = job {
+        match job.phase {
+            Phase::Running => t.accent_primary,
+            Phase::Pausing | Phase::Cancelling { .. } => t.ink_muted,
+        }
+    } else if waiting_place.is_some() {
+        t.ink_muted
+    } else {
+        match &session.status {
+            SessionStatus::Failed { .. } => t.danger,
+            SessionStatus::Done { .. } => t.success,
+            SessionStatus::Interrupted { .. } => t.ink_muted,
+        }
     };
     let mut strip = row()
         .key("strip")
@@ -1905,9 +2160,16 @@ pub(crate) fn strip_row_el(
         .fill(color(t.bg_base))
         .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
         .child(
-            text(label)
+            text(label.to_owned())
                 .key("strip-state")
-                .font(TextStyle::new(12.0, 600.0))
+                .font(TextStyle::new(
+                    12.0,
+                    if waiting_place.is_some() {
+                        400.0
+                    } else {
+                        600.0
+                    },
+                ))
                 .color(color(label_color)),
         );
     if !times.is_empty() {
@@ -1925,8 +2187,9 @@ pub(crate) fn strip_row_el(
             .fill(color(t.border_subtle))
             .child(el().w_frac(fraction).h(2.0).fill(color(bar_fill))),
     );
-    if matches!(state, SessionState::Running(_))
-        && let Some(seconds) = s.progress.eta_seconds
+    if let Some(job) = job
+        && job.phase == Phase::Running
+        && let Some(seconds) = view_progress.eta_seconds
     {
         strip = strip.child(
             text(fmt_eta(seconds))
@@ -1934,20 +2197,22 @@ pub(crate) fn strip_row_el(
                 .color(color(t.ink_secondary)),
         );
     }
-    let total = s.projection.rows().len();
-    let row_count = if s.speaker_filter.is_all() {
-        format!("{total} 行")
-    } else {
-        format!("{} / {total} 行", s.shown.len())
-    };
-    strip = strip.child(
-        text(row_count)
-            .key("row-count")
-            .font(TextStyle::new(12.0, 500.0).mono())
-            .color(color(t.ink_secondary)),
-    );
-    if !record_in_list(s, id) {
-        let missing = s.missing_for(&record.id, &record.record.recording);
+    let total = s.transcript().rows().len();
+    if total > 0 || waiting_place.is_none() {
+        let row_count = if s.speaker_filter.is_all() {
+            format!("{total} 行")
+        } else {
+            format!("{} / {total} 行", s.shown.len())
+        };
+        strip = strip.child(
+            text(row_count)
+                .key("row-count")
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(color(t.ink_secondary)),
+        );
+    }
+    if !session_in_list(s, id) {
+        let missing = s.missing_for(id, &session.recording);
         if missing {
             strip = strip.child(
                 text("録音なし")
@@ -1960,7 +2225,7 @@ pub(crate) fn strip_row_el(
                 .role("button")
                 .label(format!(
                     "ラベル {}",
-                    s.records.labels().name_of(&record.record.label)
+                    s.sessions.labels().name_of(&session.label)
                 ))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
@@ -1975,7 +2240,7 @@ pub(crate) fn strip_row_el(
                 .press_fill(color(t.bg_base.mix(t.ink_primary, 9)))
                 .focus_ring(2.0, -2.0, color(t.focus_ring))
                 .on_press(|state: &mut UiState, tx: &mut Tx| {
-                    let Some(id) = state.open_record.clone() else {
+                    let Some(id) = state.open_session_id().cloned() else {
                         return;
                     };
                     state.list_focus_active = false;
@@ -1987,7 +2252,7 @@ pub(crate) fn strip_row_el(
                     );
                 })
                 .child(
-                    text(s.records.labels().name_of(&record.record.label).to_owned())
+                    text(s.sessions.labels().name_of(&session.label).to_owned())
                         .key("strip-label")
                         .font(TextStyle::new(12.0, 400.0))
                         .color(color(t.ink_primary)),
@@ -2000,18 +2265,7 @@ pub(crate) fn strip_row_el(
         );
     }
     if !small {
-        let model = s
-            .open_record
-            .as_ref()
-            .and_then(|id| {
-                s.records
-                    .records()
-                    .iter()
-                    .find(|stored| &stored.id == id)
-                    .map(|stored| short_model_id(&stored.record.model_ids.asr))
-            })
-            .or_else(|| state_spec(s.session.state()).map(|spec| short_choice(&spec.models.asr)))
-            .unwrap_or_default();
+        let model = short_model_id(&session.model_ids.asr);
         strip = strip.child(
             text(model)
                 .key("job-model")
@@ -2030,14 +2284,14 @@ fn short_model_id(id: &str) -> String {
 pub(crate) fn blank_main_el(resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
     col()
-        .key("no-record-open")
+        .key("no-session-open")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .fill(color(t.bg_base))
         .child(
             row().w_full().px(16.0).pt(28.0).child(
-                text("開いている記録はありません")
+                text("開いているセッションはありません")
                     .font(TextStyle::new(13.0, 400.0).lh(18.0))
                     .color(color(t.ink_secondary)),
             ),

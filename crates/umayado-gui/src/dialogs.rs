@@ -2,7 +2,7 @@ use rune::{
     Align, Color, Cursor, El, Key, KeyEvent, Side, TextEdit, TextStyle, Tx, col, el, row, spacer,
     text, text_input,
 };
-use umayado_ui_model::record::LabelId;
+use umayado_ui_model::session::LabelId;
 use umayado_ui_model::shelf::{
     LabelDeletePlan, LabelDialogState, LabelErrorTarget, plan_label_delete,
 };
@@ -12,7 +12,7 @@ use super::menus::{MenuItemSpec, menu_item_el};
 use super::*;
 
 pub(crate) enum DialogKind {
-    Delete { id: RecordId },
+    Delete { id: SessionId },
     Labels(LabelDialogState),
 }
 
@@ -203,11 +203,11 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     match &dialog.kind {
         DialogKind::Delete { id } => {
             let name = s
-                .records
-                .records()
+                .sessions
+                .sessions()
                 .iter()
                 .find(|stored| &stored.id == id)
-                .map(|stored| stored.record.name.clone())
+                .map(|stored| stored.session.name.clone())
                 .unwrap_or_default();
             let cancel = dialog_button("delete-cancel", "やめる", false, &t, resolved)
                 .autofocus()
@@ -227,7 +227,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .radius(4.0)
                 .child(
                     row().w_full().px(20.0).pt(15.0).pb(10.0).child(
-                        text("記録を削除")
+                        text("セッションを削除")
                             .font(TextStyle::new(15.0, 600.0).lh(22.0))
                             .color(color(t.ink_primary)),
                     ),
@@ -262,10 +262,13 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .child(cancel)
                         .child(confirm),
                 );
-            outer.role("alertdialog").label("記録を削除").child(card)
+            outer
+                .role("alertdialog")
+                .label("セッションを削除")
+                .child(card)
         }
         DialogKind::Labels(dialog_state) => {
-            let labels = s.records.labels();
+            let labels = s.sessions.labels();
             let label_count = labels.len();
             let mut rows = col().key("label-dialog-body").w_full().px(20.0).gap(2.0);
             let mut move_menu = None;
@@ -274,10 +277,10 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 let first = index == 0;
                 let last = index + 1 == label_count;
                 let count = s
-                    .records
-                    .records()
+                    .sessions
+                    .sessions()
                     .iter()
-                    .filter(|stored| stored.record.label == id)
+                    .filter(|stored| stored.session.label == id)
                     .count();
                 let Some(edit) = s.label_edit(id) else {
                     continue;
@@ -556,9 +559,9 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
 }
 
 impl UiState {
-    pub(crate) fn open_delete_dialog(&mut self, id: &RecordId, opener: String, tx: &mut Tx) {
+    pub(crate) fn open_delete_dialog(&mut self, id: &SessionId, opener: String, tx: &mut Tx) {
         self.popup_menu = None;
-        self.record_filter_menu_open = false;
+        self.session_filter_menu_open = false;
         self.filter_menu_open = false;
         self.dialog = Some(DialogState {
             kind: DialogKind::Delete { id: id.clone() },
@@ -568,12 +571,12 @@ impl UiState {
         tx.instant();
     }
 
-    pub(crate) fn confirm_delete(&mut self, id: &RecordId, tx: &mut Tx) {
+    pub(crate) fn confirm_delete(&mut self, id: &SessionId, tx: &mut Tx) {
         self.dialog = None;
         self.label_edits.clear();
         self.label_add_edit.replace_text("");
-        self.delete_record(id);
-        self.focus_record_list(tx);
+        self.delete_session(id);
+        self.focus_session_list(tx);
         tx.instant();
     }
 
@@ -609,40 +612,40 @@ impl UiState {
 
     fn restore_dialog_focus(&mut self, opener: Option<&str>, tx: &mut Tx) {
         if let Some(opener) = opener {
-            if opener == "record-filter-trigger" || opener == "strip-label-button" {
+            if opener == "session-filter-trigger" || opener == "strip-label-button" {
                 tx.focus_when_shown(opener, true);
                 return;
             }
             if let Some(id) = opener
-                .strip_prefix("record-")
-                .and_then(|text| RecordId::parse(text).ok())
+                .strip_prefix("session-")
+                .and_then(|text| SessionId::parse(text).ok())
             {
                 let shown = self.shelf_view_cached().shown.clone();
                 if shown.contains(&id) {
-                    self.focus_record = Some(id.clone());
+                    self.focus_session = Some(id.clone());
                     self.list_focus_active = true;
-                    let key = sidebar::record_widget_key(&id);
+                    let key = sidebar::session_widget_key(&id);
                     tx.focus(key.clone(), true);
                     tx.scroll_into_view(key);
                     return;
                 }
             }
         }
-        self.focus_record_list(tx);
+        self.focus_session_list(tx);
     }
 
     pub(crate) fn open_label_dialog(&mut self, opener: Option<String>, tx: &mut Tx) {
         self.popup_menu = None;
-        self.record_filter_menu_open = false;
+        self.session_filter_menu_open = false;
         self.filter_menu_open = false;
         self.label_edits.clear();
-        for label in self.records.labels().entries() {
+        for label in self.sessions.labels().entries() {
             self.label_edits
                 .push((label.id, TextEdit::new(label.name.clone())));
         }
         self.label_add_edit = TextEdit::new("");
         let first = self
-            .records
+            .sessions
             .labels()
             .entries()
             .first()
@@ -667,7 +670,7 @@ impl UiState {
         if let Some(index) = self.label_edits.iter().position(|(label, _)| *label == id) {
             return &mut self.label_edits[index].1;
         }
-        let name = self.records.labels().name_of(&id).to_owned();
+        let name = self.sessions.labels().name_of(&id).to_owned();
         self.label_edits.push((id, TextEdit::new(name)));
         let index = self.label_edits.len().saturating_sub(1);
         &mut self.label_edits[index].1
@@ -708,7 +711,7 @@ impl UiState {
         else {
             return;
         };
-        let old_name = self.records.labels().name_of(&id).to_owned();
+        let old_name = self.sessions.labels().name_of(&id).to_owned();
         let trimmed = text.trim().to_owned();
         if old_name == trimmed {
             self.clear_label_dialog_error(LabelErrorTarget::Label(id));
@@ -719,7 +722,7 @@ impl UiState {
             }
             return;
         }
-        match self.records.rename_label(&id, &text) {
+        match self.sessions.rename_label(&id, &text) {
             Err(error) => self.set_label_dialog_error(LabelErrorTarget::Label(id), error),
             Ok(_) => {
                 self.clear_label_dialog_error(LabelErrorTarget::Label(id));
@@ -737,7 +740,7 @@ impl UiState {
 
     pub(crate) fn commit_label_add(&mut self, tx: &mut Tx) {
         let text = self.label_add_edit.text.clone();
-        match self.records.add_label(&text) {
+        match self.sessions.add_label(&text) {
             Err(error) => self.set_label_dialog_error(LabelErrorTarget::Add, error),
             Ok((id, _)) => {
                 self.clear_label_dialog_error(LabelErrorTarget::Add);
@@ -811,7 +814,7 @@ impl UiState {
     }
 
     pub(crate) fn move_label_in_dialog(&mut self, id: LabelId, delta: i32, tx: &mut Tx) {
-        let labels = self.records.labels();
+        let labels = self.sessions.labels();
         let Some(index) = labels.entries().iter().position(|label| label.id == id) else {
             return;
         };
@@ -821,7 +824,7 @@ impl UiState {
         if target >= labels.len() {
             return;
         }
-        match self.records.move_label(&id, target) {
+        match self.sessions.move_label(&id, target) {
             Err(error) => self.transient_error = Some(error),
             Ok(_) => {
                 self.bump_shelf();
@@ -834,12 +837,12 @@ impl UiState {
 
     pub(crate) fn label_delete_pressed(&mut self, id: LabelId, tx: &mut Tx) {
         let count = self
-            .records
-            .records()
+            .sessions
+            .sessions()
             .iter()
-            .filter(|stored| stored.record.label == id)
+            .filter(|stored| stored.session.label == id)
             .count();
-        match plan_label_delete(self.records.labels(), id, count > 0) {
+        match plan_label_delete(self.sessions.labels(), id, count > 0) {
             LabelDeletePlan::Unavailable => {}
             LabelDeletePlan::DeleteNow(to) => self.finish_remove_label(id, to, tx),
             LabelDeletePlan::Ask { from, to } => {
@@ -918,7 +921,7 @@ impl UiState {
     }
 
     fn finish_remove_label(&mut self, id: LabelId, to: LabelId, tx: &mut Tx) {
-        match self.records.remove_label(&id, &to) {
+        match self.sessions.remove_label(&id, &to) {
             Err(error) => {
                 self.set_label_dialog_error(LabelErrorTarget::Label(id), error);
             }
@@ -937,7 +940,7 @@ impl UiState {
                 self.flow.invalidate_rest();
                 self.sync_shelf_focus();
                 let focus = self
-                    .records
+                    .sessions
                     .labels()
                     .entries()
                     .first()
@@ -949,29 +952,37 @@ impl UiState {
         tx.instant();
     }
 
-    pub(crate) fn delete_record(&mut self, id: &RecordId) {
-        if self.open_record.as_ref() == Some(id) && self.session.state().active_job().is_some() {
-            self.transient_error = Some("処理中の記録は削除できません。".to_owned());
+    pub(crate) fn delete_session(&mut self, id: &SessionId) {
+        if self.session_running(id) {
+            self.transient_error = Some("処理中のセッションは削除できません。".to_owned());
             return;
         }
-        let was_open = self.open_record.as_ref() == Some(id);
-        let result = self.records.delete(id);
-        if let Err(error) = result {
+        let waiting = matches!(self.jobs.standing(id), Some(Standing::Waiting { .. }));
+        let was_open = self.open_session_id() == Some(id);
+        if let Err(error) = self.sessions.delete(id) {
             self.transient_error = Some(error);
             return;
         }
+        if waiting && let Some((_place, effects)) = self.jobs.take_out(id) {
+            self.apply_effects(effects);
+        }
         self.drop_stale_undo_note();
         if was_open {
-            self.dispatch(UiAction::Close);
-            self.open_record = None;
+            self.view = if self.sessions.sessions().is_empty() {
+                InView::Setup {
+                    draft: Draft::new(),
+                    back: None,
+                }
+            } else {
+                InView::Nothing
+            };
+            self.live.remove(id);
             self.recording_missing = false;
-            self.record_notice = None;
+            self.session_notice = None;
             self.selected = None;
-            self.reached = SamplePos::ZERO;
-            self.settled = SamplePos::ZERO;
-            self.length = None;
+            self.reset_transcript(Mode::Plain);
         }
-        self.flow.forget(&sidebar::record_widget_key(id));
+        self.flow.forget(&sidebar::session_widget_key(id));
         self.bump_shelf();
         self.sync_shelf_focus();
     }

@@ -47,18 +47,18 @@ pub enum ReadError {
 impl fmt::Display for ReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Busy => formatter.write_str("書き起こし記録が使用中です"),
+            Self::Busy => formatter.write_str("文字起こしが使用中です"),
             Self::Header(reason) => {
-                write!(formatter, "書き起こし記録のヘッダーを使えません: {reason}")
+                write!(formatter, "文字起こしのヘッダーを使えません: {reason}")
             }
             Self::Damaged(damaged) => {
                 write!(
                     formatter,
-                    "書き起こし記録のフレームが壊れています: {}",
+                    "文字起こしのフレームが壊れています: {}",
                     damaged.reason
                 )
             }
-            Self::Io(error) => write!(formatter, "書き起こし記録を読めません: {error}"),
+            Self::Io(error) => write!(formatter, "文字起こしを読めません: {error}"),
         }
     }
 }

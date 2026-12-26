@@ -4,3 +4,6 @@ speech.dll
 *.part
 mutants.out*/
 __pycache__/
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/

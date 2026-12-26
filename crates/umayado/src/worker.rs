@@ -195,11 +195,15 @@ fn run_job<W: Write>(
         Err(reason) => return write_event(writer, &WorkerEvent::Refused(reason)),
     };
     let mut write_failed = None;
-    let outcome = app::transcribe_streaming(
-        spec.input.as_path(),
-        models,
-        spec.output.as_path(),
-        &spec.journal,
+    let threads = i32::try_from(spec.threads.get()).unwrap_or(i32::MAX);
+    let outcome = app::transcribe_streaming_job(
+        app::StreamingJob {
+            input: spec.input.as_path(),
+            models,
+            output: spec.output.as_path(),
+            journal: &spec.journal,
+            threads,
+        },
         dll,
         control,
         &mut |event| {
@@ -248,6 +252,8 @@ fn too_long(_: TooLong) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use umayado_ui_model::protocol::{
         DecodeError, JobPath, JournalPlace, ModelChoice, ModelSelection, decode_frame,
     };
@@ -306,6 +312,7 @@ mod tests {
                 vad: model,
                 diarization: None,
             },
+            threads: NonZeroU32::MIN,
             journal: JournalPlace::BesideOutput,
         }
     }
