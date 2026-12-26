@@ -390,6 +390,27 @@ fn parse_line_height(value: &str) -> Option<u16> {
     })
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn a_short_text_gives_the_limit_only_when_it_is_one_digit_from_one_to_eight() {
+        let bytes: [u8; 4] = kani::any();
+        let length: usize = kani::any();
+        if length <= bytes.len()
+            && let Ok(text) = std::str::from_utf8(&bytes[..length])
+        {
+            let expected = if length == 1 && (b'1'..=b'8').contains(&bytes[0]) {
+                usize::from(bytes[0] - b'0')
+            } else {
+                1
+            };
+            assert_eq!(Limit::parse(text).get(), expected);
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod tests;

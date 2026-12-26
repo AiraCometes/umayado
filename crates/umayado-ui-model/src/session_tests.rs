@@ -277,6 +277,47 @@ proptest! {
     fn any_queue_reads_back_as_written(order in queue_order()) {
         prop_assert_eq!(decode_queue(&encode_queue(&order)), Ok(order));
     }
+
+    #[test]
+    fn any_queue_cut_or_changed_byte_is_refused_or_the_same_order(
+        order in queue_order(),
+        cut in any::<usize>(),
+        index in any::<usize>(),
+        xor in 1_u8..=255,
+        cut_file in any::<bool>(),
+    ) {
+        let encoded = encode_queue(&order);
+        let bytes = encoded.as_bytes();
+        let changed = if cut_file {
+            bytes[..cut % bytes.len()].to_vec()
+        } else {
+            let mut altered = bytes.to_vec();
+            let at = index % altered.len();
+            altered[at] ^= xor;
+            altered
+        };
+        let decoded = std::str::from_utf8(&changed)
+            .map_err(|_| SessionError::Damaged)
+            .and_then(decode_queue);
+        if let Ok(decoded) = decoded {
+            prop_assert_eq!(decoded, order);
+        }
+    }
+
+    #[test]
+    fn any_session_saved_before_threads_and_unseen_still_opens(session in session()) {
+        let encoded = session.encode();
+        let (body, _) = super::split_signed(&encoded).expect("signed");
+        let old_body: String = body
+            .lines()
+            .filter(|line| !line.starts_with("threads=") && !line.starts_with("unseen="))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut expected = session;
+        expected.threads = None;
+        expected.unseen = false;
+        prop_assert_eq!(Session::decode(&super::sign(old_body)), Ok(expected));
+    }
 }
 
 #[test]

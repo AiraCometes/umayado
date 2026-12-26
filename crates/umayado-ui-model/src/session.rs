@@ -1031,6 +1031,25 @@ fn take_bool<'a>(fields: &mut BTreeMap<&'a str, &'a str>, key: &str) -> Result<b
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn a_session_id_is_accepted_exactly_for_thirty_two_lowercase_hex_bytes() {
+        let bytes: [u8; 32] = kani::any();
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let expected = bytes
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
+            assert_eq!(SessionId::parse(text).is_ok(), expected);
+            if let Ok(id) = SessionId::parse(text) {
+                assert_eq!(id.as_str(), text);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
