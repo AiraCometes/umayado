@@ -444,12 +444,8 @@ impl UiState {
         true
     }
 
-    pub(crate) fn alt_playback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        self.alt_playback_key_with_start(ev, tx, None)
-    }
-
-    pub(crate) fn dialog_alt_playback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        self.dialog_edit_playback_key(ev, tx)
+    pub(crate) fn edit_playback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.edit_playback_key_with_start(ev, tx, None)
     }
 
     pub(crate) fn dialog_edit_playback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -458,10 +454,10 @@ impl UiState {
             Some(DialogKind::AdjustTime) => Some(self.adjust_preview_start()),
             _ => return false,
         };
-        self.alt_playback_key_with_start(ev, tx, start)
+        self.edit_playback_key_with_start(ev, tx, start)
     }
 
-    fn alt_playback_key_with_start(
+    fn edit_playback_key_with_start(
         &mut self,
         ev: &KeyEvent,
         tx: &mut Tx,
@@ -943,7 +939,7 @@ impl UiState {
 
     pub(crate) fn insert_row_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let start = self.insert_preview_start();
-        if self.alt_playback_key_with_start(ev, tx, Some(start)) {
+        if self.edit_playback_key_with_start(ev, tx, Some(start)) {
             return true;
         }
         if self.insert_dialog_composing() {
@@ -967,7 +963,7 @@ impl UiState {
 
     pub(crate) fn insert_new_speaker_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let start = self.insert_preview_start();
-        if self.alt_playback_key_with_start(ev, tx, Some(start)) {
+        if self.edit_playback_key_with_start(ev, tx, Some(start)) {
             return true;
         }
         if self.insert_dialog_composing() {
@@ -991,7 +987,7 @@ impl UiState {
 
     pub(crate) fn adjust_time_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let start = self.adjust_preview_start();
-        if self.alt_playback_key_with_start(ev, tx, Some(start)) {
+        if self.edit_playback_key_with_start(ev, tx, Some(start)) {
             return true;
         }
         let composing = self
@@ -1060,7 +1056,7 @@ impl UiState {
         if edit.row != row {
             return false;
         }
-        if self.alt_playback_key(ev, tx) {
+        if self.edit_playback_key(ev, tx) {
             return true;
         }
         let composing = self

@@ -6266,7 +6266,7 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.dialog.is_some() {
-        return s.dialog_alt_playback_key(ev, tx);
+        return s.dialog_edit_playback_key(ev, tx);
     }
     if s.popup_menu.is_some() {
         if matches!(ev.key, Key::Escape) {
@@ -6334,7 +6334,7 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if s.row_edit.is_some() {
-        if s.alt_playback_key(ev, tx) {
+        if s.edit_playback_key(ev, tx) {
             return true;
         }
         return false;
