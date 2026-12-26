@@ -21,6 +21,7 @@ fn journal() -> impl Strategy<Value = JournalPlace> {
     prop_oneof![
         Just(JournalPlace::BesideOutput),
         path().prop_map(JournalPlace::Kept),
+        path().prop_map(JournalPlace::KeptUnpublished),
     ]
 }
 
@@ -257,7 +258,7 @@ fn a_corrupt_payload_says_what_is_wrong() {
         journal: JournalPlace::BesideOutput,
     })))
     .unwrap();
-    for tag in [2, 255] {
+    for tag in [3, 255] {
         *start.last_mut().unwrap() = tag;
         assert!(
             matches!(

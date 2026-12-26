@@ -1257,6 +1257,25 @@ pub(crate) fn settle(
     retention: Retention,
     observer: Option<&dyn StreamObserver>,
 ) -> Result<SettleOutcome, StateError> {
+    settle_finished(path, key, Some(output), retention, observer)
+}
+
+pub(crate) fn settle_unpublished(
+    path: &Path,
+    key: impl Into<Key>,
+    retention: Retention,
+    observer: Option<&dyn StreamObserver>,
+) -> Result<SettleOutcome, StateError> {
+    settle_finished(path, key, None, retention, observer)
+}
+
+fn settle_finished(
+    path: &Path,
+    key: impl Into<Key>,
+    output: Option<&Path>,
+    retention: Retention,
+    observer: Option<&dyn StreamObserver>,
+) -> Result<SettleOutcome, StateError> {
     let Some(mut journal) = Journal::probe(path, key.into())? else {
         return Ok(SettleOutcome::NotReady);
     };
@@ -1267,12 +1286,14 @@ pub(crate) fn settle(
     if count as u64 != ending.count {
         return Ok(SettleOutcome::NotReady);
     }
-    let visible = match file_hash(output) {
-        Ok(hash) => hash,
-        Err(_) => return Ok(SettleOutcome::NotReady),
-    };
-    if rendered != visible {
-        return Ok(SettleOutcome::NotReady);
+    if let Some(output) = output {
+        let visible = match file_hash(output) {
+            Ok(hash) => hash,
+            Err(_) => return Ok(SettleOutcome::NotReady),
+        };
+        if rendered != visible {
+            return Ok(SettleOutcome::NotReady);
+        }
     }
     if let Some(observer) = observer {
         if observer.stopped() {
@@ -1291,7 +1312,9 @@ pub(crate) fn settle(
             ReplayOutcome::Stopped => return Ok(SettleOutcome::Stopped(Box::new(journal))),
         }
     }
-    let _ = fs::remove_file(journal.stage_path(output));
+    if let Some(output) = output {
+        let _ = fs::remove_file(journal.stage_path(output));
+    }
     match retention {
         Retention::Remove => journal.discard().map_err(StateError::Io)?,
         Retention::Keep => drop(journal),
