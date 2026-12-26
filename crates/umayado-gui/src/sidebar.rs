@@ -435,6 +435,9 @@ fn row_label(row: &Row) -> String {
     if row.recording_missing {
         parts.push("録音なし".to_owned());
     }
+    if row.txt_stale {
+        parts.push("TXT未更新".to_owned());
+    }
     let end = row.end.japanese();
     if !end.is_empty() {
         parts.push(end);
@@ -543,6 +546,13 @@ fn row_key_action(state: &mut UiState, id: &SessionId, ev: &KeyEvent, tx: &mut T
         Key::Enter => {
             state.focus_session = Some(id.clone());
             state.open_session(id);
+            true
+        }
+        Key::Function(2) => {
+            state.focus_session = Some(id.clone());
+            state.list_focus_active = true;
+            let opener = session_widget_key(id);
+            state.open_rename_session_dialog(id, Some(opener), tx);
             true
         }
         Key::Text(label) if label.eq_ignore_ascii_case("l") => {
@@ -732,6 +742,15 @@ fn list_row_el(
         second = second.child(
             text("録音なし")
                 .key("recording-missing")
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.warning))
+                .a11y_hidden(),
+        );
+    }
+    if item.txt_stale {
+        second = second.child(
+            text("TXT未更新")
+                .key("txt-stale")
                 .font(TextStyle::new(12.0, 400.0).lh(18.0))
                 .color(color(t.warning))
                 .a11y_hidden(),
@@ -1723,6 +1742,51 @@ fn header_danger_button(text_value: &str, t: &SemanticTokens, small: bool) -> El
         )
 }
 
+fn header_edit_button(
+    key: &str,
+    label: &str,
+    enabled: bool,
+    marked: bool,
+    small: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let ink = if !enabled {
+        t.ink_muted
+    } else if marked {
+        t.accent_primary
+    } else {
+        t.ink_primary
+    };
+    let base = el()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(enabled)
+        .cursor(if enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .h(28.0)
+        .px(if small { 5.0 } else { 8.0 })
+        .center()
+        .radius(4.0)
+        .fill(Color::TRANSPARENT)
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(text_style(CONTROL_FONT))
+                .color(color(ink)),
+        );
+    if enabled {
+        base.hover_fill(color(resolved.flat(t.bg_base, Interaction::Hover).fill))
+            .press_fill(color(resolved.flat(t.bg_base, Interaction::Active).fill))
+    } else {
+        base.aria_disabled(true).opacity(0.45)
+    }
+}
+
 pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) -> El {
     let t = resolved.tokens;
     let small = main_width < 480.0;
@@ -1742,11 +1806,51 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         );
     }
     let open_id = s.open_session_id().cloned();
-    if let Some(id) = &open_id
-        && let Some(session) = s.saved_session(id)
-    {
-        bar = bar.child(
-            flow_name_el(
+    if let Some(id) = &open_id {
+        if let Some(rename) = &s.header_rename
+            && &rename.id == id
+        {
+            let input = text_input(&rename.edit, TextStyle::new(14.0, 600.0).lh(19.0))
+                .key("session-name-input")
+                .single_line()
+                .label("セッションの名前")
+                .color(color(t.ink_primary))
+                .grow(1.0)
+                .min_w(0.0)
+                .mr(if small { 6.0 } else { 10.0 })
+                .h(28.0)
+                .px(8.0)
+                .align_y(Align::Center)
+                .radius(4.0)
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .focus_ring(2.0, 1.0, color(t.focus_ring))
+                .autofocus()
+                .on_edit_opt(|state: &mut UiState| {
+                    state.header_rename.as_mut().map(|rename| &mut rename.edit)
+                })
+                .on_input_key(|state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+                    state.header_rename_key(ev, tx)
+                })
+                .on_focus_change(|state: &mut UiState, focused: bool, tx: &mut Tx| {
+                    if !focused {
+                        state.header_rename_blurred(tx);
+                    }
+                });
+            bar = bar.child(input);
+            if let Some(error) = &rename.error {
+                bar = bar.child(
+                    text(error.clone())
+                        .key("session-name-error")
+                        .font(text_style(SMALL_FONT))
+                        .color(color(t.danger))
+                        .max_w(180.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+        } else if let Some(session) = s.saved_session(id) {
+            let title = flow_name_el(
                 s,
                 resolved,
                 "header-title",
@@ -1759,9 +1863,31 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
                 Some("file-name"),
             )
             .grow(1.0)
-            .min_w(0.0)
-            .mr(if small { 6.0 } else { 10.0 }),
-        );
+            .min_w(0.0);
+            let button = row()
+                .key("header-title-button")
+                .role("button")
+                .label(session.name.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .mr(if small { 6.0 } else { 10.0 })
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.start_header_rename(tx))
+                .on_key(|state: &mut UiState, ev: &KeyEvent, tx: &mut Tx| {
+                    if !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
+                        && matches!(ev.key, Key::Enter)
+                    {
+                        state.start_header_rename(tx);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .child(title);
+            bar = bar.child(button);
+        }
     } else if let Some(input) = s.setup_input() {
         bar = bar.child(
             flow_name_el(
@@ -1820,6 +1946,57 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             );
         }
         bar = bar.child(button);
+    }
+    if !small
+        && let Some(id) = &open_id
+        && (!s.edited.rows().is_empty() || !s.edits.is_empty())
+    {
+        let undo_enabled = s.edits.can_undo();
+        let undo = header_edit_button(
+            "edit-undo",
+            "元に戻す",
+            undo_enabled,
+            false,
+            small,
+            &t,
+            resolved,
+        );
+        bar = bar.child(if undo_enabled {
+            undo.on_press(|state: &mut UiState, tx: &mut Tx| state.undo_transcript_edit(tx))
+        } else {
+            undo
+        });
+        let redo_enabled = s.edits.can_redo();
+        let redo = header_edit_button(
+            "edit-redo",
+            "やり直す",
+            redo_enabled,
+            false,
+            small,
+            &t,
+            resolved,
+        );
+        bar = bar.child(if redo_enabled {
+            redo.on_press(|state: &mut UiState, tx: &mut Tx| state.redo_transcript_edit(tx))
+        } else {
+            redo
+        });
+        let export_enabled = !s.edited.rows().is_empty();
+        let stale = s.saved_session(id).is_some_and(|session| session.txt_stale);
+        let export = header_edit_button(
+            "export-txt",
+            "TXTに書き出す",
+            export_enabled,
+            stale,
+            small,
+            &t,
+            resolved,
+        );
+        bar = bar.child(if export_enabled {
+            export.on_press(|state: &mut UiState, tx: &mut Tx| state.export_manual(tx))
+        } else {
+            export
+        });
     }
     let controls = open_id.is_some()
         || s.setup_input().is_some()
@@ -2197,7 +2374,7 @@ pub(crate) fn strip_row_el(
                 .color(color(t.ink_secondary)),
         );
     }
-    let total = s.transcript().rows().len();
+    let total = s.edited.rows().len();
     if total > 0 || waiting_place.is_none() {
         let row_count = if s.speaker_filter.is_all() {
             format!("{total} 行")
@@ -2216,6 +2393,14 @@ pub(crate) fn strip_row_el(
         if missing {
             strip = strip.child(
                 text("録音なし")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(color(t.warning)),
+            );
+        }
+        if session.txt_stale {
+            strip = strip.child(
+                text("TXT未更新")
+                    .key("txt-stale")
                     .font(TextStyle::new(12.0, 400.0))
                     .color(color(t.warning)),
             );

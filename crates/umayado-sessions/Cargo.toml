@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 fs2.workspace = true
+sha2.workspace = true
 umayado = { path = "../umayado" }
 umayado-ui-model.workspace = true
 

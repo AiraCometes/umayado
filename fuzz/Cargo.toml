@@ -49,3 +49,10 @@ path = "fuzz_targets/recognition_journal.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "edits_file"
+path = "fuzz_targets/edits_file.rs"
+test = false
+doc = false
+bench = false

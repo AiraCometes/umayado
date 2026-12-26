@@ -81,6 +81,8 @@ pub enum JournalPlace {
     BesideOutput,
     /// At the given path, kept after publishing.
     Kept(JobPath),
+    /// At the given path, kept, and never written to the transcript by the worker.
+    KeptUnpublished(JobPath),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,6 +367,10 @@ mod wire {
                     out.push(1);
                     path.write(out)
                 }
+                Self::KeptUnpublished(path) => {
+                    out.push(2);
+                    path.write(out)
+                }
             }
         }
 
@@ -372,6 +378,7 @@ mod wire {
             match u8::read(bytes)? {
                 0 => Ok(Self::BesideOutput),
                 1 => Wire::read(bytes).map(Self::Kept),
+                2 => Wire::read(bytes).map(Self::KeptUnpublished),
                 tag => Err(Invalid::Tag(tag)),
             }
         }

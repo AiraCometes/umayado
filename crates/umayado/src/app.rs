@@ -442,14 +442,16 @@ fn stopped_outcome(
 fn checkpoint_path(output: &Path, place: &JournalPlace) -> PathBuf {
     match place {
         JournalPlace::BesideOutput => resume::journal_path(output),
-        JournalPlace::Kept(path) => path.as_path().to_path_buf(),
+        JournalPlace::Kept(path) | JournalPlace::KeptUnpublished(path) => {
+            path.as_path().to_path_buf()
+        }
     }
 }
 
 fn retention(place: &JournalPlace) -> Retention {
     match place {
         JournalPlace::BesideOutput => Retention::Remove,
-        JournalPlace::Kept(_) => Retention::Keep,
+        JournalPlace::Kept(_) | JournalPlace::KeptUnpublished(_) => Retention::Keep,
     }
 }
 
@@ -480,6 +482,7 @@ fn run_job(
     } = job;
     let checkpoint = checkpoint_path(output, place);
     let retention = retention(place);
+    let unpublished = matches!(place, JournalPlace::KeptUnpublished(_));
     let output_taken = path_taken(output).map_err(|error| Refusal::output(output, error))?;
     let has_state = path_taken(&checkpoint).map_err(|error| Refusal::output(output, error))?;
     if output_taken && !has_state {
@@ -503,7 +506,7 @@ fn run_job(
         diarization: diarization_model,
     } = pinned;
 
-    if output_taken {
+    if output_taken && !unpublished {
         return settle(
             place,
             &checkpoint,
@@ -513,6 +516,20 @@ fn run_job(
             control,
             observer,
         );
+    }
+    if unpublished
+        && has_state
+        && let Some(outcome) = settle_unpublished(
+            place,
+            &checkpoint,
+            key,
+            output,
+            retention,
+            control,
+            observer,
+        )?
+    {
+        return Ok(outcome);
     }
     if let Some(outcome) = stop_before_ready(control, place, &checkpoint, key)? {
         return Ok(outcome);
@@ -536,7 +553,9 @@ fn run_job(
 
     let mut journal = Journal::open(checkpoint.clone(), key)
         .map_err(|error| Refusal::state(place, &checkpoint, error))?;
-    check_output(output)?;
+    if !(unpublished && has_state) {
+        check_output(output)?;
+    }
     if let Some(observer) = observer {
         observer.set_replaying(journal.is_replaying());
     }
@@ -586,32 +605,64 @@ fn run_job(
     } else {
         run.count
     };
+    finish_stream(
+        journal,
+        place,
+        &checkpoint,
+        output,
+        retention,
+        FinishedStream {
+            count,
+            length: run.length,
+            max_window_samples: run.max_window_samples,
+            damage: run.damage,
+        },
+    )
+}
+
+struct FinishedStream {
+    count: usize,
+    length: SamplePos,
+    max_window_samples: u64,
+    damage: Option<Damage>,
+}
+
+fn finish_stream(
+    mut journal: Journal,
+    place: &JournalPlace,
+    checkpoint: &Path,
+    output: &Path,
+    retention: Retention,
+    stream: FinishedStream,
+) -> Result<StreamOutcome, Refusal> {
     let ending = Ending {
-        count: u64::try_from(count).unwrap_or(u64::MAX),
-        length: run.length,
-        max_window_samples: run.max_window_samples,
-        damage: run.damage,
+        count: u64::try_from(stream.count).unwrap_or(u64::MAX),
+        length: stream.length,
+        max_window_samples: stream.max_window_samples,
+        damage: stream.damage,
     };
     journal
         .end(ending)
-        .map_err(|error| Refusal::journal(place, &checkpoint, error))?;
+        .map_err(|error| Refusal::journal(place, checkpoint, error))?;
     let recalled = journal.replayed();
-    let published = journal.publish(output, retention);
-    published.map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            Refusal::OutputExists {
-                path: output.to_path_buf(),
+    if !matches!(place, JournalPlace::KeptUnpublished(_)) {
+        let published = journal.publish(output, retention);
+        published.map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Refusal::OutputExists {
+                    path: output.to_path_buf(),
+                }
+            } else {
+                Refusal::journal(place, checkpoint, error)
             }
-        } else {
-            Refusal::journal(place, &checkpoint, error)
-        }
-    })?;
+        })?;
+    }
     Ok(StreamOutcome::Finished(Summary {
-        count,
-        length: run.length,
+        count: stream.count,
+        length: stream.length,
         output: output.to_path_buf(),
-        damage: run.damage,
-        max_window_samples: run.max_window_samples,
+        damage: stream.damage,
+        max_window_samples: stream.max_window_samples,
         recalled,
     }))
 }
@@ -742,32 +793,59 @@ fn settle(
     observer: Option<&dyn StreamObserver>,
 ) -> Result<StreamOutcome, Refusal> {
     let outcome = resume::settle(checkpoint, key, output, retention, observer);
+    settle_outcome(place, checkpoint, output, outcome, control)?.ok_or_else(|| {
+        Refusal::OutputExists {
+            path: output.to_path_buf(),
+        }
+    })
+}
+
+fn settle_unpublished(
+    place: &JournalPlace,
+    checkpoint: &Path,
+    key: impl Into<Key>,
+    output: &Path,
+    retention: Retention,
+    control: Option<&JobControl>,
+    observer: Option<&dyn StreamObserver>,
+) -> Result<Option<StreamOutcome>, Refusal> {
+    let outcome = resume::settle_unpublished(checkpoint, key, retention, observer);
+    settle_outcome(place, checkpoint, output, outcome, control)
+}
+
+fn settle_outcome(
+    place: &JournalPlace,
+    checkpoint: &Path,
+    output: &Path,
+    outcome: Result<SettleOutcome, StateError>,
+    control: Option<&JobControl>,
+) -> Result<Option<StreamOutcome>, Refusal> {
     match outcome {
-        Ok(SettleOutcome::Settled(ending, count)) => Ok(StreamOutcome::Finished(Summary {
+        Ok(SettleOutcome::Settled(ending, count)) => Ok(Some(StreamOutcome::Finished(Summary {
             count,
             length: ending.length,
             output: output.to_path_buf(),
             damage: ending.damage,
             max_window_samples: ending.max_window_samples,
             recalled: 0,
-        })),
-        Ok(SettleOutcome::NotReady) => Err(Refusal::OutputExists {
-            path: output.to_path_buf(),
-        }),
+        }))),
+        Ok(SettleOutcome::NotReady) => Ok(None),
         Err(StateError::Unusable(reason)) => match place {
             JournalPlace::BesideOutput => Err(Refusal::OutputExists {
                 path: output.to_path_buf(),
             }),
-            JournalPlace::Kept(_) => Err(Refusal::unusable(place, checkpoint, reason)),
+            JournalPlace::Kept(_) | JournalPlace::KeptUnpublished(_) => {
+                Err(Refusal::unusable(place, checkpoint, reason))
+            }
         },
         Ok(SettleOutcome::Stopped(journal)) => {
             if control.and_then(JobControl::requested) == Some(StopKind::Cancel) {
                 journal
                     .discard()
                     .map_err(|error| Refusal::journal(place, checkpoint, error))?;
-                return Ok(StreamOutcome::Cancelled);
+                return Ok(Some(StreamOutcome::Cancelled));
             }
-            Ok(StreamOutcome::Paused)
+            Ok(Some(StreamOutcome::Paused))
         }
         Err(StateError::Busy) => Err(Refusal::busy(place, checkpoint)),
         Err(StateError::Io(error)) => Err(Refusal::output(output, error)),
@@ -1006,6 +1084,179 @@ mod state_tests {
         fs::create_dir_all(kept.parent()?).ok()?;
         let place = JournalPlace::Kept(JobPath::try_from(kept.clone()).ok()?);
         Some((place, kept))
+    }
+
+    fn unpublished_place(dir: &Path) -> Option<(JournalPlace, PathBuf)> {
+        let kept = dir.join("sessions/1/recognition.rsm");
+        fs::create_dir_all(kept.parent()?).ok()?;
+        let place = JournalPlace::KeptUnpublished(JobPath::try_from(kept.clone()).ok()?);
+        Some((place, kept))
+    }
+
+    fn settle_ready_unpublished(
+        dir: &Path,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, Models, JournalPlace, PathBuf), String> {
+        let (input, output, dll, models) = prepare_job(dir);
+        let (place, kept) = unpublished_place(dir).ok_or_else(|| String::from("place"))?;
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        {
+            let mut journal =
+                Journal::open(kept.clone(), key).map_err(|error| format!("{error:?}"))?;
+            for (index, text) in ["前", "後"].into_iter().enumerate() {
+                let start = SamplePos::new(index as u64 * 16_000 + 1);
+                let end = SamplePos::new(index as u64 * 16_000 + 3);
+                let span = Span::new(start, end).ok_or_else(|| String::from("invalid span"))?;
+                let region = Region {
+                    index,
+                    ordinal: index,
+                    span,
+                    pushed: SamplePos::new((index as u64 + 1) * 16_000),
+                    at_end: false,
+                    samples: &[],
+                };
+                if !journal
+                    .text(region, |_| Ok(text.to_owned()))
+                    .map_err(|error| format!("{error:?}"))?
+                {
+                    return Err(String::from("blank region"));
+                }
+            }
+            journal
+                .end(Ending {
+                    count: 2,
+                    length: SamplePos::new(32_000),
+                    max_window_samples: 0,
+                    damage: None,
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        Ok((input, output, dll, models, place, kept))
+    }
+
+    #[test]
+    fn an_unpublished_job_keeps_its_ended_journal_without_writing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = unpublished_place(dir.path()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        let journal = Journal::open(kept.clone(), key).unwrap();
+        let outcome = finish_stream(
+            journal,
+            &place,
+            &kept,
+            &output,
+            retention(&place),
+            FinishedStream {
+                count: 0,
+                length: SamplePos::ZERO,
+                max_window_samples: 9,
+                damage: None,
+            },
+        )
+        .unwrap();
+        let StreamOutcome::Finished(summary) = outcome else {
+            return;
+        };
+        assert_eq!(summary.output, output);
+        assert_eq!(summary.max_window_samples, 9);
+        assert!(!output.exists(), "unpublished job wrote its output");
+        assert!(kept.exists());
+        let recognised = crate::read_recognition(&kept).unwrap();
+        let ending = recognised.ending.expect("ended journal");
+        assert_eq!(ending.lines, 0);
+        assert_eq!(ending.length, SamplePos::ZERO);
+    }
+
+    #[test]
+    fn an_unpublished_job_with_output_but_no_journal_still_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let (place, kept) = unpublished_place(dir.path()).unwrap();
+        fs::write(&output, b"existing").unwrap();
+        let refusal = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &place,
+            &dll,
+            &JobControl::new(),
+            &mut |_| {},
+        )
+        .expect_err("existing output without a journal was accepted");
+        assert!(
+            matches!(refusal, Refusal::OutputExists { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"existing");
+        assert!(!kept.exists());
+    }
+
+    #[test]
+    fn an_unpublished_job_resumes_over_a_manual_export_without_refusing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models, place, kept) =
+            settle_ready_unpublished(dir.path()).unwrap();
+        fs::write(&output, "手書き\n").unwrap();
+        let journal_before = fs::read(&kept).unwrap();
+        let outcome = transcribe_streaming(
+            &input,
+            models,
+            &output,
+            &place,
+            &dll,
+            &JobControl::new(),
+            &mut |_| {},
+        )
+        .expect("a finished unpublished journal with an existing export refused");
+        assert!(matches!(outcome, StreamOutcome::Finished(_)), "{outcome:?}");
+        assert_eq!(fs::read(&output).unwrap(), "手書き\n".as_bytes());
+        assert_eq!(fs::read(&kept).unwrap(), journal_before);
+    }
+
+    #[test]
+    fn a_finished_unpublished_journal_replays_idempotently_without_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models, place, kept) =
+            settle_ready_unpublished(dir.path()).unwrap();
+        let journal_before = fs::read(&kept).unwrap();
+        for _ in 0..2 {
+            let mut events = Vec::new();
+            let outcome = transcribe_streaming(
+                &input,
+                models.clone(),
+                &output,
+                &place,
+                &dll,
+                &JobControl::new(),
+                &mut |event| events.push(event),
+            )
+            .expect("a finished unpublished journal replays");
+            let StreamOutcome::Finished(summary) = outcome else {
+                return;
+            };
+            assert_eq!(summary.count, 2);
+            assert_eq!(summary.length, SamplePos::new(32_000));
+            assert!(!output.exists(), "replay wrote the output");
+            assert_eq!(fs::read(&kept).unwrap(), journal_before);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, WorkerEvent::Ready))
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, WorkerEvent::RegionHeard(_)))
+                    .count(),
+                2
+            );
+        }
+        let recognised = crate::read_recognition(&kept).unwrap();
+        let ending = recognised.ending.expect("ended journal");
+        assert_eq!(ending.lines, 2);
+        assert_eq!(ending.length, SamplePos::new(32_000));
     }
 
     fn refused_kept_job(

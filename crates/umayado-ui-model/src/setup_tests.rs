@@ -408,7 +408,7 @@ fn a_job_spec_comes_from_the_saved_session_and_its_journal() {
             output: path("保存.txt"),
             models: models(),
             threads: four,
-            journal: JournalPlace::Kept(journal),
+            journal: JournalPlace::KeptUnpublished(journal),
         }
     );
 }

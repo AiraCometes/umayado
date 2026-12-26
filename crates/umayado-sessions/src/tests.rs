@@ -8,8 +8,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use umayado_core::SamplePos;
+use umayado_ui_model::edit::{EditHistory, EditOp, RowId};
 use umayado_ui_model::jobs::Failure;
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
@@ -18,7 +20,10 @@ use umayado_ui_model::session::{
 };
 use umayado_ui_model::settings::RunModels;
 
-use crate::{Library, LibraryError, QueueRead, data_root_from};
+use crate::{
+    EditsStatus, ExportOutcome, ExportPolicy, Library, LibraryError, QueueRead, data_root_from,
+    sha256_hex,
+};
 
 const CHILD_MODE: &str = "UMAYADO_TEST_CHILD_MODE";
 const CHILD_ROOT: &str = "UMAYADO_TEST_CHILD_ROOT";
@@ -1660,6 +1665,8 @@ fn session_from_bytes(bytes: &[u8]) -> Session {
         archived: byte(59) & 1 == 1,
         threads,
         unseen: byte(60) & 1 == 1,
+        txt_sha256: None,
+        txt_stale: false,
         last_viewed_row: (byte(61) & 1 == 0).then(|| RowKey {
             region: usize::from(byte(62)),
             line: usize::from(byte(63)),
@@ -2246,4 +2253,760 @@ fn create_reports_a_blocked_records_folder_without_hanging() {
     assert!(success, "create child failed");
     let text = fs::read_to_string(&ack).expect("create ack");
     assert!(text.starts_with("err:"), "{text}");
+}
+
+fn exportable_session(name: &str, output: &Path) -> Session {
+    let mut session = sample_session(name, LabelId::new(1));
+    session.output = output.to_string_lossy().into_owned();
+    session.status = SessionStatus::Done {
+        lines: 1,
+        length: SamplePos::new(16_000),
+        skipped: None,
+    };
+    session
+}
+
+fn remembered_edit(text: &str) -> EditHistory {
+    let mut history = EditHistory::new();
+    history.push(EditOp::SetRowText {
+        row: RowId::Recognised(RowKey { region: 0, line: 0 }),
+        text: text.to_owned(),
+    });
+    history
+}
+
+#[test]
+fn edits_round_trip_atomically_and_survive_reopening_the_library() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let library = Library::open(&root).expect("open");
+    let id = library
+        .create(sample_session("edited", LabelId::new(1)))
+        .expect("create");
+    let history = remembered_edit("直した文");
+    let saved = library
+        .save_edits(&id, &history, 555, true, false)
+        .expect("save edits");
+    assert_eq!(saved.edited, 555);
+    assert!(saved.txt_stale);
+    let session_dir = root.join("records").join(id.as_str());
+    assert!(library.edits_path(&id).is_file());
+    assert!(temp_files(&session_dir).is_empty());
+    let loaded = library.load_edits(&id).expect("load edits");
+    assert_eq!(loaded.status, EditsStatus::Clean);
+    assert_eq!(loaded.history, history);
+    assert_eq!(loaded.notice(), None);
+
+    let reopened = Library::open(&root).expect("reopen");
+    let again = reopened.load_edits(&id).expect("load edits after reopen");
+    assert_eq!(again, loaded);
+    let session = reopened.load(&id).expect("load session");
+    assert_eq!(session.edited, 555);
+    assert!(session.txt_stale);
+}
+
+#[test]
+fn damaged_edits_recover_valid_operations_and_quarantine_the_old_file() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("damaged", LabelId::new(1)))
+        .expect("create");
+    let history = remembered_edit("残す");
+    let mut damaged = history.encode();
+    damaged.push_str("壊れた行\n");
+    fs::write(library.edits_path(&id), damaged.as_bytes()).expect("write damaged edits");
+    let loaded = library.load_edits(&id).expect("load damaged edits");
+    assert_eq!(
+        loaded.status,
+        EditsStatus::PartialDamage {
+            damaged_lines: 1,
+            cursor_damaged: false,
+        }
+    );
+    assert_eq!(loaded.history, history);
+    let notice = loaded.notice().expect("damage notice");
+    assert!(notice.contains("1 件"), "{notice}");
+    assert!(notice.contains("読めた分だけ"), "{notice}");
+
+    library
+        .save_edits(&id, &history, 1_000, false, true)
+        .expect("save edits over damaged file");
+    let session_dir = library.root().join("records").join(id.as_str());
+    let quarantined = session_dir.join("edits.damaged-1");
+    assert_eq!(
+        fs::read(&quarantined).expect("quarantined edits"),
+        damaged.as_bytes()
+    );
+    assert!(temp_files(&session_dir).is_empty());
+    let repaired = library.load_edits(&id).expect("load repaired edits");
+    assert_eq!(repaired.status, EditsStatus::Clean);
+    assert_eq!(repaired.history, history);
+}
+
+#[test]
+fn edits_with_only_a_damaged_cursor_apply_every_valid_operation() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("cursor", LabelId::new(1)))
+        .expect("create");
+    let history = remembered_edit("残す");
+    let encoded = history.encode();
+    let damaged = encoded.replacen("cursor=1", "cursor=bad", 1);
+    assert_ne!(damaged, encoded);
+    fs::write(library.edits_path(&id), damaged.as_bytes()).expect("write damaged cursor");
+    let loaded = library.load_edits(&id).expect("load edits");
+    assert_eq!(
+        loaded.status,
+        EditsStatus::PartialDamage {
+            damaged_lines: 0,
+            cursor_damaged: true,
+        }
+    );
+    assert_eq!(loaded.history, history);
+    assert_eq!(
+        loaded.notice().as_deref(),
+        Some("編集履歴の位置情報が壊れていたため、読めた修正をすべて適用しました。")
+    );
+}
+
+#[test]
+fn unreadable_edits_report_why_they_could_not_be_used() {
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        (vec![0xff, 0xfe], "文字コードが不正です。"),
+        (
+            b"version=2\n".to_vec(),
+            "編集履歴ファイルの形式に対応していません。",
+        ),
+        (
+            b"garbage\n".to_vec(),
+            "編集履歴ファイルの内容を読み取れません。",
+        ),
+    ];
+    for (index, (bytes, reason)) in cases.into_iter().enumerate() {
+        let (_temp, library) = open_temp();
+        let id = library
+            .create(sample_session(&format!("bad-{index}"), LabelId::new(1)))
+            .expect("create");
+        fs::write(library.edits_path(&id), &bytes).expect("write bad edits");
+        let loaded = library.load_edits(&id).expect("load bad edits");
+        assert_eq!(
+            loaded.status,
+            EditsStatus::Unreadable(reason.to_owned()),
+            "{reason}"
+        );
+        assert_eq!(loaded.history, EditHistory::new());
+        let notice = loaded.notice().expect("unreadable notice");
+        assert!(notice.contains(reason), "{notice}");
+        assert!(
+            notice.contains("壊れて読めない修正ファイルがありました"),
+            "{notice}"
+        );
+    }
+}
+
+#[test]
+fn renaming_a_session_validates_its_name_and_persists_it() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("before", LabelId::new(1)))
+        .expect("create");
+    let renamed = library
+        .rename_session(&id, "  会議の記録  ", 777)
+        .expect("rename");
+    assert_eq!(renamed.name, "会議の記録");
+    assert_eq!(renamed.edited, 777);
+    assert_eq!(library.load(&id).expect("load").name, "会議の記録");
+    assert_eq!(raw_session(&library, &id).name, "会議の記録");
+
+    let refusal = library
+        .rename_session(&id, "   ", 888)
+        .expect_err("empty name accepted");
+    assert!(
+        matches!(refusal, LibraryError::SessionName(_)),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.japanese(), "セッション名を入力してください。");
+    let kept = library.load(&id).expect("load after refusal");
+    assert_eq!(kept.name, "会議の記録");
+    assert_eq!(kept.edited, 777);
+}
+
+#[test]
+fn exporting_txt_writes_its_hash_and_clears_staleness() {
+    let temp = tempfile::tempdir().expect("temp");
+    let out = temp.path().join("out.txt");
+    let (_guard, library) = open_temp();
+    let id = library
+        .create(exportable_session("export", &out))
+        .expect("create");
+    let content = "本文\n";
+    let outcome = library
+        .export_txt(
+            &id,
+            None,
+            content,
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("export");
+    let ExportOutcome::Written {
+        path,
+        sha256,
+        session,
+    } = outcome
+    else {
+        return;
+    };
+    assert_eq!(path, out);
+    assert_eq!(sha256, sha256_hex(content.as_bytes()));
+    assert_eq!(session.txt_sha256.as_deref(), Some(sha256.as_str()));
+    assert!(!session.txt_stale);
+    assert_eq!(fs::read_to_string(&out).expect("read export"), content);
+    let stored = library.load(&id).expect("load after export");
+    assert_eq!(stored.txt_sha256.as_deref(), Some(sha256.as_str()));
+    assert!(!stored.txt_stale);
+
+    let legacy_out = temp.path().join("legacy.txt");
+    fs::write(&legacy_out, "旧内容\n").expect("legacy txt");
+    let legacy = library
+        .create(exportable_session("legacy", &legacy_out))
+        .expect("create legacy");
+    let rewritten = library
+        .export_txt(
+            &legacy,
+            None,
+            "新内容\n",
+            Some("旧内容\n"),
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("overwrite legacy txt");
+    assert!(
+        matches!(rewritten, ExportOutcome::Written { .. }),
+        "{rewritten:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_out).expect("read legacy"),
+        "新内容\n"
+    );
+}
+
+#[test]
+fn exporting_txt_refuses_external_changes_and_confirmed_overwrite_updates_them() {
+    let temp = tempfile::tempdir().expect("temp");
+    let out = temp.path().join("out.txt");
+    let (_guard, library) = open_temp();
+    let id = library
+        .create(exportable_session("conflict", &out))
+        .expect("create");
+    library
+        .export_txt(
+            &id,
+            None,
+            "原本\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("initial export");
+    let original_hash = library.load(&id).expect("load").txt_sha256;
+    fs::write(&out, "外部変更\n").expect("external edit");
+
+    let conflict = library
+        .export_txt(
+            &id,
+            None,
+            "更新\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("export conflict check");
+    assert_eq!(conflict, ExportOutcome::Conflict { path: out.clone() });
+    assert_eq!(
+        fs::read_to_string(&out).expect("read untouched"),
+        "外部変更\n"
+    );
+    assert_eq!(
+        library.load(&id).expect("load after conflict").txt_sha256,
+        original_hash
+    );
+
+    let overwritten = library
+        .export_txt(
+            &id,
+            None,
+            "更新\n",
+            None,
+            false,
+            ExportPolicy::OverwriteConfirmed,
+        )
+        .expect("confirmed overwrite");
+    let ExportOutcome::Written {
+        sha256, session, ..
+    } = overwritten
+    else {
+        return;
+    };
+    assert_eq!(sha256, sha256_hex("更新\n".as_bytes()));
+    assert_eq!(session.txt_sha256.as_deref(), Some(sha256.as_str()));
+    assert!(!session.txt_stale);
+    assert_eq!(
+        fs::read_to_string(&out).expect("read overwritten"),
+        "更新\n"
+    );
+
+    let legacy_out = temp.path().join("legacy-conflict.txt");
+    fs::write(&legacy_out, "勝手な内容\n").expect("legacy external");
+    let legacy = library
+        .create(exportable_session("legacy-conflict", &legacy_out))
+        .expect("create legacy");
+    let conflict = library
+        .export_txt(
+            &legacy,
+            None,
+            "更新\n",
+            Some("期待した原本\n"),
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("legacy conflict check");
+    assert_eq!(
+        conflict,
+        ExportOutcome::Conflict {
+            path: legacy_out.clone()
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_out).expect("read legacy untouched"),
+        "勝手な内容\n"
+    );
+}
+
+#[test]
+fn exporting_txt_to_another_path_preserves_the_original_and_respects_existing_targets() {
+    let temp = tempfile::tempdir().expect("temp");
+    let out = temp.path().join("out.txt");
+    let (_guard, library) = open_temp();
+    let id = library
+        .create(exportable_session("save-as", &out))
+        .expect("create");
+    library
+        .export_txt(
+            &id,
+            None,
+            "原本\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("initial export");
+    fs::write(&out, "外部変更\n").expect("external edit");
+
+    let save_as = temp.path().join("save-as.txt");
+    let outcome = library
+        .export_txt(
+            &id,
+            Some(&save_as),
+            "別名\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("save as");
+    let ExportOutcome::Written { path, session, .. } = outcome else {
+        return;
+    };
+    assert_eq!(path, save_as);
+    assert_eq!(Path::new(&session.output), out.as_path());
+    assert_eq!(
+        fs::read_to_string(&out).expect("read original"),
+        "外部変更\n"
+    );
+    assert_eq!(fs::read_to_string(&save_as).expect("read copy"), "別名\n");
+
+    let conflict = library
+        .export_txt(
+            &id,
+            Some(&save_as),
+            "上書き\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("save as conflict check");
+    assert_eq!(
+        conflict,
+        ExportOutcome::Conflict {
+            path: save_as.clone()
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(&save_as).expect("read existing target"),
+        "別名\n"
+    );
+
+    let adopted = temp.path().join("adopted.txt");
+    let outcome = library
+        .export_txt(
+            &id,
+            Some(&adopted),
+            "保存\n",
+            None,
+            true,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("save as and adopt output");
+    let ExportOutcome::Written { session, .. } = outcome else {
+        return;
+    };
+    assert_eq!(Path::new(&session.output), adopted.as_path());
+    assert_eq!(
+        session.txt_sha256.as_deref(),
+        Some(sha256_hex("保存\n".as_bytes()).as_str())
+    );
+    assert!(!session.txt_stale);
+    let stored = library.load(&id).expect("load adopted");
+    assert_eq!(Path::new(&stored.output), adopted.as_path());
+    assert_eq!(stored.txt_sha256, session.txt_sha256);
+}
+
+struct JournalFixture {
+    nonce: [u8; 16],
+    bytes: Vec<u8>,
+}
+
+impl JournalFixture {
+    fn new() -> Self {
+        let nonce = [0x5a_u8; 16];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"UMAYADO1");
+        bytes.extend_from_slice(&[0x33_u8; 32]);
+        bytes.extend_from_slice(&nonce);
+        let checksum = Sha256::digest(&bytes);
+        bytes.extend_from_slice(&checksum);
+        Self { nonce, bytes }
+    }
+
+    fn region(&mut self, ordinal: u64, start: u64, end: u64, text: &str) {
+        let mut body = Vec::new();
+        for number in [ordinal, start, end, end] {
+            body.extend_from_slice(&number.to_le_bytes());
+        }
+        body.extend_from_slice(&[0_u8; 32]);
+        body.extend_from_slice(text.as_bytes());
+        let len = u32::try_from(text.len()).expect("text length");
+        self.bytes.extend_from_slice(&len.to_le_bytes());
+        self.bytes.extend_from_slice(&(!len).to_le_bytes());
+        self.bytes.extend_from_slice(&body);
+        let mut hash = Sha256::new();
+        hash.update(self.nonce);
+        hash.update(&body);
+        self.bytes.extend_from_slice(&hash.finalize());
+    }
+
+    fn ending(&mut self, lines: u64, length: u64) {
+        let mut body = vec![0xff_u8; 8];
+        for number in [lines, length, 0] {
+            body.extend_from_slice(&number.to_le_bytes());
+        }
+        body.push(0);
+        body.extend_from_slice(&0_u64.to_le_bytes());
+        body.extend_from_slice(&0_u64.to_le_bytes());
+        let mut hash = Sha256::new();
+        hash.update(self.nonce);
+        hash.update(&body);
+        self.bytes.extend_from_slice(&body);
+        self.bytes.extend_from_slice(&hash.finalize());
+    }
+
+    fn write(&self, path: &Path) {
+        fs::write(path, &self.bytes).expect("write journal fixture");
+    }
+}
+
+fn interrupted_session(name: &str, output: &Path) -> Session {
+    let mut session = sample_session(name, LabelId::new(1));
+    session.models.diarization = None;
+    session.output = output.to_string_lossy().into_owned();
+    session.status = SessionStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    };
+    session.length = None;
+    session.txt_sha256 = None;
+    session.txt_stale = false;
+    session
+}
+
+fn finished_journal() -> JournalFixture {
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.ending(2, 32_000);
+    fixture
+}
+
+#[test]
+fn a_finished_journal_recovers_an_interrupted_session_even_without_its_txt() {
+    for (output_content, stale) in [
+        (None, true),
+        (Some("前\n後\n"), false),
+        (Some("別の内容\n"), true),
+    ] {
+        let temp = tempfile::tempdir().expect("temp");
+        let out = temp.path().join("out.txt");
+        let (_guard, library) = open_temp();
+        let id = library
+            .create(interrupted_session("recovered", &out))
+            .expect("create");
+        finished_journal().write(&library.journal_path(&id));
+        if let Some(text) = output_content {
+            fs::write(&out, text).expect("write output");
+        }
+        let loaded = library.load(&id).expect("load recovered session");
+        assert_eq!(
+            loaded.status,
+            SessionStatus::Done {
+                lines: 2,
+                length: SamplePos::new(32_000),
+                skipped: None,
+            }
+        );
+        assert_eq!(loaded.length, Some(SamplePos::new(32_000)));
+        assert_eq!(loaded.txt_stale, stale, "output={output_content:?}");
+        if !stale {
+            assert_eq!(loaded.txt_sha256, Some(sha256_hex("前\n後\n".as_bytes())));
+        } else if output_content.is_some() {
+            assert_eq!(loaded.txt_sha256, None);
+        } else {
+            assert!(!out.exists());
+        }
+        let raw = raw_session(&library, &id);
+        assert_eq!(raw.status, loaded.status);
+        assert_eq!(raw.txt_stale, stale);
+    }
+}
+
+#[test]
+fn edits_applied_after_publish_make_the_txt_stale_without_overwriting_it() {
+    let temp = tempfile::tempdir().expect("temp");
+    let out = temp.path().join("out.txt");
+    let (_guard, library) = open_temp();
+    let id = library
+        .create(interrupted_session("edited-publish", &out))
+        .expect("create");
+    finished_journal().write(&library.journal_path(&id));
+    fs::write(&out, "前\n後\n").expect("write raw txt");
+    let history = remembered_edit("改");
+    fs::write(library.edits_path(&id), history.encode().as_bytes()).expect("write edits");
+    let loaded = library.load(&id).expect("load edited session");
+    assert!(matches!(
+        loaded.status,
+        SessionStatus::Done { lines: 2, .. }
+    ));
+    assert!(loaded.txt_stale);
+    assert_eq!(loaded.txt_sha256, None);
+    assert_eq!(
+        fs::read_to_string(&out).expect("output untouched"),
+        "前\n後\n"
+    );
+}
+
+#[test]
+fn a_locked_journal_is_not_reconciled_into_a_finished_session() {
+    let temp = tempfile::tempdir().expect("temp");
+    let out = temp.path().join("out.txt");
+    let (_guard, library) = open_temp();
+    let id = library
+        .create(interrupted_session("busy", &out))
+        .expect("create");
+    finished_journal().write(&library.journal_path(&id));
+    fs::write(&out, "前\n後\n").expect("write output");
+    let journal_path = library.journal_path(&id);
+    let held = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&journal_path)
+        .expect("open journal");
+    fs2::FileExt::lock_exclusive(&held).expect("lock journal");
+    let locked = library.load(&id).expect("load while journal locked");
+    assert!(matches!(locked.status, SessionStatus::Interrupted { .. }));
+    fs2::FileExt::unlock(&held).expect("unlock journal");
+    drop(held);
+    let unlocked = library.load(&id).expect("load after unlock");
+    assert!(matches!(
+        unlocked.status,
+        SessionStatus::Done { lines: 2, .. }
+    ));
+    assert!(!unlocked.txt_stale);
+}
+
+#[test]
+fn loaded_edits_notice_distinguishes_cursor_only_damage_from_line_damage() {
+    let cursor_only = crate::LoadedEdits {
+        history: EditHistory::new(),
+        status: EditsStatus::PartialDamage {
+            damaged_lines: 0,
+            cursor_damaged: true,
+        },
+    };
+    assert!(
+        cursor_only
+            .notice()
+            .is_some_and(|message| message.contains("位置情報"))
+    );
+
+    let both = crate::LoadedEdits {
+        history: EditHistory::new(),
+        status: EditsStatus::PartialDamage {
+            damaged_lines: 2,
+            cursor_damaged: true,
+        },
+    };
+    assert!(
+        both.notice()
+            .is_some_and(|message| message.contains("2 件"))
+    );
+
+    let lines_only = crate::LoadedEdits {
+        history: EditHistory::new(),
+        status: EditsStatus::PartialDamage {
+            damaged_lines: 1,
+            cursor_damaged: false,
+        },
+    };
+    assert!(
+        lines_only
+            .notice()
+            .is_some_and(|message| message.contains("1 件"))
+    );
+}
+
+#[test]
+fn edits_and_export_report_missing_sessions_and_io_errors_distinctly() {
+    let (_temp, library) = open_temp();
+    let missing = SessionId::parse("11111111111111111111111111111111").expect("id");
+    assert!(matches!(
+        library.save_edits(&missing, &EditHistory::new(), 10, true, false),
+        Err(LibraryError::NotFound(id)) if id == missing
+    ));
+    assert!(matches!(
+        library.export_txt(&missing, None, "x\n", None, false, ExportPolicy::ProtectExternal),
+        Err(LibraryError::NotFound(id)) if id == missing
+    ));
+
+    let id = library
+        .create(sample_session("dir-error", LabelId::new(1)))
+        .expect("create");
+    let absent = library
+        .load_edits(&id)
+        .expect("missing edits file is clean");
+    assert_eq!(absent.status, EditsStatus::Clean);
+    assert!(absent.history.is_empty());
+    let edits_dir = library.edits_path(&id);
+    fs::create_dir(&edits_dir).expect("create dir at edits path");
+    assert!(matches!(library.load_edits(&id), Err(LibraryError::Io(_))));
+    assert!(matches!(
+        library.save_edits(&id, &EditHistory::new(), 20, true, true),
+        Err(LibraryError::Io(_))
+    ));
+    fs::remove_dir(&edits_dir).expect("remove dir");
+
+    library
+        .save_edits(&id, &remembered_edit("ok"), 30, true, true)
+        .expect("quarantine flag with missing edits file still saves");
+    assert!(
+        !library
+            .root()
+            .join("records")
+            .join(id.as_str())
+            .join("edits.damaged-1")
+            .exists()
+    );
+}
+
+#[test]
+fn export_txt_guards_existing_explicit_targets_and_creates_missing_parent_dirs() {
+    let temp = tempfile::tempdir().expect("temp");
+    let nested_out = temp.path().join("nested").join("sub").join("out.txt");
+    let (_guard, library) = open_temp();
+    let id = library
+        .create(interrupted_session("nested", &nested_out))
+        .expect("create");
+
+    let first = library
+        .export_txt(
+            &id,
+            None,
+            "初回本文\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("export creates nested parent dirs");
+    assert!(matches!(first, ExportOutcome::Written { .. }));
+    assert_eq!(fs::read_to_string(&nested_out).expect("read"), "初回本文\n");
+
+    let other_same_content = temp.path().join("other.txt");
+    fs::write(&other_same_content, "初回本文\n").expect("write other file");
+    let conflict_other = library
+        .export_txt(
+            &id,
+            Some(&other_same_content),
+            "更新本文\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("other existing path conflicts even with matching sha256");
+    assert!(matches!(conflict_other, ExportOutcome::Conflict { .. }));
+    assert_eq!(
+        fs::read_to_string(&other_same_content).expect("other untouched"),
+        "初回本文\n"
+    );
+
+    let same_target_ok = library
+        .export_txt(
+            &id,
+            Some(&nested_out),
+            "二回目\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("same session output with matching sha256 writes");
+    assert!(matches!(same_target_ok, ExportOutcome::Written { .. }));
+    assert_eq!(fs::read_to_string(&nested_out).expect("read2"), "二回目\n");
+
+    fs::write(&nested_out, "外部編集\n").expect("external edit");
+    let same_target_conflict = library
+        .export_txt(
+            &id,
+            Some(&nested_out),
+            "三回目\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("same session output with external change conflicts");
+    assert!(matches!(
+        same_target_conflict,
+        ExportOutcome::Conflict { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&nested_out).expect("external edit kept"),
+        "外部編集\n"
+    );
+
+    finished_journal().write(&library.journal_path(&id));
+    fs::write(&nested_out, "前\n後\n").expect("write raw txt");
+    let edits_dir = library.edits_path(&id);
+    fs::create_dir(&edits_dir).expect("block edits with dir");
+    let loaded = library
+        .load(&id)
+        .expect("io error reading edits marks txt stale");
+    assert!(loaded.txt_stale);
+    fs::remove_dir(&edits_dir).expect("cleanup edits dir");
 }

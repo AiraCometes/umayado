@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use umayado_core::SamplePos;
+use umayado_core::speakers::single_line;
 
 use crate::jobs::Failure;
 use crate::projection::RowKey;
@@ -35,6 +36,37 @@ impl fmt::Display for SessionIdError {
 }
 
 impl std::error::Error for SessionIdError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionNameError {
+    Empty,
+}
+
+impl SessionNameError {
+    #[must_use]
+    pub const fn japanese(&self) -> &'static str {
+        match self {
+            Self::Empty => "セッション名を入力してください。",
+        }
+    }
+}
+
+impl fmt::Display for SessionNameError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
+    }
+}
+
+impl std::error::Error for SessionNameError {}
+
+pub fn validate_session_name(name: &str) -> Result<String, SessionNameError> {
+    let cleaned = single_line(name);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(SessionNameError::Empty);
+    }
+    Ok(trimmed.to_owned())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(String);
@@ -422,6 +454,8 @@ pub struct Session {
     pub archived: bool,
     pub threads: Option<NonZeroU32>,
     pub unseen: bool,
+    pub txt_sha256: Option<String>,
+    pub txt_stale: bool,
     pub last_viewed_row: Option<RowKey>,
     pub last_top_row: Option<RowKey>,
     pub status: SessionStatus,
@@ -452,6 +486,8 @@ impl Session {
             archived: false,
             threads: None,
             unseen: false,
+            txt_sha256: None,
+            txt_stale: false,
             last_viewed_row: None,
             last_top_row: None,
             status: SessionStatus::Interrupted {
@@ -496,6 +532,12 @@ impl Session {
             push_line(&mut body, "threads", &threads.get().to_string());
         }
         push_line(&mut body, "unseen", bool_word(self.unseen));
+        if let Some(sha256) = &self.txt_sha256 {
+            push_line(&mut body, "txt.sha256", sha256);
+        }
+        if self.txt_stale {
+            push_line(&mut body, "txt.stale", "true");
+        }
         let (row_present, region, line) = match self.last_viewed_row {
             Some(row) => ("true", row.region.to_string(), row.line.to_string()),
             None => ("false", String::new(), String::new()),
@@ -629,6 +671,16 @@ impl Session {
             Some("true") => true,
             Some(_) => return Err(SessionError::Damaged),
         };
+        let txt_sha256 = match fields.remove("txt.sha256") {
+            None => None,
+            Some(sha256) if is_sha256_hex(sha256) => Some(sha256.to_owned()),
+            Some(_) => return Err(SessionError::Damaged),
+        };
+        let txt_stale = match fields.remove("txt.stale") {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(SessionError::Damaged),
+        };
         let row_present = take_bool(&mut fields, "last_row.present")?;
         let region_text = take(&mut fields, "last_row.region")?;
         let line_text = take(&mut fields, "last_row.line")?;
@@ -732,6 +784,8 @@ impl Session {
             archived,
             threads,
             unseen,
+            txt_sha256,
+            txt_stale,
             last_viewed_row,
             last_top_row,
             status,
@@ -815,6 +869,13 @@ pub fn name_from_recording(recording: &str) -> String {
 
 fn bool_word(value: bool) -> &'static str {
     if value { "true" } else { "false" }
+}
+
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn job_path_text(path: &JobPath) -> String {

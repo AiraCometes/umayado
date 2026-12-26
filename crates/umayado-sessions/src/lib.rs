@@ -5,10 +5,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+use umayado_ui_model::edit::{EditHistory, EditedTranscript};
 use umayado_ui_model::projection::{Mode, TranscriptProjection};
 use umayado_ui_model::session::{
-    LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError, SessionStatus,
-    decode_queue, encode_queue,
+    LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError,
+    SessionNameError, SessionStatus, decode_queue, encode_queue, validate_session_name,
 };
 
 mod shipped_format {
@@ -16,6 +18,8 @@ mod shipped_format {
     pub const RECORD_FILE: &str = "record";
     pub const JOURNAL_FILE: &str = "recognition.rsm";
     pub const RECORD_LOCK: &str = "record.lock";
+    pub const EDITS_FILE: &str = "edits";
+    pub const EDITS_DAMAGED_PREFIX: &str = "edits.damaged-";
     pub const LABELS_FILE: &str = "labels";
     pub const LABELS_LOCK: &str = "labels.lock";
     pub const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
@@ -25,8 +29,8 @@ mod shipped_format {
 }
 
 use shipped_format::{
-    CANCEL_FILE, JOURNAL_FILE, LABELS_DAMAGED_PREFIX, LABELS_FILE, LABELS_LOCK, RECORD_FILE,
-    RECORD_LOCK, RECORDS_DIR, RECORDS_ENV, TOMBSTONE_PREFIX,
+    CANCEL_FILE, EDITS_DAMAGED_PREFIX, EDITS_FILE, JOURNAL_FILE, LABELS_DAMAGED_PREFIX,
+    LABELS_FILE, LABELS_LOCK, RECORD_FILE, RECORD_LOCK, RECORDS_DIR, RECORDS_ENV, TOMBSTONE_PREFIX,
 };
 
 const QUEUE_FILE: &str = "queue";
@@ -41,6 +45,7 @@ pub enum LibraryError {
     UnsafePath,
     SessionId(SessionIdError),
     Session(SessionError),
+    SessionName(SessionNameError),
     Labels(LabelError),
 }
 
@@ -55,6 +60,7 @@ impl LibraryError {
             Self::UnsafePath => "セッションフォルダーとして扱えないパスです。".to_owned(),
             Self::SessionId(error) => error.japanese().to_owned(),
             Self::Session(error) => error.japanese().to_owned(),
+            Self::SessionName(error) => error.japanese().to_owned(),
             Self::Labels(error) => error.japanese().to_owned(),
         }
     }
@@ -71,6 +77,7 @@ impl std::error::Error for LibraryError {
         match self {
             Self::Io(error) => Some(error),
             Self::Session(error) => Some(error),
+            Self::SessionName(error) => Some(error),
             Self::Labels(error) => Some(error),
             Self::SessionId(error) => Some(error),
             Self::MissingDataRoot | Self::NotFound(_) | Self::JournalBusy | Self::UnsafePath => {
@@ -89,6 +96,12 @@ impl From<io::Error> for LibraryError {
 impl From<SessionError> for LibraryError {
     fn from(error: SessionError) -> Self {
         Self::Session(error)
+    }
+}
+
+impl From<SessionNameError> for LibraryError {
+    fn from(error: SessionNameError) -> Self {
+        Self::SessionName(error)
     }
 }
 
@@ -125,6 +138,14 @@ pub fn default_data_root() -> Result<PathBuf, LibraryError> {
     data_root_from(override_root.as_deref(), local_app_data.as_deref())
 }
 
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredSession {
     pub id: SessionId,
@@ -142,6 +163,67 @@ pub enum QueueRead {
     Order(Vec<SessionId>),
     Missing,
     Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditsStatus {
+    Clean,
+    PartialDamage {
+        damaged_lines: usize,
+        cursor_damaged: bool,
+    },
+    Unreadable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedEdits {
+    pub history: EditHistory,
+    pub status: EditsStatus,
+}
+
+impl LoadedEdits {
+    #[must_use]
+    pub fn notice(&self) -> Option<String> {
+        match &self.status {
+            EditsStatus::Clean => None,
+            EditsStatus::PartialDamage {
+                damaged_lines,
+                cursor_damaged,
+            } => {
+                if *damaged_lines == 0 && *cursor_damaged {
+                    Some(
+                        "編集履歴の位置情報が壊れていたため、読めた修正をすべて適用しました。"
+                            .to_owned(),
+                    )
+                } else {
+                    Some(format!(
+                        "壊れて読めない修正がありました（{damaged_lines} 件）。読めた分だけ戻しています。"
+                    ))
+                }
+            }
+            EditsStatus::Unreadable(reason) => {
+                Some(format!("壊れて読めない修正ファイルがありました: {reason}"))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportPolicy {
+    ProtectExternal,
+    OverwriteConfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportOutcome {
+    Written {
+        path: PathBuf,
+        sha256: String,
+        session: Box<Session>,
+    },
+    Conflict {
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -253,6 +335,50 @@ impl Library {
     #[must_use]
     pub fn journal_path(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join(JOURNAL_FILE)
+    }
+
+    #[must_use]
+    pub fn edits_path(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join(EDITS_FILE)
+    }
+
+    pub fn load_edits(&self, id: &SessionId) -> Result<LoadedEdits, LibraryError> {
+        let bytes = match fs::read(self.edits_path(id)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LoadedEdits {
+                    history: EditHistory::new(),
+                    status: EditsStatus::Clean,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(LoadedEdits {
+                history: EditHistory::new(),
+                status: EditsStatus::Unreadable(String::from("文字コードが不正です。")),
+            });
+        };
+        match EditHistory::decode_lenient(text) {
+            Ok(decoded) => {
+                let status = if decoded.damaged_lines == 0 && !decoded.cursor_damaged {
+                    EditsStatus::Clean
+                } else {
+                    EditsStatus::PartialDamage {
+                        damaged_lines: decoded.damaged_lines,
+                        cursor_damaged: decoded.cursor_damaged,
+                    }
+                };
+                Ok(LoadedEdits {
+                    history: decoded.history,
+                    status,
+                })
+            }
+            Err(error) => Ok(LoadedEdits {
+                history: EditHistory::new(),
+                status: EditsStatus::Unreadable(error.japanese().to_owned()),
+            }),
+        }
     }
 
     fn labels_path(&self) -> PathBuf {
@@ -638,6 +764,147 @@ impl Library {
         Ok(visible)
     }
 
+    pub fn save_edits(
+        &self,
+        id: &SessionId,
+        history: &EditHistory,
+        edited_ms: u64,
+        txt_stale: bool,
+        quarantine_existing_damage: bool,
+    ) -> Result<Session, LibraryError> {
+        let dir = self.session_dir(id);
+        let metadata = match fs::metadata(&dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LibraryError::NotFound(id.clone()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_dir() {
+            return Err(LibraryError::UnsafePath);
+        }
+        let labels = self.read_labels_view()?.labels;
+        let lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK));
+        let _lock = match lock {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LibraryError::NotFound(id.clone()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut session = self.load_session_raw(id)?;
+        apply_published(&dir, &mut session);
+        let edits_path = dir.join(EDITS_FILE);
+        if quarantine_existing_damage {
+            match fs::symlink_metadata(&edits_path) {
+                Ok(_) => {
+                    let bytes = fs::read(&edits_path)?;
+                    keep_damaged_edits_in(&dir, &bytes)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        write_atomic(&edits_path, history.encode().as_bytes())?;
+        session.edited = edited_ms;
+        session.txt_stale = txt_stale;
+        write_atomic(&self.session_file(id), session.encode().as_bytes())?;
+        let mut visible = session;
+        visible.label = labels.resolve(&visible.label);
+        Ok(visible)
+    }
+
+    pub fn rename_session(
+        &self,
+        id: &SessionId,
+        name: &str,
+        edited_ms: u64,
+    ) -> Result<Session, LibraryError> {
+        let validated = validate_session_name(name)?;
+        self.update(id, move |session| {
+            session.name = validated;
+            session.edited = edited_ms;
+        })
+    }
+
+    pub fn export_txt(
+        &self,
+        id: &SessionId,
+        target_path: Option<&Path>,
+        content: &str,
+        baseline_unmodified_txt: Option<&str>,
+        update_session_output: bool,
+        policy: ExportPolicy,
+    ) -> Result<ExportOutcome, LibraryError> {
+        let dir = self.session_dir(id);
+        let metadata = match fs::metadata(&dir) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LibraryError::NotFound(id.clone()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_dir() {
+            return Err(LibraryError::UnsafePath);
+        }
+        let labels = self.read_labels_view()?.labels;
+        let lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK));
+        let _lock = match lock {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LibraryError::NotFound(id.clone()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut session = self.load_session_raw(id)?;
+        apply_published(&dir, &mut session);
+        let path = target_path.map_or_else(|| PathBuf::from(&session.output), Path::to_path_buf);
+        if policy == ExportPolicy::ProtectExternal {
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let existing = fs::read(&path)?;
+                    let disk_hash = sha256_hex(&existing);
+                    let app_written = if target_path.is_none() {
+                        session.txt_sha256.as_deref() == Some(disk_hash.as_str())
+                            || (session.txt_sha256.is_none()
+                                && baseline_unmodified_txt
+                                    .is_some_and(|raw| sha256_hex(raw.as_bytes()) == disk_hash))
+                    } else {
+                        Path::new(&session.output) == path
+                            && session.txt_sha256.as_deref() == Some(disk_hash.as_str())
+                    };
+                    if !app_written {
+                        return Ok(ExportOutcome::Conflict { path });
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic(&path, content.as_bytes())?;
+        let sha256 = sha256_hex(content.as_bytes());
+        if target_path.is_none() || update_session_output {
+            if update_session_output && let Some(target) = target_path {
+                session.output = target.to_string_lossy().into_owned();
+            }
+            session.txt_sha256 = Some(sha256.clone());
+            session.txt_stale = false;
+            write_atomic(&self.session_file(id), session.encode().as_bytes())?;
+        }
+        let mut visible = session;
+        visible.label = labels.resolve(&visible.label);
+        Ok(ExportOutcome::Written {
+            path,
+            sha256,
+            session: Box::new(visible),
+        })
+    }
+
     pub fn mark_cancelled(&self, id: &SessionId) -> Result<(), LibraryError> {
         let dir = self.session_dir(id);
         match fs::symlink_metadata(&dir) {
@@ -824,21 +1091,65 @@ fn read_session_at(path: &Path) -> Result<Session, ReadError> {
     Session::decode(text).map_err(ReadError::Session)
 }
 
+fn keep_damaged_edits_in(dir: &Path, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
+    let mut serial = 1_u64;
+    loop {
+        let path = dir.join(format!("{EDITS_DAMAGED_PREFIX}{serial}"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                serial = serial.checked_add(1).ok_or_else(|| {
+                    LibraryError::Io(io::Error::other("no free name for damaged edits"))
+                })?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
 fn session_may_be_published(dir: &Path, session: &Session) -> bool {
     matches!(session.status, SessionStatus::Interrupted { .. })
-        && is_regular_file(Path::new(&session.output))
         && is_regular_file(&dir.join(JOURNAL_FILE))
+}
+
+enum StoredEditsState {
+    Absent,
+    Clean(EditHistory),
+    Damaged,
+}
+
+fn read_edits_state_in(dir: &Path) -> StoredEditsState {
+    let bytes = match fs::read(dir.join(EDITS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return StoredEditsState::Absent,
+        Err(_) => return StoredEditsState::Damaged,
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return StoredEditsState::Damaged;
+    };
+    match EditHistory::decode_strict(text) {
+        Ok(history) => StoredEditsState::Clean(history),
+        Err(_) => StoredEditsState::Damaged,
+    }
 }
 
 fn apply_published(dir: &Path, session: &mut Session) -> bool {
     if !session_may_be_published(dir, session) {
         return false;
     }
-    let Ok(recognised) = umayado::read_recognition(&dir.join(JOURNAL_FILE)) else {
+    let journal_path = dir.join(JOURNAL_FILE);
+    if journal_busy(&journal_path).unwrap_or(true) {
+        return false;
+    }
+    let Ok(recognised) = umayado::read_recognition(&journal_path) else {
         return false;
     };
     let Some(ending) = recognised.ending else {
@@ -860,21 +1171,27 @@ fn apply_published(dir: &Path, session: &mut Session) -> bool {
     if lines != ending.lines {
         return false;
     }
-    let Some(rendered) = projection.render_final_txt() else {
-        return false;
+    let edits_state = read_edits_state_in(dir);
+    let rendered = match &edits_state {
+        StoredEditsState::Clean(history) => {
+            Some(EditedTranscript::build(&projection, history).render_txt())
+        }
+        StoredEditsState::Absent => projection.render_final_txt(),
+        StoredEditsState::Damaged => None,
     };
-    let Ok(bytes) = fs::read(Path::new(&session.output)) else {
-        return false;
-    };
-    if bytes != rendered.as_bytes() {
-        return false;
-    }
     session.status = SessionStatus::Done {
         lines: ending.lines,
         length: ending.length,
         skipped: ending.skipped,
     };
     session.length = Some(ending.length);
+    match (rendered, fs::read(Path::new(&session.output))) {
+        (Some(rendered), Ok(bytes)) if bytes == rendered.as_bytes() => {
+            session.txt_sha256 = Some(sha256_hex(&bytes));
+            session.txt_stale = false;
+        }
+        _ => session.txt_stale = true,
+    }
     true
 }
 

@@ -143,7 +143,7 @@ impl Refusal {
             JournalPlace::BesideOutput => Self::StateBusy {
                 path: path.to_path_buf(),
             },
-            JournalPlace::Kept(_) => Self::SessionBusy,
+            JournalPlace::Kept(_) | JournalPlace::KeptUnpublished(_) => Self::SessionBusy,
         }
     }
 
@@ -154,12 +154,14 @@ impl Refusal {
                 path: path.to_path_buf(),
                 reason: reason.to_string(),
             },
-            (JournalPlace::Kept(_), UnusableReason::OtherConditions) => {
-                Self::SessionConditionsChanged
-            }
-            (JournalPlace::Kept(_), UnusableReason::Unusable(reason)) => {
-                Self::SessionUnusable { reason }
-            }
+            (
+                JournalPlace::Kept(_) | JournalPlace::KeptUnpublished(_),
+                UnusableReason::OtherConditions,
+            ) => Self::SessionConditionsChanged,
+            (
+                JournalPlace::Kept(_) | JournalPlace::KeptUnpublished(_),
+                UnusableReason::Unusable(reason),
+            ) => Self::SessionUnusable { reason },
         }
     }
 
@@ -425,30 +427,34 @@ mod tests {
     #[test]
     fn a_kept_journal_refusal_uses_session_variants_and_hides_the_path() {
         let path = Path::new("records/1/recognition.rsm");
-        let place = JournalPlace::Kept(umayado_ui_model::protocol::JobPath::from(
-            path.to_string_lossy().into_owned(),
-        ));
-        let changed = Refusal::unusable(&place, path, UnusableReason::OtherConditions);
-        assert!(
-            matches!(changed, Refusal::SessionConditionsChanged),
-            "{changed:?}"
-        );
-        let damaged = Refusal::unusable(
-            &place,
-            path,
-            UnusableReason::Unusable(String::from("復旧ファイルのレコード長が不正です")),
-        );
-        assert!(
-            matches!(damaged, Refusal::SessionUnusable { .. }),
-            "{damaged:?}"
-        );
-        let busy = Refusal::busy(&place, path);
-        assert!(matches!(busy, Refusal::SessionBusy), "{busy:?}");
-        for refusal in [changed, damaged, busy] {
-            let text = refusal.to_string();
-            assert!(!text.contains("recognition.rsm"), "{text}");
-            assert!(!text.contains("移動"), "{text}");
-            assert_eq!(refusal.exit_code(), 2);
+        let journal =
+            umayado_ui_model::protocol::JobPath::from(path.to_string_lossy().into_owned());
+        for place in [
+            JournalPlace::Kept(journal.clone()),
+            JournalPlace::KeptUnpublished(journal),
+        ] {
+            let changed = Refusal::unusable(&place, path, UnusableReason::OtherConditions);
+            assert!(
+                matches!(changed, Refusal::SessionConditionsChanged),
+                "{changed:?}"
+            );
+            let damaged = Refusal::unusable(
+                &place,
+                path,
+                UnusableReason::Unusable(String::from("復旧ファイルのレコード長が不正です")),
+            );
+            assert!(
+                matches!(damaged, Refusal::SessionUnusable { .. }),
+                "{damaged:?}"
+            );
+            let busy = Refusal::busy(&place, path);
+            assert!(matches!(busy, Refusal::SessionBusy), "{busy:?}");
+            for refusal in [changed, damaged, busy] {
+                let text = refusal.to_string();
+                assert!(!text.contains("recognition.rsm"), "{text}");
+                assert!(!text.contains("移動"), "{text}");
+                assert_eq!(refusal.exit_code(), 2);
+            }
         }
     }
 }

@@ -14,6 +14,10 @@ use super::*;
 pub(crate) enum DialogKind {
     Delete { id: SessionId },
     Labels(LabelDialogState),
+    Speakers,
+    NewSpeaker { row: RowId },
+    RenameSession { id: SessionId },
+    ExportConflict { id: SessionId, path: PathBuf },
 }
 
 pub(crate) struct DialogState {
@@ -555,6 +559,320 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             }
             outer.role("dialog").label("ラベルを編集").child(card)
         }
+        DialogKind::Speakers => {
+            let speakers = s.edited.known_speakers();
+            let mut rows = col().key("speaker-dialog-body").w_full().px(20.0).gap(2.0);
+            for (index, info) in speakers.iter().enumerate() {
+                let id = info.id;
+                let Some(edit) = s.speaker_edit(id) else {
+                    continue;
+                };
+                let mut input = text_input(edit, TextStyle::new(13.0, 500.0).lh(18.0))
+                    .key(format!("speaker-input-{}", id.value()))
+                    .single_line()
+                    .label("話者の名前")
+                    .color(color(t.ink_primary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(28.0)
+                    .px(7.0)
+                    .align_y(Align::Center)
+                    .radius(4.0)
+                    .fill(Color::TRANSPARENT)
+                    .border(1.0, Color::TRANSPARENT)
+                    .hover_border(color(t.border_subtle))
+                    .focus_ring(2.0, 1.0, color(t.focus_ring))
+                    .on_edit_opt(move |state: &mut UiState| state.speaker_edit_mut(id))
+                    .on_input_key(move |state: &mut UiState, ev, tx| {
+                        state.speaker_name_key(id, ev, tx)
+                    })
+                    .on_focus_change(move |state: &mut UiState, focused, tx| {
+                        if !focused {
+                            state.speaker_rename_blurred(id, tx);
+                        }
+                    });
+                if index == 0 {
+                    input = input.autofocus();
+                }
+                let mut row_col = col()
+                    .key(format!("speaker-row-{}", id.value()))
+                    .w_full()
+                    .gap(0.0)
+                    .pt(5.0)
+                    .pb(5.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], color(t.border_subtle))
+                    .child(
+                        row()
+                            .w_full()
+                            .h(30.0)
+                            .items_center()
+                            .gap(2.0)
+                            .child(input)
+                            .child(
+                                text(format!("{} 行", info.row_count))
+                                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                                    .color(color(t.ink_secondary))
+                                    .w(52.0)
+                                    .align(Align::End)
+                                    .pr(12.0),
+                            ),
+                    );
+                if let Some(error) = s.speaker_error(id) {
+                    row_col = row_col.child(label_error_text(
+                        error,
+                        Some(format!("speaker-error-{}", id.value())),
+                        &t,
+                    ));
+                }
+                rows = rows.child(row_col);
+            }
+            if speakers.is_empty() {
+                rows = rows.child(
+                    text("名前を変えられる話者はまだありません。")
+                        .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                        .color(color(t.ink_secondary))
+                        .wrap(),
+                );
+            }
+            rows = rows.max_h(430.0).scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+            let close = dialog_button("speaker-dialog-close", "閉じる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let card = col()
+                .key("speaker-dialog")
+                .w(440.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("話者の名前を編集")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(rows)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(close),
+                );
+            outer.role("dialog").label("話者の名前を編集").child(card)
+        }
+        DialogKind::NewSpeaker { row: _ } => {
+            let input = text_input(&s.new_speaker_edit, TextStyle::new(13.0, 500.0))
+                .key("new-speaker-input")
+                .single_line()
+                .label("新しい話者の名前")
+                .placeholder("例: 田中", color(t.ink_muted))
+                .color(color(t.ink_primary))
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .align_y(Align::Center)
+                .radius(4.0)
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .focus_ring(2.0, 1.0, color(t.focus_ring))
+                .autofocus()
+                .on_edit(|state: &mut UiState| &mut state.new_speaker_edit)
+                .on_input_key(|state: &mut UiState, ev, tx| state.new_speaker_key(ev, tx));
+            let mut body = col().w_full().px(20.0).gap(8.0).child(input);
+            if let Some(error) = &s.new_speaker_error {
+                body = body.child(label_error_text(
+                    error,
+                    Some("new-speaker-error".to_owned()),
+                    &t,
+                ));
+            }
+            let cancel = dialog_button("new-speaker-cancel", "やめる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let confirm = dialog_button("new-speaker-confirm", "追加して設定", false, &t, resolved)
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.confirm_new_speaker(tx);
+                });
+            let card = col()
+                .key("new-speaker-dialog")
+                .w(440.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("新しい話者を追加")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(body)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(cancel)
+                        .child(confirm),
+                );
+            outer.role("dialog").label("新しい話者を追加").child(card)
+        }
+        DialogKind::RenameSession { id } => {
+            let id = id.clone();
+            let input = text_input(&s.rename_session_edit, TextStyle::new(13.0, 500.0))
+                .key("rename-session-input")
+                .single_line()
+                .label("セッションの名前")
+                .color(color(t.ink_primary))
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .align_y(Align::Center)
+                .radius(4.0)
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .focus_ring(2.0, 1.0, color(t.focus_ring))
+                .autofocus()
+                .on_edit(|state: &mut UiState| &mut state.rename_session_edit)
+                .on_input_key(|state: &mut UiState, ev, tx| state.rename_session_key(ev, tx));
+            let mut body = col().w_full().px(20.0).gap(8.0).child(input);
+            if let Some(error) = &s.rename_session_error {
+                body = body.child(label_error_text(
+                    error,
+                    Some("rename-session-error".to_owned()),
+                    &t,
+                ));
+            }
+            let cancel = dialog_button("rename-session-cancel", "やめる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let confirm_id = id.clone();
+            let confirm = dialog_button("rename-session-confirm", "変更する", false, &t, resolved)
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.commit_rename_session(&confirm_id, tx);
+                });
+            let card = col()
+                .key("rename-session-dialog")
+                .w(440.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("セッションの名前を変更")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(body)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(cancel)
+                        .child(confirm),
+                );
+            outer
+                .role("dialog")
+                .label("セッションの名前を変更")
+                .child(card)
+        }
+        DialogKind::ExportConflict { id, path } => {
+            let id = id.clone();
+            let path = path.clone();
+            let cancel = dialog_button("export-conflict-cancel", "やめる", false, &t, resolved)
+                .autofocus()
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let save_id = id.clone();
+            let save_path = path.clone();
+            let save_as = dialog_button(
+                "export-conflict-save-as",
+                "別名で保存…",
+                false,
+                &t,
+                resolved,
+            )
+            .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                state.export_conflict_save_as(&save_id, &save_path, tx);
+            });
+            let overwrite_id = id.clone();
+            let overwrite = dialog_button(
+                "export-conflict-overwrite",
+                "上書きする",
+                true,
+                &t,
+                resolved,
+            )
+            .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                state.export_conflict_overwrite(&overwrite_id, tx);
+            });
+            let card = col()
+                .key("export-conflict-dialog")
+                .w(480.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("TXT を上書きできません")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .gap(8.0)
+                        .child(
+                            text("この TXT はアプリの外で変更されています。そのまま上書きすると、外で直した内容が消えます。")
+                                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                                .color(color(t.ink_primary))
+                                .wrap(),
+                        )
+                        .child(
+                            text(path.display().to_string())
+                                .key("export-conflict-path")
+                                .font(TextStyle::new(12.0, 400.0).lh(17.0).mono())
+                                .color(color(t.ink_secondary))
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(cancel)
+                        .child(save_as)
+                        .child(overwrite),
+                );
+            outer
+                .role("alertdialog")
+                .label("TXT を上書きできません")
+                .child(card)
+        }
     }
 }
 
@@ -573,8 +891,7 @@ impl UiState {
 
     pub(crate) fn confirm_delete(&mut self, id: &SessionId, tx: &mut Tx) {
         self.dialog = None;
-        self.label_edits.clear();
-        self.label_add_edit.replace_text("");
+        self.clear_dialog_edits();
         self.delete_session(id);
         self.focus_session_list(tx);
         tx.instant();
@@ -584,10 +901,20 @@ impl UiState {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
-        self.label_edits.clear();
-        self.label_add_edit.replace_text("");
+        self.clear_dialog_edits();
         self.restore_dialog_focus(dialog.opener.as_deref(), tx);
         tx.instant();
+    }
+
+    fn clear_dialog_edits(&mut self) {
+        self.label_edits.clear();
+        self.label_add_edit.replace_text("");
+        self.speaker_edits.clear();
+        self.speaker_errors.clear();
+        self.new_speaker_edit.replace_text("");
+        self.new_speaker_error = None;
+        self.rename_session_edit.replace_text("");
+        self.rename_session_error = None;
     }
 
     pub(crate) fn dismiss_dialog_or_ask(&mut self, tx: &mut Tx) {

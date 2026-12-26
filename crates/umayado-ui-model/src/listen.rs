@@ -4,6 +4,9 @@ use umayado_core::{RATE, SamplePos};
 
 const SAMPLES_PER_MS: u64 = RATE as u64 / 1_000;
 
+pub const EDIT_SKIP_SECONDS: u64 = 5;
+pub const EDIT_SKIP_SAMPLES: i64 = (EDIT_SKIP_SECONDS * RATE as u64) as i64;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockOffset(pub i64);
 
@@ -54,6 +57,10 @@ pub enum Transport {
 pub enum Intent {
     PlayFrom(SamplePos),
     Toggle,
+    Skip {
+        delta_samples: i64,
+        fallback: SamplePos,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +195,65 @@ impl Listening {
         match intent {
             Intent::PlayFrom(target) => self.play_from(target),
             Intent::Toggle => self.toggle(clock),
+            Intent::Skip {
+                delta_samples,
+                fallback,
+            } => self.skip(delta_samples, fallback, clock),
+        }
+    }
+
+    fn skip(
+        &mut self,
+        delta_samples: i64,
+        fallback: SamplePos,
+        clock: PlayerClock,
+    ) -> Vec<AudioCommand> {
+        match self.transport {
+            Transport::Playing { .. } => {
+                let current = self.current_position(clock);
+                let target = shift_pos(current, delta_samples);
+                if self.deferred.is_some() {
+                    self.transport = Transport::Playing { anchor: None };
+                    self.seeking = None;
+                    self.deferred = Some(Deferred { target, lead: 0 });
+                    Vec::new()
+                } else {
+                    self.transport = Transport::Playing { anchor: None };
+                    self.seek_to(target);
+                    vec![
+                        AudioCommand::Seek(seek_time(target, 0, self.offset)),
+                        AudioCommand::Play,
+                    ]
+                }
+            }
+            Transport::Paused { at, .. } => {
+                let target = shift_pos(at, delta_samples);
+                self.transport = Transport::Paused {
+                    at: target,
+                    anchor: None,
+                };
+                self.deferred = None;
+                self.seeking = None;
+                vec![AudioCommand::Seek(seek_time(target, 0, self.offset))]
+            }
+            Transport::Stopped => {
+                let target = shift_pos(fallback, delta_samples);
+                self.transport = Transport::Playing { anchor: None };
+                self.deferred = None;
+                self.seek_to(target);
+                vec![
+                    AudioCommand::Seek(seek_time(target, 0, self.offset)),
+                    AudioCommand::Play,
+                ]
+            }
+            Transport::Closed | Transport::Unplayable(Unplayable::Missing) => {
+                let target = shift_pos(fallback, delta_samples);
+                self.transport = Transport::Playing { anchor: None };
+                self.seeking = None;
+                self.deferred = Some(Deferred { target, lead: 0 });
+                vec![AudioCommand::Open]
+            }
+            Transport::Unplayable(Unplayable::Format | Unplayable::Failed(_)) => Vec::new(),
         }
     }
 
@@ -344,6 +410,14 @@ impl Listening {
             }
             Transport::Closed | Transport::Unplayable(_) | Transport::Stopped => None,
         }
+    }
+}
+
+fn shift_pos(pos: SamplePos, delta: i64) -> SamplePos {
+    if delta >= 0 {
+        pos.after(delta as u64)
+    } else {
+        pos.before(delta.unsigned_abs())
     }
 }
 
@@ -550,7 +624,14 @@ mod tests {
                 listening.observe(Observed::Unplayable(reason.clone())),
                 Vec::new()
             );
-            for intent in [Intent::PlayFrom(pos(1_000)), Intent::Toggle] {
+            for intent in [
+                Intent::PlayFrom(pos(1_000)),
+                Intent::Toggle,
+                Intent::Skip {
+                    delta_samples: EDIT_SKIP_SAMPLES,
+                    fallback: pos(1_000),
+                },
+            ] {
                 assert_eq!(
                     listening.request(intent, settled(PlayerTime(5_000))),
                     Vec::new()
@@ -658,6 +739,15 @@ mod tests {
 
     fn sample_pos() -> impl Strategy<Value = SamplePos> {
         (0_u64..2_000_000).prop_map(pos)
+    }
+
+    fn skip_delta_strategy() -> impl Strategy<Value = i64> {
+        prop_oneof![
+            (-EDIT_SKIP_SAMPLES..=EDIT_SKIP_SAMPLES),
+            Just(0),
+            Just(i64::MIN),
+            Just(i64::MAX),
+        ]
     }
 
     fn offset_strategy() -> impl Strategy<Value = ClockOffset> {
@@ -1145,6 +1235,313 @@ mod tests {
         let later = clock_at(60_000);
         listening.sync(settled(later));
         assert_eq!(listening.heard_at(later), Some(pos(60_000)));
+    }
+
+    #[test]
+    fn the_edit_skip_step_is_five_seconds() {
+        assert_eq!(EDIT_SKIP_SECONDS, 5);
+        assert_eq!(EDIT_SKIP_SAMPLES, 5 * u64::from(RATE) as i64);
+    }
+
+    #[test]
+    fn skipping_while_playing_seeks_and_plays_with_no_anchor() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.observe(Observed::Offset(off(500)));
+        let _ = listening.request(Intent::PlayFrom(pos(20_000)), settled(PlayerTime(0)));
+        let _ = listening.observe(Observed::Opened);
+        let clock = clock_at(30_000);
+        listening.sync(settled(clock));
+        let current = heard_pos(clock, off(500));
+        let target = current.after(EDIT_SKIP_SAMPLES as u64);
+        assert_eq!(
+            listening.request(
+                Intent::Skip {
+                    delta_samples: EDIT_SKIP_SAMPLES,
+                    fallback: pos(999_999),
+                },
+                settled(clock),
+            ),
+            vec![
+                AudioCommand::Seek(seek_time(target, 0, off(500))),
+                AudioCommand::Play,
+            ]
+        );
+        assert_eq!(listening.transport(), &Transport::Playing { anchor: None });
+        assert_eq!(listening.heard_at(clock), Some(target));
+    }
+
+    #[test]
+    fn skipping_while_opening_waits_for_open_and_lands_on_the_shifted_start() {
+        let mut listening = Listening::new(Lead::MEASURED);
+        assert_eq!(
+            listening.request(Intent::PlayFrom(pos(16_000)), settled(PlayerTime(0))),
+            vec![AudioCommand::Open]
+        );
+        assert_eq!(
+            listening.request(
+                Intent::Skip {
+                    delta_samples: EDIT_SKIP_SAMPLES,
+                    fallback: pos(0),
+                },
+                settled(PlayerTime(0)),
+            ),
+            Vec::new()
+        );
+        assert_eq!(listening.transport(), &Transport::Playing { anchor: None });
+        assert_eq!(
+            listening.observe(Observed::Opened),
+            vec![
+                AudioCommand::Seek(seek_time(pos(91_200), 0, off(0))),
+                AudioCommand::Play,
+            ]
+        );
+    }
+
+    #[test]
+    fn skipping_while_paused_moves_in_place_without_playing() {
+        let mut listening = Listening::new(lead(0, 0));
+        let _ = listening.request(Intent::PlayFrom(pos(200_000)), settled(PlayerTime(0)));
+        let _ = listening.observe(Observed::Opened);
+        assert_eq!(
+            listening.request(Intent::Toggle, seeking(PlayerTime(0))),
+            vec![AudioCommand::Pause]
+        );
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(200_000),
+                anchor: None,
+            }
+        );
+        assert_eq!(
+            listening.request(
+                Intent::Skip {
+                    delta_samples: EDIT_SKIP_SAMPLES,
+                    fallback: pos(0),
+                },
+                settled(PlayerTime(0)),
+            ),
+            vec![AudioCommand::Seek(seek_time(pos(280_000), 0, off(0)))]
+        );
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(280_000),
+                anchor: None,
+            }
+        );
+        assert_eq!(
+            listening.request(
+                Intent::Skip {
+                    delta_samples: -EDIT_SKIP_SAMPLES * 10,
+                    fallback: pos(0),
+                },
+                settled(PlayerTime(0)),
+            ),
+            vec![AudioCommand::Seek(PlayerTime(0))]
+        );
+        assert_eq!(
+            listening.transport(),
+            &Transport::Paused {
+                at: pos(0),
+                anchor: None,
+            }
+        );
+    }
+
+    #[test]
+    fn skipping_from_stopped_starts_playing_from_the_shifted_fallback() {
+        let mut listening = Listening::new(lead(1_000, 1_000));
+        let _ = listening.request(Intent::PlayFrom(pos(16_000)), settled(PlayerTime(0)));
+        let _ = listening.observe(Observed::Opened);
+        let _ = listening.observe(Observed::Ended);
+        assert_eq!(listening.transport(), &Transport::Stopped);
+        assert_eq!(
+            listening.request(
+                Intent::Skip {
+                    delta_samples: EDIT_SKIP_SAMPLES,
+                    fallback: pos(5_000),
+                },
+                settled(PlayerTime(0)),
+            ),
+            vec![
+                AudioCommand::Seek(seek_time(pos(85_000), 0, off(0))),
+                AudioCommand::Play,
+            ]
+        );
+        assert_eq!(listening.transport(), &Transport::Playing { anchor: None });
+    }
+
+    #[test]
+    fn skipping_from_closed_or_missing_opens_at_the_shifted_fallback() {
+        for missing in [false, true] {
+            let mut listening = Listening::new(Lead::MEASURED);
+            if missing {
+                let _ = listening.observe(Observed::Unplayable(Unplayable::Missing));
+            }
+            assert_eq!(
+                listening.request(
+                    Intent::Skip {
+                        delta_samples: -1_000,
+                        fallback: pos(500),
+                    },
+                    settled(PlayerTime(0)),
+                ),
+                vec![AudioCommand::Open]
+            );
+            assert_eq!(listening.transport(), &Transport::Playing { anchor: None });
+            assert_eq!(
+                listening.observe(Observed::Opened),
+                vec![AudioCommand::Seek(PlayerTime(0)), AudioCommand::Play]
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(crate::test_config())]
+
+        #[test]
+        fn skipping_while_paused_lands_exactly_on_the_shifted_target(
+            start in sample_pos(),
+            delta in skip_delta_strategy(),
+            fallback in sample_pos(),
+            offset in offset_strategy(),
+        ) {
+            let mut listening = Listening::new(lead(0, 0));
+            let _ = listening.observe(Observed::Offset(offset));
+            let _ = listening.request(Intent::PlayFrom(start), settled(PlayerTime(0)));
+            let _ = listening.observe(Observed::Opened);
+            let _ = listening.request(Intent::Toggle, seeking(PlayerTime(0)));
+            prop_assert_eq!(
+                listening.transport(),
+                &Transport::Paused {
+                    at: start,
+                    anchor: None,
+                }
+            );
+            let target = shift_pos(start, delta);
+            let commands = listening.request(
+                Intent::Skip {
+                    delta_samples: delta,
+                    fallback,
+                },
+                settled(PlayerTime(0)),
+            );
+            prop_assert_eq!(
+                commands,
+                vec![AudioCommand::Seek(seek_time(target, 0, offset))]
+            );
+            prop_assert_eq!(
+                listening.transport(),
+                &Transport::Paused {
+                    at: target,
+                    anchor: None,
+                }
+            );
+            prop_assert_eq!(listening.heard_at(PlayerTime(0)), Some(target));
+        }
+
+        #[test]
+        fn skipping_from_closed_or_missing_opens_and_lands_on_the_shifted_fallback(
+            fallback in sample_pos(),
+            delta in skip_delta_strategy(),
+            offset in offset_strategy(),
+            lead in lead_strategy(),
+            missing in any::<bool>(),
+        ) {
+            let mut listening = Listening::new(lead);
+            let _ = listening.observe(Observed::Offset(offset));
+            if missing {
+                let _ = listening.observe(Observed::Unplayable(Unplayable::Missing));
+            }
+            let target = shift_pos(fallback, delta);
+            prop_assert_eq!(
+                listening.request(
+                    Intent::Skip {
+                        delta_samples: delta,
+                        fallback,
+                    },
+                    settled(PlayerTime(0)),
+                ),
+                vec![AudioCommand::Open]
+            );
+            prop_assert_eq!(
+                listening.transport(),
+                &Transport::Playing { anchor: None }
+            );
+            prop_assert_eq!(
+                listening.observe(Observed::Opened),
+                vec![
+                    AudioCommand::Seek(seek_time(target, 0, offset)),
+                    AudioCommand::Play,
+                ]
+            );
+        }
+
+        #[test]
+        fn skipping_while_opening_waits_and_lands_on_the_shifted_start(
+            target in sample_pos(),
+            delta in skip_delta_strategy(),
+            offset in offset_strategy(),
+            lead in lead_strategy(),
+        ) {
+            let mut listening = Listening::new(lead);
+            let _ = listening.observe(Observed::Offset(offset));
+            let _ = listening.request(Intent::PlayFrom(target), settled(PlayerTime(0)));
+            let expected = shift_pos(target.before(lead.from_stopped), delta);
+            prop_assert_eq!(
+                listening.request(
+                    Intent::Skip {
+                        delta_samples: delta,
+                        fallback: pos(0),
+                    },
+                    settled(PlayerTime(0)),
+                ),
+                Vec::new()
+            );
+            prop_assert_eq!(
+                listening.transport(),
+                &Transport::Playing { anchor: None }
+            );
+            prop_assert_eq!(
+                listening.observe(Observed::Opened),
+                vec![
+                    AudioCommand::Seek(seek_time(expected, 0, offset)),
+                    AudioCommand::Play,
+                ]
+            );
+        }
+
+        #[test]
+        fn skipping_while_playing_seeks_from_the_landed_position(
+            start in sample_pos(),
+            clock in clock_strategy(),
+            delta in skip_delta_strategy(),
+            offset in offset_strategy(),
+        ) {
+            let mut listening = Listening::new(lead(0, 0));
+            let _ = listening.observe(Observed::Offset(offset));
+            let _ = listening.request(Intent::PlayFrom(start), settled(PlayerTime(0)));
+            let _ = listening.observe(Observed::Opened);
+            let target = shift_pos(heard_pos(clock, offset), delta);
+            prop_assert_eq!(
+                listening.request(
+                    Intent::Skip {
+                        delta_samples: delta,
+                        fallback: pos(0),
+                    },
+                    settled(clock),
+                ),
+                vec![
+                    AudioCommand::Seek(seek_time(target, 0, offset)),
+                    AudioCommand::Play,
+                ]
+            );
+            prop_assert_eq!(
+                listening.transport(),
+                &Transport::Playing { anchor: None }
+            );
+        }
     }
 
     proptest! {

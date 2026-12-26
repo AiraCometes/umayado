@@ -9,8 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use umayado_core::SamplePos;
 use umayado_sessions::{
-    Library, LibraryError, Listing, QueueRead, StoredSession, default_data_root,
+    ExportOutcome, ExportPolicy, Library, LibraryError, Listing, LoadedEdits, QueueRead,
+    StoredSession, default_data_root,
 };
+use umayado_ui_model::edit::EditHistory;
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 
@@ -305,6 +307,11 @@ impl SessionStore {
         self.library.is_some() && self.open_error.is_none()
     }
 
+    #[cfg(test)]
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.library.as_ref().map(Library::root)
+    }
+
     pub(crate) fn error(&self) -> Option<String> {
         if !self.open_error_hidden
             && let Some(error) = &self.open_error
@@ -537,6 +544,103 @@ impl SessionStore {
             item.session = updated.clone();
         }
         Ok(updated)
+    }
+
+    fn cache_session(&mut self, id: &SessionId, session: &Session) {
+        if let Some(item) = self.listing.sessions.iter_mut().find(|item| item.id == *id) {
+            item.session = session.clone();
+        }
+    }
+
+    pub(crate) fn load_edits(&mut self, id: &SessionId) -> Result<LoadedEdits, String> {
+        let _ = self.flush();
+        let Some(library) = &self.library else {
+            return Err(self
+                .open_error
+                .clone()
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
+        };
+        library.load_edits(id).map_err(|error| error.japanese())
+    }
+
+    pub(crate) fn save_edits(
+        &mut self,
+        id: &SessionId,
+        history: &EditHistory,
+        edited_ms: u64,
+        txt_stale: bool,
+        quarantine_existing_damage: bool,
+    ) -> Result<Session, String> {
+        let _ = self.flush();
+        let Some(library) = &self.library else {
+            return Err(self
+                .open_error
+                .clone()
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
+        };
+        let updated = library
+            .save_edits(
+                id,
+                history,
+                edited_ms,
+                txt_stale,
+                quarantine_existing_damage,
+            )
+            .map_err(|error| error.japanese())?;
+        self.cache_session(id, &updated);
+        Ok(updated)
+    }
+
+    pub(crate) fn rename_session(
+        &mut self,
+        id: &SessionId,
+        name: &str,
+        edited_ms: u64,
+    ) -> Result<Session, String> {
+        let _ = self.flush();
+        let Some(library) = &self.library else {
+            return Err(self
+                .open_error
+                .clone()
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
+        };
+        let updated = library
+            .rename_session(id, name, edited_ms)
+            .map_err(|error| error.japanese())?;
+        self.cache_session(id, &updated);
+        Ok(updated)
+    }
+
+    pub(crate) fn export_txt(
+        &mut self,
+        id: &SessionId,
+        target_path: Option<&Path>,
+        content: &str,
+        baseline_unmodified_txt: Option<&str>,
+        update_session_output: bool,
+        policy: ExportPolicy,
+    ) -> Result<ExportOutcome, String> {
+        let _ = self.flush();
+        let Some(library) = &self.library else {
+            return Err(self
+                .open_error
+                .clone()
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
+        };
+        let outcome = library
+            .export_txt(
+                id,
+                target_path,
+                content,
+                baseline_unmodified_txt,
+                update_session_output,
+                policy,
+            )
+            .map_err(|error| error.japanese())?;
+        if let ExportOutcome::Written { session, .. } = &outcome {
+            self.cache_session(id, session);
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn delete(&mut self, id: &SessionId) -> Result<(), String> {

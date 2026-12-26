@@ -323,7 +323,10 @@ impl UiState {
             self.sessions.clear_cancelled(session);
         }
         self.save_final(session, &saved_outcome, now, view_matches);
-        self.hand_off_live(session, &saved_outcome);
+        let completed = self.hand_off_live(session, &saved_outcome);
+        if matches!(saved_outcome, Outcome::Done(_)) {
+            self.export_finished_txt(session, completed, view_matches);
+        }
         if view_matches && matches!(saved_outcome, Outcome::Failed(_)) {
             self.failure_hidden = false;
             self.filter_menu_open = false;
@@ -366,15 +369,89 @@ impl UiState {
         );
     }
 
-    fn hand_off_live(&mut self, session_id: &SessionId, outcome: &Outcome) {
-        let Some(live) = self.live.remove(session_id) else {
-            return;
+    fn export_finished_txt(
+        &mut self,
+        session: &SessionId,
+        completed: Option<TranscriptProjection>,
+        view_matches: bool,
+    ) {
+        let _ = self.sessions.flush();
+        let open_matches = view_matches && self.open_session_id() == Some(session);
+        let projection = match completed {
+            Some(projection) => projection,
+            None => match self.saved_session(session).cloned() {
+                Some(saved) => self.load_transcript(session, &saved).projection,
+                None => return,
+            },
         };
-        let kept = !matches!(outcome, Outcome::Discarded);
-        if self.open_session_id() != Some(session_id) || !kept {
-            return;
+        let history = if open_matches {
+            if self.edits_quarantine_pending {
+                let _ = self
+                    .sessions
+                    .update_now(session, |session| session.txt_stale = true);
+                return;
+            }
+            self.edits.clone()
+        } else {
+            match self.sessions.load_edits(session) {
+                Ok(loaded) if loaded.status == umayado_sessions::EditsStatus::Clean => {
+                    loaded.history
+                }
+                Ok(_) | Err(_) => {
+                    let _ = self
+                        .sessions
+                        .update_now(session, |session| session.txt_stale = true);
+                    return;
+                }
+            }
+        };
+        let rendered = EditedTranscript::build(&projection, &history).render_txt();
+        match self.sessions.export_txt(
+            session,
+            None,
+            &rendered,
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        ) {
+            Ok(ExportOutcome::Written { .. }) => {}
+            Ok(ExportOutcome::Conflict { .. }) => {
+                if let Err(error) = self
+                    .sessions
+                    .update_now(session, |session| session.txt_stale = true)
+                    && open_matches
+                {
+                    self.transient_error = Some(error);
+                }
+                if open_matches {
+                    self.transient_error = Some(
+                        "出力先の TXT はアプリの外で変更されているため、上書きしませんでした。「TXTに書き出す」から確認してください。"
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(error) => {
+                let _ = self
+                    .sessions
+                    .update_now(session, |session| session.txt_stale = true);
+                if open_matches {
+                    self.transient_error = Some(error);
+                }
+            }
         }
+    }
+
+    fn hand_off_live(
+        &mut self,
+        session_id: &SessionId,
+        outcome: &Outcome,
+    ) -> Option<TranscriptProjection> {
+        let live = self.live.remove(session_id)?;
+        let kept = !matches!(outcome, Outcome::Discarded);
         let shown = live.transcript().clone();
+        if self.open_session_id() != Some(session_id) || !kept {
+            return kept.then_some(shown);
+        }
         let heard: HashSet<RowKey> = live
             .heard_transcript()
             .rows()
@@ -390,35 +467,36 @@ impl UiState {
         }
         self.rows_version = self.rows_version.wrapping_add(1);
         self.refresh_shown();
+        Some(self.read.clone())
     }
 
     fn restore_place_after_replay_stop(&mut self, session_id: &SessionId, heard: &HashSet<RowKey>) {
         let saved_selected = self
             .saved_session(session_id)
-            .and_then(|session| session.last_viewed_row);
+            .and_then(|session| session.last_viewed_row)
+            .map(RowId::Recognised);
         let saved_scroll = self.saved_session(session_id).and_then(|session| {
             session
                 .last_top_row
+                .map(RowId::Recognised)
                 .map(PendingScroll::Top)
                 .or_else(|| saved_selected.map(PendingScroll::Reveal))
         });
         let rows_missing = self.read.rows().iter().any(|row| !heard.contains(&row.id));
-        let has_row = |row: &RowKey| {
-            self.read
-                .rows()
-                .iter()
-                .any(|candidate| candidate.id == *row)
+        let has_row = |row: RowId| {
+            row_key_of(row)
+                .is_some_and(|key| self.read.rows().iter().any(|candidate| candidate.id == key))
         };
         let selected = self
             .selected
-            .filter(|row| has_row(row))
-            .or_else(|| saved_selected.filter(|row| has_row(row)));
+            .filter(|row| has_row(*row))
+            .or_else(|| saved_selected.filter(|row| has_row(*row)));
         let scroll = if rows_missing {
             self.current_scroll_place()
                 .or(saved_scroll)
                 .and_then(|scroll| {
                     let (PendingScroll::Top(row) | PendingScroll::Reveal(row)) = scroll;
-                    if has_row(&row) {
+                    if has_row(row) {
                         Some(scroll)
                     } else {
                         selected.map(PendingScroll::Reveal)
@@ -826,6 +904,22 @@ impl UiState {
         self.focus_session = Some(id.clone());
         self.pending_scroll = None;
         self.selected = None;
+        let (history, damaged_notice, quarantine) = match self.sessions.load_edits(&id) {
+            Ok(loaded) => {
+                let notice = loaded.notice();
+                let quarantine = loaded.status != EditsStatus::Clean;
+                (loaded.history, notice, quarantine)
+            }
+            Err(error) => {
+                self.transient_error = Some(error);
+                (EditHistory::new(), None, false)
+            }
+        };
+        self.edits = history;
+        self.edits_damaged_notice = damaged_notice;
+        self.edits_quarantine_pending = quarantine;
+        self.row_edit = None;
+        self.header_rename = None;
         self.visible = 0..0;
         self.speaker_filter.clear();
         self.filter_menu_open = false;
