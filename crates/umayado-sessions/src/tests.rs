@@ -2125,10 +2125,11 @@ fn list_ignores_regular_files_and_explains_unreadable_folders() {
         .iter()
         .map(|item| (item.folder.as_str(), item.reason.as_str()))
         .collect();
+    let regular_file_reported = reasons
+        .iter()
+        .any(|(folder, _)| *folder == "0123456789abcdef0123456789abcdef");
     assert!(
-        !reasons
-            .iter()
-            .any(|(folder, _)| *folder == "0123456789abcdef0123456789abcdef"),
+        !regular_file_reported,
         "regular file was reported: {reasons:?}"
     );
     assert!(
