@@ -75,7 +75,7 @@ mod undo;
 mod work;
 
 use dialogs::{DialogKind, DialogState};
-use editing::{AdjustTimeDraft, HeaderRename, InsertRowDraft, RowBodyEdit};
+use editing::{AdjustTimeDraft, HeaderRename, InsertRowDraft, InsertSpeakerChoice, RowBodyEdit};
 use menus::{MenuAnchor, PopupMenuState};
 use undo::UndoNote;
 
@@ -3948,22 +3948,28 @@ fn timestamp_cell(
     position: SamplePos,
     width: f32,
     metrics: &LayoutMetrics,
+    provisional: bool,
     t: &SemanticTokens,
 ) -> El {
     let style = TextStyle::new(metrics.timestamp_size_px as f32, 500.0)
         .lh(metrics.line_height_px as f32)
         .mono();
     let row_id = row;
-    text(fmt_timestamp(position))
+    let mut element = text(fmt_timestamp(position))
         .key(format!("row-time-{}", row_widget_key(row)))
         .font(style)
         .color(color(t.ink_muted))
         .pl(10.0)
-        .w(width)
-        .cursor(Cursor::Pointer)
-        .on_press(move |state: &mut UiState, tx: &mut Tx| {
-            state.open_adjust_time_dialog(row_id, Some(row_widget_key(row_id)), tx);
-        })
+        .w(width);
+    if !provisional {
+        element =
+            element
+                .cursor(Cursor::Pointer)
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.open_adjust_time_dialog(row_id, Some(row_widget_key(row_id)), tx);
+                });
+    }
+    element
 }
 
 fn marker_cell(row: &EditedRow, ctx: &RowBuildCtx) -> El {
@@ -4184,15 +4190,18 @@ fn stack_row_el(
         .lh(20.0)
         .mono();
     let row_id = line.id;
-    let time = text(fmt_timestamp(line.span.start()))
+    let mut time = text(fmt_timestamp(line.span.start()))
         .key(format!("row-time-{}", row_widget_key(line.id)))
         .font(time_style)
         .color(color(t.ink_muted))
-        .cursor(Cursor::Pointer)
-        .grid_place(1, 1, 0, 1)
-        .on_press(move |state: &mut UiState, tx: &mut Tx| {
-            state.open_adjust_time_dialog(row_id, Some(row_widget_key(row_id)), tx);
-        });
+        .grid_place(1, 1, 0, 1);
+    if !line.provisional {
+        time = time
+            .cursor(Cursor::Pointer)
+            .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                state.open_adjust_time_dialog(row_id, Some(row_widget_key(row_id)), tx);
+            });
+    }
     let speaker = if look.label == LabelStyle::Hidden {
         el().grid_place(2, 1, 0, 1)
     } else {
@@ -4291,6 +4300,7 @@ fn taku_row_el(
             line.span.start(),
             time_w,
             metrics,
+            line.provisional,
             &t,
         ))
         .child(lane_cell_w(&line.speaker, lane_w, &t))
@@ -4339,6 +4349,7 @@ fn standard_row_el(
             line.span.start(),
             STANDARD_TIME_W,
             metrics,
+            line.provisional,
             &t,
         ))
         .child(speaker_cell(
@@ -6069,7 +6080,7 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
 
 pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.dialog.is_some() {
-        return false;
+        return s.dialog_alt_playback_key(ev);
     }
     if s.popup_menu.is_some() {
         if matches!(ev.key, Key::Escape) {

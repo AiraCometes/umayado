@@ -138,7 +138,7 @@ fn history_push_undo_redo_truncates_and_tracks_future_ids() {
 
     let first = EditOp::InsertRow {
         id: inserted(4),
-        after: None,
+        after: InsertAnchor::Start,
         span: span(0, 10),
         speaker: SpeakerChoice::Single(speaker(7)),
         text: "一".to_owned(),
@@ -223,7 +223,7 @@ fn sample_history() -> EditHistory {
         },
         EditOp::InsertRow {
             id: inserted(12),
-            after: None,
+            after: InsertAnchor::Start,
             span: span(10, 20),
             speaker: SpeakerChoice::Single(speaker(6)),
             text: "挿入 % | \r\n \u{007f}".to_owned(),
@@ -234,10 +234,18 @@ fn sample_history() -> EditHistory {
         },
         EditOp::InsertRow {
             id: inserted(13),
-            after: Some(recognised(2, 1)),
+            after: InsertAnchor::AfterRegion(2),
             span: span(0, 0),
             speaker: SpeakerChoice::Plain,
             text: String::new(),
+        },
+        EditOp::InsertRowWithSpeaker {
+            id: inserted(14),
+            after: InsertAnchor::AfterRow(recognised(2, 1)),
+            span: span(55, 65),
+            speaker: speaker(16),
+            speaker_name: "新規\n太郎|% ".to_owned(),
+            text: "話者ごと挿入".to_owned(),
         },
         EditOp::CreateSpeakerForRow {
             row: recognised(4, 4),
@@ -254,7 +262,7 @@ fn sample_history() -> EditHistory {
 fn every_op_round_trips_strictly_and_leniently() {
     let mut history = sample_history();
     let encoded = history.encode();
-    assert!(encoded.starts_with("version=1\ncursor=11|crc="));
+    assert!(encoded.starts_with("version=1\ncursor=12|crc="));
     assert_eq!(encoded.lines().count(), 2 + history.ops().len());
     assert!(
         encoded
@@ -468,21 +476,21 @@ fn edited_transcript_inserts_deletes_and_replaces_cleanly() {
     });
     history.push(EditOp::InsertRow {
         id: inserted(1),
-        after: Some(recognised(0, 0)),
+        after: InsertAnchor::AfterRow(recognised(0, 0)),
         span: span(300, 400),
         speaker: SpeakerChoice::Single(speaker(2)),
         text: "削除の後".to_owned(),
     });
     history.push(EditOp::InsertRow {
         id: inserted(2),
-        after: None,
+        after: InsertAnchor::Start,
         span: span(400, 500),
         speaker: SpeakerChoice::Plain,
         text: "先頭\n行".to_owned(),
     });
     history.push(EditOp::InsertRow {
         id: inserted(2),
-        after: Some(recognised(1, 0)),
+        after: InsertAnchor::AfterRow(recognised(1, 0)),
         span: span(500, 600),
         speaker: SpeakerChoice::Plain,
         text: "置換".to_owned(),
@@ -607,6 +615,14 @@ fn speaker_choice_strategy() -> impl Strategy<Value = SpeakerChoice> {
     ]
 }
 
+fn insert_anchor_strategy() -> impl Strategy<Value = InsertAnchor> {
+    prop_oneof![
+        Just(InsertAnchor::Start),
+        row_id_strategy().prop_map(InsertAnchor::AfterRow),
+        (0_usize..100).prop_map(InsertAnchor::AfterRegion),
+    ]
+}
+
 fn op_strategy() -> impl Strategy<Value = EditOp> {
     prop_oneof![
         (row_id_strategy(), text_strategy())
@@ -631,7 +647,7 @@ fn op_strategy() -> impl Strategy<Value = EditOp> {
         (0_usize..100).prop_map(|region| EditOp::DeleteRegion { region }),
         (
             any::<u64>(),
-            prop::option::of(row_id_strategy()),
+            insert_anchor_strategy(),
             any::<u64>(),
             any::<u64>(),
             speaker_choice_strategy(),
@@ -644,6 +660,27 @@ fn op_strategy() -> impl Strategy<Value = EditOp> {
                     span: span(start, start.saturating_add(length)),
                     speaker,
                     text,
+                }
+            ),
+        (
+            any::<u64>(),
+            insert_anchor_strategy(),
+            any::<u64>(),
+            any::<u64>(),
+            1_usize..100,
+            text_strategy(),
+            text_strategy(),
+        )
+            .prop_map(
+                |(id, after, start, length, speaker_id, speaker_name, text)| {
+                    EditOp::InsertRowWithSpeaker {
+                        id: inserted(id),
+                        after,
+                        span: span(start, start.saturating_add(length)),
+                        speaker: speaker(speaker_id),
+                        speaker_name,
+                        text,
+                    }
                 }
             ),
         (row_id_strategy(), 1_usize..100, text_strategy()).prop_map(|(row, id, name)| {
@@ -849,7 +886,7 @@ fn insert_row_after_middle_row_places_new_row_immediately_after_anchor() {
     let mut history = EditHistory::new();
     history.push(EditOp::InsertRow {
         id: inserted(7),
-        after: Some(anchor),
+        after: InsertAnchor::AfterRow(anchor),
         span: span(50, 55),
         speaker: SpeakerChoice::Plain,
         text: "割り込み".to_owned(),
@@ -865,6 +902,111 @@ fn insert_row_after_middle_row_places_new_row_immediately_after_anchor() {
             RowId::Inserted(inserted(7)),
             RowId::Recognised(projection.rows()[3].id),
         ]
+    );
+}
+
+#[test]
+fn insert_after_region_stays_after_split_provisional_lines() {
+    let mut projection = TranscriptProjection::new(Mode::Diarized);
+    let pieces = [
+        (span(0, 50), "前半です。".to_owned()),
+        (span(60, 110), "後半です。".to_owned()),
+    ];
+    projection.apply(Fact::RegionHeard(HeardRegion {
+        span: span(0, 120),
+        heard: Recognition::from_pieces("前半です。後半です。".to_owned(), &pieces),
+    }));
+    assert_eq!(projection.rows().len(), 1);
+    assert!(projection.rows()[0].provisional);
+    let mut history = EditHistory::new();
+    history.push(EditOp::InsertRow {
+        id: inserted(1),
+        after: InsertAnchor::AfterRegion(0),
+        span: span(115, 150),
+        speaker: SpeakerChoice::Plain,
+        text: "挿入".to_owned(),
+    });
+    let before = EditedTranscript::build(&projection, &history);
+    assert_eq!(
+        before.rows().iter().map(|row| row.id).collect::<Vec<_>>(),
+        [recognised(0, 0), RowId::Inserted(inserted(1))]
+    );
+
+    projection.apply(Fact::TurnsSettled(SettledTurns {
+        turns: vec![
+            Turn {
+                span: span(0, 55),
+                speaker: 0,
+            },
+            Turn {
+                span: span(55, 120),
+                speaker: 1,
+            },
+        ],
+        watermark: SamplePos::new(120),
+    }));
+    projection.apply(Fact::Finished);
+    assert_eq!(projection.rows().len(), 2);
+    let after = EditedTranscript::build(&projection, &history);
+    assert_eq!(
+        after.rows().iter().map(|row| row.id).collect::<Vec<_>>(),
+        [
+            recognised(0, 0),
+            recognised(0, 1),
+            RowId::Inserted(inserted(1))
+        ]
+    );
+}
+
+#[test]
+fn insert_row_with_speaker_round_trips_and_undo_removes_both_row_and_speaker() {
+    let projection = diarized_projection();
+    let mut history = EditHistory::new();
+    history.push(EditOp::InsertRowWithSpeaker {
+        id: inserted(3),
+        after: InsertAnchor::AfterRegion(0),
+        span: span(110, 150),
+        speaker: speaker(3),
+        speaker_name: "  佐藤\nさん ".to_owned(),
+        text: "新規 | 発言".to_owned(),
+    });
+    assert_eq!(history.next_inserted_row_id(), inserted(4));
+    assert_eq!(history.max_speaker_id(), Some(speaker(3)));
+    let encoded = history.encode();
+    assert!(encoded.contains("op|insert_row_speaker|3|region:0|110|150|3|"));
+    assert_eq!(EditHistory::decode_strict(&encoded), Ok(history.clone()));
+    let transcript = EditedTranscript::build(&projection, &history);
+    assert_eq!(
+        transcript
+            .rows()
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [
+            recognised(0, 0),
+            RowId::Inserted(inserted(3)),
+            recognised(1, 0)
+        ]
+    );
+    let row = transcript
+        .row(RowId::Inserted(inserted(3)))
+        .expect("inserted");
+    assert_eq!(row.speaker, RowSpeaker::Single(3));
+    assert_eq!(row.text, "新規 | 発言");
+    assert!(
+        transcript
+            .known_speakers()
+            .iter()
+            .any(|info| info.id == speaker(3) && info.name == "佐藤 さん")
+    );
+    assert!(history.undo());
+    let undone = EditedTranscript::build(&projection, &history);
+    assert!(undone.row(RowId::Inserted(inserted(3))).is_none());
+    assert!(
+        !undone
+            .known_speakers()
+            .iter()
+            .any(|info| info.id == speaker(3))
     );
 }
 
@@ -1040,7 +1182,7 @@ fn set_row_span_clears_tokens_and_never_reorders_rows() {
     let mut history = EditHistory::new();
     history.push(EditOp::InsertRow {
         id: inserted(1),
-        after: Some(recognised(0, 0)),
+        after: InsertAnchor::AfterRow(recognised(0, 0)),
         span: span(10, 20),
         speaker: SpeakerChoice::Plain,
         text: "間".to_owned(),
@@ -1382,54 +1524,70 @@ fn shifted_row_span_preserves_duration_and_clamps_to_audio_length() {
 }
 
 #[test]
-fn insert_anchor_prefers_existing_selection_then_heard_then_playback_position() {
-    let rows = vec![
-        edited_row(recognised(0, 0), span(100_000, 110_000)),
-        edited_row(recognised(0, 1), span(200_000, 210_000)),
-        edited_row(RowId::Inserted(inserted(1)), span(300_000, 310_000)),
-    ];
+fn insert_anchor_prioritizes_playback_then_selection_only_when_not_playing() {
+    let rate = u64::from(umayado_core::RATE);
+    let rows: Vec<EditedRow> = (0..8)
+        .map(|index| {
+            let index = index as u64;
+            let start = index * 10 * rate;
+            edited_row(
+                if index == 2 {
+                    RowId::Inserted(inserted(1))
+                } else {
+                    recognised(0, index as usize)
+                },
+                span(start, start + 9 * rate),
+            )
+        })
+        .collect();
+    let row7 = recognised(0, 7);
     assert_eq!(
         insert_anchor_for_playback(
             &rows,
-            Some(RowId::Inserted(inserted(1))),
             Some(recognised(0, 0)),
+            None,
+            Some(SamplePos::new(75 * rate))
+        ),
+        Some(row7)
+    );
+    assert_eq!(
+        insert_anchor_for_playback(
+            &rows,
+            Some(recognised(0, 0)),
+            Some(recognised(0, 3)),
             Some(SamplePos::new(150_000))
         ),
-        Some(RowId::Inserted(inserted(1)))
+        Some(recognised(0, 3))
     );
     assert_eq!(
         insert_anchor_for_playback(
             &rows,
+            Some(recognised(0, 0)),
             Some(RowId::Inserted(inserted(99))),
-            Some(recognised(0, 1)),
-            Some(SamplePos::new(250_000))
+            Some(SamplePos::new(21 * rate))
         ),
         Some(recognised(0, 1))
     );
     assert_eq!(
         insert_anchor_for_playback(
             &rows,
-            None,
+            Some(recognised(0, 0)),
             Some(RowId::Inserted(inserted(99))),
-            Some(SamplePos::new(250_000))
+            Some(SamplePos::new(rate))
         ),
-        Some(recognised(0, 1))
-    );
-    assert_eq!(
-        insert_anchor_for_playback(&rows, None, None, Some(SamplePos::new(250_000))),
-        Some(recognised(0, 1))
-    );
-    assert_eq!(
-        insert_anchor_for_playback(&rows, None, None, Some(SamplePos::new(132_000))),
         Some(recognised(0, 0))
     );
     assert_eq!(
-        insert_anchor_for_playback(&rows, None, None, Some(SamplePos::new(131_999))),
-        None
+        insert_anchor_for_playback(&rows, Some(recognised(0, 0)), None, None),
+        Some(recognised(0, 0))
     );
     assert_eq!(
-        insert_anchor_for_playback(&rows, None, None, None),
-        Some(RowId::Inserted(inserted(1)))
+        insert_anchor_for_playback(&rows, Some(recognised(9, 9)), None, None),
+        Some(row7)
+    );
+    assert_eq!(
+        insert_anchor_for_playback(&rows, None, Some(recognised(0, 4)), None),
+        Some(row7)
     );
     assert_eq!(
         insert_anchor_for_playback(&[], None, None, Some(SamplePos::new(250_000))),
@@ -1444,14 +1602,14 @@ fn edited_heard_row_tracks_out_of_order_inserted_timestamps() {
     let mut history = EditHistory::new();
     history.push(EditOp::InsertRow {
         id: inserted(1),
-        after: Some(recognised(0, 0)),
+        after: InsertAnchor::AfterRow(recognised(0, 0)),
         span: span(600, 700),
         speaker: SpeakerChoice::Plain,
         text: "後ろ".to_owned(),
     });
     history.push(EditOp::InsertRow {
         id: inserted(2),
-        after: Some(recognised(0, 0)),
+        after: InsertAnchor::AfterRow(recognised(0, 0)),
         span: span(250, 350),
         speaker: SpeakerChoice::Plain,
         text: "末尾時刻".to_owned(),

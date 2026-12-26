@@ -39,6 +39,22 @@ pub enum RowId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InsertAnchor {
+    Start,
+    AfterRow(RowId),
+    AfterRegion(usize),
+}
+
+impl From<Option<RowId>> for InsertAnchor {
+    fn from(after: Option<RowId>) -> Self {
+        match after {
+            Some(row) => Self::AfterRow(row),
+            None => Self::Start,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpeakerId(NonZeroUsize);
 
 impl SpeakerId {
@@ -111,9 +127,17 @@ pub enum EditOp {
     },
     InsertRow {
         id: InsertedRowId,
-        after: Option<RowId>,
+        after: InsertAnchor,
         span: Span,
         speaker: SpeakerChoice,
+        text: String,
+    },
+    InsertRowWithSpeaker {
+        id: InsertedRowId,
+        after: InsertAnchor,
+        span: Span,
+        speaker: SpeakerId,
+        speaker_name: String,
         text: String,
     },
     CreateSpeakerForRow {
@@ -196,7 +220,9 @@ impl EditHistory {
             .ops
             .iter()
             .filter_map(|op| match op {
-                EditOp::InsertRow { id, .. } => Some(id.value()),
+                EditOp::InsertRow { id, .. } | EditOp::InsertRowWithSpeaker { id, .. } => {
+                    Some(id.value())
+                }
                 _ => None,
             })
             .max()
@@ -222,7 +248,8 @@ impl EditHistory {
                     ..
                 } => consider(*speaker),
                 EditOp::RenameSpeaker { speaker, .. }
-                | EditOp::CreateSpeakerForRow { speaker, .. } => consider(*speaker),
+                | EditOp::CreateSpeakerForRow { speaker, .. }
+                | EditOp::InsertRowWithSpeaker { speaker, .. } => consider(*speaker),
                 _ => {}
             }
         }
@@ -633,17 +660,12 @@ pub fn insert_anchor_for_playback(
     playback_at: Option<SamplePos>,
 ) -> Option<RowId> {
     let exists = |id: RowId| rows.iter().any(|row| row.id == id);
-    if let Some(id) = selected
-        && exists(id)
-    {
-        return Some(id);
-    }
-    if let Some(id) = heard
-        && exists(id)
-    {
-        return Some(id);
-    }
     if let Some(at) = playback_at {
+        if let Some(id) = heard
+            && exists(id)
+        {
+            return Some(id);
+        }
         let lag = INSERT_REACTION_LAG_SECONDS * u64::from(umayado_core::RATE);
         let target = SamplePos::new(at.index().saturating_sub(lag));
         return rows
@@ -651,6 +673,11 @@ pub fn insert_anchor_for_playback(
             .rev()
             .find(|row| row.span.start() <= target)
             .map(|row| row.id);
+    }
+    if let Some(id) = selected
+        && exists(id)
+    {
+        return Some(id);
     }
     rows.last().map(|row| row.id)
 }
@@ -777,18 +804,28 @@ impl EditedTranscript {
                         tokens: Vec::new(),
                         provisional: false,
                     };
-                    if let Some(existing) = rows.iter_mut().find(|entry| entry.id == row_id) {
-                        *existing = inserted;
-                    } else {
-                        let position = match after {
-                            None => 0,
-                            Some(after) => match rows.iter().position(|entry| entry.id == *after) {
-                                Some(index) => index + 1,
-                                None => rows.len(),
-                            },
-                        };
-                        rows.insert(position, inserted);
-                    }
+                    insert_edited_row(&mut rows, inserted, *after);
+                }
+                EditOp::InsertRowWithSpeaker {
+                    id,
+                    after,
+                    span,
+                    speaker,
+                    speaker_name,
+                    text,
+                } => {
+                    speaker_names.insert(*speaker, single_line(speaker_name).trim().to_owned());
+                    let row_id = RowId::Inserted(*id);
+                    let inserted = EditedRow {
+                        id: row_id,
+                        ordinal_index: 0,
+                        span: *span,
+                        speaker: RowSpeaker::Single(speaker.value()),
+                        text: sanitize_row_text(text),
+                        tokens: Vec::new(),
+                        provisional: false,
+                    };
+                    insert_edited_row(&mut rows, inserted, *after);
                 }
                 EditOp::CreateSpeakerForRow { row, speaker, name } => {
                     speaker_names.insert(*speaker, single_line(name).trim().to_owned());
@@ -922,6 +959,29 @@ impl EditedTranscript {
     }
 }
 
+fn resolve_insert_position(rows: &[EditedRow], after: InsertAnchor) -> usize {
+    match after {
+        InsertAnchor::Start => 0,
+        InsertAnchor::AfterRow(row) => rows
+            .iter()
+            .position(|entry| entry.id == row)
+            .map_or(rows.len(), |index| index + 1),
+        InsertAnchor::AfterRegion(region) => rows
+            .iter()
+            .rposition(|entry| matches!(entry.id, RowId::Recognised(key) if key.region == region))
+            .map_or(rows.len(), |index| index + 1),
+    }
+}
+
+fn insert_edited_row(rows: &mut Vec<EditedRow>, inserted: EditedRow, after: InsertAnchor) {
+    if let Some(existing) = rows.iter_mut().find(|entry| entry.id == inserted.id) {
+        *existing = inserted;
+    } else {
+        let position = resolve_insert_position(rows, after);
+        rows.insert(position, inserted);
+    }
+}
+
 fn add_speaker_ids(speaker: &RowSpeaker, ids: &mut BTreeSet<SpeakerId>) {
     match speaker {
         RowSpeaker::Single(number) => {
@@ -1002,13 +1062,29 @@ fn encode_record(op: &EditOp) -> String {
             "insert_row",
             vec![
                 id.value().to_string(),
-                after.map_or_else(
-                    || "none".to_owned(),
-                    |row| format!("row:{}", row_id_text(row)),
-                ),
+                insert_anchor_text(*after),
                 span.start().index().to_string(),
                 span.end().index().to_string(),
                 speaker_choice_text(*speaker),
+                text.clone(),
+            ],
+        ),
+        EditOp::InsertRowWithSpeaker {
+            id,
+            after,
+            span,
+            speaker,
+            speaker_name,
+            text,
+        } => (
+            "insert_row_speaker",
+            vec![
+                id.value().to_string(),
+                insert_anchor_text(*after),
+                span.start().index().to_string(),
+                span.end().index().to_string(),
+                speaker.value().to_string(),
+                speaker_name.clone(),
                 text.clone(),
             ],
         ),
@@ -1115,18 +1191,29 @@ fn parse_record_line(line: &str) -> Option<EditOp> {
                 return None;
             };
             let id = InsertedRowId::new(parse_u64(id)?);
-            let after = if after == "none" {
-                None
-            } else {
-                Some(parse_row_id(after.strip_prefix("row:")?)?)
-            };
             let start = SamplePos::new(parse_u64(start)?);
             let end = SamplePos::new(parse_u64(end)?);
             Some(EditOp::InsertRow {
                 id,
-                after,
+                after: parse_insert_anchor(after)?,
                 span: Span::new(start, end)?,
                 speaker: parse_speaker_choice(speaker)?,
+                text: text.clone(),
+            })
+        }
+        "insert_row_speaker" => {
+            let [id, after, start, end, speaker, speaker_name, text] = fields else {
+                return None;
+            };
+            let id = InsertedRowId::new(parse_u64(id)?);
+            let start = SamplePos::new(parse_u64(start)?);
+            let end = SamplePos::new(parse_u64(end)?);
+            Some(EditOp::InsertRowWithSpeaker {
+                id,
+                after: parse_insert_anchor(after)?,
+                span: Span::new(start, end)?,
+                speaker: parse_speaker_id(speaker)?,
+                speaker_name: speaker_name.clone(),
                 text: text.clone(),
             })
         }
@@ -1142,6 +1229,27 @@ fn parse_record_line(line: &str) -> Option<EditOp> {
         }
         _ => None,
     }
+}
+
+fn insert_anchor_text(anchor: InsertAnchor) -> String {
+    match anchor {
+        InsertAnchor::Start => "none".to_owned(),
+        InsertAnchor::AfterRow(row) => format!("row:{}", row_id_text(row)),
+        InsertAnchor::AfterRegion(region) => format!("region:{region}"),
+    }
+}
+
+fn parse_insert_anchor(text: &str) -> Option<InsertAnchor> {
+    if text == "none" {
+        return Some(InsertAnchor::Start);
+    }
+    if let Some(rest) = text.strip_prefix("row:") {
+        return Some(InsertAnchor::AfterRow(parse_row_id(rest)?));
+    }
+    if let Some(rest) = text.strip_prefix("region:") {
+        return Some(InsertAnchor::AfterRegion(parse_usize(rest)?));
+    }
+    None
 }
 
 fn row_id_text(row: RowId) -> String {

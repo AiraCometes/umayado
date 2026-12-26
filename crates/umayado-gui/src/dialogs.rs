@@ -196,7 +196,9 @@ fn dialog_chip(
         .child(
             text(label.to_owned())
                 .font(TextStyle::new(12.0, 500.0).lh(18.0))
-                .color(color(ink)),
+                .color(color(ink))
+                .max_w(140.0)
+                .truncate(),
         )
 }
 
@@ -791,66 +793,127 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             let Some(draft) = s.insert_draft.as_ref() else {
                 return el();
             };
-            let mut speakers = row()
-                .key("insert-speaker-row")
-                .w_full()
-                .gap(4.0)
-                .items_center();
-            for info in s.edited.known_speakers() {
-                let id = info.id;
-                let checked = draft.speaker == SpeakerChoice::Single(id);
-                speakers = speakers.child(
-                    dialog_chip(
-                        &format!("insert-speaker-option-{}", id.value()),
+            let chip_width = |label: &str| (20.0 + label.chars().count() as f32 * 13.0).min(162.0);
+            let mut rows_els: Vec<El> = Vec::new();
+            let mut current: Vec<El> = Vec::new();
+            let mut used = 0.0_f32;
+            {
+                let mut place = |element: El, label: &str| {
+                    let width = chip_width(label);
+                    if !current.is_empty() && used + 4.0 + width > 468.0 {
+                        let mut row_el = row().w_full().gap(4.0).items_center();
+                        for child in current.drain(..) {
+                            row_el = row_el.child(child);
+                        }
+                        rows_els.push(row_el);
+                        used = 0.0;
+                    }
+                    if !current.is_empty() {
+                        used += 4.0;
+                    }
+                    current.push(element);
+                    used += width;
+                };
+                for info in s.edited.known_speakers() {
+                    let id = info.id;
+                    let checked = matches!(
+                        &draft.speaker,
+                        InsertSpeakerChoice::Existing(SpeakerChoice::Single(selected))
+                            if *selected == id
+                    );
+                    place(
+                        dialog_chip(
+                            &format!("insert-speaker-option-{}", id.value()),
+                            &info.name,
+                            checked,
+                            &t,
+                            resolved,
+                        )
+                        .on_press(
+                            move |state: &mut UiState, tx: &mut Tx| {
+                                state.choose_insert_speaker(SpeakerChoice::Single(id), tx);
+                            },
+                        ),
                         &info.name,
-                        checked,
-                        &t,
-                        resolved,
-                    )
-                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
-                        state.choose_insert_speaker(SpeakerChoice::Single(id), tx);
-                    }),
-                );
-            }
-            speakers = speakers.child(
-                dialog_chip(
-                    "insert-speaker-option-unknown",
-                    "不明",
-                    draft.speaker == SpeakerChoice::Unknown,
-                    &t,
-                    resolved,
-                )
-                .on_press(|state: &mut UiState, tx: &mut Tx| {
-                    state.choose_insert_speaker(SpeakerChoice::Unknown, tx);
-                }),
-            );
-            if s.transcript_mode_is_plain() || draft.speaker == SpeakerChoice::Plain {
-                speakers = speakers.child(
+                    );
+                }
+                place(
                     dialog_chip(
-                        "insert-speaker-option-plain",
-                        "話者なし",
-                        draft.speaker == SpeakerChoice::Plain,
+                        "insert-speaker-option-unknown",
+                        "不明",
+                        matches!(
+                            &draft.speaker,
+                            InsertSpeakerChoice::Existing(SpeakerChoice::Unknown)
+                        ),
                         &t,
                         resolved,
                     )
                     .on_press(|state: &mut UiState, tx: &mut Tx| {
-                        state.choose_insert_speaker(SpeakerChoice::Plain, tx);
+                        state.choose_insert_speaker(SpeakerChoice::Unknown, tx);
                     }),
+                    "不明",
+                );
+                if s.transcript_mode_is_plain()
+                    || matches!(
+                        &draft.speaker,
+                        InsertSpeakerChoice::Existing(SpeakerChoice::Plain)
+                    )
+                {
+                    place(
+                        dialog_chip(
+                            "insert-speaker-option-plain",
+                            "話者なし",
+                            matches!(
+                                &draft.speaker,
+                                InsertSpeakerChoice::Existing(SpeakerChoice::Plain)
+                            ),
+                            &t,
+                            resolved,
+                        )
+                        .on_press(|state: &mut UiState, tx: &mut Tx| {
+                            state.choose_insert_speaker(SpeakerChoice::Plain, tx);
+                        }),
+                        "話者なし",
+                    );
+                }
+                if let InsertSpeakerChoice::New(name) = &draft.speaker {
+                    place(
+                        dialog_chip("insert-speaker-option-pending", name, true, &t, resolved),
+                        name,
+                    );
+                }
+                place(
+                    dialog_small_button(
+                        "insert-speaker-new-toggle",
+                        "＋ 新しい話者",
+                        "＋ 新しい話者",
+                        false,
+                        false,
+                        &t,
+                    )
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.show_insert_new_speaker(tx);
+                    }),
+                    "＋ 新しい話者",
                 );
             }
-            speakers = speakers.child(
-                dialog_small_button(
-                    "insert-speaker-new-toggle",
-                    "＋ 新しい話者",
-                    "＋ 新しい話者",
-                    false,
-                    false,
-                    &t,
-                )
-                .on_press(|state: &mut UiState, tx: &mut Tx| {
-                    state.show_insert_new_speaker(tx);
-                }),
-            );
+            if !current.is_empty() {
+                let mut row_el = row().w_full().gap(4.0).items_center();
+                for child in current.drain(..) {
+                    row_el = row_el.child(child);
+                }
+                rows_els.push(row_el);
+            }
+            let speaker_row_count = rows_els.len();
+            let mut speakers = col().key("insert-speaker-row").w_full().gap(4.0);
+            for row_el in rows_els {
+                speakers = speakers.child(row_el);
+            }
+            if speaker_row_count > 6 {
+                speakers = speakers.max_h(112.0).scroll(ScrollSpec {
+                    stick_bottom: false,
+                });
+            }
             let mut body = col()
                 .key("insert-row-body")
                 .w_full()
@@ -1433,6 +1496,16 @@ impl UiState {
         if let Some(opener) = opener {
             if opener == "session-filter-trigger" || opener == "strip-label-button" {
                 tx.focus_when_shown(opener, true);
+                return;
+            }
+            if opener == "insert-row" {
+                self.list_focus_active = false;
+                tx.focus_when_shown("insert-row", true);
+                return;
+            }
+            if opener.starts_with("row-") {
+                self.list_focus_active = false;
+                tx.blur();
                 return;
             }
             if let Some(id) = opener

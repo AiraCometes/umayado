@@ -1,5 +1,5 @@
 use umayado_ui_model::edit::{
-    estimate_inserted_span, format_timestamp_input, insert_anchor_for_playback,
+    InsertAnchor, estimate_inserted_span, format_timestamp_input, insert_anchor_for_playback,
     parse_timestamp_input, sanitize_row_text, shifted_row_span, validate_inserted_text,
     validate_speaker_name,
 };
@@ -21,10 +21,17 @@ pub(crate) struct HeaderRename {
     pub(crate) error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InsertSpeakerChoice {
+    Existing(SpeakerChoice),
+    New(String),
+}
+
 pub(crate) struct InsertRowDraft {
-    pub(crate) after: Option<RowId>,
+    pub(crate) after: InsertAnchor,
     pub(crate) estimated_span: Span,
-    pub(crate) speaker: SpeakerChoice,
+    pub(crate) initial_time_text: String,
+    pub(crate) speaker: InsertSpeakerChoice,
     pub(crate) body_edit: TextEdit,
     pub(crate) time_edit: TextEdit,
     pub(crate) new_speaker_edit: TextEdit,
@@ -35,8 +42,22 @@ pub(crate) struct InsertRowDraft {
 pub(crate) struct AdjustTimeDraft {
     pub(crate) row: RowId,
     pub(crate) original_span: Span,
+    pub(crate) initial_time_text: String,
     pub(crate) time_edit: TextEdit,
     pub(crate) error: Option<String>,
+}
+
+fn insert_anchor_after(rows: &[EditedRow], row: RowId) -> InsertAnchor {
+    match row {
+        RowId::Recognised(key)
+            if rows
+                .iter()
+                .any(|entry| entry.id == row && entry.provisional) =>
+        {
+            InsertAnchor::AfterRegion(key.region)
+        }
+        _ => InsertAnchor::AfterRow(row),
+    }
 }
 
 impl UiState {
@@ -226,6 +247,26 @@ impl UiState {
         self.alt_playback_key_with_start(ev, None)
     }
 
+    pub(crate) fn dialog_alt_playback_key(&mut self, ev: &KeyEvent) -> bool {
+        let insert = matches!(
+            self.dialog.as_ref().map(|dialog| &dialog.kind),
+            Some(DialogKind::InsertRow)
+        );
+        let adjust = matches!(
+            self.dialog.as_ref().map(|dialog| &dialog.kind),
+            Some(DialogKind::AdjustTime)
+        );
+        if insert {
+            let start = self.insert_preview_start();
+            self.alt_playback_key_with_start(ev, Some(start))
+        } else if adjust {
+            let start = self.adjust_preview_start();
+            self.alt_playback_key_with_start(ev, Some(start))
+        } else {
+            false
+        }
+    }
+
     fn alt_playback_key_with_start(&mut self, ev: &KeyEvent, start: Option<SamplePos>) -> bool {
         if !ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
             return false;
@@ -264,14 +305,29 @@ impl UiState {
     }
 
     pub(crate) fn open_audio_length(&self) -> Option<SamplePos> {
-        self.open_session_id()
+        if let Some(session_len) = self
+            .open_session_id()
             .and_then(|id| self.saved_session(id))
             .and_then(|session| session.length)
+        {
+            return Some(session_len);
+        }
+        if let Some(live_len) = self
+            .open_session_id()
+            .and_then(|id| self.live.get(id))
+            .and_then(|live| {
+                live.length()
+                    .or_else(|| (live.reached() > SamplePos::ZERO).then_some(live.reached()))
+            })
+        {
+            return Some(live_len);
+        }
+        self.edited.rows().iter().map(|row| row.span.end()).max()
     }
 
     pub(crate) fn open_insert_row_dialog(
         &mut self,
-        after: Option<RowId>,
+        after: InsertAnchor,
         opener: Option<String>,
         tx: &mut Tx,
     ) {
@@ -279,11 +335,11 @@ impl UiState {
         self.popup_menu = None;
         self.session_filter_menu_open = false;
         self.filter_menu_open = false;
-        let (estimated_span, speaker) = {
+        let (estimated_span, speaker, time_text) = {
             let rows = self.edited.rows();
             let (prev, next, after_row) = match after {
-                None => (None, rows.first().map(|row| row.span), None),
-                Some(id) => match rows.iter().position(|row| row.id == id) {
+                InsertAnchor::Start => (None, rows.first().map(|row| row.span), None),
+                InsertAnchor::AfterRow(id) => match rows.iter().position(|row| row.id == id) {
                     Some(index) => (
                         Some(rows[index].span),
                         rows.get(index + 1).map(|row| row.span),
@@ -291,6 +347,18 @@ impl UiState {
                     ),
                     None => (rows.last().map(|row| row.span), None, None),
                 },
+                InsertAnchor::AfterRegion(region) => {
+                    match rows.iter().rposition(
+                        |row| matches!(row.id, RowId::Recognised(key) if key.region == region),
+                    ) {
+                        Some(index) => (
+                            Some(rows[index].span),
+                            rows.get(index + 1).map(|row| row.span),
+                            Some(&rows[index]),
+                        ),
+                        None => (rows.last().map(|row| row.span), None, None),
+                    }
+                }
             };
             let estimated_span = estimate_inserted_span(
                 prev,
@@ -311,14 +379,16 @@ impl UiState {
             } else {
                 SpeakerChoice::Unknown
             };
-            (estimated_span, speaker)
+            let time_text = format_timestamp_input(estimated_span.start());
+            (estimated_span, speaker, time_text)
         };
         self.insert_draft = Some(InsertRowDraft {
             after,
             estimated_span,
-            speaker,
+            initial_time_text: time_text.clone(),
+            speaker: InsertSpeakerChoice::Existing(speaker),
             body_edit: TextEdit::new(""),
-            time_edit: TextEdit::new(format_timestamp_input(estimated_span.start())),
+            time_edit: TextEdit::new(time_text),
             new_speaker_edit: TextEdit::new(""),
             adding_new_speaker: false,
             error: None,
@@ -336,31 +406,40 @@ impl UiState {
             return;
         }
         let at = self.current_playback_pos();
-        let rows = self.edited.rows();
-        let heard = at
-            .and_then(|at| edited_heard_row(rows, at, self.selected))
-            .and_then(|index| rows.get(index))
-            .map(|row| row.id);
-        let after = insert_anchor_for_playback(rows, self.selected, heard, at);
+        let after = {
+            let rows = self.edited.rows();
+            let heard = at
+                .and_then(|at| edited_heard_row(rows, at, self.selected))
+                .and_then(|index| rows.get(index))
+                .map(|row| row.id);
+            insert_anchor_for_playback(rows, self.selected, heard, at)
+                .map_or(InsertAnchor::Start, |row| insert_anchor_after(rows, row))
+        };
         self.open_insert_row_dialog(after, Some("insert-row".to_owned()), tx);
     }
 
     pub(crate) fn open_insert_row_above(&mut self, row: RowId, tx: &mut Tx) {
-        let index = self.edited.rows().iter().position(|entry| entry.id == row);
-        let after = index
-            .and_then(|index| index.checked_sub(1))
-            .and_then(|prev| self.edited.rows().get(prev))
-            .map(|prev| prev.id);
+        let after = {
+            let rows = self.edited.rows();
+            let index = rows.iter().position(|entry| entry.id == row);
+            index
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|prev| rows.get(prev))
+                .map_or(InsertAnchor::Start, |prev| {
+                    insert_anchor_after(rows, prev.id)
+                })
+        };
         self.open_insert_row_dialog(after, Some(row_widget_key(row)), tx);
     }
 
     pub(crate) fn open_insert_row_below(&mut self, row: RowId, tx: &mut Tx) {
-        self.open_insert_row_dialog(Some(row), Some(row_widget_key(row)), tx);
+        let after = insert_anchor_after(self.edited.rows(), row);
+        self.open_insert_row_dialog(after, Some(row_widget_key(row)), tx);
     }
 
     pub(crate) fn choose_insert_speaker(&mut self, choice: SpeakerChoice, tx: &mut Tx) {
         if let Some(draft) = self.insert_draft.as_mut() {
-            draft.speaker = choice;
+            draft.speaker = InsertSpeakerChoice::Existing(choice);
             draft.error = None;
         }
         tx.instant();
@@ -445,13 +524,8 @@ impl UiState {
                 }
             }
             Ok(validated) => {
-                let id = self.edited.next_speaker_id();
-                let _ = self.push_edit_op(EditOp::RenameSpeaker {
-                    speaker: id,
-                    name: Some(validated),
-                });
                 if let Some(draft) = self.insert_draft.as_mut() {
-                    draft.speaker = SpeakerChoice::Single(id);
+                    draft.speaker = InsertSpeakerChoice::New(validated);
                     draft.adding_new_speaker = false;
                     draft.new_speaker_edit.replace_text("");
                     draft.error = None;
@@ -477,30 +551,83 @@ impl UiState {
                 return;
             }
         };
-        let start = match parse_timestamp_input(&draft.time_edit.text, self.open_audio_length()) {
-            Ok(start) => start,
-            Err(error) => {
-                if let Some(draft) = self.insert_draft.as_mut() {
-                    draft.error = Some(error.japanese().to_owned());
+        let len = self.open_audio_length();
+        let span = if draft.time_edit.text.trim() == draft.initial_time_text {
+            draft.estimated_span
+        } else {
+            match parse_timestamp_input(&draft.time_edit.text, len) {
+                Ok(start) => shifted_row_span(draft.estimated_span, start, len),
+                Err(error) => {
+                    if let Some(draft) = self.insert_draft.as_mut() {
+                        draft.error = Some(error.japanese().to_owned());
+                    }
+                    tx.focus_when_shown("insert-time-input", true);
+                    tx.instant();
+                    return;
                 }
-                tx.focus_when_shown("insert-time-input", true);
-                tx.instant();
-                return;
             }
         };
         let after = draft.after;
-        let speaker = draft.speaker;
-        let span = shifted_row_span(draft.estimated_span, start, self.open_audio_length());
+        let speaker = if draft.adding_new_speaker {
+            match validate_speaker_name(&draft.new_speaker_edit.text) {
+                Ok(name) => InsertSpeakerChoice::New(name),
+                Err(error) => {
+                    if let Some(draft) = self.insert_draft.as_mut() {
+                        draft.error = Some(error.japanese().to_owned());
+                    }
+                    tx.focus_when_shown("insert-speaker-new-input", true);
+                    tx.instant();
+                    return;
+                }
+            }
+        } else {
+            draft.speaker.clone()
+        };
         let id = self.edits.next_inserted_row_id();
         let row = RowId::Inserted(id);
+        match speaker {
+            InsertSpeakerChoice::Existing(choice) => {
+                let op = EditOp::InsertRow {
+                    id,
+                    after,
+                    span,
+                    speaker: choice,
+                    text,
+                };
+                self.finish_insert_row(op, RowSpeaker::from(choice), row, tx);
+            }
+            InsertSpeakerChoice::New(name) => {
+                let speaker = self.edited.next_speaker_id();
+                let op = EditOp::InsertRowWithSpeaker {
+                    id,
+                    after,
+                    span,
+                    speaker,
+                    speaker_name: name,
+                    text,
+                };
+                self.finish_insert_row(op, RowSpeaker::Single(speaker.value()), row, tx);
+            }
+        }
+    }
+
+    fn finish_insert_row(
+        &mut self,
+        op: EditOp,
+        inserted_speaker: RowSpeaker,
+        row: RowId,
+        tx: &mut Tx,
+    ) {
+        let _ = self.push_edit_op(op);
+        if !self.speaker_filter.is_all() && !self.speaker_filter.admits(&inserted_speaker) {
+            match inserted_speaker {
+                RowSpeaker::Single(number) => self.speaker_filter.toggle(number),
+                _ => self.speaker_filter.clear(),
+            }
+            self.rows_version = self.rows_version.wrapping_add(1);
+        }
+        self.refresh_shown();
         self.selected = Some(row);
-        let _ = self.push_edit_op(EditOp::InsertRow {
-            id,
-            after,
-            span,
-            speaker,
-            text,
-        });
         self.dialog = None;
         self.clear_dialog_edits();
         tx.scroll_into_view(row_widget_key(row));
@@ -517,13 +644,22 @@ impl UiState {
         self.popup_menu = None;
         self.session_filter_menu_open = false;
         self.filter_menu_open = false;
-        let Some(span) = self.edited.row(row).map(|entry| entry.span) else {
+        let Some((span, provisional)) = self
+            .edited
+            .row(row)
+            .map(|entry| (entry.span, entry.provisional))
+        else {
             return;
         };
+        if provisional {
+            return;
+        }
+        let time_text = format_timestamp_input(span.start());
         self.adjust_time_draft = Some(AdjustTimeDraft {
             row,
             original_span: span,
-            time_edit: TextEdit::new(format_timestamp_input(span.start())),
+            initial_time_text: time_text.clone(),
+            time_edit: TextEdit::new(time_text),
             error: None,
         });
         self.dialog = Some(DialogState {
@@ -579,6 +715,10 @@ impl UiState {
         let Some(draft) = self.adjust_time_draft.as_ref() else {
             return;
         };
+        if draft.time_edit.text.trim() == draft.initial_time_text {
+            self.dismiss_dialog(tx);
+            return;
+        }
         let start = match parse_timestamp_input(&draft.time_edit.text, len) {
             Ok(start) => start,
             Err(error) => {

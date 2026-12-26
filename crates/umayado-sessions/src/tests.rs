@@ -14,7 +14,7 @@ use umayado_core::SamplePos;
 use umayado_core::Span;
 use umayado_core::speakers::Recognition;
 use umayado_ui_model::edit::{
-    EditHistory, EditOp, EditedTranscript, InsertedRowId, RowId, SpeakerChoice,
+    EditHistory, EditOp, EditedTranscript, InsertAnchor, InsertedRowId, RowId, SpeakerChoice,
 };
 use umayado_ui_model::jobs::Failure;
 use umayado_ui_model::projection::{Fact, HeardRegion, Mode, RowKey, TranscriptProjection};
@@ -2339,7 +2339,7 @@ fn inserted_edits_round_trip_atomically_and_export_in_insertion_order() {
     let mut history = EditHistory::new();
     history.push(EditOp::InsertRow {
         id: inserted_id,
-        after: Some(RowId::Recognised(RowKey { region: 0, line: 0 })),
+        after: InsertAnchor::AfterRow(RowId::Recognised(RowKey { region: 0, line: 0 })),
         span: span(20_000, 36_000),
         speaker: SpeakerChoice::Unknown,
         text: "挿入\n発言".to_owned(),
