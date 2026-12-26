@@ -1,9 +1,11 @@
+use rune::{PhysicalInput, PhysicalKeyCode};
 use umayado_ui_model::edit::{
     InsertAnchor, estimate_inserted_span, format_timestamp_input, insert_anchor_for_playback,
     parse_timestamp_input, sanitize_row_text, shifted_row_span, validate_inserted_text,
     validate_speaker_name,
 };
 use umayado_ui_model::listen::EDIT_SKIP_SAMPLES;
+use umayado_ui_model::shortcuts::{EditPlaybackAction, EditShortcut, ShortcutKey};
 
 use super::menus::PopupKind;
 use super::*;
@@ -45,6 +47,140 @@ pub(crate) struct AdjustTimeDraft {
     pub(crate) initial_time_text: String,
     pub(crate) time_edit: TextEdit,
     pub(crate) error: Option<String>,
+}
+
+enum CapturedEditKey {
+    Ignore,
+    Cancel,
+    SystemReserved,
+    Unsupported,
+    Shortcut(EditShortcut),
+}
+
+fn shortcut_key_from_char(character: char) -> Option<ShortcutKey> {
+    match character {
+        'a'..='z' | 'A'..='Z' => ShortcutKey::letter(character),
+        '0'..='9' => ShortcutKey::digit(u8::try_from(character.to_digit(10)?).ok()?),
+        _ => None,
+    }
+}
+
+fn shortcut_key_from_physical(physical: Option<PhysicalKeyCode>) -> Option<ShortcutKey> {
+    let code = rune::dom_code(physical?)?;
+    if let Some(rest) = code.strip_prefix("Key") {
+        let [letter] = rest.as_bytes() else {
+            return None;
+        };
+        return ShortcutKey::letter(char::from(*letter));
+    }
+    let rest = code.strip_prefix("Digit")?;
+    let [digit] = rest.as_bytes() else {
+        return None;
+    };
+    ShortcutKey::digit(digit.checked_sub(b'0')?)
+}
+
+fn shortcut_key_from_physical_input(code: PhysicalKeyCode) -> Option<ShortcutKey> {
+    if let Some(key) = shortcut_key_from_physical(Some(code)) {
+        return Some(key);
+    }
+    let name = rune::dom_code(code)?;
+    if let Some(rest) = name.strip_prefix('F') {
+        return rest.parse::<u8>().ok().and_then(ShortcutKey::function);
+    }
+    match name {
+        "Enter" | "NumpadEnter" => Some(ShortcutKey::Enter),
+        "Space" => Some(ShortcutKey::Space),
+        "ArrowUp" => Some(ShortcutKey::Up),
+        "ArrowDown" => Some(ShortcutKey::Down),
+        "ArrowLeft" => Some(ShortcutKey::Left),
+        "ArrowRight" => Some(ShortcutKey::Right),
+        "Home" => Some(ShortcutKey::Home),
+        "End" => Some(ShortcutKey::End),
+        "PageUp" => Some(ShortcutKey::PageUp),
+        "PageDown" => Some(ShortcutKey::PageDown),
+        "Tab" => Some(ShortcutKey::Tab),
+        "Backspace" => Some(ShortcutKey::Backspace),
+        "Delete" => Some(ShortcutKey::Delete),
+        "Insert" => Some(ShortcutKey::Insert),
+        "Escape" => Some(ShortcutKey::Escape),
+        _ => None,
+    }
+}
+
+fn edit_shortcut_from_physical(input: &PhysicalInput) -> Option<EditShortcut> {
+    let PhysicalInput::Key {
+        key,
+        mods,
+        pressed: true,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    if mods.logo {
+        return None;
+    }
+    let key = shortcut_key_from_physical_input(*key)?;
+    Some(EditShortcut::new(
+        mods.ctrl || mods.cmd,
+        mods.alt,
+        mods.shift,
+        key,
+    ))
+}
+
+fn classify_edit_key(ev: &KeyEvent, physical: Option<PhysicalKeyCode>) -> CapturedEditKey {
+    if matches!(ev.key, Key::Modifier { .. }) {
+        return CapturedEditKey::Ignore;
+    }
+    if matches!(ev.key, Key::Escape)
+        && !ev.mods.ctrl
+        && !ev.mods.cmd
+        && !ev.mods.alt
+        && !ev.mods.shift
+        && !ev.mods.logo
+    {
+        return CapturedEditKey::Cancel;
+    }
+    if ev.mods.logo {
+        return CapturedEditKey::SystemReserved;
+    }
+    let ctrl = ev.mods.ctrl || ev.mods.cmd || matches!(ev.key, Key::Command(_));
+    let alt = ev.mods.alt;
+    let shift = ev.mods.shift;
+    let key = match &ev.key {
+        Key::Command(character) => {
+            shortcut_key_from_char(*character).or_else(|| shortcut_key_from_physical(physical))
+        }
+        Key::Text(text) if text == " " => Some(ShortcutKey::Space),
+        Key::Text(text) => {
+            let mut characters = text.chars();
+            let only = characters.next().filter(|_| characters.next().is_none());
+            only.and_then(shortcut_key_from_char)
+                .or_else(|| shortcut_key_from_physical(physical))
+        }
+        Key::Function(number) => ShortcutKey::function(*number),
+        Key::Enter => Some(ShortcutKey::Enter),
+        Key::Up => Some(ShortcutKey::Up),
+        Key::Down => Some(ShortcutKey::Down),
+        Key::Left => Some(ShortcutKey::Left),
+        Key::Right => Some(ShortcutKey::Right),
+        Key::Home => Some(ShortcutKey::Home),
+        Key::End => Some(ShortcutKey::End),
+        Key::PageUp => Some(ShortcutKey::PageUp),
+        Key::PageDown => Some(ShortcutKey::PageDown),
+        Key::Tab => Some(ShortcutKey::Tab),
+        Key::Backspace => Some(ShortcutKey::Backspace),
+        Key::Delete => Some(ShortcutKey::Delete),
+        Key::Insert => Some(ShortcutKey::Insert),
+        Key::Escape => Some(ShortcutKey::Escape),
+        _ => None,
+    };
+    let Some(key) = key else {
+        return CapturedEditKey::Unsupported;
+    };
+    CapturedEditKey::Shortcut(EditShortcut::new(ctrl, alt, shift, key))
 }
 
 fn insert_anchor_after(rows: &[EditedRow], row: RowId) -> InsertAnchor {
@@ -243,60 +379,117 @@ impl UiState {
         tx.instant();
     }
 
-    pub(crate) fn alt_playback_key(&mut self, ev: &KeyEvent) -> bool {
-        self.alt_playback_key_with_start(ev, None)
-    }
-
-    pub(crate) fn dialog_alt_playback_key(&mut self, ev: &KeyEvent) -> bool {
-        let insert = matches!(
-            self.dialog.as_ref().map(|dialog| &dialog.kind),
-            Some(DialogKind::InsertRow)
-        );
-        let adjust = matches!(
-            self.dialog.as_ref().map(|dialog| &dialog.kind),
-            Some(DialogKind::AdjustTime)
-        );
-        if insert {
-            let start = self.insert_preview_start();
-            self.alt_playback_key_with_start(ev, Some(start))
-        } else if adjust {
-            let start = self.adjust_preview_start();
-            self.alt_playback_key_with_start(ev, Some(start))
-        } else {
-            false
-        }
-    }
-
-    fn alt_playback_key_with_start(&mut self, ev: &KeyEvent, start: Option<SamplePos>) -> bool {
-        if !ev.mods.alt || ev.mods.ctrl || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
+    pub(crate) fn capture_edit_key_event(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.screen != ActiveScreen::Settings(SettingsSection::Controls) {
             return false;
         }
-        match &ev.key {
-            Key::Text(label) if label.eq_ignore_ascii_case("p") => {
-                self.request_playback(Intent::Toggle);
+        let Some(action) = self.capturing_edit_key else {
+            return false;
+        };
+        match classify_edit_key(ev, tx.physical_key()) {
+            CapturedEditKey::Ignore => true,
+            CapturedEditKey::Cancel => {
+                self.capturing_edit_key = None;
+                self.edit_key_error = None;
+                tx.instant();
                 true
             }
-            Key::Command('p') => {
-                self.request_playback(Intent::Toggle);
+            CapturedEditKey::SystemReserved => {
+                self.edit_key_error = Some("Windows キーを使う組み合わせは選べません。".to_owned());
+                self.capturing_edit_key = None;
+                tx.instant();
                 true
             }
-            Key::Up => {
+            CapturedEditKey::Unsupported => {
+                self.edit_key_error = Some("このキーは選べません。".to_owned());
+                self.capturing_edit_key = None;
+                tx.instant();
+                true
+            }
+            CapturedEditKey::Shortcut(shortcut) => {
+                match self.settings.edit_keys.set(action, shortcut) {
+                    Ok(updated) => {
+                        if updated != self.settings.edit_keys {
+                            self.settings.edit_keys = updated;
+                            self.persist_settings();
+                        }
+                        self.capturing_edit_key = None;
+                        self.edit_key_error = None;
+                        tx.instant();
+                    }
+                    Err(conflict) => {
+                        self.edit_key_error = Some(conflict.japanese(shortcut));
+                        self.capturing_edit_key = None;
+                        tx.instant();
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(crate) fn physical_edit_playback_key(&mut self, input: &PhysicalInput) -> bool {
+        let Some(shortcut) = edit_shortcut_from_physical(input) else {
+            return false;
+        };
+        let Some(action) = self.settings.edit_keys.action_for(shortcut) else {
+            return false;
+        };
+        let start = match self.dialog.as_ref().map(|dialog| &dialog.kind) {
+            Some(DialogKind::InsertRow) => Some(self.insert_preview_start()),
+            Some(DialogKind::AdjustTime) => Some(self.adjust_preview_start()),
+            _ => None,
+        };
+        self.dispatch_edit_playback(action, start);
+        true
+    }
+
+    pub(crate) fn alt_playback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.alt_playback_key_with_start(ev, tx, None)
+    }
+
+    pub(crate) fn dialog_alt_playback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.dialog_edit_playback_key(ev, tx)
+    }
+
+    pub(crate) fn dialog_edit_playback_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let start = match self.dialog.as_ref().map(|dialog| &dialog.kind) {
+            Some(DialogKind::InsertRow) => Some(self.insert_preview_start()),
+            Some(DialogKind::AdjustTime) => Some(self.adjust_preview_start()),
+            _ => return false,
+        };
+        self.alt_playback_key_with_start(ev, tx, start)
+    }
+
+    fn alt_playback_key_with_start(
+        &mut self,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+        start: Option<SamplePos>,
+    ) -> bool {
+        let physical = tx.physical_key();
+        let CapturedEditKey::Shortcut(shortcut) = classify_edit_key(ev, physical) else {
+            return false;
+        };
+        let Some(action) = self.settings.edit_keys.action_for(shortcut) else {
+            return false;
+        };
+        self.dispatch_edit_playback(action, start);
+        true
+    }
+
+    fn dispatch_edit_playback(&mut self, action: EditPlaybackAction, start: Option<SamplePos>) {
+        match action {
+            EditPlaybackAction::Toggle => self.request_playback(Intent::Toggle),
+            EditPlaybackAction::PlayRowStart => {
                 if let Some(start) = start {
                     self.request_playback(Intent::PlayFrom(start));
                 } else {
                     self.play_editing_row_start();
                 }
-                true
             }
-            Key::Left => {
-                self.skip_playback(-EDIT_SKIP_SAMPLES);
-                true
-            }
-            Key::Right => {
-                self.skip_playback(EDIT_SKIP_SAMPLES);
-                true
-            }
-            _ => false,
+            EditPlaybackAction::SkipBack => self.skip_playback(-EDIT_SKIP_SAMPLES),
+            EditPlaybackAction::SkipForward => self.skip_playback(EDIT_SKIP_SAMPLES),
         }
     }
 
@@ -750,7 +943,7 @@ impl UiState {
 
     pub(crate) fn insert_row_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let start = self.insert_preview_start();
-        if self.alt_playback_key_with_start(ev, Some(start)) {
+        if self.alt_playback_key_with_start(ev, tx, Some(start)) {
             return true;
         }
         if self.insert_dialog_composing() {
@@ -774,7 +967,7 @@ impl UiState {
 
     pub(crate) fn insert_new_speaker_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let start = self.insert_preview_start();
-        if self.alt_playback_key_with_start(ev, Some(start)) {
+        if self.alt_playback_key_with_start(ev, tx, Some(start)) {
             return true;
         }
         if self.insert_dialog_composing() {
@@ -798,7 +991,7 @@ impl UiState {
 
     pub(crate) fn adjust_time_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let start = self.adjust_preview_start();
-        if self.alt_playback_key_with_start(ev, Some(start)) {
+        if self.alt_playback_key_with_start(ev, tx, Some(start)) {
             return true;
         }
         let composing = self
@@ -867,7 +1060,7 @@ impl UiState {
         if edit.row != row {
             return false;
         }
-        if self.alt_playback_key(ev) {
+        if self.alt_playback_key(ev, tx) {
             return true;
         }
         let composing = self
