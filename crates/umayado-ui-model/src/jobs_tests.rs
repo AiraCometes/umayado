@@ -148,8 +148,7 @@ impl World {
         }
     }
 
-    /// Job ids only grow, so states that differ in them alone are one.
-    fn key(&self) -> Self {
+    fn without_job_ids(&self) -> Self {
         let mut key = self.clone();
         key.jobs.last_id = 0;
         for (at, job) in key.jobs.running.iter_mut().enumerate() {
@@ -210,7 +209,6 @@ impl World {
             }
             Act::Exit(session, code) => self.jobs.exited(id_of(&self.jobs, session), *code),
             Act::Reopen => {
-                // `Library::open` removes every folder with a cancel mark.
                 for id in std::mem::take(&mut self.disk.marks) {
                     self.disk.sessions.remove(&id);
                 }
@@ -237,11 +235,11 @@ fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
         assert!(new.running.len() <= limit, "{act:?} started past the limit");
     }
     assert!(
-        new.held || new.waiting.is_empty() || new.running.len() >= limit,
+        new.hold.is_some() || new.waiting.is_empty() || new.running.len() >= limit,
         "idle room"
     );
-    assert_eq!(new.is_held(), new.held && !new.waiting.is_empty());
-    if old.held && !matches!(act, Act::Ask(_) | Act::Release) {
+    assert_eq!(new.is_held(), new.hold.is_some() && !new.waiting.is_empty());
+    if old.hold.is_some() && !matches!(act, Act::Ask(_) | Act::Release) {
         assert_eq!(spawned, 0, "{act:?} started a held queue");
     }
     let mut all: Vec<SessionId> = new.waiting.clone();
@@ -262,7 +260,6 @@ fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
     for id in &new.waiting {
         assert_eq!(after.disk.sessions.get(id), Some(&Saved::Interrupted));
     }
-    // The saves before a start fail: nothing starts, nobody is lost.
     let ids: Vec<JobId> = effects
         .iter()
         .filter_map(|effect| match effect {
@@ -278,7 +275,7 @@ fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Spawn { .. }))
         );
-        assert!(stopped.held);
+        assert_eq!(stopped.hold, Some(Hold::AfterSaveFailed));
         for job in &new.running {
             let back = ids.contains(&job.id);
             assert_eq!(stopped.waiting.contains(&job.session), back);
@@ -292,7 +289,6 @@ fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
             .collect();
         assert!(stopped.waiting.starts_with(&first));
         assert_eq!(stopped.waiting[first.len()..], new.waiting[..]);
-        // Releasing the hold starts the same sessions again.
         let mut again = stopped.clone();
         again.release();
         let sessions = |jobs: &Jobs| {
@@ -303,7 +299,6 @@ fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
         };
         assert_eq!(sessions(&again), sessions(new));
     }
-    // A crash after any prefix of the effects, then a reload.
     let mut disk = before.disk.clone();
     let mut spawned = BTreeSet::new();
     for cut in 0..=effects.len() {
@@ -315,7 +310,7 @@ fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
             }
         }
         let reloaded = disk.reload(new.limit);
-        assert!(reloaded.held && reloaded.running.is_empty());
+        assert!(reloaded.hold == Some(Hold::AfterReopen) && reloaded.running.is_empty());
         assert!(reloaded.waiting.iter().all(|id| !spawned.contains(id)));
         for id in before.disk.sessions.keys() {
             let gone = !disk.sessions.contains_key(id);
@@ -344,7 +339,7 @@ fn every_reachable_state_of_two_sessions_keeps_the_rules() {
     let sessions: Vec<SessionId> = (0..SESSIONS).map(sid).collect();
     let start = World::from_interrupted(&sessions, Limit::default());
     let all_acts = acts(&sessions);
-    let mut seen = HashSet::from([start.key()]);
+    let mut seen = HashSet::from([start.without_job_ids()]);
     let (mut todo, mut steps) = (vec![start], 0_u64);
     while let Some(world) = todo.pop() {
         for act in &all_acts {
@@ -368,11 +363,11 @@ fn every_reachable_state_of_two_sessions_keeps_the_rules() {
                 for effect in &effects {
                     stopped.disk.apply(effect);
                 }
-                if seen.insert(stopped.key()) {
+                if seen.insert(stopped.without_job_ids()) {
                     todo.push(stopped);
                 }
             }
-            if seen.insert(next.key()) {
+            if seen.insert(next.without_job_ids()) {
                 todo.push(next);
             }
         }
@@ -955,7 +950,7 @@ proptest! {
         let _ = jobs.put_back(session.clone(), &place);
         if let Some(Standing::Waiting { ahead }) = jobs.standing(&session) {
             let waiting = jobs.waiting();
-            for predecessor in &place.0 {
+            for predecessor in &place.ahead {
                 if let Some(at) = waiting.iter().position(|id| id == predecessor) {
                     prop_assert!(at < ahead, "passed a waiting predecessor");
                 }

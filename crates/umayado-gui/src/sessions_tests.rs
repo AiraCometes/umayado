@@ -3976,7 +3976,6 @@ fn new_rows_of_a_resumed_session_do_not_pull_the_reader_back() {
     };
     hear(&mut state, 0, "前");
     hear(&mut state, 16_000, "後");
-    // The view has scrolled there, and the reader moves on.
     state.pending_scroll = None;
     state.selected = None;
     hear(&mut state, 32_000, "新しい行");

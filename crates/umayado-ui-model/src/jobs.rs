@@ -1,10 +1,3 @@
-//! Which sessions run, which wait, in what order, and how many may run.
-//!
-//! One value owns every running and waiting session. A start always saves
-//! the order and flushes earlier saves first, so a crash never shows a
-//! session that started as still waiting.
-
-use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
 use crate::protocol::{Summary, WorkerEvent};
@@ -28,42 +21,12 @@ pub enum Failure {
     Crashed { code: Option<i32> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ending {
     Paused,
     Cancelled,
     Finished(Summary),
     Refused(String),
-}
-
-fn hash_summary<H: Hasher>(summary: &Summary, state: &mut H) {
-    summary.lines.hash(state);
-    summary.length.hash(state);
-    match summary.skipped {
-        Some(skipped) => {
-            true.hash(state);
-            skipped.count.hash(state);
-            skipped.first_at.hash(state);
-        }
-        None => false.hash(state),
-    }
-}
-
-impl Hash for Ending {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Paused => 0_u8.hash(state),
-            Self::Cancelled => 1_u8.hash(state),
-            Self::Finished(summary) => {
-                2_u8.hash(state);
-                hash_summary(summary, state);
-            }
-            Self::Refused(reason) => {
-                3_u8.hash(state);
-                reason.hash(state);
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,29 +52,12 @@ impl Job {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Outcome {
     Done(Summary),
     Paused,
     Failed(Failure),
     Discarded,
-}
-
-impl Hash for Outcome {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Done(summary) => {
-                0_u8.hash(state);
-                hash_summary(summary, state);
-            }
-            Self::Paused => 1_u8.hash(state),
-            Self::Failed(failure) => {
-                2_u8.hash(state);
-                failure.hash(state);
-            }
-            Self::Discarded => 3_u8.hash(state),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,9 +97,16 @@ pub enum Shift {
     Down,
 }
 
-/// Where a session waited: the ones ahead of it when it was taken out.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Place(Vec<SessionId>);
+pub struct Place {
+    ahead: Vec<SessionId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Hold {
+    AfterReopen,
+    AfterSaveFailed,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Standing<'a> {
@@ -166,20 +119,16 @@ pub struct Jobs {
     limit: Limit,
     running: Vec<Job>,
     waiting: Vec<SessionId>,
-    /// Nothing starts until the user starts something: after a reopen, or
-    /// after a save failed.
-    held: bool,
+    hold: Option<Hold>,
     last_id: u64,
 }
 
-/// Threads for a job that has no journal yet. `alone` is what one job gets.
 #[must_use]
-pub fn threads_beside(alone: NonZeroU32, together: usize) -> NonZeroU32 {
+pub fn threads_beside(threads_when_alone: NonZeroU32, together: usize) -> NonZeroU32 {
     let together = u32::try_from(together).unwrap_or(u32::MAX).max(1);
-    NonZeroU32::new(alone.get() / together).unwrap_or(NonZeroU32::MIN)
+    NonZeroU32::new(threads_when_alone.get() / together).unwrap_or(NonZeroU32::MIN)
 }
 
-/// What a reload keeps of the saved order.
 #[must_use]
 pub fn restore(saved: Vec<SessionId>, can_wait: impl Fn(&SessionId) -> bool) -> Vec<SessionId> {
     let mut order = Vec::new();
@@ -198,7 +147,7 @@ impl Jobs {
             limit,
             running: Vec::new(),
             waiting,
-            held: true,
+            hold: Some(Hold::AfterReopen),
             last_id: 0,
         }
     }
@@ -215,7 +164,7 @@ impl Jobs {
 
     #[must_use]
     pub fn is_held(&self) -> bool {
-        self.held && !self.waiting.is_empty()
+        self.hold.is_some() && !self.waiting.is_empty()
     }
 
     #[must_use]
@@ -232,29 +181,31 @@ impl Jobs {
         Some(Standing::Waiting { ahead })
     }
 
-    /// 開始 and 再開.
     pub fn ask(&mut self, session: SessionId) -> Vec<Effect> {
         if self.standing(&session).is_some() {
             return Vec::new();
         }
-        let first = if self.held { 0 } else { self.waiting.len() };
-        self.held = false;
-        self.change(vec![Effect::SaveAsked(session.clone())], |jobs| {
+        let first = if self.hold.is_some() {
+            0
+        } else {
+            self.waiting.len()
+        };
+        self.hold = None;
+        self.edit_then_start_ready(vec![Effect::SaveAsked(session.clone())], |jobs| {
             jobs.waiting.insert(first, session);
         })
     }
 
-    /// Starts the queue that a reopened app holds.
     pub fn release(&mut self) -> Vec<Effect> {
-        self.held = false;
-        self.change(Vec::new(), |_| {})
+        self.hold = None;
+        self.edit_then_start_ready(Vec::new(), |_| {})
     }
 
     /// The saves before these starts did not reach the disk. Nothing was
     /// spawned: the sessions wait again, first in the queue, and it is held.
     pub fn not_started(&mut self, ids: &[JobId]) -> Vec<Effect> {
-        self.held = true;
-        self.change(Vec::new(), |jobs| {
+        self.hold = Some(Hold::AfterSaveFailed);
+        self.edit_then_start_ready(Vec::new(), |jobs| {
             let (back, stay): (Vec<Job>, Vec<Job>) = jobs
                 .running
                 .drain(..)
@@ -266,11 +217,11 @@ impl Jobs {
     }
 
     pub fn set_limit(&mut self, limit: Limit) -> Vec<Effect> {
-        self.change(Vec::new(), |jobs| jobs.limit = limit)
+        self.edit_then_start_ready(Vec::new(), |jobs| jobs.limit = limit)
     }
 
     pub fn shift(&mut self, session: &SessionId, by: Shift) -> Vec<Effect> {
-        self.change(Vec::new(), |jobs| {
+        self.edit_then_start_ready(Vec::new(), |jobs| {
             let Some(at) = jobs.waiting.iter().position(|id| id == session) else {
                 return;
             };
@@ -284,11 +235,12 @@ impl Jobs {
         })
     }
 
-    /// キューから外す, and a waiting session that was deleted.
     pub fn take_out(&mut self, session: &SessionId) -> Option<(Place, Vec<Effect>)> {
         let at = self.waiting.iter().position(|id| id == session)?;
-        let place = Place(self.waiting[..at].to_vec());
-        let effects = self.change(Vec::new(), |jobs| {
+        let place = Place {
+            ahead: self.waiting[..at].to_vec(),
+        };
+        let effects = self.edit_then_start_ready(Vec::new(), |jobs| {
             jobs.waiting.remove(at);
         });
         Some((place, effects))
@@ -298,9 +250,9 @@ impl Jobs {
         if self.standing(&session).is_some() {
             return Vec::new();
         }
-        let after = self.waiting.iter().rposition(|id| place.0.contains(id));
+        let after = self.waiting.iter().rposition(|id| place.ahead.contains(id));
         let at = after.map_or(0, |at| at + 1);
-        self.change(vec![Effect::SaveAsked(session.clone())], |jobs| {
+        self.edit_then_start_ready(vec![Effect::SaveAsked(session.clone())], |jobs| {
             jobs.waiting.insert(at, session);
         })
     }
@@ -410,7 +362,7 @@ impl Jobs {
             session: job.session,
             outcome,
         };
-        self.change(vec![end], |jobs| {
+        self.edit_then_start_ready(vec![end], |jobs| {
             jobs.running.remove(at);
         })
     }
@@ -426,12 +378,18 @@ impl Jobs {
         Some((job.session, outcome))
     }
 
-    /// The only place where jobs start, the order is saved and sleep is set.
-    fn change(&mut self, mut effects: Vec<Effect>, edit: impl FnOnce(&mut Self)) -> Vec<Effect> {
+    fn edit_then_start_ready(
+        &mut self,
+        mut effects: Vec<Effect>,
+        edit: impl FnOnce(&mut Self),
+    ) -> Vec<Effect> {
         let (order, awake) = (self.waiting.clone(), !self.running.is_empty());
         edit(self);
         let mut started = Vec::new();
-        while !self.held && self.running.len() < self.limit.get() && !self.waiting.is_empty() {
+        while self.hold.is_none()
+            && self.running.len() < self.limit.get()
+            && !self.waiting.is_empty()
+        {
             let session = self.waiting.remove(0);
             self.last_id += 1;
             let id = JobId(self.last_id);

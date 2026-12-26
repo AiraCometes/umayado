@@ -1,5 +1,3 @@
-//! What a running job shows and saves.
-
 use umayado_core::SamplePos;
 
 use crate::eta::{EtaEstimator, Progress, ProgressSnapshot};
@@ -95,7 +93,6 @@ impl ReplayBatch {
     }
 }
 
-/// The rows, progress and saves of one running session.
 pub struct Live {
     transcript: TranscriptProjection,
     saved: Option<TranscriptProjection>,

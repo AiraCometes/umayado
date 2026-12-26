@@ -1,5 +1,3 @@
-//! The job that is not a session yet, and the names a job writes.
-
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -284,14 +282,12 @@ impl Draft {
 }
 
 #[must_use]
-/// `threads` is for a session that has no count of its own: its journal, if
-/// any, was made before counts were saved.
-pub fn job_spec(session: &Session, journal: JobPath, threads: NonZeroU32) -> JobSpec {
+pub fn job_spec(session: &Session, journal: JobPath, fallback_threads: NonZeroU32) -> JobSpec {
     JobSpec {
         input: JobPath::from(session.recording.clone()),
         output: JobPath::from(session.output.clone()),
         models: session.models.clone(),
-        threads: session.threads.unwrap_or(threads),
+        threads: session.threads.unwrap_or(fallback_threads),
         journal: JournalPlace::Kept(journal),
     }
 }

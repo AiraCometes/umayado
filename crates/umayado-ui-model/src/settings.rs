@@ -18,7 +18,6 @@ impl JkDirection {
     }
 }
 
-/// How many transcriptions may run at once, as the user set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Limit(u8);
 

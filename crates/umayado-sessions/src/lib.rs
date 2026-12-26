@@ -11,19 +11,26 @@ use umayado_ui_model::session::{
     decode_queue, encode_queue,
 };
 
-// Saved format: the shipped app reads and writes these names unchanged.
-const RECORDS_DIR: &str = "records";
-const RECORD_FILE: &str = "record";
-const JOURNAL_FILE: &str = "recognition.rsm";
-const RECORD_LOCK: &str = "record.lock";
-const LABELS_FILE: &str = "labels";
-const LABELS_LOCK: &str = "labels.lock";
-const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
+mod shipped_format {
+    pub const RECORDS_DIR: &str = "records";
+    pub const RECORD_FILE: &str = "record";
+    pub const JOURNAL_FILE: &str = "recognition.rsm";
+    pub const RECORD_LOCK: &str = "record.lock";
+    pub const LABELS_FILE: &str = "labels";
+    pub const LABELS_LOCK: &str = "labels.lock";
+    pub const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
+    pub const TOMBSTONE_PREFIX: &str = ".deleting-";
+    pub const CANCEL_FILE: &str = "cancel";
+    pub const RECORDS_ENV: &str = "UMAYADO_RECORDS";
+}
+
+use shipped_format::{
+    CANCEL_FILE, JOURNAL_FILE, LABELS_DAMAGED_PREFIX, LABELS_FILE, LABELS_LOCK, RECORD_FILE,
+    RECORD_LOCK, RECORDS_DIR, RECORDS_ENV, TOMBSTONE_PREFIX,
+};
+
 const QUEUE_FILE: &str = "queue";
 const QUEUE_DAMAGED_PREFIX: &str = "queue.damaged-";
-const TOMBSTONE_PREFIX: &str = ".deleting-";
-const CANCEL_FILE: &str = "cancel";
-const RECORDS_ENV: &str = "UMAYADO_RECORDS";
 
 #[derive(Debug)]
 pub enum LibraryError {

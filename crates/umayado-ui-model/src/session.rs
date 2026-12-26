@@ -739,7 +739,6 @@ impl Session {
     }
 }
 
-/// The waiting order, saved as a whole file in the same form as `labels`.
 #[must_use]
 pub fn encode_queue(order: &[SessionId]) -> String {
     let mut body = String::new();
