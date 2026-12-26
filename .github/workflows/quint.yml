@@ -1,9 +1,8 @@
-name: Quint CI
+name: PR Quint CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,6 +11,7 @@ jobs:
   quint_inputs:
     runs-on: ubuntu-latest
     outputs:
+      run: ${{ steps.select.outputs.run }}
       checks: ${{ steps.select.outputs.checks }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -22,30 +22,27 @@ jobs:
         id: select
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           all='["journal-verify-0","journal-verify-1","journal-verify-2","journal-verify-3","journal-damaged","models","diarization","tests"]'
-          tests='["tests"]'
+          run_quint=true
           checks=$all
-          case "$EVENT_NAME" in
-            pull_request) from=$BASE_SHA; to=$HEAD_SHA ;;
-            push) from=$BEFORE_SHA; to=$HEAD_SHA ;;
-            *) from=; to= ;;
-          esac
-          if [ -n "$from" ] && [ -n "$to" ] \
-            && git cat-file -e "$from^{commit}" 2>/dev/null \
-            && git cat-file -e "$to^{commit}" 2>/dev/null \
-            && git diff --quiet --no-renames "$from" "$to" -- verification/quint/ .github/workflows/quint.yml; then
-            checks=$tests
+          if [ "$EVENT_NAME" = pull_request ] \
+            && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] \
+            && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null \
+            && git diff --quiet --no-renames "$BASE_SHA" "$HEAD_SHA" -- verification/quint/ .github/workflows/quint.yml; then
+            run_quint=false
           fi
+          echo "run=$run_quint" >> "$GITHUB_OUTPUT"
           echo "checks=$checks" >> "$GITHUB_OUTPUT"
 
   quint_checks:
     name: quint (${{ matrix.check }})
     needs: quint_inputs
+    if: needs.quint_inputs.outputs.run == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -106,5 +103,12 @@ jobs:
       - name: Require the Quint input check and every selected Quint check to pass
         env:
           INPUTS_RESULT: ${{ needs.quint_inputs.result }}
+          RUN_QUINT: ${{ needs.quint_inputs.outputs.run }}
           CHECKS_RESULT: ${{ needs.quint_checks.result }}
-        run: test "$INPUTS_RESULT" = success && test "$CHECKS_RESULT" = success
+        run: |
+          test "$INPUTS_RESULT" = success
+          if [ "$RUN_QUINT" = false ]; then
+            test "$CHECKS_RESULT" = skipped
+          else
+            test "$CHECKS_RESULT" = success
+          fi

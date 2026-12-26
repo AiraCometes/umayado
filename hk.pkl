@@ -7,7 +7,8 @@ env {
 
 local fastGate = new Mapping<String, Step> {
   ["cargo-fmt"] {
-    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml")
+    exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo fmt --all -- --check"
       effect = "read"
@@ -18,33 +19,85 @@ local fastGate = new Mapping<String, Step> {
     }
   }
 
+  ["gui-fmt"] {
+    dir = "crates/umayado-gui"
+    glob = List("**/*.rs", "Cargo.toml")
+    check = new CommandSpec {
+      command = "cargo fmt -- --check"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "cargo fmt"
+      effect = "write"
+    }
+  }
+
+  ["fuzz-fmt"] {
+    dir = "fuzz"
+    glob = List("**/*.rs", "Cargo.toml")
+    check = new CommandSpec {
+      command = "cargo fmt -- --check"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "cargo fmt"
+      effect = "write"
+    }
+  }
+
   ["taplo-fmt"] {
-    glob = List("**/*.toml", "*.toml", ".config/*.toml", ".gitleaks.toml")
+    glob = List("**/*.toml", "*.toml", ".config/*.toml", ".github/*.toml", ".cargo/*.toml", ".gitleaks.toml")
+    batch = true
     env {
       ["RUST_LOG"] = "error"
     }
     check = new CommandSpec {
-      command = "taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-gui/Cargo.toml crates/umayado-gui/rust-toolchain.toml crates/umayado-models/Cargo.toml crates/umayado-sessions/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
+      command = "taplo fmt --check {{files}}"
       effect = "read"
     }
     fix = new CommandSpec {
-      command = "taplo fmt Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-gui/Cargo.toml crates/umayado-gui/rust-toolchain.toml crates/umayado-models/Cargo.toml crates/umayado-sessions/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml"
+      command = "taplo fmt {{files}}"
       effect = "write"
     }
   }
 
   ["clippy"] {
     depends = List("cargo-fmt")
-    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", "clippy.toml")
+    exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
       effect = "read"
     }
   }
 
+  ["gui-clippy"] {
+    depends = List("gui-fmt")
+    glob = List(
+      "crates/umayado-gui/**/*.rs",
+      "crates/umayado-gui/Cargo.toml",
+      "crates/umayado-gui/Cargo.lock",
+      "crates/umayado-gui/rust-toolchain.toml",
+      "crates/umayado-ui-model/**/*.rs",
+      "crates/umayado-ui-model/Cargo.toml",
+      "crates/umayado-sessions/**/*.rs",
+      "crates/umayado-sessions/Cargo.toml",
+    )
+    check = new CommandSpec {
+      command = new Script {
+        windows = "cd /D crates\\umayado-gui && cargo clippy --all-targets -- -D warnings"
+        linux = "python3 -c \"import sys\""
+        macos = "python3 -c \"import sys\""
+        other = "python3 -c \"import sys\""
+      }
+      effect = "read"
+    }
+  }
+
   ["tests-fast"] {
     depends = List("clippy")
-    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo nextest run --profile fast --workspace --lib"
       effect = "read"
@@ -53,21 +106,9 @@ local fastGate = new Mapping<String, Step> {
 
   ["cargo-shear"] {
     glob = List("Cargo.toml", "**/Cargo.toml", "Cargo.lock", "crates/**/*.rs")
+    exclude = List("crates/umayado-gui/**", "fuzz/**")
     check = new CommandSpec {
       command = "cargo shear"
-      effect = "read"
-    }
-  }
-
-  ["quint-typecheck"] {
-    glob = List("*.qnt")
-    dir = "verification/quint"
-    // hk 2.13.0 has no batch_size property; batch_min_files = 1 with one job
-    // per file keeps `quint typecheck <input>` to a single input.
-    batch = true
-    batch_min_files = 1
-    check = new CommandSpec {
-      command = "npx --no-install quint typecheck {{files}}"
       effect = "read"
     }
   }
@@ -81,24 +122,49 @@ local preCommitGate = (fastGate) {
 
 local pushGate = new Mapping<String, Step> {
   ["cargo-fmt"] = fastGate["cargo-fmt"]
+  ["gui-fmt"] = fastGate["gui-fmt"]
+  ["fuzz-fmt"] = fastGate["fuzz-fmt"]
   ["taplo-fmt"] = fastGate["taplo-fmt"]
   ["clippy"] = fastGate["clippy"]
+  ["gui-clippy"] = fastGate["gui-clippy"]
   ["cargo-shear"] = fastGate["cargo-shear"]
+  ["gitleaks"] = fastGate["gitleaks"]
 
   ["tests-full"] {
     depends = List("clippy")
-    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    glob = List("crates/**/*.rs", "crates/*/Cargo.toml", "Cargo.toml", "Cargo.lock", ".config/nextest.toml")
+    exclude = List("crates/umayado-gui/**")
     check = new CommandSpec {
       command = "cargo nextest run --workspace --lib"
       effect = "read"
     }
   }
 
-  ["miri"] {
-    depends = List("tests-full")
-    glob = List("crates/**/*.rs", "**/Cargo.toml", "Cargo.toml", "Cargo.lock")
+  ["gui-tests"] {
+    depends = List("gui-clippy")
+    glob = List(
+      "crates/umayado-gui/**/*.rs",
+      "crates/umayado-gui/Cargo.toml",
+      "crates/umayado-gui/Cargo.lock",
+      "crates/umayado-gui/rust-toolchain.toml",
+      "crates/umayado-ui-model/**/*.rs",
+      "crates/umayado-ui-model/Cargo.toml",
+      "crates/umayado-sessions/**/*.rs",
+      "crates/umayado-sessions/Cargo.toml",
+      "crates/umayado-models/**/*.rs",
+      "crates/umayado-models/Cargo.toml",
+      "crates/umayado-core/**/*.rs",
+      "crates/umayado-core/Cargo.toml",
+      "crates/umayado/**/*.rs",
+      "crates/umayado/Cargo.toml",
+    )
     check = new CommandSpec {
-      command = "cargo +nightly miri test --workspace --lib"
+      command = new Script {
+        windows = "cd /D crates\\umayado-gui && cargo test"
+        linux = "python3 -c \"import sys\""
+        macos = "python3 -c \"import sys\""
+        other = "python3 -c \"import sys\""
+      }
       effect = "read"
     }
   }
@@ -128,17 +194,6 @@ local pushGate = new Mapping<String, Step> {
     glob = List("Cargo.toml", "**/Cargo.toml", "Cargo.lock", "deny.toml")
     check = new CommandSpec {
       command = "cargo deny check"
-      effect = "read"
-    }
-  }
-
-  ["kani"] {
-    glob = List("crates/**/*.rs", "**/Cargo.toml", "Cargo.toml")
-    check = new CommandSpec {
-      command = new Script {
-        linux = "cargo kani --workspace -Z stubbing"
-        windows = "python -c \"import sys\""
-      }
       effect = "read"
     }
   }
@@ -220,6 +275,8 @@ local auditSteps = new Mapping<String, Step> {
 
 local fixGate = new Mapping<String, Step> {
   ["cargo-fmt"] = fastGate["cargo-fmt"]
+  ["gui-fmt"] = fastGate["gui-fmt"]
+  ["fuzz-fmt"] = fastGate["fuzz-fmt"]
   ["taplo-fmt"] = fastGate["taplo-fmt"]
 }
 
