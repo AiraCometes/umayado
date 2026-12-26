@@ -2926,3 +2926,87 @@ fn edits_and_export_report_missing_sessions_and_io_errors_distinctly() {
             .exists()
     );
 }
+
+#[test]
+fn export_txt_guards_existing_explicit_targets_and_creates_missing_parent_dirs() {
+    let temp = tempfile::tempdir().expect("temp");
+    let nested_out = temp.path().join("nested").join("sub").join("out.txt");
+    let (_guard, library) = open_temp();
+    let id = library
+        .create(interrupted_session("nested", &nested_out))
+        .expect("create");
+
+    let first = library
+        .export_txt(
+            &id,
+            None,
+            "初回本文\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("export creates nested parent dirs");
+    assert!(matches!(first, ExportOutcome::Written { .. }));
+    assert_eq!(fs::read_to_string(&nested_out).expect("read"), "初回本文\n");
+
+    let other_same_content = temp.path().join("other.txt");
+    fs::write(&other_same_content, "初回本文\n").expect("write other file");
+    let conflict_other = library
+        .export_txt(
+            &id,
+            Some(&other_same_content),
+            "更新本文\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("other existing path conflicts even with matching sha256");
+    assert!(matches!(conflict_other, ExportOutcome::Conflict { .. }));
+    assert_eq!(
+        fs::read_to_string(&other_same_content).expect("other untouched"),
+        "初回本文\n"
+    );
+
+    let same_target_ok = library
+        .export_txt(
+            &id,
+            Some(&nested_out),
+            "二回目\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("same session output with matching sha256 writes");
+    assert!(matches!(same_target_ok, ExportOutcome::Written { .. }));
+    assert_eq!(fs::read_to_string(&nested_out).expect("read2"), "二回目\n");
+
+    fs::write(&nested_out, "外部編集\n").expect("external edit");
+    let same_target_conflict = library
+        .export_txt(
+            &id,
+            Some(&nested_out),
+            "三回目\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("same session output with external change conflicts");
+    assert!(matches!(
+        same_target_conflict,
+        ExportOutcome::Conflict { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&nested_out).expect("external edit kept"),
+        "外部編集\n"
+    );
+
+    finished_journal().write(&library.journal_path(&id));
+    fs::write(&nested_out, "前\n後\n").expect("write raw txt");
+    let edits_dir = library.edits_path(&id);
+    fs::create_dir(&edits_dir).expect("block edits with dir");
+    let loaded = library
+        .load(&id)
+        .expect("io error reading edits marks txt stale");
+    assert!(loaded.txt_stale);
+    fs::remove_dir(&edits_dir).expect("cleanup edits dir");
+}
