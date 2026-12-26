@@ -91,6 +91,10 @@ pub enum EditOp {
         row: RowId,
         speaker: SpeakerChoice,
     },
+    SetRowSpan {
+        row: RowId,
+        span: Span,
+    },
     RenameSpeaker {
         speaker: SpeakerId,
         name: Option<String>,
@@ -383,6 +387,226 @@ pub fn sanitize_row_text(text: &str) -> String {
     single_line(text)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowTextError {
+    Empty,
+}
+
+impl RowTextError {
+    #[must_use]
+    pub const fn japanese(&self) -> &'static str {
+        match self {
+            Self::Empty => "本文を入力してください。",
+        }
+    }
+}
+
+impl fmt::Display for RowTextError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
+    }
+}
+
+impl std::error::Error for RowTextError {}
+
+pub fn validate_inserted_text(text: &str) -> Result<String, RowTextError> {
+    let cleaned = single_line(text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(RowTextError::Empty);
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub const INSERT_REACTION_LAG_SECONDS: u64 = 2;
+pub const INSERT_DEFAULT_DURATION_SECONDS: u64 = 3;
+pub const INSERT_PLAYBACK_NEAR_MARGIN_SECONDS: u64 = 10;
+
+fn span_from_bounds(start: SamplePos, end: SamplePos) -> Span {
+    Span::new(start, end).unwrap_or_else(|| unreachable!("span bounds were clamped in order"))
+}
+
+#[must_use]
+pub fn estimate_inserted_span(
+    prev: Option<Span>,
+    next: Option<Span>,
+    playback_at: Option<SamplePos>,
+    audio_length: Option<SamplePos>,
+) -> Span {
+    let lag = INSERT_REACTION_LAG_SECONDS * u64::from(umayado_core::RATE);
+    let default_dur = INSERT_DEFAULT_DURATION_SECONDS * u64::from(umayado_core::RATE);
+    let near_margin = INSERT_PLAYBACK_NEAR_MARGIN_SECONDS * u64::from(umayado_core::RATE);
+    let playback_is_near = playback_at.is_some_and(|at| {
+        let after_prev = prev.is_none_or(|span| at >= span.start());
+        let before_next =
+            next.is_none_or(|span| at.index() <= span.end().index().saturating_add(near_margin));
+        after_prev && before_next
+    });
+    let raw_start = match (playback_is_near, playback_at) {
+        (true, Some(at)) => {
+            let candidate = SamplePos::new(at.index().saturating_sub(lag));
+            match (prev, next) {
+                (Some(prev), Some(next)) if prev.start() <= next.start() => {
+                    candidate.max(prev.start()).min(next.start())
+                }
+                (Some(prev), _) => candidate.max(prev.start()),
+                (None, Some(next)) => candidate.min(next.start()),
+                (None, None) => candidate,
+            }
+        }
+        _ => match (prev, next) {
+            (Some(prev), Some(next)) => prev.end().min(next.start()),
+            (Some(prev), None) => prev.end(),
+            (None, Some(next)) => SamplePos::new(next.start().index().saturating_sub(default_dur)),
+            (None, None) => SamplePos::ZERO,
+        },
+    };
+    let mut start = raw_start;
+    if let Some(len) = audio_length {
+        start = start.min(len);
+    }
+    let mut end = SamplePos::new(start.index().saturating_add(default_dur));
+    if let Some(next) = next
+        && next.start() > start
+    {
+        end = end.min(next.start());
+    }
+    if let Some(len) = audio_length {
+        end = end.min(len);
+    }
+    end = end.max(start);
+    span_from_bounds(start, end)
+}
+
+#[must_use]
+pub fn shifted_row_span(span: Span, new_start: SamplePos, audio_length: Option<SamplePos>) -> Span {
+    let mut start = new_start;
+    if let Some(len) = audio_length {
+        start = start.min(len);
+    }
+    let default_dur = INSERT_DEFAULT_DURATION_SECONDS * u64::from(umayado_core::RATE);
+    let duration = match span.end().since(span.start()) {
+        0 => default_dur,
+        duration => duration,
+    };
+    let mut end = SamplePos::new(start.index().saturating_add(duration));
+    if let Some(len) = audio_length {
+        end = end.min(len);
+    }
+    end = end.max(start);
+    span_from_bounds(start, end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimestampError {
+    Empty,
+    InvalidFormat,
+    OutOfRange,
+}
+
+impl TimestampError {
+    #[must_use]
+    pub const fn japanese(&self) -> &'static str {
+        match self {
+            Self::Empty => "時刻を入力してください。",
+            Self::InvalidFormat => "時刻は 分:秒 または 時:分:秒 で入力してください。",
+            Self::OutOfRange => "音声の長さを超えています。",
+        }
+    }
+}
+
+impl fmt::Display for TimestampError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
+    }
+}
+
+impl std::error::Error for TimestampError {}
+
+#[must_use]
+pub fn format_timestamp_input(pos: SamplePos) -> String {
+    let total_secs = pos.index() / u64::from(umayado_core::RATE);
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
+    }
+}
+
+fn parse_timestamp_component(text: &str) -> Result<u64, TimestampError> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(TimestampError::InvalidFormat);
+    }
+    text.parse::<u64>()
+        .map_err(|_| TimestampError::InvalidFormat)
+}
+
+pub fn parse_timestamp_input(
+    text: &str,
+    audio_length: Option<SamplePos>,
+) -> Result<SamplePos, TimestampError> {
+    let normalized: String = text
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '０'..='９' => {
+                let offset = (ch as u32).saturating_sub('０' as u32);
+                char::from_u32(u32::from(b'0') + offset).unwrap_or(ch)
+            }
+            '：' => ':',
+            other => other,
+        })
+        .collect();
+    if normalized.is_empty() {
+        return Err(TimestampError::Empty);
+    }
+    let parts: Vec<&str> = normalized.split(':').collect();
+    let total_secs = match parts.as_slice() {
+        [minutes, secs] => {
+            let minutes = parse_timestamp_component(minutes)?;
+            let secs = parse_timestamp_component(secs)?;
+            if secs >= 60 {
+                return Err(TimestampError::InvalidFormat);
+            }
+            minutes
+                .checked_mul(60)
+                .and_then(|total| total.checked_add(secs))
+                .ok_or(TimestampError::InvalidFormat)?
+        }
+        [hours, minutes, secs] => {
+            let hours = parse_timestamp_component(hours)?;
+            let minutes = parse_timestamp_component(minutes)?;
+            let secs = parse_timestamp_component(secs)?;
+            if minutes >= 60 || secs >= 60 {
+                return Err(TimestampError::InvalidFormat);
+            }
+            hours
+                .checked_mul(3600)
+                .and_then(|total| {
+                    minutes
+                        .checked_mul(60)
+                        .and_then(|minute_secs| total.checked_add(minute_secs))
+                })
+                .and_then(|total| total.checked_add(secs))
+                .ok_or(TimestampError::InvalidFormat)?
+        }
+        _ => return Err(TimestampError::InvalidFormat),
+    };
+    let samples = total_secs
+        .checked_mul(u64::from(umayado_core::RATE))
+        .ok_or(TimestampError::InvalidFormat)?;
+    let pos = SamplePos::new(samples);
+    if let Some(len) = audio_length
+        && pos > len
+    {
+        return Err(TimestampError::OutOfRange);
+    }
+    Ok(pos)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditedRow {
     pub id: RowId,
@@ -399,6 +623,36 @@ impl EditedRow {
     pub fn said_until(&self, at: SamplePos) -> usize {
         said_until_in(&self.text, &self.tokens, at)
     }
+}
+
+#[must_use]
+pub fn insert_anchor_for_playback(
+    rows: &[EditedRow],
+    selected: Option<RowId>,
+    heard: Option<RowId>,
+    playback_at: Option<SamplePos>,
+) -> Option<RowId> {
+    let exists = |id: RowId| rows.iter().any(|row| row.id == id);
+    if let Some(id) = selected
+        && exists(id)
+    {
+        return Some(id);
+    }
+    if let Some(id) = heard
+        && exists(id)
+    {
+        return Some(id);
+    }
+    if let Some(at) = playback_at {
+        let lag = INSERT_REACTION_LAG_SECONDS * u64::from(umayado_core::RATE);
+        let target = SamplePos::new(at.index().saturating_sub(lag));
+        return rows
+            .iter()
+            .rev()
+            .find(|row| row.span.start() <= target)
+            .map(|row| row.id);
+    }
+    rows.last().map(|row| row.id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,6 +700,12 @@ impl EditedTranscript {
                     if let Some(entry) = rows.iter_mut().find(|entry| entry.id == *row) {
                         entry.speaker = (*speaker).into();
                         entry.provisional = false;
+                    }
+                }
+                EditOp::SetRowSpan { row, span } => {
+                    if let Some(entry) = rows.iter_mut().find(|entry| entry.id == *row) {
+                        entry.span = *span;
+                        entry.tokens.clear();
                     }
                 }
                 EditOp::RenameSpeaker { speaker, name } => match name {
@@ -709,6 +969,14 @@ fn encode_record(op: &EditOp) -> String {
             "set_speaker",
             vec![row_id_text(*row), speaker_choice_text(*speaker)],
         ),
+        EditOp::SetRowSpan { row, span } => (
+            "set_span",
+            vec![
+                row_id_text(*row),
+                span.start().index().to_string(),
+                span.end().index().to_string(),
+            ],
+        ),
         EditOp::RenameSpeaker { speaker, name } => {
             let (present, name) = match name {
                 Some(name) => ("some", name.clone()),
@@ -791,6 +1059,18 @@ fn parse_record_line(line: &str) -> Option<EditOp> {
             Some(EditOp::SetRowSpeaker {
                 row: parse_row_id(row)?,
                 speaker: parse_speaker_choice(speaker)?,
+            })
+        }
+        "set_span" => {
+            let [row, start, end] = fields else {
+                return None;
+            };
+            Some(EditOp::SetRowSpan {
+                row: parse_row_id(row)?,
+                span: Span::new(
+                    SamplePos::new(parse_u64(start)?),
+                    SamplePos::new(parse_u64(end)?),
+                )?,
             })
         }
         "rename_speaker" => {
@@ -1051,6 +1331,67 @@ mod proofs {
         history.push(any_op());
         assert_eq!(history.ops().len(), active + 1);
         assert_eq!(history.cursor(), history.ops().len());
+    }
+
+    fn any_span() -> Span {
+        let start = kani::any::<u64>();
+        let len = kani::any::<u64>();
+        let end = start.saturating_add(len);
+        span_from_bounds(SamplePos::new(start), SamplePos::new(end))
+    }
+
+    fn optional_span() -> Option<Span> {
+        if kani::any() { Some(any_span()) } else { None }
+    }
+
+    fn optional_pos() -> Option<SamplePos> {
+        if kani::any() {
+            Some(SamplePos::new(kani::any()))
+        } else {
+            None
+        }
+    }
+
+    #[kani::proof]
+    fn estimate_inserted_span_always_respects_bounds_and_order() {
+        let prev = optional_span();
+        let next = optional_span();
+        let playback_at = optional_pos();
+        let audio_length = optional_pos();
+        let span = estimate_inserted_span(prev, next, playback_at, audio_length);
+        assert!(span.start() <= span.end());
+        if let Some(len) = audio_length {
+            assert!(span.start() <= len);
+            assert!(span.end() <= len);
+        }
+        if let Some(next) = next {
+            if prev.is_none_or(|prev| prev.start() <= next.start()) {
+                assert!(span.start() <= next.start());
+            }
+            if next.start() > span.start() {
+                assert!(span.end() <= next.start());
+            }
+        }
+        if let Some(prev) = prev {
+            let ordered = next.is_none_or(|next| prev.start() <= next.start());
+            let within_length = audio_length.is_none_or(|len| prev.start() <= len);
+            if ordered && within_length {
+                assert!(span.start() >= prev.start());
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn shifted_row_span_never_exceeds_audio_length() {
+        let span = any_span();
+        let new_start = SamplePos::new(kani::any());
+        let audio_length = optional_pos();
+        let shifted = shifted_row_span(span, new_start, audio_length);
+        assert!(shifted.start() <= shifted.end());
+        if let Some(len) = audio_length {
+            assert!(shifted.start() <= len);
+            assert!(shifted.end() <= len);
+        }
     }
 }
 

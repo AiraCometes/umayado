@@ -6,6 +6,7 @@ use super::*;
 use crate::projection::{
     Fact, HeardRegion, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
+use crate::shown::edited_heard_row;
 use crate::test_config;
 
 fn span(start: u64, end: u64) -> Span {
@@ -22,6 +23,18 @@ fn recognised(region: usize, line: usize) -> RowId {
 
 fn inserted(id: u64) -> InsertedRowId {
     InsertedRowId::new(id)
+}
+
+fn edited_row(id: RowId, span_value: Span) -> EditedRow {
+    EditedRow {
+        id,
+        ordinal_index: 0,
+        span: span_value,
+        speaker: RowSpeaker::Plain,
+        text: String::new(),
+        tokens: Vec::new(),
+        provisional: false,
+    }
 }
 
 fn speaker(id: usize) -> SpeakerId {
@@ -215,6 +228,10 @@ fn sample_history() -> EditHistory {
             speaker: SpeakerChoice::Single(speaker(6)),
             text: "挿入 % | \r\n \u{007f}".to_owned(),
         },
+        EditOp::SetRowSpan {
+            row: RowId::Inserted(inserted(12)),
+            span: span(30, 45),
+        },
         EditOp::InsertRow {
             id: inserted(13),
             after: Some(recognised(2, 1)),
@@ -237,7 +254,7 @@ fn sample_history() -> EditHistory {
 fn every_op_round_trips_strictly_and_leniently() {
     let mut history = sample_history();
     let encoded = history.encode();
-    assert!(encoded.starts_with("version=1\ncursor=10|crc="));
+    assert!(encoded.starts_with("version=1\ncursor=11|crc="));
     assert_eq!(encoded.lines().count(), 2 + history.ops().len());
     assert!(
         encoded
@@ -596,6 +613,12 @@ fn op_strategy() -> impl Strategy<Value = EditOp> {
             .prop_map(|(row, text)| EditOp::SetRowText { row, text }),
         (row_id_strategy(), speaker_choice_strategy())
             .prop_map(|(row, speaker)| EditOp::SetRowSpeaker { row, speaker }),
+        (row_id_strategy(), any::<u64>(), any::<u64>()).prop_map(|(row, start, length)| {
+            EditOp::SetRowSpan {
+                row,
+                span: span(start, start.saturating_add(length)),
+            }
+        }),
         (1_usize..100, prop::option::of(text_strategy())).prop_map(|(id, name)| {
             EditOp::RenameSpeaker {
                 speaker: speaker(id),
@@ -644,6 +667,19 @@ fn history_strategy() -> impl Strategy<Value = EditHistory> {
         })
 }
 
+fn span_strategy() -> impl Strategy<Value = Span> {
+    (any::<u64>(), any::<u64>())
+        .prop_map(|(start, length)| span(start, start.saturating_add(length)))
+}
+
+fn optional_span_strategy() -> impl Strategy<Value = Option<Span>> {
+    prop::option::of(span_strategy())
+}
+
+fn optional_pos_strategy() -> impl Strategy<Value = Option<SamplePos>> {
+    prop::option::of(any::<u64>().prop_map(SamplePos::new))
+}
+
 proptest! {
     #![proptest_config(test_config())]
 
@@ -666,6 +702,85 @@ proptest! {
         prop_assert_eq!(txt.matches('\n').count(), transcript.rows().len());
         prop_assert!(transcript.rows().iter().all(|row| !row.text.contains(['\n', '\r'])));
         prop_assert!(transcript.known_speakers().windows(2).all(|pair| pair[0].id < pair[1].id));
+    }
+
+    #[test]
+    fn timestamp_round_trip_preserves_whole_seconds(seconds in 0_u64..300_000) {
+        let rate = u64::from(umayado_core::RATE);
+        let pos = SamplePos::new(seconds * rate);
+        let text = format_timestamp_input(pos);
+        prop_assert_eq!(parse_timestamp_input(&text, None), Ok(pos));
+        prop_assert_eq!(parse_timestamp_input(&text, Some(pos)), Ok(pos));
+    }
+
+    #[test]
+    fn estimate_inserted_span_respects_bounds_and_neighbor_order(
+        prev in optional_span_strategy(),
+        next in optional_span_strategy(),
+        playback in optional_pos_strategy(),
+        audio_length in optional_pos_strategy(),
+    ) {
+        let result = estimate_inserted_span(prev, next, playback, audio_length);
+        prop_assert!(result.start() <= result.end());
+        if let Some(len) = audio_length {
+            prop_assert!(result.start() <= len);
+            prop_assert!(result.end() <= len);
+        }
+        if let Some(next) = next {
+            if prev.is_none_or(|prev| prev.start() <= next.start()) {
+                prop_assert!(result.start() <= next.start());
+            }
+            if next.start() > result.start() {
+                prop_assert!(result.end() <= next.start());
+            }
+        }
+        if let Some(prev) = prev {
+            let ordered = next.is_none_or(|next| prev.start() <= next.start());
+            let within_length = audio_length.is_none_or(|len| prev.start() <= len);
+            if ordered && within_length {
+                prop_assert!(result.start() >= prev.start());
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_row_span_respects_audio_length_and_duration(
+        base in span_strategy(),
+        new_start in any::<u64>().prop_map(SamplePos::new),
+        audio_length in optional_pos_strategy(),
+    ) {
+        let default_dur = INSERT_DEFAULT_DURATION_SECONDS * u64::from(umayado_core::RATE);
+        let shifted = shifted_row_span(base, new_start, audio_length);
+        prop_assert!(shifted.start() <= shifted.end());
+        if let Some(len) = audio_length {
+            prop_assert!(shifted.start() <= len);
+            prop_assert!(shifted.end() <= len);
+        }
+        let duration = if base.is_empty() { default_dur } else { base.samples() };
+        let expected_start = audio_length.map_or(new_start, |len| new_start.min(len));
+        let expected_end = SamplePos::new(expected_start.index().saturating_add(duration));
+        let expected_end = audio_length
+            .map_or(expected_end, |len| expected_end.min(len))
+            .max(expected_start);
+        prop_assert_eq!(shifted.start(), expected_start);
+        prop_assert_eq!(shifted.end(), expected_end);
+    }
+
+    #[test]
+    fn set_row_span_ops_never_reorder_rows(history in history_strategy()) {
+        let projection = plain_projection();
+        let with_spans = EditedTranscript::build(&projection, &history);
+        let ops: Vec<EditOp> = history
+            .active_ops()
+            .iter()
+            .filter(|op| !matches!(op, EditOp::SetRowSpan { .. }))
+            .cloned()
+            .collect();
+        let cursor = ops.len();
+        let without_spans = EditedTranscript::build(&projection, &EditHistory { ops, cursor });
+        let with_ids: Vec<RowId> = with_spans.rows().iter().map(|row| row.id).collect();
+        let without_ids: Vec<RowId> = without_spans.rows().iter().map(|row| row.id).collect();
+        prop_assert_eq!(with_ids, without_ids);
     }
 }
 
@@ -862,4 +977,524 @@ fn provisional_region_edit_and_delete_survive_speaker_split_without_duplication(
     deleted_history.undo();
     let after_delete_undo = EditedTranscript::build(&projection, &deleted_history);
     assert_eq!(after_delete_undo.rows().len(), 2);
+}
+
+#[test]
+fn set_row_span_round_trips_and_rejects_inverted_bounds() {
+    let op = EditOp::SetRowSpan {
+        row: recognised(1, 2),
+        span: span(100, 200),
+    };
+    let record = encode_record(&op);
+    assert!(record.starts_with("op|set_span|r:1:2|100|200|crc="));
+    assert_eq!(record.len(), "op|set_span|r:1:2|100|200|crc=".len() + 32);
+    let mut history = EditHistory::new();
+    history.push(op);
+    let encoded = history.encode();
+    assert_eq!(EditHistory::decode_strict(&encoded), Ok(history.clone()));
+    assert_eq!(
+        EditHistory::decode_lenient(&encoded)
+            .expect("lenient")
+            .history,
+        history
+    );
+
+    let body = "op|set_span|r:0:0|200|100";
+    let inverted = format!(
+        "version=1\n{}\n{body}|crc={}\n",
+        encode_cursor(1),
+        checksum_hex(body)
+    );
+    assert_eq!(
+        EditHistory::decode_strict(&inverted),
+        Err(EditsDecodeError::Damaged)
+    );
+    let lenient = EditHistory::decode_lenient(&inverted).expect("lenient drops damaged record");
+    assert_eq!(lenient.damaged_lines, 1);
+    assert!(lenient.history.ops().is_empty());
+}
+
+#[test]
+fn set_row_span_clears_tokens_and_never_reorders_rows() {
+    let mut projection = TranscriptProjection::new(Mode::Plain);
+    projection.ingest([
+        Fact::RegionHeard(HeardRegion {
+            span: span(0, 100),
+            heard: Recognition::from_pieces(
+                "はい 次".to_owned(),
+                &[
+                    (span(0, 40), "はい".to_owned()),
+                    (span(40, 80), "次".to_owned()),
+                ],
+            ),
+        }),
+        Fact::RegionHeard(HeardRegion {
+            span: span(200, 300),
+            heard: Recognition::from("二人目".to_owned()),
+        }),
+        Fact::Finished,
+    ]);
+    let base = EditedTranscript::build(&projection, &EditHistory::new());
+    assert_eq!(base.rows()[0].tokens.len(), 2);
+
+    let mut history = EditHistory::new();
+    history.push(EditOp::InsertRow {
+        id: inserted(1),
+        after: Some(recognised(0, 0)),
+        span: span(10, 20),
+        speaker: SpeakerChoice::Plain,
+        text: "間".to_owned(),
+    });
+    history.push(EditOp::SetRowSpan {
+        row: recognised(0, 0),
+        span: span(500, 600),
+    });
+    history.push(EditOp::SetRowSpan {
+        row: recognised(1, 0),
+        span: span(50, 60),
+    });
+    history.push(EditOp::SetRowSpan {
+        row: RowId::Inserted(inserted(1)),
+        span: span(900, 1000),
+    });
+    let edited = EditedTranscript::build(&projection, &history);
+    let ids: Vec<RowId> = edited.rows().iter().map(|row| row.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            recognised(0, 0),
+            RowId::Inserted(inserted(1)),
+            recognised(1, 0),
+        ]
+    );
+    assert!(
+        edited
+            .rows()
+            .iter()
+            .enumerate()
+            .all(|(index, row)| row.ordinal_index == index)
+    );
+    assert_eq!(
+        edited
+            .row(recognised(0, 0))
+            .map(|row| (row.span, row.tokens.len())),
+        Some((span(500, 600), 0))
+    );
+    assert_eq!(
+        edited.row(recognised(1, 0)).map(|row| row.span),
+        Some(span(50, 60))
+    );
+    assert_eq!(
+        edited.row(RowId::Inserted(inserted(1))).map(|row| row.span),
+        Some(span(900, 1000))
+    );
+    assert_eq!(edited.render_txt(), "はい 次\n間\n二人目\n");
+
+    assert!(history.undo());
+    let undone = EditedTranscript::build(&projection, &history);
+    assert_eq!(
+        undone.row(RowId::Inserted(inserted(1))).map(|row| row.span),
+        Some(span(10, 20))
+    );
+    assert_eq!(
+        undone.row(recognised(1, 0)).map(|row| row.span),
+        Some(span(50, 60))
+    );
+    assert!(history.redo());
+    let redone = EditedTranscript::build(&projection, &history);
+    assert_eq!(redone, edited);
+
+    history.push(EditOp::SetRowSpan {
+        row: RowId::Inserted(inserted(99)),
+        span: span(0, 1),
+    });
+    let after_missing = EditedTranscript::build(&projection, &history);
+    assert_eq!(
+        after_missing
+            .rows()
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        ids
+    );
+}
+
+#[test]
+fn timestamp_input_formats_and_parses_seconds_and_fullwidth_digits() {
+    let rate = u64::from(umayado_core::RATE);
+    assert_eq!(format_timestamp_input(SamplePos::ZERO), "00:00");
+    assert_eq!(format_timestamp_input(SamplePos::new(59 * rate)), "00:59");
+    assert_eq!(format_timestamp_input(SamplePos::new(60 * rate)), "01:00");
+    assert_eq!(format_timestamp_input(SamplePos::new(3599 * rate)), "59:59");
+    assert_eq!(
+        format_timestamp_input(SamplePos::new(3600 * rate)),
+        "1:00:00"
+    );
+    assert_eq!(
+        format_timestamp_input(SamplePos::new(3661 * rate + 15)),
+        "1:01:01"
+    );
+    assert_eq!(
+        format_timestamp_input(SamplePos::new(6000 * rate)),
+        "1:40:00"
+    );
+    for (text, secs) in [
+        ("00:00", 0),
+        (" 01:30 ", 90),
+        ("90:05", 5405),
+        ("1:02:03", 3723),
+        ("０１：３０", 90),
+        ("１：０２：０３", 3723),
+    ] {
+        assert_eq!(
+            parse_timestamp_input(text, None),
+            Ok(SamplePos::new(secs * rate)),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse_timestamp_input("01:30", Some(SamplePos::new(90 * rate))),
+        Ok(SamplePos::new(90 * rate))
+    );
+    assert_eq!(
+        parse_timestamp_input("01:30", Some(SamplePos::new(90 * rate - 1))),
+        Err(TimestampError::OutOfRange)
+    );
+    for (text, expected) in [
+        ("", TimestampError::Empty),
+        ("   ", TimestampError::Empty),
+        (":", TimestampError::InvalidFormat),
+        ("1:", TimestampError::InvalidFormat),
+        (":30", TimestampError::InvalidFormat),
+        ("1:2:3:4", TimestampError::InvalidFormat),
+        ("1::2", TimestampError::InvalidFormat),
+        ("abc", TimestampError::InvalidFormat),
+        ("1:2a", TimestampError::InvalidFormat),
+        ("-1:00", TimestampError::InvalidFormat),
+        ("1.5:00", TimestampError::InvalidFormat),
+        ("00:60", TimestampError::InvalidFormat),
+        ("1:60:00", TimestampError::InvalidFormat),
+        ("1:00:60", TimestampError::InvalidFormat),
+        ("18446744073709551615:00", TimestampError::InvalidFormat),
+        ("99999999999999999999:00", TimestampError::InvalidFormat),
+    ] {
+        assert_eq!(parse_timestamp_input(text, None), Err(expected), "{text}");
+    }
+    let error = TimestampError::OutOfRange;
+    assert_eq!(error.to_string(), error.japanese());
+    assert!(!TimestampError::Empty.japanese().is_empty());
+    assert!(!TimestampError::InvalidFormat.japanese().is_empty());
+    let _: &dyn std::error::Error = &error;
+}
+
+#[test]
+fn inserted_text_validation_trims_single_line_and_rejects_empty() {
+    assert_eq!(
+        validate_inserted_text("  一行目\n二行目\r三  "),
+        Ok("一行目 二行目 三".to_owned())
+    );
+    assert_eq!(validate_inserted_text(" 本文 "), Ok("本文".to_owned()));
+    for bad in ["", "   ", "\n\r"] {
+        let error = validate_inserted_text(bad).expect_err("empty text");
+        assert_eq!(error, RowTextError::Empty);
+        assert_eq!(error.japanese(), "本文を入力してください。");
+        assert_eq!(error.to_string(), "本文を入力してください。");
+        let _: &dyn std::error::Error = &error;
+    }
+}
+
+#[test]
+fn estimate_inserted_span_handles_playback_neighbors_and_bounds() {
+    let rate = u64::from(umayado_core::RATE);
+    let lag = INSERT_REACTION_LAG_SECONDS * rate;
+    let default_dur = INSERT_DEFAULT_DURATION_SECONDS * rate;
+    let near_margin = INSERT_PLAYBACK_NEAR_MARGIN_SECONDS * rate;
+    assert_eq!((lag, default_dur, near_margin), (32_000, 48_000, 160_000));
+    assert_eq!(
+        estimate_inserted_span(None, None, None, None),
+        span(0, default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(Some(span(1000, 5000)), None, None, None),
+        span(5000, 5000 + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(None, Some(span(100_000, 120_000)), None, None),
+        span(100_000 - default_dur, 100_000)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(0, 40_000)),
+            Some(span(100_000, 120_000)),
+            None,
+            None
+        ),
+        span(40_000, 40_000 + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(0, 40_000)),
+            Some(span(41_000, 50_000)),
+            None,
+            None
+        ),
+        span(40_000, 41_000)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(0, 200_000)),
+            Some(span(300_000, 400_000)),
+            Some(SamplePos::new(250_000)),
+            None
+        ),
+        span(250_000 - lag, 250_000 - lag + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(100_000, 200_000)),
+            None,
+            Some(SamplePos::new(105_000)),
+            None
+        ),
+        span(100_000, 100_000 + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            None,
+            Some(span(100_000, 200_000)),
+            Some(SamplePos::new(50_000)),
+            None
+        ),
+        span(50_000 - lag, 50_000 - lag + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(100_000, 200_000)),
+            Some(span(150_000, 300_000)),
+            Some(SamplePos::new(200_000)),
+            None
+        ),
+        span(150_000, 150_000 + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(100_000, 200_000)),
+            None,
+            Some(SamplePos::new(100_000)),
+            None
+        ),
+        span(100_000, 100_000 + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(100_000, 200_000)),
+            None,
+            Some(SamplePos::new(99_999)),
+            None
+        ),
+        span(200_000, 200_000 + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            None,
+            Some(span(200_000, 300_000)),
+            Some(SamplePos::new(300_000 + near_margin)),
+            None
+        ),
+        span(200_000, 200_000 + default_dur)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            None,
+            Some(span(200_000, 300_000)),
+            Some(SamplePos::new(300_000 + near_margin + 1)),
+            None
+        ),
+        span(200_000 - default_dur, 200_000)
+    );
+    assert_eq!(
+        estimate_inserted_span(None, None, None, Some(SamplePos::new(10_000))),
+        span(0, 10_000)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            Some(span(0, 40_000)),
+            None,
+            None,
+            Some(SamplePos::new(30_000))
+        ),
+        span(30_000, 30_000)
+    );
+    assert_eq!(
+        estimate_inserted_span(
+            None,
+            Some(span(100_000, 120_000)),
+            None,
+            Some(SamplePos::new(40_000))
+        ),
+        span(40_000, 40_000)
+    );
+}
+
+#[test]
+fn shifted_row_span_preserves_duration_and_clamps_to_audio_length() {
+    let default_dur = INSERT_DEFAULT_DURATION_SECONDS * u64::from(umayado_core::RATE);
+    assert_eq!(
+        shifted_row_span(span(100, 200), SamplePos::new(300), None),
+        span(300, 400)
+    );
+    assert_eq!(
+        shifted_row_span(span(100, 100), SamplePos::new(300), None),
+        span(300, 300 + default_dur)
+    );
+    assert_eq!(
+        shifted_row_span(
+            span(100, 200),
+            SamplePos::new(5000),
+            Some(SamplePos::new(4000))
+        ),
+        span(4000, 4000)
+    );
+    assert_eq!(
+        shifted_row_span(
+            span(100, 200),
+            SamplePos::new(3500),
+            Some(SamplePos::new(3550))
+        ),
+        span(3500, 3550)
+    );
+    assert_eq!(
+        shifted_row_span(
+            span(100, 100),
+            SamplePos::new(1000),
+            Some(SamplePos::new(2000))
+        ),
+        span(1000, 2000)
+    );
+    assert_eq!(
+        shifted_row_span(span(100, 200), SamplePos::new(0), None),
+        span(0, 100)
+    );
+    assert_eq!(
+        shifted_row_span(span(100, 200), SamplePos::new(0), Some(SamplePos::new(50))),
+        span(0, 50)
+    );
+}
+
+#[test]
+fn insert_anchor_prefers_existing_selection_then_heard_then_playback_position() {
+    let rows = vec![
+        edited_row(recognised(0, 0), span(100_000, 110_000)),
+        edited_row(recognised(0, 1), span(200_000, 210_000)),
+        edited_row(RowId::Inserted(inserted(1)), span(300_000, 310_000)),
+    ];
+    assert_eq!(
+        insert_anchor_for_playback(
+            &rows,
+            Some(RowId::Inserted(inserted(1))),
+            Some(recognised(0, 0)),
+            Some(SamplePos::new(150_000))
+        ),
+        Some(RowId::Inserted(inserted(1)))
+    );
+    assert_eq!(
+        insert_anchor_for_playback(
+            &rows,
+            Some(RowId::Inserted(inserted(99))),
+            Some(recognised(0, 1)),
+            Some(SamplePos::new(250_000))
+        ),
+        Some(recognised(0, 1))
+    );
+    assert_eq!(
+        insert_anchor_for_playback(
+            &rows,
+            None,
+            Some(RowId::Inserted(inserted(99))),
+            Some(SamplePos::new(250_000))
+        ),
+        Some(recognised(0, 1))
+    );
+    assert_eq!(
+        insert_anchor_for_playback(&rows, None, None, Some(SamplePos::new(250_000))),
+        Some(recognised(0, 1))
+    );
+    assert_eq!(
+        insert_anchor_for_playback(&rows, None, None, Some(SamplePos::new(132_000))),
+        Some(recognised(0, 0))
+    );
+    assert_eq!(
+        insert_anchor_for_playback(&rows, None, None, Some(SamplePos::new(131_999))),
+        None
+    );
+    assert_eq!(
+        insert_anchor_for_playback(&rows, None, None, None),
+        Some(RowId::Inserted(inserted(1)))
+    );
+    assert_eq!(
+        insert_anchor_for_playback(&[], None, None, Some(SamplePos::new(250_000))),
+        None
+    );
+    assert_eq!(insert_anchor_for_playback(&[], None, None, None), None);
+}
+
+#[test]
+fn edited_heard_row_tracks_out_of_order_inserted_timestamps() {
+    let projection = plain_projection();
+    let mut history = EditHistory::new();
+    history.push(EditOp::InsertRow {
+        id: inserted(1),
+        after: Some(recognised(0, 0)),
+        span: span(600, 700),
+        speaker: SpeakerChoice::Plain,
+        text: "後ろ".to_owned(),
+    });
+    history.push(EditOp::InsertRow {
+        id: inserted(2),
+        after: Some(recognised(0, 0)),
+        span: span(250, 350),
+        speaker: SpeakerChoice::Plain,
+        text: "末尾時刻".to_owned(),
+    });
+    let transcript = EditedTranscript::build(&projection, &history);
+    let ids: Vec<RowId> = transcript.rows().iter().map(|row| row.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            recognised(0, 0),
+            RowId::Inserted(inserted(2)),
+            RowId::Inserted(inserted(1)),
+            recognised(1, 0),
+        ]
+    );
+    assert_eq!(
+        edited_heard_row(transcript.rows(), SamplePos::new(50), None),
+        Some(0)
+    );
+    assert_eq!(
+        edited_heard_row(transcript.rows(), SamplePos::new(300), None),
+        Some(1)
+    );
+    assert_eq!(
+        edited_heard_row(transcript.rows(), SamplePos::new(150), None),
+        Some(3)
+    );
+    assert_eq!(
+        edited_heard_row(transcript.rows(), SamplePos::new(650), None),
+        Some(2)
+    );
+
+    history.push(EditOp::SetRowSpan {
+        row: RowId::Inserted(inserted(2)),
+        span: span(10, 50),
+    });
+    let moved = EditedTranscript::build(&projection, &history);
+    assert_eq!(
+        moved.rows().iter().map(|row| row.id).collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(
+        edited_heard_row(moved.rows(), SamplePos::new(25), None),
+        Some(1)
+    );
 }
