@@ -1,15 +1,13 @@
-use std::error::Error as _;
 use std::io::{Cursor, Seek, SeekFrom};
 
 use umayado_core::speakers::{Recognition, Token, Turn};
 use umayado_core::{SamplePos, Span};
-use umayado_ui_model::projection::{Fact, HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::SkippedAudio;
 
 use crate::{
-    Boundary, Ending, EndingSummary, Frame, FrameReader, HEADER_LEN, Kind, MAX_TEXT, RECORD_FIELDS,
-    ReadError, Settled, TURN_FIELDS, encode_timed, end_without_zero_padding, header, mismatch,
-    mismatch_reason, parse_header, read_recognition,
+    Boundary, Ending, Frame, FrameReader, HEADER_LEN, Kind, MAX_TEXT, RECORD_FIELDS, Settled,
+    TURN_FIELDS, encode_timed, end_without_zero_padding, header, mismatch, mismatch_reason,
+    parse_header,
 };
 
 const ID: [u8; 32] = [0x11; 32];
@@ -279,8 +277,15 @@ fn frame_reader_distinguishes_torn_tail_from_mid_stream_corruption() {
     assert!(reader.read_frame(&mut cursor).is_err());
 }
 
+#[cfg(not(miri))]
 #[test]
 fn read_recognition_rebuilds_facts_handles_damage_and_formats_errors() {
+    use std::error::Error as _;
+
+    use umayado_ui_model::projection::{Fact, HeardRegion, SettledTurns};
+
+    use crate::{EndingSummary, ReadError, read_recognition};
+
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("sample.rsm");
 
@@ -367,4 +372,150 @@ fn read_recognition_rebuilds_facts_handles_damage_and_formats_errors() {
     assert!(io_err.source().is_some());
     assert!(!io_err.to_string().is_empty());
     assert!(!ReadError::Busy.to_string().is_empty());
+}
+
+#[test]
+fn zeroed_checksum_tail_is_torn_for_text_and_ending_frames() {
+    let b0 = Boundary {
+        ordinal: 0,
+        span: sample_span(0, 16_000),
+        pushed: SamplePos::new(16_000),
+        audio: [6; 32],
+    };
+    let mut body = Vec::new();
+    b0.encode(&mut body);
+    body.extend_from_slice(b"hello");
+
+    let writer = FrameReader::new(NONCE, HEADER_LEN);
+    let mut f_text = writer.compose_frame(Kind::Text, &body).expect("text");
+    let text_len = f_text.len();
+    for byte in &mut f_text[text_len - 12..] {
+        *byte = 0;
+    }
+    let mut text_stream = header(ID, &NONCE);
+    text_stream.extend_from_slice(&f_text);
+    let mut reader = FrameReader::new(NONCE, HEADER_LEN + (text_len - 12) as u64);
+    let mut cursor = Cursor::new(text_stream.as_slice());
+    cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
+    assert!(matches!(
+        reader.read_frame(&mut cursor).expect("torn text checksum"),
+        Frame::Torn
+    ));
+
+    let ending = Ending {
+        count: 1,
+        length: SamplePos::new(16_000),
+        max_window_samples: 16_000,
+        damage: None,
+    };
+    let mut f_end = writer.compose_ending(&ending);
+    let end_len = f_end.len();
+    for byte in &mut f_end[end_len - 10..] {
+        *byte = 0;
+    }
+    let mut end_stream = header(ID, &NONCE);
+    end_stream.extend_from_slice(&f_end);
+    let mut reader = FrameReader::new(NONCE, HEADER_LEN + (end_len - 10) as u64);
+    let mut cursor = Cursor::new(end_stream.as_slice());
+    cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
+    assert!(matches!(
+        reader
+            .read_frame(&mut cursor)
+            .expect("torn ending checksum"),
+        Frame::Torn
+    ));
+
+    let mut bad_end = writer.compose_ending(&ending);
+    bad_end[end_len - 1] ^= 0xff;
+    let mut bad_stream = header(ID, &NONCE);
+    bad_stream.extend_from_slice(&bad_end);
+    let mut reader = FrameReader::new(NONCE, bad_stream.len() as u64);
+    let mut cursor = Cursor::new(bad_stream.as_slice());
+    cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
+    assert!(reader.read_frame(&mut cursor).is_err());
+}
+
+#[test]
+fn ending_decode_rejects_invalid_damage_flags_and_counts() {
+    let writer = FrameReader::new(NONCE, HEADER_LEN);
+    let valid_body = Ending {
+        count: 1,
+        length: SamplePos::new(16_000),
+        max_window_samples: 16_000,
+        damage: None,
+    }
+    .encode();
+
+    for mutate in [
+        |body: &mut [u8]| {
+            body[8 + 24] = 0;
+            body[8 + 25..8 + 33].copy_from_slice(&1_u64.to_le_bytes());
+        },
+        |body: &mut [u8]| {
+            body[8 + 24] = 0;
+            body[8 + 33..8 + 41].copy_from_slice(&1_u64.to_le_bytes());
+        },
+        |body: &mut [u8]| {
+            body[8 + 24] = 1;
+            body[8 + 25..8 + 33].copy_from_slice(&0_u64.to_le_bytes());
+        },
+        |body: &mut [u8]| {
+            body[8 + 24] = 2;
+        },
+    ] {
+        let mut body = valid_body.clone();
+        mutate(&mut body);
+        let mut frame = body.clone();
+        frame.extend_from_slice(&writer.plain_checksum(&body));
+        let mut stream = header(ID, &NONCE);
+        stream.extend_from_slice(&frame);
+        let mut reader = FrameReader::new(NONCE, stream.len() as u64);
+        let mut cursor = Cursor::new(stream.as_slice());
+        cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
+        assert!(reader.read_frame(&mut cursor).is_err());
+    }
+}
+
+#[test]
+fn decode_timed_rejects_tokens_outside_region_bounds() {
+    let boundary = Boundary {
+        ordinal: 0,
+        span: sample_span(100, 200),
+        pushed: SamplePos::new(200),
+        audio: [7; 32],
+    };
+    let make_timed = |start: u64, end: u64| {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&start.to_le_bytes());
+        bytes.extend_from_slice(&end.to_le_bytes());
+        bytes.extend_from_slice(&("a".len() as u64).to_le_bytes());
+        bytes.extend_from_slice(b"a");
+        bytes
+    };
+
+    assert!(
+        crate::Record::decode_timed(
+            Boundary {
+                ordinal: boundary.ordinal,
+                span: boundary.span,
+                pushed: boundary.pushed,
+                audio: boundary.audio,
+            },
+            &make_timed(99, 150),
+        )
+        .is_none()
+    );
+    assert!(
+        crate::Record::decode_timed(
+            Boundary {
+                ordinal: boundary.ordinal,
+                span: boundary.span,
+                pushed: boundary.pushed,
+                audio: boundary.audio,
+            },
+            &make_timed(150, 201),
+        )
+        .is_none()
+    );
 }
