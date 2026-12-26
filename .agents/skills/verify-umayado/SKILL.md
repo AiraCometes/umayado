@@ -11,7 +11,7 @@ same `umayado.exe` is also the CLI.
 
 The script drives the **release build, unmodified**, through Windows UI Automation.
 An element's `#id` in the UI tree is its `.key("...")` in
-`crates/umayado-gui/src/` (`app.rs`, `sidebar.rs`, `menus.rs`, `dialogs.rs`, `undo.rs`), so new controls are reachable without extra work.
+`crates/umayado-gui/src/` (`app.rs`, `app/sidebar.rs`, `app/menus.rs`, `app/dialogs.rs`, `app/undo.rs`), so new controls are reachable without extra work.
 
 Read [features/README.md](features/README.md) before driving a feature.
 

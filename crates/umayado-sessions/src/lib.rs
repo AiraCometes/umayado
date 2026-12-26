@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
@@ -1149,7 +1151,7 @@ fn apply_published(dir: &Path, session: &mut Session) -> bool {
     if journal_busy(&journal_path).unwrap_or(true) {
         return false;
     }
-    let Ok(recognised) = umayado::read_recognition(&journal_path) else {
+    let Ok(recognised) = umayado_journal::read_recognition(&journal_path) else {
         return false;
     };
     let Some(ending) = recognised.ending else {

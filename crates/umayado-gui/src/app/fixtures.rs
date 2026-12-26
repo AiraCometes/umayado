@@ -382,7 +382,7 @@ impl UiState {
             .add_label("確認待ち")
             .map(|(id, _)| id)
             .unwrap_or(LabelId::new(4));
-        let now_local = umayado::app::local_time(now_ms());
+        let now_local = umayado_supervisor::local_time(now_ms());
         let now = now_ms();
         let seeds = vec![
             Seed {
@@ -628,7 +628,7 @@ impl UiState {
                 1_000,
             );
             if let Some(journal) = self.sessions.journal_path(id)
-                && let Ok(recognised) = umayado::read_recognition(&journal)
+                && let Ok(recognised) = umayado_journal::read_recognition(&journal)
             {
                 let events: Vec<WorkerEvent> = recognised
                     .facts
@@ -698,7 +698,7 @@ impl UiState {
         };
         let media_root = media.path().to_path_buf();
         let (models, model_ids) = plain_selection();
-        let now_local = umayado::app::local_time(now_ms());
+        let now_local = umayado_supervisor::local_time(now_ms());
         let now = now_ms();
         let seeds: [(&str, u64); 2] = [
             ("2026-12-22_著者インタビュー_前編", 3_487),

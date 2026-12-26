@@ -93,7 +93,7 @@ impl Refusal {
             },
             PipelineError::Output(error) => {
                 if let Some(reason) = resume::state_reason(&error) {
-                    Self::unusable(place, &resume::journal_path(output), reason.clone())
+                    Self::unusable(place, &resume::journal_path(output), reason)
                 } else {
                     Self::OutputFailed {
                         path: output.to_path_buf(),
@@ -129,7 +129,7 @@ impl Refusal {
     #[must_use]
     pub(crate) fn journal(place: &JournalPlace, path: &Path, error: io::Error) -> Self {
         match resume::state_reason(&error) {
-            Some(reason) => Self::unusable(place, path, reason.clone()),
+            Some(reason) => Self::unusable(place, path, reason),
             None => Self::OutputFailed {
                 path: path.to_path_buf(),
                 detail: error.to_string(),

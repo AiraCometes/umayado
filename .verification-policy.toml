@@ -1,0 +1,11 @@
+# Repository verification policy for umayado.
+# TCB paths and allow_new_files inherit defaults from the global policy.
+
+[unsafe_policy]
+allowed_files = [
+  "crates/umayado/src/app.rs",
+  "crates/umayado-supervisor/src/lib.rs",
+  "crates/umayado-supervisor/src/local_time.rs",
+  "crates/umayado-decode/src/lib.rs",
+  "crates/umayado-engine/src/lib.rs",
+]

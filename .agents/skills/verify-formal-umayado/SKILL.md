@@ -25,10 +25,10 @@ with **no custom wrapper scripts or verification harnesses**.
    (`crates/umayado-sessions/src/tests.rs` is `#![cfg(not(miri))]`).
 3. **Kani 0.68.0 (`cargo kani --workspace -Z stubbing`, Linux CI — 35 harnesses).**
    Full-domain bit, integer, decoder, cursor, span, and shortcut invariants
-   directly on Rust code. On Windows, list harnesses with `just kani`; CI runs
+   directly on Rust code. On Windows, list harnesses with `mise run kani`; CI runs
    them under `HK_PROFILE=formal`. Always audit `kani::assume` and
    `#[kani::stub]` for vacuity (see Section 4).
-4. **Fuzzing (`cargo-fuzz`, Linux CI, 6 targets) & Mutation testing (`cargo-mutants`, 24 modules).**
+4. **Fuzzing (`cargo-fuzz`, Linux CI, 6 targets) & Mutation testing (`cargo-mutants`, 26 modules).**
    Arbitrary-byte parser resilience and real-code test-suite strength.
 5. **Quint 0.35.0 + Apalache 0.62.4 (2 models only: `journal.qnt`, `models.qnt`).**
    Shines most **before implementation** when designing a tricky protocol
@@ -66,6 +66,8 @@ git diff --stat 42ad81cebd4fd6157857cf629cfc7f34257b38c8 -- \
   crates/umayado-decode/src/timeline.rs \
   crates/umayado-models/src/lib.rs \
   crates/umayado-models/src/gguf.rs \
+  crates/umayado-journal/src/lib.rs \
+  crates/umayado-journal/src/reading.rs \
   crates/umayado/src/resume.rs \
   crates/umayado/src/app.rs \
   crates/umayado/src/pipeline.rs
@@ -78,7 +80,7 @@ git diff --stat 42ad81cebd4fd6157857cf629cfc7f34257b38c8 -- \
 | Area | Covered code & test | Promise (plain words) | Harm if broken | Command |
 | --- | --- | --- | --- | --- |
 | Session persistence & TXT external-edit protection | `crates/umayado-sessions/src/lib.rs` (`open`, `save_edits`, `export_txt`, `mark_cancelled`, `delete`, `apply_published`) via `tests::session_export_state_machine_protects_external_txt_and_recovers_cleanly` | Across arbitrary sequences of edits, damaged `edits`, external TXT writes/deletes, auto/manual/overwrite/SaveAs exports, journal locks, cancel markers, deletes, and restarts: externally owned TXT bytes are never silently overwritten, recordings stay intact, damaged `edits` are quarantined before overwrite, `txt_stale == false` implies consistent hash/content, locked journals block delete, and cancelled sessions vanish on restart. | Silent overwrite of a user's externally edited TXT, lost damaged backups, or zombie cancelled sessions. | `cargo nextest run -p umayado-sessions --lib session_export_state_machine` (~2 s) |
-| Speaker diarization numbering, late turns, swaps & crash resume | `crates/umayado/src/resume.rs`, `crates/umayado-core/src/speakers.rs` via `resume::speakers_tests::exhaustive_diarization_numbering_late_turns_swaps_and_crash_resume` | All 32 combinations of 3-utterance speaker assignments, early/late turn settlement, and swapped model IDs produce appearance-order labels, refuse swapped re-runs after mid-journal cuts, and never re-run ASR on saved regions. | Speakers swap mid-transcript or ASR re-runs on saved regions. | `cargo nextest run -p umayado --lib exhaustive_diarization` (~5 s) |
+| Speaker diarization numbering, late turns, swaps & crash resume | `crates/umayado-journal/src/lib.rs`, `crates/umayado/src/resume.rs`, `crates/umayado-core/src/speakers.rs` via `resume::speakers_tests::exhaustive_diarization_numbering_late_turns_swaps_and_crash_resume` | All 32 combinations of 3-utterance speaker assignments, early/late turn settlement, and swapped model IDs produce appearance-order labels, refuse swapped re-runs after mid-journal cuts, and never re-run ASR on saved regions. | Speakers swap mid-transcript or ASR re-runs on saved regions. | `cargo nextest run -p umayado --lib exhaustive_diarization` (~5 s) |
 | Multi-job queue & scheduler | `crates/umayado-ui-model/src/jobs.rs` via `jobs_tests.rs` (exhaustive world model + randomized + `proptest`) | Concurrency limit `1..=8`, no duplicate running sessions, queue reorder, take-out undo, hold after reopen/save failure, and cancel/crash slot release. | Duplicate workers corrupting one session or stalled queues. | `cargo nextest run -p umayado-ui-model --lib jobs` |
 | Edit history & transcript replay | `crates/umayado-ui-model/src/edit.rs` via `edit_tests.rs` (`proptest` + unit tests) | `SetRowSpan` never reorders rows, `EditHistory` round-trips strictly/leniently, decoded edits render one line per row, timestamp/span bounds hold. | Timestamp edits scramble transcript/TXT order or corrupt `edits`. | `cargo nextest run -p umayado-ui-model --lib edit` |
 | Audio timeline clock | `crates/umayado-decode/src/timeline.rs` (`proptest` state machine vs independent oracle + exhaustive 6-packet test) | Clock monotonicity, silence padding, and lost-stretch accounting across 1 kHz / 16 kHz / 48 kHz / 44.1 kHz clocks. | Audio drift or corrupted timestamps. | `cargo nextest run -p umayado-decode --lib timeline` |
@@ -88,10 +90,10 @@ git diff --stat 42ad81cebd4fd6157857cf629cfc7f34257b38c8 -- \
 
 | Verifier | Scope | Command | Notes |
 | --- | --- | --- | --- |
-| **Miri** | Workspace pure library tests (`umayado-core`, `umayado-ui-model`, `umayado-models`, non-FFI `umayado-decode` / `umayado`) | `cargo +nightly miri test --workspace --lib` | Skips `#![cfg(not(miri))]` OS/FS tests and native FFI (`speech.dll`, Windows COM). |
-| **Kani 0.68.0** | 35 `#[kani::proof]` harnesses across `umayado-core` (7), `umayado-decode/timeline.rs` (5), `umayado-models/gguf.rs` (1), `umayado/resume.rs` (3), `umayado-ui-model` (19: `edit.rs` 5, `eta.rs` 3, `protocol.rs` 3, `projection.rs` 2, `shortcuts.rs` 2, `theme.rs` 1, `jobs.rs` 1, `listen.rs` 1, `settings.rs` 1) | Linux CI: `cargo kani --workspace -Z stubbing`<br>Windows inventory: `just kani` | Check vacuity of every `kani::assume` / `#[kani::stub]` whenever touching those functions (Section 4). |
+| **Miri** | Workspace pure library tests (`umayado-core`, `umayado-ui-model`, `umayado-models`, `umayado-journal`, `umayado-supervisor`, non-FFI `umayado-decode` / `umayado`) | `cargo +nightly miri test --workspace --lib` | Skips `#![cfg(not(miri))]` OS/FS tests and native FFI (`speech.dll`, Windows COM). |
+| **Kani 0.68.0** | 35 `#[kani::proof]` harnesses across `umayado-core` (7), `umayado-decode/timeline.rs` (5), `umayado-models/gguf.rs` (1), `umayado-journal/src/lib.rs` (3), `umayado-ui-model` (19: `edit.rs` 5, `eta.rs` 3, `protocol.rs` 3, `projection.rs` 2, `shortcuts.rs` 2, `theme.rs` 1, `jobs.rs` 1, `listen.rs` 1, `settings.rs` 1) | Linux CI: `cargo kani --workspace -Z stubbing`<br>Windows inventory: `mise run kani` | Check vacuity of every `kani::assume` / `#[kani::stub]` whenever touching those functions (Section 4). |
 | **cargo-fuzz** | 6 libFuzzer targets in `fuzz/fuzz_targets/`: `saved_session`, `queue_file`, `settings_file`, `worker_messages`, `recognition_journal`, `edits_file` | Linux CI: `cargo +nightly fuzz run <target> -- -max_total_time=30` | Asserts no panic on arbitrary bytes and round-trip invariants where defined. |
-| **cargo-mutants** | 24 pure/storage modules in `.cargo/mutants.toml` | Targeted: `cargo mutants -f crates/umayado-sessions/src/lib.rs -- --lib`<br>Full: `cargo mutants --workspace` | Proves real tests fail when production code is mutated. |
+| **cargo-mutants** | 26 pure/storage modules in `.cargo/mutants.toml` | Targeted: `cargo mutants -f crates/umayado-sessions/src/lib.rs -- --lib`<br>Full: `cargo mutants --workspace` | Proves real tests fail when production code is mutated. |
 
 ### C. Quint + Apalache (2 abstract crash/TOCTOU models)
 
@@ -104,7 +106,7 @@ npm --prefix verification/quint run <script>
 
 | Model | Covered code | Promise | Bounds & `<script>` |
 | --- | --- | --- | --- |
-| `verification/quint/journal.qnt` | `crates/umayado/src/resume.rs`, `app.rs`, `pipeline.rs` | Durable journal prefix, replay without re-running ASR, exact line count, `NoSpeech` discard, refusal of foreign/damaged journals. | 3 regions; `max-steps=10` (`journal-verify-0..3`), `max-steps=6` (`journal-damaged`). |
+| `verification/quint/journal.qnt` | `crates/umayado-journal/src/lib.rs`, `crates/umayado/src/resume.rs`, `app.rs`, `pipeline.rs` | Durable journal prefix, replay without re-running ASR, exact line count, `NoSpeech` discard, refusal of foreign/damaged journals. | 3 regions; `max-steps=10` (`journal-verify-0..3`), `max-steps=6` (`journal-damaged`). |
 | `verification/quint/models.qnt` | `crates/umayado-models/src/lib.rs`, `crates/umayado/src/app.rs` | Loads only pinned model contents under external file replacement (TOCTOU) and keeps one model pair per journal. | 2 ASR + 2 VAD, `max-steps=10` (`models`, uses `apalache-invariant-after.json`). |
 
 Fast local check (Rust evaluator, no Java needed):
@@ -120,7 +122,7 @@ lean -DwarningAsError=true verification/lean/Recovery.lean
 | Module | Covered code | Why Lean 4 is required | Command |
 | --- | --- | --- | --- |
 | `verification/lean/TickRounding.lean` | `crates/umayado-decode/src/timeline.rs` (`frames_to_ticks`) | Full `u128` arithmetic space (`u64 * u32 / (u32 * u32)`) blows up Kani bit-blasting; proves half-tick error bound and no `u128` wrap before `i64::MAX` saturation. | `lean -DwarningAsError=true verification/lean/TickRounding.lean` |
-| `verification/lean/Recovery.lean` | `crates/umayado/src/resume.rs`, `app.rs`, `pipeline.rs` | Unbounded induction over arbitrary region counts (beyond `journal.qnt`'s 3-region bound). | `lean -DwarningAsError=true verification/lean/Recovery.lean` |
+| `verification/lean/Recovery.lean` | `crates/umayado-journal/src/lib.rs`, `crates/umayado/src/resume.rs`, `app.rs`, `pipeline.rs` | Unbounded induction over arbitrary region counts (beyond `journal.qnt`'s 3-region bound). | `lean -DwarningAsError=true verification/lean/Recovery.lean` |
 
 Both files include built-in `run_cmd` axiom checks (`Lean.collectAxioms`) at the
 bottom rejecting any axiom outside `propext`, `Classical.choice`, and
@@ -138,10 +140,10 @@ the real function's range:
   - `#[kani::stub(frames_to_ticks, any_length)]` — replaces `frames_to_ticks` with any nonnegative `i64`; justified by `TickRounding.lean`.
   - `#[kani::stub(ticks_to_samples, any_samples)]` — replaces `ticks_to_samples` with any `u64`; confirm `ticks_to_samples` cannot violate its range assumptions.
   - `kani::assume(stated > 0 && stated <= i64::MAX as u64)` — matches valid container duration domain.
-- `crates/umayado-core/src/lib.rs:657`: `kani::assume(start <= end)` — valid `Span` precondition.
+- `crates/umayado-core/src/lib.rs:667`: `kani::assume(start <= end)` — valid `Span` precondition.
 - `crates/umayado-core/src/speakers.rs:438-439,455-456`: overlap/covered/sentence bounds (`<= WINDOW_LIMIT`).
 - `crates/umayado-models/src/gguf.rs:192`: `kani::assume(shift < 32)` — alignment shift domain.
-- `crates/umayado/src/resume.rs:1647`: `kani::assume(bit < 32)` — 32-bit header bit-flip index.
+- `crates/umayado-journal/src/lib.rs:551`: `kani::assume(bit < 32)` — 32-bit header bit-flip index.
 - `crates/umayado-ui-model/src/listen.rs:1602-1603`: `target <= 1_000_000`, `offset in -16_000..=16_000` — bounded seek-offset window.
 
 ## 5. Optimizing stock Quint runs (when Quint is genuinely needed)

@@ -901,17 +901,17 @@ mod tests {
                         expected_play = None;
                     }
                 }
-                if let Some((target, used_lead)) = expected_play {
-                    if let Some(seek) = seek_of(&commands) {
-                        let start = target.before(used_lead);
-                        let heard = heard_pos(seek, listening.offset);
-                        if i128::from(start.index()) - i128::from(listening.offset.0) >= 0 {
-                            prop_assert!(
-                                i128::from(heard.index()).abs_diff(i128::from(start.index())) <= 1
-                            );
-                        }
-                        expected_play = None;
+                if let Some((target, used_lead)) = expected_play
+                    && let Some(seek) = seek_of(&commands)
+                {
+                    let start = target.before(used_lead);
+                    let heard = heard_pos(seek, listening.offset);
+                    if i128::from(start.index()) - i128::from(listening.offset.0) >= 0 {
+                        prop_assert!(
+                            i128::from(heard.index()).abs_diff(i128::from(start.index())) <= 1
+                        );
                     }
+                    expected_play = None;
                 }
                 if is_terminal(&listening)
                     || !matches!(listening.transport(), Transport::Playing { .. })

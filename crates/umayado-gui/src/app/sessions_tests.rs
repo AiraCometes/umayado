@@ -2493,7 +2493,7 @@ fn new_sessions_save_threads_beside_others_and_a_journal_keeps_its_count() {
     let audio_b = write_audio(temp.path(), "B.wav");
     let (host, shared) = ScriptedHost::new();
     let mut state = state_with(host, &root);
-    let workers = umayado::app::worker_threads();
+    let workers = umayado_core::worker_threads();
     start_demo_job(&mut state, &audio_a);
     let id_a = state.open_session_id().cloned().unwrap();
     state.flush_sessions();
@@ -2514,7 +2514,7 @@ fn new_sessions_save_threads_beside_others_and_a_journal_keeps_its_count() {
 
 #[test]
 fn a_journal_keeps_its_threads_and_a_missing_journal_recomputes_them() {
-    let workers = umayado::app::worker_threads();
+    let workers = umayado_core::worker_threads();
     let saved_threads = if workers.get() == 1 {
         std::num::NonZeroU32::new(2).unwrap()
     } else {

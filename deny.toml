@@ -24,6 +24,16 @@ confidence-threshold = 0.8
 multiple-versions = "warn"
 wildcards = "allow"
 
+[[bans.deny]]
+crate = "umayado-decode"
+wrappers = ["umayado"]
+reason = "umayado-decode is only depended on by the umayado composition root in this workspace"
+
+[[bans.deny]]
+crate = "umayado-engine"
+wrappers = ["umayado"]
+reason = "umayado-engine is only depended on by the umayado composition root"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "warn"

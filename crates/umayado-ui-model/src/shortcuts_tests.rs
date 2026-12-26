@@ -736,10 +736,10 @@ proptest! {
     ) {
         let mut keys = EditPlaybackKeys::default();
         for change in steps {
-            if change {
-                if let Ok(next) = keys.set(action, shortcut) {
-                    keys = next;
-                }
+            if change
+                && let Ok(next) = keys.set(action, shortcut)
+            {
+                keys = next;
             }
             prop_assert!(valid_and_distinct(keys));
         }

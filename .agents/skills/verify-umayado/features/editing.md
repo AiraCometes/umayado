@@ -41,7 +41,7 @@ Preconditions:
 
 ## Gotchas
 
-- `set` drives UI Automation `ValuePattern` and does not exercise a real Windows Japanese IME composition session. IME preedit/Enter non-commit and mid-composition `Alt` playback are verified in headless Rune Runtime tests (`crates/umayado-gui/src/editing_tests.rs`).
+- `set` drives UI Automation `ValuePattern` and does not exercise a real Windows Japanese IME composition session. IME preedit/Enter non-commit and mid-composition `Alt` playback are verified in headless Rune Runtime tests (`crates/umayado-gui/src/app/editing_tests.rs`).
 - `#insert-row-dialog` and `#adjust-time-dialog` are modal, so the background `#play-button` is hidden from the UI Automation tree while they are open (and `wait -Text 再生` will match `今の再生位置`/`ここから再生`). Verify `alt+p` paused playback with `wait -Text "▶ 再生"` after closing the dialog.
 - `#row-time-<row-key>` is not rendered in `対談` layout (default is `卓`), and timestamp adjustment is disabled on provisional (`仮`) rows.
 - In a completed session's sidebar row, `#txt-stale` is `a11y_hidden()` and `TXT未更新` is exposed on the row's label; during live transcription, the running session is in `#work-section` and `#txt-stale` is exposed on `#strip`.

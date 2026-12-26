@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use umayado::supervisor::WorkerSupervisor;
+use umayado_supervisor::WorkerSupervisor;
 use umayado_ui_model::protocol::{
     HostCommand, JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection, WorkerEvent,
 };
@@ -23,10 +23,7 @@ fn missing_job(directory: &Path) -> JobSpec {
             vad: model,
             diarization: None,
         },
-        threads: u32::try_from(umayado::engine::Engine::worker_threads())
-            .ok()
-            .and_then(std::num::NonZeroU32::new)
-            .unwrap_or(std::num::NonZeroU32::MIN),
+        threads: umayado_core::worker_threads(),
         journal: JournalPlace::BesideOutput,
     }
 }

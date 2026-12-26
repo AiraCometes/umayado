@@ -12,6 +12,9 @@ use crate::decode::AudioSource;
 use crate::engine::EngineError;
 use crate::pipeline::{Detector, Transcript, run_detected};
 use crate::refuse::Refusal;
+use umayado_journal::{
+    Boundary, Frame, HEADER_LEN, Kind, RECORD_FIELDS, Record, Settled, TURN_FIELDS,
+};
 
 const ID: Hash = [42; 32];
 
@@ -174,7 +177,7 @@ fn ending_of(run: &Transcript) -> Ending {
         count: run.count as u64,
         length: run.length,
         max_window_samples: run.max_window_samples,
-        damage: run.damage,
+        damage: run.damage.map(skipped_audio),
     }
 }
 
@@ -997,7 +1000,7 @@ fn a_finished_journal_settles_a_crash_after_publish() {
         count: 1,
         length: SamplePos::new(40),
         max_window_samples: 12,
-        damage: Some(Damage {
+        damage: Some(SkippedAudio {
             count: 2,
             first_at: SamplePos::new(8),
         }),

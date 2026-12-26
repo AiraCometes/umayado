@@ -720,8 +720,8 @@ impl MediaFoundationReader {
         let divisor = self.channels as f32;
         let mut sum = 0.0_f32;
         let mut in_frame = 0_usize;
-        for word in bytes.chunks_exact(4) {
-            sum += f32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        for word in bytes.as_chunks::<4>().0 {
+            sum += f32::from_le_bytes(*word);
             in_frame += 1;
             if in_frame == self.channels {
                 frames.push(sum / divisor);
