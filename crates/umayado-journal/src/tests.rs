@@ -11,7 +11,10 @@ use crate::{
 };
 
 const ID: [u8; 32] = [0x11; 32];
-const NONCE: [u8; 16] = [0x22; 16];
+
+fn fixture_nonce() -> [u8; 16] {
+    std::array::from_fn(|index| (index as u8).wrapping_add(1))
+}
 
 fn sample_span(start: u64, end: u64) -> Span {
     Span::new(SamplePos::new(start), SamplePos::new(end)).expect("valid span")
@@ -19,9 +22,9 @@ fn sample_span(start: u64, end: u64) -> Span {
 
 #[test]
 fn header_round_trips_and_rejects_corruption() {
-    let raw = header(ID, &NONCE);
+    let raw = header(ID, &fixture_nonce());
     assert_eq!(raw.len(), HEADER_LEN as usize);
-    assert_eq!(parse_header(&raw), Some((ID, NONCE)));
+    assert_eq!(parse_header(&raw), Some((ID, fixture_nonce())));
 
     assert!(parse_header(&raw[..HEADER_LEN as usize - 1]).is_none());
 
@@ -45,7 +48,7 @@ fn mismatch_carries_reason_and_ignores_plain_io_errors() {
 
 #[test]
 fn end_without_zero_padding_strips_only_trailing_zeros_past_header() {
-    let mut bytes = header(ID, &NONCE);
+    let mut bytes = header(ID, &fixture_nonce());
     bytes.extend_from_slice(&[1, 2, 3, 0, 0, 0]);
     let mut cursor = Cursor::new(bytes);
     assert_eq!(
@@ -53,7 +56,7 @@ fn end_without_zero_padding_strips_only_trailing_zeros_past_header() {
         HEADER_LEN + 3
     );
 
-    let mut only_header = header(ID, &NONCE);
+    let mut only_header = header(ID, &fixture_nonce());
     only_header.extend_from_slice(&[0; 10]);
     let mut cursor = Cursor::new(only_header);
     assert_eq!(
@@ -104,7 +107,7 @@ fn boundary_and_settled_codecs_validate_invariants() {
 
 #[test]
 fn compose_frame_rejects_short_and_oversized_bodies() {
-    let reader = FrameReader::new(NONCE, HEADER_LEN);
+    let reader = FrameReader::new(fixture_nonce(), HEADER_LEN);
     assert!(reader.compose_frame(Kind::Text, &[]).is_err());
     assert!(
         reader
@@ -131,8 +134,8 @@ fn kind_tags_and_fields_round_trip() {
 
 #[test]
 fn frame_reader_round_trips_text_timed_turns_and_ending() {
-    let mut reader = FrameReader::new(NONCE, HEADER_LEN);
-    assert_eq!(reader.nonce(), &NONCE);
+    let mut reader = FrameReader::new(fixture_nonce(), HEADER_LEN);
+    assert_eq!(reader.nonce(), &fixture_nonce());
 
     let b0 = Boundary {
         ordinal: 0,
@@ -190,7 +193,7 @@ fn frame_reader_round_trips_text_timed_turns_and_ending() {
     };
     let f_end = reader.compose_ending(&ending);
 
-    let mut stream = header(ID, &NONCE);
+    let mut stream = header(ID, &fixture_nonce());
     stream.extend_from_slice(&f_text);
     stream.extend_from_slice(&f_timed);
     stream.extend_from_slice(&f_turns);
@@ -247,7 +250,7 @@ fn frame_reader_distinguishes_torn_tail_from_mid_stream_corruption() {
     b0.encode(&mut body);
     body.extend_from_slice(b"abc");
 
-    let writer = FrameReader::new(NONCE, HEADER_LEN);
+    let writer = FrameReader::new(fixture_nonce(), HEADER_LEN);
     let f0 = writer.compose_frame(Kind::Text, &body).expect("f0");
     let f1 = writer.compose_ending(&Ending {
         count: 1,
@@ -256,9 +259,9 @@ fn frame_reader_distinguishes_torn_tail_from_mid_stream_corruption() {
         damage: None,
     });
 
-    let mut torn = header(ID, &NONCE);
+    let mut torn = header(ID, &fixture_nonce());
     torn.extend_from_slice(&f0[..f0.len() - 4]);
-    let mut reader = FrameReader::new(NONCE, torn.len() as u64);
+    let mut reader = FrameReader::new(fixture_nonce(), torn.len() as u64);
     let mut cursor = Cursor::new(torn.as_slice());
     cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
     assert!(matches!(
@@ -266,12 +269,12 @@ fn frame_reader_distinguishes_torn_tail_from_mid_stream_corruption() {
         Frame::Torn
     ));
 
-    let mut corrupt = header(ID, &NONCE);
+    let mut corrupt = header(ID, &fixture_nonce());
     corrupt.extend_from_slice(&f0);
     corrupt.extend_from_slice(&f1);
     let flip_at = HEADER_LEN as usize + 8;
     corrupt[flip_at] ^= 0x01;
-    let mut reader = FrameReader::new(NONCE, corrupt.len() as u64);
+    let mut reader = FrameReader::new(fixture_nonce(), corrupt.len() as u64);
     let mut cursor = Cursor::new(corrupt.as_slice());
     cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
     assert!(reader.read_frame(&mut cursor).is_err());
@@ -312,8 +315,8 @@ fn read_recognition_rebuilds_facts_handles_damage_and_formats_errors() {
         damage: None,
     };
 
-    let writer = FrameReader::new(NONCE, HEADER_LEN);
-    let mut bytes = header(ID, &NONCE);
+    let writer = FrameReader::new(fixture_nonce(), HEADER_LEN);
+    let mut bytes = header(ID, &fixture_nonce());
     bytes.extend_from_slice(&writer.compose_frame(Kind::Text, &body).expect("text"));
     bytes.extend_from_slice(
         &writer
@@ -386,21 +389,30 @@ fn zeroed_checksum_tail_is_torn_for_text_and_ending_frames() {
     b0.encode(&mut body);
     body.extend_from_slice(b"hello");
 
-    let writer = FrameReader::new(NONCE, HEADER_LEN);
+    let writer = FrameReader::new(fixture_nonce(), HEADER_LEN);
     let mut f_text = writer.compose_frame(Kind::Text, &body).expect("text");
     let text_len = f_text.len();
     for byte in &mut f_text[text_len - 12..] {
         *byte = 0;
     }
-    let mut text_stream = header(ID, &NONCE);
+    let mut text_stream = header(ID, &fixture_nonce());
     text_stream.extend_from_slice(&f_text);
-    let mut reader = FrameReader::new(NONCE, HEADER_LEN + (text_len - 12) as u64);
+    let mut reader = FrameReader::new(fixture_nonce(), HEADER_LEN + (text_len - 12) as u64);
     let mut cursor = Cursor::new(text_stream.as_slice());
     cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
     assert!(matches!(
         reader.read_frame(&mut cursor).expect("torn text checksum"),
         Frame::Torn
     ));
+
+    let mut bad_tail_text = f_text.clone();
+    bad_tail_text[text_len - 32] ^= 0xff;
+    let mut bad_tail_stream = header(ID, &fixture_nonce());
+    bad_tail_stream.extend_from_slice(&bad_tail_text);
+    let mut reader = FrameReader::new(fixture_nonce(), HEADER_LEN + (text_len - 12) as u64);
+    let mut cursor = Cursor::new(bad_tail_stream.as_slice());
+    cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
+    assert!(reader.read_frame(&mut cursor).is_err());
 
     let ending = Ending {
         count: 1,
@@ -413,9 +425,9 @@ fn zeroed_checksum_tail_is_torn_for_text_and_ending_frames() {
     for byte in &mut f_end[end_len - 10..] {
         *byte = 0;
     }
-    let mut end_stream = header(ID, &NONCE);
+    let mut end_stream = header(ID, &fixture_nonce());
     end_stream.extend_from_slice(&f_end);
-    let mut reader = FrameReader::new(NONCE, HEADER_LEN + (end_len - 10) as u64);
+    let mut reader = FrameReader::new(fixture_nonce(), HEADER_LEN + (end_len - 10) as u64);
     let mut cursor = Cursor::new(end_stream.as_slice());
     cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
     assert!(matches!(
@@ -426,10 +438,22 @@ fn zeroed_checksum_tail_is_torn_for_text_and_ending_frames() {
     ));
 
     let mut bad_end = writer.compose_ending(&ending);
+    let mut short_end_stream = header(ID, &fixture_nonce());
+    short_end_stream.extend_from_slice(&bad_end[..end_len - 4]);
+    let mut reader = FrameReader::new(fixture_nonce(), short_end_stream.len() as u64);
+    let mut cursor = Cursor::new(short_end_stream.as_slice());
+    cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
+    assert!(matches!(
+        reader
+            .read_frame(&mut cursor)
+            .expect("truncated ending frame"),
+        Frame::Torn
+    ));
+
     bad_end[end_len - 1] ^= 0xff;
-    let mut bad_stream = header(ID, &NONCE);
+    let mut bad_stream = header(ID, &fixture_nonce());
     bad_stream.extend_from_slice(&bad_end);
-    let mut reader = FrameReader::new(NONCE, bad_stream.len() as u64);
+    let mut reader = FrameReader::new(fixture_nonce(), bad_stream.len() as u64);
     let mut cursor = Cursor::new(bad_stream.as_slice());
     cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
     assert!(reader.read_frame(&mut cursor).is_err());
@@ -437,7 +461,7 @@ fn zeroed_checksum_tail_is_torn_for_text_and_ending_frames() {
 
 #[test]
 fn ending_decode_rejects_invalid_damage_flags_and_counts() {
-    let writer = FrameReader::new(NONCE, HEADER_LEN);
+    let writer = FrameReader::new(fixture_nonce(), HEADER_LEN);
     let valid_body = Ending {
         count: 1,
         length: SamplePos::new(16_000),
@@ -467,9 +491,9 @@ fn ending_decode_rejects_invalid_damage_flags_and_counts() {
         mutate(&mut body);
         let mut frame = body.clone();
         frame.extend_from_slice(&writer.plain_checksum(&body));
-        let mut stream = header(ID, &NONCE);
+        let mut stream = header(ID, &fixture_nonce());
         stream.extend_from_slice(&frame);
-        let mut reader = FrameReader::new(NONCE, stream.len() as u64);
+        let mut reader = FrameReader::new(fixture_nonce(), stream.len() as u64);
         let mut cursor = Cursor::new(stream.as_slice());
         cursor.seek(SeekFrom::Start(HEADER_LEN)).expect("seek");
         assert!(reader.read_frame(&mut cursor).is_err());
