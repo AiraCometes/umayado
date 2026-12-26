@@ -16,6 +16,8 @@ pub(crate) enum DialogKind {
     Labels(LabelDialogState),
     Speakers,
     NewSpeaker { row: RowId },
+    InsertRow,
+    AdjustTime,
     RenameSession { id: SessionId },
     ExportConflict { id: SessionId, path: PathBuf },
 }
@@ -139,6 +141,65 @@ fn dialog_small_button(
         button = button.aria_disabled(true).opacity(0.45);
     }
     button
+}
+
+fn dialog_chip(
+    key: &str,
+    label: &str,
+    checked: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let fill = if checked {
+        t.accent_surface
+    } else {
+        t.bg_chrome
+    };
+    let hover = if checked {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Hover).fill
+    };
+    let press = if checked {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Active).fill
+    };
+    let ink = if checked {
+        t.accent_primary
+    } else {
+        t.ink_primary
+    };
+    el().key(key)
+        .role("radio")
+        .label(label.to_owned())
+        .checked(checked)
+        .focusable(true)
+        .focus_on_press()
+        .cursor(Cursor::Pointer)
+        .h(26.0)
+        .px(9.0)
+        .center()
+        .radius(3.0)
+        .fill(color(fill))
+        .border(
+            1.0,
+            color(if checked {
+                t.accent_primary
+            } else {
+                t.border_subtle
+            }),
+        )
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, -2.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                .color(color(ink))
+                .max_w(140.0)
+                .truncate(),
+        )
 }
 
 fn label_move_target(name: &str, t: &SemanticTokens) -> El {
@@ -728,6 +789,498 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 );
             outer.role("dialog").label("新しい話者を追加").child(card)
         }
+        DialogKind::InsertRow => {
+            let Some(draft) = s.insert_draft.as_ref() else {
+                return el();
+            };
+            let chip_width = |label: &str| (20.0 + label.chars().count() as f32 * 13.0).min(162.0);
+            let mut rows_els: Vec<El> = Vec::new();
+            let mut current: Vec<El> = Vec::new();
+            let mut used = 0.0_f32;
+            {
+                let mut place = |element: El, label: &str| {
+                    let width = chip_width(label);
+                    if !current.is_empty() && used + 4.0 + width > 468.0 {
+                        let mut row_el = row().w_full().gap(4.0).items_center();
+                        for child in current.drain(..) {
+                            row_el = row_el.child(child);
+                        }
+                        rows_els.push(row_el);
+                        used = 0.0;
+                    }
+                    if !current.is_empty() {
+                        used += 4.0;
+                    }
+                    current.push(element);
+                    used += width;
+                };
+                for info in s.edited.known_speakers() {
+                    let id = info.id;
+                    let checked = matches!(
+                        &draft.speaker,
+                        InsertSpeakerChoice::Existing(SpeakerChoice::Single(selected))
+                            if *selected == id
+                    );
+                    place(
+                        dialog_chip(
+                            &format!("insert-speaker-option-{}", id.value()),
+                            &info.name,
+                            checked,
+                            &t,
+                            resolved,
+                        )
+                        .on_press(
+                            move |state: &mut UiState, tx: &mut Tx| {
+                                state.choose_insert_speaker(SpeakerChoice::Single(id), tx);
+                            },
+                        ),
+                        &info.name,
+                    );
+                }
+                place(
+                    dialog_chip(
+                        "insert-speaker-option-unknown",
+                        "不明",
+                        matches!(
+                            &draft.speaker,
+                            InsertSpeakerChoice::Existing(SpeakerChoice::Unknown)
+                        ),
+                        &t,
+                        resolved,
+                    )
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.choose_insert_speaker(SpeakerChoice::Unknown, tx);
+                    }),
+                    "不明",
+                );
+                if s.transcript_mode_is_plain()
+                    || matches!(
+                        &draft.speaker,
+                        InsertSpeakerChoice::Existing(SpeakerChoice::Plain)
+                    )
+                {
+                    place(
+                        dialog_chip(
+                            "insert-speaker-option-plain",
+                            "話者なし",
+                            matches!(
+                                &draft.speaker,
+                                InsertSpeakerChoice::Existing(SpeakerChoice::Plain)
+                            ),
+                            &t,
+                            resolved,
+                        )
+                        .on_press(|state: &mut UiState, tx: &mut Tx| {
+                            state.choose_insert_speaker(SpeakerChoice::Plain, tx);
+                        }),
+                        "話者なし",
+                    );
+                }
+                if let InsertSpeakerChoice::New(name) = &draft.speaker {
+                    place(
+                        dialog_chip("insert-speaker-option-pending", name, true, &t, resolved),
+                        name,
+                    );
+                }
+                place(
+                    dialog_small_button(
+                        "insert-speaker-new-toggle",
+                        "＋ 新しい話者",
+                        "＋ 新しい話者",
+                        false,
+                        false,
+                        &t,
+                    )
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.show_insert_new_speaker(tx);
+                    }),
+                    "＋ 新しい話者",
+                );
+            }
+            if !current.is_empty() {
+                let mut row_el = row().w_full().gap(4.0).items_center();
+                for child in current.drain(..) {
+                    row_el = row_el.child(child);
+                }
+                rows_els.push(row_el);
+            }
+            let speaker_row_count = rows_els.len();
+            let mut speakers = col().key("insert-speaker-row").w_full().gap(4.0);
+            for row_el in rows_els {
+                speakers = speakers.child(row_el);
+            }
+            if speaker_row_count > 6 {
+                speakers = speakers.max_h(112.0).scroll(ScrollSpec {
+                    stick_bottom: false,
+                });
+            }
+            let mut body = col()
+                .key("insert-row-body")
+                .w_full()
+                .px(20.0)
+                .gap(10.0)
+                .child(speakers);
+            if draft.adding_new_speaker {
+                let new_input = text_input(&draft.new_speaker_edit, TextStyle::new(13.0, 500.0))
+                    .key("insert-speaker-new-input")
+                    .single_line()
+                    .label("新しい話者の名前")
+                    .placeholder("例: 田中", color(t.ink_muted))
+                    .color(color(t.ink_primary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(30.0)
+                    .px(8.0)
+                    .align_y(Align::Center)
+                    .radius(4.0)
+                    .fill(color(t.bg_base))
+                    .border(1.0, color(t.border_strong))
+                    .focus_ring(2.0, 1.0, color(t.focus_ring))
+                    .on_edit_opt(|state: &mut UiState| {
+                        state
+                            .insert_draft
+                            .as_mut()
+                            .map(|draft| &mut draft.new_speaker_edit)
+                    })
+                    .on_input_key(|state: &mut UiState, ev, tx| {
+                        state.insert_new_speaker_key(ev, tx)
+                    });
+                let add = dialog_button("insert-speaker-new-add", "追加", false, &t, resolved)
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.add_speaker_in_insert_dialog(tx);
+                    });
+                body = body.child(
+                    row()
+                        .key("insert-speaker-new-row")
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(new_input)
+                        .child(add),
+                );
+            }
+            let body_input = text_input(&draft.body_edit, TextStyle::new(13.0, 500.0))
+                .key("insert-body-input")
+                .single_line()
+                .label("本文")
+                .placeholder("聞こえた発言", color(t.ink_muted))
+                .color(color(t.ink_primary))
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .align_y(Align::Center)
+                .radius(4.0)
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .focus_ring(2.0, 1.0, color(t.focus_ring))
+                .autofocus()
+                .on_edit_opt(|state: &mut UiState| {
+                    state
+                        .insert_draft
+                        .as_mut()
+                        .map(|draft| &mut draft.body_edit)
+                })
+                .on_input_key(|state: &mut UiState, ev, tx| state.insert_row_key(ev, tx));
+            let time_input = text_input(&draft.time_edit, TextStyle::new(13.0, 500.0).mono())
+                .key("insert-time-input")
+                .single_line()
+                .label("時間")
+                .color(color(t.ink_primary))
+                .w(96.0)
+                .h(30.0)
+                .px(8.0)
+                .align_y(Align::Center)
+                .radius(4.0)
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .focus_ring(2.0, 1.0, color(t.focus_ring))
+                .on_edit_opt(|state: &mut UiState| {
+                    state
+                        .insert_draft
+                        .as_mut()
+                        .map(|draft| &mut draft.time_edit)
+                })
+                .on_input_key(|state: &mut UiState, ev, tx| state.insert_row_key(ev, tx));
+            let shift = |key: &str, label: &str, delta: i64| {
+                dialog_small_button(key, label, label, false, false, &t).on_press(
+                    move |state: &mut UiState, tx: &mut Tx| {
+                        state.shift_insert_time(delta, tx);
+                    },
+                )
+            };
+            let playback_disabled = s.current_playback_pos().is_none();
+            let use_playback = dialog_small_button(
+                "insert-time-use-playback",
+                "今の再生位置",
+                "今の再生位置",
+                playback_disabled,
+                false,
+                &t,
+            );
+            let use_playback = if playback_disabled {
+                use_playback
+            } else {
+                use_playback.on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.use_playback_for_insert_time(tx);
+                })
+            };
+            let preview_disabled = s.recording_missing;
+            let preview = dialog_small_button(
+                "insert-time-preview",
+                "ここから再生",
+                "ここから再生",
+                preview_disabled,
+                false,
+                &t,
+            );
+            let preview = if preview_disabled {
+                preview
+            } else {
+                preview.on_press(|state: &mut UiState, _tx: &mut Tx| {
+                    state.preview_insert_time();
+                })
+            };
+            body = body
+                .child(body_input)
+                .child(
+                    row()
+                        .key("insert-time-shift-row")
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(time_input)
+                        .child(shift("insert-time-m5", "-5秒", -5))
+                        .child(shift("insert-time-m1", "-1秒", -1))
+                        .child(shift("insert-time-p1", "+1秒", 1))
+                        .child(shift("insert-time-p5", "+5秒", 5))
+                        .child(spacer())
+                        .child(use_playback),
+                )
+                .child(
+                    row()
+                        .key("insert-time-actions-row")
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(preview)
+                        .child(
+                            text("反応の遅れを見込んでおおよその時間を付けています。後からでも合わせ直せます。")
+                                .font(TextStyle::new(12.0, 400.0).lh(17.0))
+                                .color(color(t.ink_secondary))
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+            if let Some(error) = &draft.error {
+                body = body.child(label_error_text(
+                    error,
+                    Some("insert-row-error".to_owned()),
+                    &t,
+                ));
+            }
+            let cancel = dialog_button("insert-row-cancel", "やめる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let confirm = dialog_button("insert-row-confirm", "挿入する", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.confirm_insert_row(tx);
+                });
+            let card = col()
+                .key("insert-row-dialog")
+                .w(520.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("行を挿入")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(body)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(cancel)
+                        .child(confirm),
+                );
+            outer.role("dialog").label("行を挿入").child(card)
+        }
+        DialogKind::AdjustTime => {
+            let Some(draft) = s.adjust_time_draft.as_ref() else {
+                return el();
+            };
+            let (speaker_label, body_text) = s
+                .edited
+                .row(draft.row)
+                .map(|entry| (s.edited.format_speaker(&entry.speaker), entry.text.clone()))
+                .unwrap_or_default();
+            let preview_row = row()
+                .key("adjust-time-row-preview")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(speaker_label)
+                        .font(TextStyle::new(13.0, 600.0).lh(18.0))
+                        .color(color(t.ink_secondary))
+                        .max_w(110.0)
+                        .truncate(),
+                )
+                .child(
+                    text(body_text)
+                        .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                        .color(color(t.ink_primary))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            let time_input = text_input(&draft.time_edit, TextStyle::new(13.0, 500.0).mono())
+                .key("adjust-time-input")
+                .single_line()
+                .label("時間")
+                .color(color(t.ink_primary))
+                .w(96.0)
+                .h(30.0)
+                .px(8.0)
+                .align_y(Align::Center)
+                .radius(4.0)
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .focus_ring(2.0, 1.0, color(t.focus_ring))
+                .autofocus()
+                .on_edit_opt(|state: &mut UiState| {
+                    state
+                        .adjust_time_draft
+                        .as_mut()
+                        .map(|draft| &mut draft.time_edit)
+                })
+                .on_input_key(|state: &mut UiState, ev, tx| state.adjust_time_key(ev, tx));
+            let shift = |key: &str, label: &str, delta: i64| {
+                dialog_small_button(key, label, label, false, false, &t).on_press(
+                    move |state: &mut UiState, tx: &mut Tx| {
+                        state.shift_adjust_time(delta, tx);
+                    },
+                )
+            };
+            let playback_disabled = s.current_playback_pos().is_none();
+            let use_playback = dialog_small_button(
+                "adjust-time-use-playback",
+                "今の再生位置",
+                "今の再生位置",
+                playback_disabled,
+                false,
+                &t,
+            );
+            let use_playback = if playback_disabled {
+                use_playback
+            } else {
+                use_playback.on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.use_playback_for_adjust_time(tx);
+                })
+            };
+            let preview_disabled = s.recording_missing;
+            let preview = dialog_small_button(
+                "adjust-time-preview",
+                "ここから再生",
+                "ここから再生",
+                preview_disabled,
+                false,
+                &t,
+            );
+            let preview = if preview_disabled {
+                preview
+            } else {
+                preview.on_press(|state: &mut UiState, _tx: &mut Tx| {
+                    state.preview_adjust_time();
+                })
+            };
+            let mut body = col()
+                .key("adjust-time-body")
+                .w_full()
+                .px(20.0)
+                .gap(10.0)
+                .child(preview_row)
+                .child(
+                    row()
+                        .key("adjust-time-shift-row")
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(time_input)
+                        .child(shift("adjust-time-m5", "-5秒", -5))
+                        .child(shift("adjust-time-m1", "-1秒", -1))
+                        .child(shift("adjust-time-p1", "+1秒", 1))
+                        .child(shift("adjust-time-p5", "+5秒", 5))
+                        .child(spacer())
+                        .child(use_playback),
+                )
+                .child(
+                    row()
+                        .key("adjust-time-actions-row")
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(preview)
+                        .child(
+                            text("時間を変えても、行の並び順は変わりません。")
+                                .font(TextStyle::new(12.0, 400.0).lh(17.0))
+                                .color(color(t.ink_secondary))
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+            if let Some(error) = &draft.error {
+                body = body.child(label_error_text(
+                    error,
+                    Some("adjust-time-error".to_owned()),
+                    &t,
+                ));
+            }
+            let cancel = dialog_button("adjust-time-cancel", "やめる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let confirm = dialog_button("adjust-time-confirm", "保存する", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.confirm_adjust_time(tx);
+                });
+            let card = col()
+                .key("adjust-time-dialog")
+                .w(520.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(4.0)
+                .child(
+                    row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                        text("時間を調整")
+                            .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                            .color(color(t.ink_primary)),
+                    ),
+                )
+                .child(body)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(14.0)
+                        .pb(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(cancel)
+                        .child(confirm),
+                );
+            outer.role("dialog").label("時間を調整").child(card)
+        }
         DialogKind::RenameSession { id } => {
             let id = id.clone();
             let input = text_input(&s.rename_session_edit, TextStyle::new(13.0, 500.0))
@@ -906,7 +1459,7 @@ impl UiState {
         tx.instant();
     }
 
-    fn clear_dialog_edits(&mut self) {
+    pub(crate) fn clear_dialog_edits(&mut self) {
         self.label_edits.clear();
         self.label_add_edit.replace_text("");
         self.speaker_edits.clear();
@@ -915,6 +1468,8 @@ impl UiState {
         self.new_speaker_error = None;
         self.rename_session_edit.replace_text("");
         self.rename_session_error = None;
+        self.insert_draft = None;
+        self.adjust_time_draft = None;
     }
 
     pub(crate) fn dismiss_dialog_or_ask(&mut self, tx: &mut Tx) {
@@ -941,6 +1496,16 @@ impl UiState {
         if let Some(opener) = opener {
             if opener == "session-filter-trigger" || opener == "strip-label-button" {
                 tx.focus_when_shown(opener, true);
+                return;
+            }
+            if opener == "insert-row" {
+                self.list_focus_active = false;
+                tx.focus_when_shown("insert-row", true);
+                return;
+            }
+            if opener.starts_with("row-") {
+                self.list_focus_active = false;
+                tx.blur();
                 return;
             }
             if let Some(id) = opener

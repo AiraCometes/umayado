@@ -11,9 +11,13 @@ use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use umayado_core::SamplePos;
-use umayado_ui_model::edit::{EditHistory, EditOp, RowId};
+use umayado_core::Span;
+use umayado_core::speakers::Recognition;
+use umayado_ui_model::edit::{
+    EditHistory, EditOp, EditedTranscript, InsertAnchor, InsertedRowId, RowId, SpeakerChoice,
+};
 use umayado_ui_model::jobs::Failure;
-use umayado_ui_model::projection::RowKey;
+use umayado_ui_model::projection::{Fact, HeardRegion, Mode, RowKey, TranscriptProjection};
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
 use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError, SessionStatus,
@@ -2266,6 +2270,10 @@ fn exportable_session(name: &str, output: &Path) -> Session {
     session
 }
 
+fn span(start: u64, end: u64) -> Span {
+    Span::new(SamplePos::new(start), SamplePos::new(end)).expect("valid span")
+}
+
 fn remembered_edit(text: &str) -> EditHistory {
     let mut history = EditHistory::new();
     history.push(EditOp::SetRowText {
@@ -2303,6 +2311,105 @@ fn edits_round_trip_atomically_and_survive_reopening_the_library() {
     let session = reopened.load(&id).expect("load session");
     assert_eq!(session.edited, 555);
     assert!(session.txt_stale);
+}
+
+#[test]
+fn inserted_edits_round_trip_atomically_and_export_in_insertion_order() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let out = temp.path().join("out.txt");
+    let library = Library::open(&root).expect("open");
+    let mut session = sample_session("inserted", LabelId::new(1));
+    session.output = out.to_string_lossy().into_owned();
+    let id = library.create(session).expect("create");
+
+    let mut projection = TranscriptProjection::new(Mode::Plain);
+    projection.ingest([
+        Fact::RegionHeard(HeardRegion {
+            span: span(0, 16_000),
+            heard: Recognition::from("最初".to_owned()),
+        }),
+        Fact::RegionHeard(HeardRegion {
+            span: span(40_000, 56_000),
+            heard: Recognition::from("次".to_owned()),
+        }),
+        Fact::Finished,
+    ]);
+    let inserted_id = InsertedRowId::new(1);
+    let mut history = EditHistory::new();
+    history.push(EditOp::InsertRow {
+        id: inserted_id,
+        after: InsertAnchor::AfterRow(RowId::Recognised(RowKey { region: 0, line: 0 })),
+        span: span(20_000, 36_000),
+        speaker: SpeakerChoice::Unknown,
+        text: "挿入\n発言".to_owned(),
+    });
+    history.push(EditOp::SetRowSpan {
+        row: RowId::Inserted(inserted_id),
+        span: span(80_000, 96_000),
+    });
+
+    let saved = library
+        .save_edits(&id, &history, 777, true, false)
+        .expect("save edits");
+    assert_eq!(saved.edited, 777);
+    assert!(saved.txt_stale);
+    assert!(library.edits_path(&id).is_file());
+    let session_dir = root.join("records").join(id.as_str());
+    assert!(temp_files(&session_dir).is_empty());
+    let raw = fs::read_to_string(library.edits_path(&id)).expect("read edits");
+    assert!(raw.contains("op|insert_row|"), "{raw}");
+    assert!(raw.contains("op|set_span|i:1|80000|96000|crc="), "{raw}");
+
+    let reopened = Library::open(&root).expect("reopen");
+    let loaded = reopened.load_edits(&id).expect("load edits");
+    assert_eq!(loaded.status, EditsStatus::Clean);
+    assert_eq!(loaded.history, history);
+    let reloaded_session = reopened.load(&id).expect("load session");
+    assert_eq!(reloaded_session.edited, 777);
+    assert!(reloaded_session.txt_stale);
+
+    let transcript = EditedTranscript::build(&projection, &loaded.history);
+    let ids: Vec<RowId> = transcript.rows().iter().map(|row| row.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            RowId::Recognised(RowKey { region: 0, line: 0 }),
+            RowId::Inserted(inserted_id),
+            RowId::Recognised(RowKey { region: 1, line: 0 }),
+        ]
+    );
+    assert_eq!(transcript.rows()[1].span, span(80_000, 96_000));
+    assert_eq!(transcript.rows()[1].text, "挿入 発言");
+    let rendered = transcript.render_txt();
+    assert_eq!(rendered, "最初\n[不明] 挿入 発言\n次\n");
+
+    let outcome = reopened
+        .export_txt(
+            &id,
+            None,
+            &rendered,
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("export");
+    assert!(matches!(outcome, ExportOutcome::Written { .. }));
+    let ExportOutcome::Written {
+        path,
+        sha256,
+        session,
+    } = outcome
+    else {
+        return;
+    };
+    assert_eq!(path, out);
+    assert_eq!(fs::read_to_string(&out).expect("read export"), rendered);
+    let hash = sha256_hex(rendered.as_bytes());
+    assert_eq!(sha256, hash);
+    assert_eq!(session.txt_sha256.as_deref(), Some(hash.as_str()));
+    assert!(!session.txt_stale);
+    assert!(!reopened.load(&id).expect("load exported").txt_stale);
 }
 
 #[test]

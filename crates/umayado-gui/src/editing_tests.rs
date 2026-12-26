@@ -6,7 +6,7 @@ use std::rc::Rc;
 use rune::{Ime, Key, KeyEvent, Mods, Runtime, SaveFileChoice};
 use sha2::{Digest, Sha256};
 use umayado_core::speakers::Turn;
-use umayado_ui_model::edit::InsertedRowId;
+use umayado_ui_model::edit::{InsertAnchor, InsertedRowId};
 use umayado_ui_model::protocol::WorkerEvent;
 
 use super::*;
@@ -184,6 +184,51 @@ fn plain_fixture(root: &Path, dir: &Path, name: &str, edited: u64) -> SessionId 
     fixture.region(1, 16_000, 32_000, "次の発言");
     fixture.region(2, 32_000, 48_000, "重なった発言");
     fixture.ending(3, 48_000);
+    fixture.write(&library.journal_path(&id));
+    id
+}
+
+fn custom_fixture(
+    root: &Path,
+    dir: &Path,
+    name: &str,
+    diarized: bool,
+    regions: &[(u64, u64, &str)],
+    length: u64,
+) -> SessionId {
+    let library = umayado_sessions::Library::open(root).unwrap();
+    let recording = write_audio(dir, &format!("{name}.wav"));
+    let output = dir.join(format!("{name}.txt"));
+    let (selection, model_ids) = models(diarized);
+    let mut session = Session::new(
+        recording.to_string_lossy().into_owned(),
+        output.to_string_lossy().into_owned(),
+        selection,
+        model_ids,
+        LabelId::new(1),
+        10,
+    );
+    session.edited = 10;
+    session.length = Some(SamplePos::new(length));
+    session.status = SessionStatus::Done {
+        lines: u64::try_from(regions.len()).unwrap(),
+        length: SamplePos::new(length),
+        skipped: None,
+    };
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    for (index, &(start, end, text)) in regions.iter().enumerate() {
+        fixture.region(u64::try_from(index).unwrap(), start, end, text);
+    }
+    if diarized && !regions.is_empty() {
+        let turns: Vec<(u64, u64, u32)> = regions
+            .iter()
+            .enumerate()
+            .map(|(index, &(start, end, _))| (start, end, if index % 2 == 0 { 1 } else { 2 }))
+            .collect();
+        fixture.turns(&turns);
+    }
+    fixture.ending(u64::try_from(regions.len()).unwrap(), length);
     fixture.write(&library.journal_path(&id));
     id
 }
@@ -952,7 +997,7 @@ fn undo_redo_cover_all_ops_and_survive_crash_without_window_close() {
     runtime.update(|state, _| {
         state.apply_edit_op(EditOp::InsertRow {
             id: InsertedRowId::new(1),
-            after: Some(row_key(0)),
+            after: InsertAnchor::AfterRow(row_key(0)),
             span: span(1000, 2000),
             speaker: SpeakerChoice::Single(SpeakerId::new(1).unwrap()),
             text: "挿入した行".to_owned(),
@@ -1324,5 +1369,1294 @@ fn background_completion_with_damaged_edits_keeps_txt_stale_without_writing_raw_
             .state
             .notice()
             .is_some_and(|(notice, _)| notice == Notice::EditsDamaged)
+    );
+}
+
+#[test]
+fn insert_row_from_header_uses_reaction_lag_during_playback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = custom_fixture(
+        &root,
+        temp.path(),
+        "反応",
+        true,
+        &[(0, 96_000, "通して話した")],
+        96_000,
+    );
+    let (mut runtime, fake) = open_runtime(&root, &id);
+    click(&mut runtime, "play-button");
+    fake.borrow_mut().clock = seek_time(SamplePos::new(80_000), 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 3);
+    assert_eq!(
+        runtime.state.current_playback_pos(),
+        Some(SamplePos::new(80_000))
+    );
+
+    click(&mut runtime, "insert-row");
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("insert-body-input"));
+    let draft = runtime.state.insert_draft.as_ref().unwrap();
+    assert_eq!(draft.after, InsertAnchor::AfterRow(row_key(0)));
+    assert_eq!(draft.estimated_span.start(), SamplePos::new(48_000));
+    assert_eq!(draft.time_edit.text, "00:03");
+    assert_eq!(
+        draft.speaker,
+        InsertSpeakerChoice::Existing(SpeakerChoice::Single(SpeakerId::new(1).unwrap()))
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("遅れて気づいた発言");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert!(element(&runtime, "insert-row-dialog").is_none());
+    let rows = runtime.state.edited.rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, row_key(0));
+    assert!(matches!(rows[1].id, RowId::Inserted(_)));
+    assert_eq!(rows[1].text, "遅れて気づいた発言");
+    assert_eq!(rows[1].span.start(), SamplePos::new(48_000));
+    assert_eq!(runtime.state.selected, Some(rows[1].id));
+}
+
+#[test]
+fn insert_row_from_row_menu_inserts_above_and_below() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "文脈", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    secondary_click(&mut runtime, "row-1-0");
+    click(&mut runtime, "transcript-menu-insert-above");
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    assert_eq!(
+        runtime.state.insert_draft.as_ref().unwrap().after,
+        InsertAnchor::AfterRow(row_key(0))
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("上に挿入");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let ids: Vec<RowId> = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids[0], row_key(0));
+    assert!(matches!(ids[1], RowId::Inserted(_)));
+    assert_eq!(ids[2], row_key(1));
+    assert_eq!(ids[3], row_key(2));
+
+    secondary_click(&mut runtime, "row-1-0");
+    click(&mut runtime, "transcript-menu-insert-below");
+    assert_eq!(
+        runtime.state.insert_draft.as_ref().unwrap().after,
+        InsertAnchor::AfterRow(row_key(1))
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("下に挿入");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let rows = runtime.state.edited.rows();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].id, row_key(0));
+    assert!(matches!(rows[1].id, RowId::Inserted(_)));
+    assert_eq!(rows[2].id, row_key(1));
+    assert!(matches!(rows[3].id, RowId::Inserted(_)));
+    assert_eq!(rows[4].id, row_key(2));
+    assert_eq!(rows[3].text, "下に挿入");
+}
+
+#[test]
+fn insert_row_speaker_choices_new_speaker_and_plain_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "話者", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    click(&mut runtime, "insert-row");
+    assert_eq!(
+        runtime.state.insert_draft.as_ref().unwrap().speaker,
+        InsertSpeakerChoice::Existing(SpeakerChoice::Single(SpeakerId::new(1).unwrap()))
+    );
+    click(&mut runtime, "insert-speaker-option-2");
+    assert_eq!(
+        runtime.state.insert_draft.as_ref().unwrap().speaker,
+        InsertSpeakerChoice::Existing(SpeakerChoice::Single(SpeakerId::new(2).unwrap()))
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("話者2を選んだ");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .rows()
+            .iter()
+            .find(|row| row.text == "話者2を選んだ")
+            .map(|row| row.speaker.clone()),
+        Some(RowSpeaker::Single(2))
+    );
+
+    click(&mut runtime, "insert-row");
+    click(&mut runtime, "insert-speaker-new-toggle");
+    assert!(element(&runtime, "insert-speaker-new-input").is_some());
+    assert_eq!(
+        focused_key(&runtime).as_deref(),
+        Some("insert-speaker-new-input")
+    );
+    click(&mut runtime, "insert-speaker-new-add");
+    assert!(element(&runtime, "insert-row-error").is_some());
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.new_speaker_edit.replace_text("佐藤");
+        }
+    });
+    click(&mut runtime, "insert-speaker-new-add");
+    assert!(element(&runtime, "insert-speaker-new-input").is_none());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("insert-body-input"));
+    assert_eq!(
+        runtime.state.insert_draft.as_ref().unwrap().speaker,
+        InsertSpeakerChoice::New("佐藤".to_owned())
+    );
+    assert!(element(&runtime, "insert-speaker-option-pending").is_some());
+    assert!(
+        !runtime
+            .state
+            .edited
+            .known_speakers()
+            .iter()
+            .any(|info| info.name == "佐藤")
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("新しい話者の行");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let inserted = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .find(|row| row.text == "新しい話者の行")
+        .unwrap();
+    assert_eq!(inserted.speaker, RowSpeaker::Single(3));
+    assert!(
+        runtime
+            .state
+            .edited
+            .known_speakers()
+            .iter()
+            .any(|info| info.id.value() == 3 && info.name == "佐藤")
+    );
+    let inserted_key = format!("row-speaker-{}", row_widget_key(inserted.id));
+    assert_eq!(
+        element(&runtime, &inserted_key).and_then(|element| element.text),
+        Some("佐藤".to_owned())
+    );
+
+    let plain_id = plain_fixture(&root, temp.path(), "無話者", 10);
+    let (mut plain, _fake) = open_runtime(&root, &plain_id);
+    click(&mut plain, "insert-row");
+    assert_eq!(
+        plain.state.insert_draft.as_ref().unwrap().speaker,
+        InsertSpeakerChoice::Existing(SpeakerChoice::Plain)
+    );
+    assert!(element(&plain, "insert-speaker-option-plain").is_some());
+    plain.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("話者なしの行");
+        }
+    });
+    click(&mut plain, "insert-row-confirm");
+    let row = plain
+        .state
+        .edited
+        .rows()
+        .iter()
+        .find(|row| row.text == "話者なしの行")
+        .unwrap();
+    assert_eq!(row.speaker, RowSpeaker::Plain);
+    let txt = plain.state.edited.render_txt();
+    assert!(txt.contains("話者なしの行\n"));
+    assert!(!txt.contains("[不明] 話者なしの行"));
+}
+
+#[test]
+fn insert_row_dialog_guards_ime_and_alt_playback_while_composing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "入力", 10);
+    let (mut runtime, fake) = open_runtime(&root, &id);
+    click(&mut runtime, "insert-row");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("入力中の本文");
+            draft.time_edit.replace_text("00:01");
+        }
+    });
+    runtime.ime(Ime::Preedit(
+        "へんかん".to_owned(),
+        Some((0, 12)),
+        Vec::new(),
+    ));
+    settle(&mut runtime, 2);
+    assert!(
+        runtime
+            .state
+            .insert_draft
+            .as_ref()
+            .is_some_and(|draft| draft.body_edit.is_composing())
+    );
+    press_plain(&mut runtime, Key::Enter);
+    press_plain(&mut runtime, Key::Escape);
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    assert_eq!(runtime.state.edited.rows().len(), 3);
+
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(runtime.state.listening.is_playing());
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(!runtime.state.listening.is_playing());
+
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Up, Mods::ALT);
+    assert!(runtime.state.listening.is_playing());
+    assert_eq!(
+        runtime.state.current_playback_pos(),
+        Some(SamplePos::new(16_000))
+    );
+    assert!(
+        runtime
+            .state
+            .insert_draft
+            .as_ref()
+            .is_some_and(|draft| draft.body_edit.is_composing())
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+
+    fake.borrow_mut().clock = seek_time(SamplePos::new(16_000), 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 2);
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Right, Mods::ALT);
+    assert!(
+        fake.borrow()
+            .commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Seek(_)))
+    );
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Left, Mods::ALT);
+    assert!(
+        fake.borrow()
+            .commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Seek(_)))
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    assert!(
+        runtime
+            .state
+            .insert_draft
+            .as_ref()
+            .is_some_and(|draft| draft.body_edit.is_composing())
+    );
+
+    runtime.ime(Ime::Preedit(String::new(), None, Vec::new()));
+    settle(&mut runtime, 2);
+    assert!(
+        !runtime
+            .state
+            .insert_draft
+            .as_ref()
+            .is_some_and(|draft| draft.body_edit.is_composing())
+    );
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "insert-row-dialog").is_none());
+    assert!(
+        runtime
+            .state
+            .edited
+            .rows()
+            .iter()
+            .any(|row| row.text == "入力中の本文")
+    );
+}
+
+#[test]
+fn adjust_time_dialog_guards_ime_and_alt_playback_while_composing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "調整", 10);
+    let (mut runtime, fake) = open_runtime(&root, &id);
+    click(&mut runtime, "row-time-row-2-0");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("adjust-time-input"));
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("00:01");
+        }
+    });
+    runtime.ime(Ime::Preedit(
+        "へんかん".to_owned(),
+        Some((0, 12)),
+        Vec::new(),
+    ));
+    settle(&mut runtime, 2);
+    assert!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .is_some_and(|draft| draft.time_edit.is_composing())
+    );
+    press_plain(&mut runtime, Key::Enter);
+    press_plain(&mut runtime, Key::Escape);
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(row_key(2))
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(35_200))
+    );
+
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(runtime.state.listening.is_playing());
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(!runtime.state.listening.is_playing());
+
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Up, Mods::ALT);
+    assert!(runtime.state.listening.is_playing());
+    assert_eq!(
+        runtime.state.current_playback_pos(),
+        Some(SamplePos::new(16_000))
+    );
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    assert!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .is_some_and(|draft| draft.time_edit.is_composing())
+    );
+
+    fake.borrow_mut().clock = seek_time(SamplePos::new(16_000), 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 2);
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Right, Mods::ALT);
+    assert!(
+        fake.borrow()
+            .commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Seek(_)))
+    );
+    fake.borrow_mut().commands.clear();
+    press(&mut runtime, Key::Left, Mods::ALT);
+    assert!(
+        fake.borrow()
+            .commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Seek(_)))
+    );
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    assert!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .is_some_and(|draft| draft.time_edit.is_composing())
+    );
+
+    runtime.ime(Ime::Preedit(String::new(), None, Vec::new()));
+    settle(&mut runtime, 2);
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "adjust-time-dialog").is_none());
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(row_key(2))
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(16_000))
+    );
+}
+
+#[test]
+fn adjust_time_controls_keep_row_order_and_playback_uses_new_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "時刻", 10);
+    let (mut runtime, fake) = open_runtime(&root, &id);
+
+    click(&mut runtime, "row-time-row-0-0");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    assert_eq!(focused_key(&runtime).as_deref(), Some("adjust-time-input"));
+    assert_eq!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .unwrap()
+            .time_edit
+            .text,
+        "00:00"
+    );
+    click(&mut runtime, "adjust-time-p1");
+    assert_eq!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .unwrap()
+            .time_edit
+            .text,
+        "00:01"
+    );
+    click(&mut runtime, "adjust-time-p5");
+    assert_eq!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .unwrap()
+            .time_edit
+            .text,
+        "00:03"
+    );
+    click(&mut runtime, "adjust-time-m1");
+    assert_eq!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .unwrap()
+            .time_edit
+            .text,
+        "00:02"
+    );
+    click(&mut runtime, "adjust-time-m5");
+    click(&mut runtime, "adjust-time-m1");
+    assert_eq!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .unwrap()
+            .time_edit
+            .text,
+        "00:00"
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("０：０２");
+        }
+    });
+    click(&mut runtime, "adjust-time-confirm");
+    assert!(element(&runtime, "adjust-time-dialog").is_none());
+    let row0 = runtime.state.edited.row(row_key(0)).unwrap();
+    assert_eq!(row0.span.start(), SamplePos::new(32_000));
+    assert_eq!(row0.span.end(), SamplePos::new(41_600));
+    assert_eq!(
+        row_texts(&runtime),
+        ["最初の発言", "次の発言", "重なった発言"]
+    );
+
+    secondary_click(&mut runtime, "row-2-0");
+    click(&mut runtime, "transcript-menu-adjust-time");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("00:00");
+        }
+    });
+    click(&mut runtime, "adjust-time-confirm");
+    let row2 = runtime.state.edited.row(row_key(2)).unwrap();
+    assert_eq!(row2.span.start(), SamplePos::ZERO);
+    assert_eq!(row2.span.end(), SamplePos::new(9_600));
+    let ids: Vec<RowId> = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids, [row_key(0), row_key(1), row_key(2)]);
+    assert_eq!(
+        row_texts(&runtime),
+        ["最初の発言", "次の発言", "重なった発言"]
+    );
+    assert_eq!(
+        element(&runtime, "row-time-row-2-0").and_then(|element| element.text),
+        Some("00:00:00".to_owned())
+    );
+
+    click(&mut runtime, "play-button");
+    fake.borrow_mut().clock = seek_time(SamplePos::new(32_000), 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 3);
+    fake.borrow_mut().commands.clear();
+    click(&mut runtime, "row-2-0");
+    assert_eq!(runtime.state.selected, Some(row_key(2)));
+    assert!(
+        fake.borrow()
+            .commands
+            .iter()
+            .any(|command| matches!(command, AudioCommand::Seek(time) if time.0 == 0))
+    );
+    fake.borrow_mut().clock = seek_time(SamplePos::ZERO, 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.heard.map(|heard| heard.row), Some(row_key(2)));
+
+    secondary_click(&mut runtime, "row-1-0");
+    click(&mut runtime, "transcript-menu-adjust-time");
+    fake.borrow_mut().clock = seek_time(SamplePos::new(32_000), 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 3);
+    click(&mut runtime, "adjust-time-use-playback");
+    assert_eq!(
+        runtime
+            .state
+            .adjust_time_draft
+            .as_ref()
+            .unwrap()
+            .time_edit
+            .text,
+        "00:02"
+    );
+    click(&mut runtime, "adjust-time-confirm");
+    let row1 = runtime.state.edited.row(row_key(1)).unwrap();
+    assert_eq!(row1.span.start(), SamplePos::new(32_000));
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .rows()
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [row_key(0), row_key(1), row_key(2)]
+    );
+}
+
+#[test]
+fn insert_and_adjust_undo_redo_reopen_and_export_in_insertion_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "履歴", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    secondary_click(&mut runtime, "row-0-0");
+    click(&mut runtime, "transcript-menu-insert-below");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("追加した行");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert_eq!(
+        row_texts(&runtime),
+        ["最初の発言", "追加した行", "次の発言", "重なった発言"]
+    );
+    let inserted = RowId::Inserted(InsertedRowId::new(1));
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(inserted)
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(12_800))
+    );
+
+    click(&mut runtime, "row-time-row-ins-1");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("00:01");
+        }
+    });
+    click(&mut runtime, "adjust-time-confirm");
+    let adjusted = runtime.state.edited.row(inserted).unwrap();
+    assert_eq!(adjusted.span.start(), SamplePos::new(16_000));
+    assert_eq!(adjusted.span.end(), SamplePos::new(22_400));
+
+    click(&mut runtime, "edit-undo");
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(inserted)
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(12_800))
+    );
+    click(&mut runtime, "edit-undo");
+    assert!(runtime.state.edited.row(inserted).is_none());
+    assert_eq!(
+        row_texts(&runtime),
+        ["最初の発言", "次の発言", "重なった発言"]
+    );
+    click(&mut runtime, "edit-redo");
+    assert_eq!(
+        row_texts(&runtime),
+        ["最初の発言", "追加した行", "次の発言", "重なった発言"]
+    );
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(inserted)
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(12_800))
+    );
+    click(&mut runtime, "edit-redo");
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(inserted)
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(16_000))
+    );
+
+    drop(runtime);
+    let (mut reopened, _fake) = open_runtime(&root, &id);
+    assert_eq!(
+        row_texts(&reopened),
+        ["最初の発言", "追加した行", "次の発言", "重なった発言"]
+    );
+    assert_eq!(
+        reopened
+            .state
+            .edited
+            .row(inserted)
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(16_000))
+    );
+    click(&mut reopened, "export-txt");
+    let session = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load(&id)
+        .unwrap();
+    let txt = fs::read_to_string(session.output).unwrap();
+    let first = txt.find("最初の発言").unwrap();
+    let inserted_at = txt.find("追加した行").unwrap();
+    let next = txt.find("次の発言").unwrap();
+    assert!(first < inserted_at && inserted_at < next);
+}
+
+#[test]
+fn insert_row_works_in_running_and_empty_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (mut runtime, job, _fake, _id) = running_state(&root, temp.path());
+    send_event(&mut runtime, job, region_event(0, 16_000, "最初の行"));
+    click(&mut runtime, "insert-row");
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("実行中の追記");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let inserted = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .find(|row| row.text == "実行中の追記")
+        .unwrap();
+    assert!(matches!(inserted.id, RowId::Inserted(_)));
+    assert_eq!(inserted.span.start(), SamplePos::new(16_000));
+    assert_eq!(runtime.state.edits.active_ops().len(), 1);
+    assert!(matches!(
+        runtime.state.edits.active_ops()[0],
+        EditOp::InsertRow { .. }
+    ));
+    runtime.update(move |state, _| state.worker_exited(job, Some(1)));
+    settle(&mut runtime, 2);
+
+    let empty_id = custom_fixture(&root, temp.path(), "空", false, &[], 48_000);
+    let (mut empty, _fake) = open_runtime(&root, &empty_id);
+    assert!(empty.state.edited.rows().is_empty());
+    assert!(element(&empty, "insert-row").is_some());
+    click(&mut empty, "insert-row");
+    assert!(element(&empty, "insert-row-dialog").is_some());
+    assert_eq!(
+        empty.state.insert_draft.as_ref().unwrap().after,
+        InsertAnchor::Start
+    );
+    empty.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("最初に足した行");
+        }
+    });
+    click(&mut empty, "insert-row-confirm");
+    let rows = empty.state.edited.rows();
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].id, RowId::Inserted(_)));
+    assert_eq!(rows[0].text, "最初に足した行");
+    assert_eq!(rows[0].span.start(), SamplePos::ZERO);
+    assert_eq!(empty.state.selected, Some(rows[0].id));
+}
+
+#[test]
+fn insert_and_adjust_time_validation_errors_keep_dialog_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "検証", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    click(&mut runtime, "insert-row");
+    click(&mut runtime, "insert-row-confirm");
+    assert_eq!(
+        element(&runtime, "insert-row-error").and_then(|element| element.text),
+        Some("本文を入力してください。".to_owned())
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    assert_eq!(runtime.state.edited.rows().len(), 3);
+
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("本文");
+            draft.time_edit.replace_text("abc");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert!(
+        element(&runtime, "insert-row-error")
+            .and_then(|element| element.text)
+            .is_some_and(|text| text.contains("時刻は"))
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.time_edit.replace_text("00:05");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert_eq!(
+        element(&runtime, "insert-row-error").and_then(|element| element.text),
+        Some("音声の長さを超えています。".to_owned())
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.time_edit.replace_text("00:01");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert!(element(&runtime, "insert-row-dialog").is_none());
+    assert_eq!(runtime.state.edited.rows().len(), 4);
+
+    click(&mut runtime, "row-time-row-0-0");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("1:60");
+        }
+    });
+    click(&mut runtime, "adjust-time-confirm");
+    assert!(
+        element(&runtime, "adjust-time-error")
+            .and_then(|element| element.text)
+            .is_some_and(|text| text.contains("時刻は"))
+    );
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("00:04");
+        }
+    });
+    click(&mut runtime, "adjust-time-confirm");
+    assert_eq!(
+        element(&runtime, "adjust-time-error").and_then(|element| element.text),
+        Some("音声の長さを超えています。".to_owned())
+    );
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(row_key(0))
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(3_200))
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("00:02");
+        }
+    });
+    click(&mut runtime, "adjust-time-confirm");
+    assert!(element(&runtime, "adjust-time-dialog").is_none());
+    assert_eq!(
+        runtime
+            .state
+            .edited
+            .row(row_key(0))
+            .map(|row| row.span.start()),
+        Some(SamplePos::new(32_000))
+    );
+}
+
+#[test]
+fn insert_row_from_header_follows_playback_not_selected_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let regions: Vec<(u64, u64, &str)> = (0..8_u64)
+        .map(|index| {
+            let start = index * 160_000;
+            let text = match index {
+                0 => "行0",
+                1 => "行1",
+                2 => "行2",
+                3 => "行3",
+                4 => "行4",
+                5 => "行5",
+                6 => "行6",
+                _ => "行7",
+            };
+            (start, start + 160_000, text)
+        })
+        .collect();
+    let id = custom_fixture(&root, temp.path(), "再生位置", true, &regions, 1_280_000);
+    let (mut runtime, fake) = open_runtime(&root, &id);
+    click(&mut runtime, "row-0-0");
+    let rows = runtime.state.edited.rows();
+    assert_eq!(rows.len(), 8);
+    let target_row = rows[5].id;
+    let at = rows[5].span.start().after(80_000);
+    if !runtime.state.listening.is_playing() {
+        click(&mut runtime, "play-button");
+    }
+    fake.borrow_mut().clock = seek_time(at, 0, ClockOffset(0));
+    fake.borrow_mut().seeking = false;
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.current_playback_pos(), Some(at));
+    assert_eq!(runtime.state.selected, Some(row_key(0)));
+
+    click(&mut runtime, "insert-row");
+    let draft = runtime.state.insert_draft.as_ref().unwrap();
+    assert_eq!(draft.after, InsertAnchor::AfterRow(target_row));
+    assert_ne!(draft.after, InsertAnchor::AfterRow(row_key(0)));
+    let expected = SamplePos::new(at.index().saturating_sub(2 * u64::from(RATE)));
+    assert_eq!(draft.estimated_span.start(), expected);
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("再生中に気づいた");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let ids: Vec<RowId> = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids[5], target_row);
+    assert!(matches!(ids[6], RowId::Inserted(_)));
+    assert_eq!(ids[7], row_key(6));
+    assert_eq!(
+        runtime.state.selected,
+        runtime.state.edited.row(ids[6]).map(|row| row.id)
+    );
+}
+
+#[test]
+fn insert_below_provisional_row_stays_after_settled_split_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (mut runtime, job, _fake, _id) = running_state(&root, temp.path());
+    let pieces = [
+        (span(0, 50_000), "前半です。".to_owned()),
+        (span(60_000, 110_000), "後半です。".to_owned()),
+    ];
+    send_event(
+        &mut runtime,
+        job,
+        WorkerEvent::RegionHeard(umayado_ui_model::projection::HeardRegion {
+            span: span(0, 120_000),
+            heard: umayado_core::speakers::Recognition::from_pieces(
+                "前半です。後半です。".to_owned(),
+                &pieces,
+            ),
+        }),
+    );
+    assert_eq!(runtime.state.edited.rows().len(), 1);
+    assert!(runtime.state.edited.rows()[0].provisional);
+
+    secondary_click(&mut runtime, "row-0-0");
+    click(&mut runtime, "transcript-menu-insert-below");
+    assert_eq!(
+        runtime.state.insert_draft.as_ref().unwrap().after,
+        InsertAnchor::AfterRegion(0)
+    );
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("割り込まない行");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert_eq!(runtime.state.edited.rows().len(), 2);
+
+    send_event(
+        &mut runtime,
+        job,
+        turns_event(&[(0, 55_000, 0), (55_000, 120_000, 1)], 120_000),
+    );
+    let ids: Vec<RowId> = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            row_key(0),
+            RowId::Recognised(RowKey { region: 0, line: 1 }),
+            RowId::Inserted(InsertedRowId::new(1))
+        ]
+    );
+    assert_eq!(runtime.state.edited.rows()[2].text, "割り込まない行");
+    runtime.update(move |state, _| state.worker_exited(job, Some(1)));
+    settle(&mut runtime, 2);
+}
+
+#[test]
+fn unchanged_time_preserves_subsecond_span_and_does_not_mark_txt_stale() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = custom_fixture(
+        &root,
+        temp.path(),
+        "小数秒",
+        true,
+        &[(12_000, 60_000, "小数秒の発言")],
+        96_000,
+    );
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    let base = runtime.state.edited.rows()[0].clone();
+    assert_eq!(base.span.start(), SamplePos::new(15_200));
+
+    click(&mut runtime, "row-time-row-0-0");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    click(&mut runtime, "adjust-time-confirm");
+    assert!(element(&runtime, "adjust-time-dialog").is_none());
+    let unchanged = runtime.state.edited.rows()[0].clone();
+    assert_eq!(unchanged.span, base.span);
+    assert_eq!(unchanged.tokens, base.tokens);
+    assert!(runtime.state.edits.is_empty());
+    assert!(!runtime.state.saved_session(&id).unwrap().txt_stale);
+
+    secondary_click(&mut runtime, "row-0-0");
+    click(&mut runtime, "transcript-menu-insert-below");
+    let expected_start = runtime
+        .state
+        .insert_draft
+        .as_ref()
+        .unwrap()
+        .estimated_span
+        .start();
+    assert!(!expected_start.index().is_multiple_of(u64::from(RATE)));
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("小数秒のまま挿入");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let inserted = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .find(|row| row.text == "小数秒のまま挿入")
+        .unwrap();
+    assert_eq!(inserted.span.start(), expected_start);
+    assert!(
+        !inserted
+            .span
+            .start()
+            .index()
+            .is_multiple_of(u64::from(RATE))
+    );
+}
+
+#[test]
+fn insert_new_speaker_is_draft_only_until_confirm_and_one_undo_removes_both() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "新規話者", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+
+    click(&mut runtime, "insert-row");
+    click(&mut runtime, "insert-speaker-new-toggle");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.new_speaker_edit.replace_text("佐藤");
+        }
+    });
+    click(&mut runtime, "insert-speaker-new-add");
+    assert!(element(&runtime, "insert-speaker-option-pending").is_some());
+    click(&mut runtime, "insert-row-cancel");
+    assert!(element(&runtime, "insert-row-dialog").is_none());
+    assert!(
+        !runtime
+            .state
+            .edited
+            .known_speakers()
+            .iter()
+            .any(|info| info.name == "佐藤")
+    );
+    assert!(runtime.state.edits.is_empty());
+    assert!(!runtime.state.saved_session(&id).unwrap().txt_stale);
+
+    click(&mut runtime, "insert-row");
+    click(&mut runtime, "insert-speaker-new-toggle");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.new_speaker_edit.replace_text("鈴木");
+            draft.body_edit.replace_text("新しい話者の発言");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let inserted = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .find(|row| row.text == "新しい話者の発言")
+        .unwrap();
+    assert_eq!(inserted.speaker, RowSpeaker::Single(3));
+    assert!(
+        runtime
+            .state
+            .edited
+            .known_speakers()
+            .iter()
+            .any(|info| info.id.value() == 3 && info.name == "鈴木")
+    );
+    let inserted_id = inserted.id;
+    assert_eq!(runtime.state.edits.active_ops().len(), 1);
+    assert!(matches!(
+        runtime.state.edits.active_ops()[0],
+        EditOp::InsertRowWithSpeaker { .. }
+    ));
+
+    click(&mut runtime, "edit-undo");
+    assert!(runtime.state.edited.row(inserted_id).is_none());
+    assert!(
+        !runtime
+            .state
+            .edited
+            .known_speakers()
+            .iter()
+            .any(|info| info.name == "鈴木")
+    );
+    assert!(runtime.state.edits.active_ops().is_empty());
+}
+
+#[test]
+fn insert_row_dialog_wraps_many_speaker_chips_inside_card() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = plain_fixture(&root, temp.path(), "多くの話者", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    runtime.update(|state, _| {
+        for number in 1..=9_usize {
+            state.apply_edit_op(EditOp::RenameSpeaker {
+                speaker: SpeakerId::new(number).unwrap(),
+                name: Some(format!("長い名前の話者{number}")),
+            });
+        }
+    });
+    settle(&mut runtime, 3);
+    assert_eq!(runtime.state.edited.known_speakers().len(), 9);
+    click(&mut runtime, "insert-row");
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    let card = element(&runtime, "insert-row-dialog").unwrap().rect;
+    let mut keys: Vec<String> = (1..=9)
+        .map(|id| format!("insert-speaker-option-{id}"))
+        .collect();
+    keys.push("insert-speaker-option-unknown".to_owned());
+    keys.push("insert-speaker-option-plain".to_owned());
+    keys.push("insert-speaker-new-toggle".to_owned());
+    let mut row_tops = Vec::new();
+    for key in keys {
+        assert!(element(&runtime, &key).is_some(), "missing {key}");
+        let rect = element(&runtime, &key).unwrap().rect;
+        assert!(
+            rect[0] >= card[0] - 0.5
+                && rect[1] >= card[1] - 0.5
+                && rect[0] + rect[2] <= card[0] + card[2] + 0.5
+                && rect[1] + rect[3] <= card[1] + card[3] + 0.5,
+            "{key} {rect:?} escapes card {card:?}"
+        );
+        row_tops.push(rect[1]);
+    }
+    row_tops.sort_by(|a, b| a.total_cmp(b));
+    row_tops.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    assert!(row_tops.len() > 1, "chips did not wrap");
+}
+
+#[test]
+fn insert_row_with_filtered_out_speaker_updates_filter_and_shows_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "絞り込み", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    runtime.update(|state, _| state.toggle_speaker(1));
+    settle(&mut runtime, 3);
+    assert_eq!(
+        runtime.state.speaker_filter.selected().collect::<Vec<_>>(),
+        [1]
+    );
+
+    click(&mut runtime, "insert-row");
+    click(&mut runtime, "insert-speaker-option-2");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("話者2の挿入行");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    let inserted = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .find(|row| row.text == "話者2の挿入行")
+        .unwrap();
+    assert_eq!(inserted.speaker, RowSpeaker::Single(2));
+    assert_eq!(
+        runtime.state.speaker_filter.selected().collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let index = runtime
+        .state
+        .edited
+        .rows()
+        .iter()
+        .position(|row| row.id == inserted.id)
+        .unwrap();
+    assert!(runtime.state.shown.contains(&index));
+    assert_eq!(runtime.state.selected, Some(inserted.id));
+    assert!(element(&runtime, &row_widget_key(inserted.id)).is_some());
+}
+
+#[test]
+fn running_session_timestamp_validation_uses_live_reached_length() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (mut runtime, job, _fake, id) = running_state(&root, temp.path());
+    send_event(
+        &mut runtime,
+        job,
+        WorkerEvent::Progress(umayado_ui_model::eta::Progress {
+            decoded: SamplePos::new(4 * u64::from(RATE)),
+            total: None,
+            replayed: false,
+        }),
+    );
+    send_event(&mut runtime, job, region_event(0, 4_000, "実行中の行"));
+    send_event(&mut runtime, job, turns_event(&[(0, 4_000, 1)], 4_000));
+    assert_eq!(
+        runtime.state.open_audio_length(),
+        Some(SamplePos::new(4 * u64::from(RATE)))
+    );
+    assert_eq!(
+        runtime
+            .state
+            .saved_session(&id)
+            .and_then(|session| session.length),
+        None
+    );
+    assert!(!runtime.state.edited.rows()[0].provisional);
+
+    click(&mut runtime, "insert-row");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.insert_draft.as_mut() {
+            draft.body_edit.replace_text("本文");
+            draft.time_edit.replace_text("99:00:00");
+        }
+    });
+    click(&mut runtime, "insert-row-confirm");
+    assert_eq!(
+        element(&runtime, "insert-row-error").and_then(|element| element.text),
+        Some("音声の長さを超えています。".to_owned())
+    );
+    assert!(element(&runtime, "insert-row-dialog").is_some());
+    click(&mut runtime, "insert-row-cancel");
+
+    click(&mut runtime, "row-time-row-0-0");
+    runtime.update(|state, _| {
+        if let Some(draft) = state.adjust_time_draft.as_mut() {
+            draft.time_edit.replace_text("99:00:00");
+        }
+    });
+    click(&mut runtime, "adjust-time-confirm");
+    assert_eq!(
+        element(&runtime, "adjust-time-error").and_then(|element| element.text),
+        Some("音声の長さを超えています。".to_owned())
+    );
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    runtime.update(move |state, _| state.worker_exited(job, Some(1)));
+    settle(&mut runtime, 2);
+}
+
+#[test]
+fn alt_playback_works_from_dialog_button_focus() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "ボタン焦点", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    click(&mut runtime, "row-time-row-0-0");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    click(&mut runtime, "adjust-time-m1");
+    assert_eq!(focused_key(&runtime).as_deref(), Some("adjust-time-m1"));
+    assert!(!runtime.state.listening.is_playing());
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(runtime.state.listening.is_playing());
+    press(&mut runtime, Key::Text("p".to_owned()), Mods::ALT);
+    assert!(!runtime.state.listening.is_playing());
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+}
+
+#[test]
+fn closing_adjust_time_dialog_does_not_focus_session_list() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "焦点", 10);
+    let (mut runtime, _fake) = open_runtime(&root, &id);
+    runtime.update(|state, _| {
+        state.focus_session = Some(id.clone());
+        state.list_focus_active = false;
+    });
+    click(&mut runtime, "row-time-row-0-0");
+    assert!(element(&runtime, "adjust-time-dialog").is_some());
+    click(&mut runtime, "adjust-time-cancel");
+    assert!(element(&runtime, "adjust-time-dialog").is_none());
+    assert!(!runtime.state.list_focus_active);
+    assert_ne!(
+        focused_key(&runtime).as_deref(),
+        Some(sidebar::session_widget_key(&id).as_str())
     );
 }
