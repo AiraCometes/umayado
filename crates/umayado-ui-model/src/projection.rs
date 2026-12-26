@@ -101,25 +101,29 @@ impl DisplayRow {
     /// the moment it starts; without tokens the whole text counts.
     #[must_use]
     pub fn said_until(&self, at: SamplePos) -> usize {
-        if self.tokens.is_empty() {
-            return self.text.len();
-        }
-        let mut reached = 0;
-        for token in &self.tokens {
-            if token.span.start() <= at {
-                reached = reached.max(token.text_end.min(self.text.len()));
-            }
-        }
-        if !self.text.is_char_boundary(reached) {
-            loop {
-                reached = reached.saturating_sub(1);
-                if self.text.is_char_boundary(reached) {
-                    break;
-                }
-            }
-        }
-        reached
+        said_until_in(&self.text, &self.tokens, at)
     }
+}
+
+pub(crate) fn said_until_in(text: &str, tokens: &[Token], at: SamplePos) -> usize {
+    if tokens.is_empty() {
+        return text.len();
+    }
+    let mut reached = 0;
+    for token in tokens {
+        if token.span.start() <= at {
+            reached = reached.max(token.text_end.min(text.len()));
+        }
+    }
+    if !text.is_char_boundary(reached) {
+        loop {
+            reached = reached.saturating_sub(1);
+            if text.is_char_boundary(reached) {
+                break;
+            }
+        }
+    }
+    reached
 }
 
 #[derive(Clone, Copy, Debug)]

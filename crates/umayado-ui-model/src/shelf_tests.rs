@@ -1750,6 +1750,30 @@ fn row_menu_disables_what_the_running_and_waiting_sessions_cannot_do() {
 }
 
 #[test]
+fn rows_report_whether_the_txt_is_stale() {
+    let labels = Labels::default();
+    let mut stale = stored(1, "古い", LabelId::new(1), 10, None, done(), false);
+    stale.1.txt_stale = true;
+    let fresh = stored(2, "新しい", LabelId::new(1), 20, None, done(), false);
+    let sessions = [stale, fresh];
+    let entries = entries(&sessions);
+    let data = ShelfData {
+        sessions: &entries,
+        labels: &labels,
+        open: None,
+        work: &[],
+        now: local(2026, 12, 24, 15, 0),
+    };
+    let view = Shelf::new().view(&data);
+    let flags: Vec<(SessionId, bool)> = view
+        .main
+        .iter()
+        .map(|row| (row.id.clone(), row.txt_stale))
+        .collect();
+    assert_eq!(flags, [(id(2), false), (id(1), true)]);
+}
+
+#[test]
 fn space_pauses_only_a_running_session_and_asks_for_a_resumable_one() {
     assert_eq!(
         space_action(SessionState::Running, false),

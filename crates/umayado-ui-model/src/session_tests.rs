@@ -98,6 +98,14 @@ fn status() -> impl Strategy<Value = SessionStatus> {
     ]
 }
 
+fn sha256() -> impl Strategy<Value = String> {
+    proptest::collection::vec(
+        proptest::sample::select(vec!['0', '1', '2', '9', 'a', 'b', 'c', 'f']),
+        64,
+    )
+    .prop_map(|chars| chars.into_iter().collect::<String>())
+}
+
 fn session() -> impl Strategy<Value = Session> {
     (
         text(),
@@ -112,6 +120,8 @@ fn session() -> impl Strategy<Value = Session> {
         (
             any::<bool>(),
             prop::option::of(any::<u32>().prop_map(|value| value.saturating_add(1))),
+            any::<bool>(),
+            prop::option::of(sha256()),
             any::<bool>(),
         ),
         (
@@ -131,7 +141,7 @@ fn session() -> impl Strategy<Value = Session> {
                 edited,
                 length,
                 label,
-                (archived, threads, unseen),
+                (archived, threads, unseen, txt_sha256, txt_stale),
                 (row, top),
                 status,
             )| Session {
@@ -147,6 +157,8 @@ fn session() -> impl Strategy<Value = Session> {
                 archived,
                 threads: threads.and_then(NonZeroU32::new),
                 unseen,
+                txt_sha256,
+                txt_stale,
                 last_viewed_row: row.map(|(region, line)| RowKey { region, line }),
                 last_top_row: top.map(|(region, line)| RowKey { region, line }),
                 status,
@@ -239,6 +251,8 @@ fn session_round_trips_through_text() {
         archived: true,
         threads: Some(NonZeroU32::new(3).unwrap()),
         unseen: true,
+        txt_sha256: Some("0123456789abcdef".repeat(4)),
+        txt_stale: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
         last_top_row: Some(RowKey { region: 2, line: 1 }),
         status: SessionStatus::Done {
@@ -666,9 +680,85 @@ fn new_session_derives_its_name_and_defaults() {
     assert!(!session.archived);
     assert_eq!(session.threads, None);
     assert!(!session.unseen);
+    assert_eq!(session.txt_sha256, None);
+    assert!(!session.txt_stale);
     assert_eq!(session.last_viewed_row, None);
     assert_eq!(session.last_top_row, None);
     assert_eq!(Session::decode(&session.encode()), Ok(session));
+}
+
+#[test]
+fn session_names_are_single_line_and_trimmed_where_needed() {
+    assert_eq!(
+        super::validate_session_name("  会議\n録音  "),
+        Ok("会議 録音".to_owned())
+    );
+    for bad in ["", "   ", "\n\r"] {
+        let error = super::validate_session_name(bad).expect_err("empty name");
+        assert_eq!(error, super::SessionNameError::Empty);
+        assert_eq!(error.japanese(), "セッション名を入力してください。");
+        assert_eq!(error.to_string(), "セッション名を入力してください。");
+    }
+}
+
+#[test]
+fn txt_state_is_optional_and_damaged_values_are_refused() {
+    let plain = session_for_interrupted();
+    let encoded = plain.encode();
+    assert!(!encoded.contains("txt.sha256="));
+    assert!(!encoded.contains("txt.stale="));
+
+    let mut session = session_for_interrupted();
+    let sha = "0123456789abcdef".repeat(4);
+    session.txt_sha256 = Some(sha.clone());
+    session.txt_stale = true;
+    let encoded = session.encode();
+    assert!(encoded.contains(&format!("txt.sha256={sha}\n")));
+    assert!(encoded.contains("txt.stale=true\n"));
+    assert_eq!(Session::decode(&encoded), Ok(session.clone()));
+
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    let old_body: String = body
+        .lines()
+        .filter(|line| !line.starts_with("txt.sha256=") && !line.starts_with("txt.stale="))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let mut expected = session.clone();
+    expected.txt_sha256 = None;
+    expected.txt_stale = false;
+    assert_eq!(Session::decode(&super::sign(old_body)), Ok(expected));
+
+    let sha_line = format!("txt.sha256={sha}");
+    for replacement in [
+        format!("txt.sha256={}", "0".repeat(63)),
+        format!("txt.sha256={}", "0".repeat(65)),
+        format!("txt.sha256={}", "A".repeat(64)),
+        format!("txt.sha256={}", "g".repeat(64)),
+        "txt.sha256=".to_owned(),
+    ] {
+        let changed = body.replace(&sha_line, &replacement);
+        assert_ne!(changed, body);
+        assert_eq!(
+            Session::decode(&super::sign(changed)),
+            Err(SessionError::Damaged)
+        );
+    }
+    for (from, to) in [
+        ("txt.stale=true", "txt.stale=false"),
+        ("txt.stale=true", "txt.stale=maybe"),
+        ("txt.stale=true", "txt.stale="),
+    ] {
+        let changed = body.replace(from, to);
+        assert_ne!(changed, body);
+        let result = Session::decode(&super::sign(changed));
+        if to == "txt.stale=false" {
+            let mut expected = session.clone();
+            expected.txt_stale = false;
+            assert_eq!(result, Ok(expected));
+        } else {
+            assert_eq!(result, Err(SessionError::Damaged));
+        }
+    }
 }
 
 fn session_for_interrupted() -> Session {
@@ -1049,6 +1139,8 @@ fn cut_or_altered_session_bytes_never_give_a_wrong_session() {
         archived: true,
         threads: Some(NonZeroU32::new(2).unwrap()),
         unseen: true,
+        txt_sha256: Some("abcdef0123456789".repeat(4)),
+        txt_stale: true,
         last_viewed_row: Some(RowKey { region: 7, line: 3 }),
         last_top_row: Some(RowKey { region: 4, line: 2 }),
         status: SessionStatus::Done {
@@ -1109,6 +1201,8 @@ fn cut_or_altered_session_text_never_gives_a_wrong_session() {
         archived: false,
         threads: Some(NonZeroU32::new(5).unwrap()),
         unseen: false,
+        txt_sha256: None,
+        txt_stale: false,
         last_viewed_row: None,
         last_top_row: None,
         status: SessionStatus::Failed {

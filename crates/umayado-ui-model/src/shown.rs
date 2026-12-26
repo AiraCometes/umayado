@@ -2,8 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use umayado_core::{RATE, SamplePos};
+use umayado_core::{RATE, SamplePos, Span};
 
+use crate::edit::{EditedRow, RowId};
 use crate::projection::{DisplayRow, RowKey, RowSpeaker};
 
 /// How long an ended row stays lit, in samples.
@@ -52,9 +53,18 @@ impl SpeakerFilter {
 
 #[must_use]
 pub fn speakers_present(rows: &[DisplayRow]) -> Vec<usize> {
+    speakers_present_of(rows)
+}
+
+#[must_use]
+pub fn edited_speakers_present(rows: &[EditedRow]) -> Vec<usize> {
+    speakers_present_of(rows)
+}
+
+fn speakers_present_of<T: RowLike>(rows: &[T]) -> Vec<usize> {
     let mut speakers = BTreeSet::new();
     for row in rows {
-        match &row.speaker {
+        match row.speaker() {
             RowSpeaker::Single(number) => {
                 speakers.insert(*number);
             }
@@ -67,9 +77,18 @@ pub fn speakers_present(rows: &[DisplayRow]) -> Vec<usize> {
 
 #[must_use]
 pub fn shown_rows(rows: &[DisplayRow], filter: &SpeakerFilter) -> Vec<usize> {
+    shown_rows_of(rows, filter)
+}
+
+#[must_use]
+pub fn edited_shown_rows(rows: &[EditedRow], filter: &SpeakerFilter) -> Vec<usize> {
+    shown_rows_of(rows, filter)
+}
+
+fn shown_rows_of<T: RowLike>(rows: &[T], filter: &SpeakerFilter) -> Vec<usize> {
     rows.iter()
         .enumerate()
-        .filter(|(_, row)| filter.admits(&row.speaker))
+        .filter(|(_, row)| filter.admits(row.speaker()))
         .map(|(index, _)| index)
         .collect()
 }
@@ -81,21 +100,75 @@ pub fn shown_rows(rows: &[DisplayRow], filter: &SpeakerFilter) -> Vec<usize> {
 /// even when its span is empty.
 #[must_use]
 pub fn heard_row(rows: &[DisplayRow], at: SamplePos, pressed: Option<RowKey>) -> Option<usize> {
+    heard_row_of(rows, at, pressed)
+}
+
+#[must_use]
+pub fn edited_heard_row(
+    rows: &[EditedRow],
+    at: SamplePos,
+    pressed: Option<RowId>,
+) -> Option<usize> {
+    heard_row_of(rows, at, pressed)
+}
+
+trait RowLike {
+    type Id: Copy + Ord;
+
+    fn id(&self) -> Self::Id;
+    fn span(&self) -> Span;
+    fn speaker(&self) -> &RowSpeaker;
+}
+
+impl RowLike for DisplayRow {
+    type Id = RowKey;
+
+    fn id(&self) -> Self::Id {
+        self.id
+    }
+
+    fn span(&self) -> Span {
+        self.span
+    }
+
+    fn speaker(&self) -> &RowSpeaker {
+        &self.speaker
+    }
+}
+
+impl RowLike for EditedRow {
+    type Id = RowId;
+
+    fn id(&self) -> Self::Id {
+        self.id
+    }
+
+    fn span(&self) -> Span {
+        self.span
+    }
+
+    fn speaker(&self) -> &RowSpeaker {
+        &self.speaker
+    }
+}
+
+fn heard_row_of<T: RowLike>(rows: &[T], at: SamplePos, pressed: Option<T::Id>) -> Option<usize> {
     let mut containing: Option<usize> = None;
     let mut ended: Option<usize> = None;
     for (index, row) in rows.iter().enumerate() {
-        let span = row.span;
-        let contains = (span.start() <= at && at < span.end())
-            || (pressed == Some(row.id) && at == span.start());
+        let span = row.span();
+        let id = row.id();
+        let contains =
+            (span.start() <= at && at < span.end()) || (pressed == Some(id) && at == span.start());
         if contains {
             let better = containing.is_none_or(|best| {
                 let best = &rows[best];
-                let row_pressed = pressed == Some(row.id);
-                let best_pressed = pressed == Some(best.id);
-                span.start() > best.span.start()
-                    || (span.start() == best.span.start()
+                let row_pressed = pressed == Some(id);
+                let best_pressed = pressed == Some(best.id());
+                span.start() > best.span().start()
+                    || (span.start() == best.span().start()
                         && (row_pressed && !best_pressed
-                            || (row_pressed == best_pressed && row.id.cmp(&best.id).is_lt())))
+                            || (row_pressed == best_pressed && id.cmp(&best.id()).is_lt())))
             });
             if better {
                 containing = Some(index);
@@ -104,22 +177,22 @@ pub fn heard_row(rows: &[DisplayRow], at: SamplePos, pressed: Option<RowKey>) ->
         if span.end() <= at {
             let better = ended.is_none_or(|best| {
                 let best = &rows[best];
-                let row_pressed = pressed == Some(row.id);
-                let best_pressed = pressed == Some(best.id);
-                span.end() > best.span.end()
-                    || (span.end() == best.span.end()
-                        && (span.start() > best.span.start()
-                            || (span.start() == best.span.start()
+                let row_pressed = pressed == Some(id);
+                let best_pressed = pressed == Some(best.id());
+                span.end() > best.span().end()
+                    || (span.end() == best.span().end()
+                        && (span.start() > best.span().start()
+                            || (span.start() == best.span().start()
                                 && (row_pressed && !best_pressed
                                     || (row_pressed == best_pressed
-                                        && row.id.cmp(&best.id).is_lt())))))
+                                        && id.cmp(&best.id()).is_lt())))))
             });
             if better {
                 ended = Some(index);
             }
         }
     }
-    containing.or(ended.filter(|&index| at.since(rows[index].span.end()) < HEARD_HOLD))
+    containing.or(ended.filter(|&index| at.since(rows[index].span().end()) < HEARD_HOLD))
 }
 
 #[cfg(test)]
@@ -482,5 +555,50 @@ mod tests {
         assert_eq!(heard_row(&rows, SamplePos::new(32_000), pressed), Some(1));
         assert_eq!(heard_row(&rows, SamplePos::new(32_001), pressed), Some(0));
         assert_eq!(heard_row(&rows, SamplePos::new(32_000), None), Some(0));
+    }
+
+    fn edited_row(id: RowId, start: u64, end: u64, speaker: RowSpeaker) -> EditedRow {
+        EditedRow {
+            id,
+            ordinal_index: 0,
+            span: span_of(start, end),
+            speaker,
+            text: String::new(),
+            tokens: Vec::new(),
+            provisional: false,
+        }
+    }
+
+    #[test]
+    fn edited_rows_filter_present_and_hear_with_row_ids() {
+        let inserted = |value| RowId::Inserted(crate::edit::InsertedRowId::new(value));
+        let rows = vec![
+            edited_row(
+                RowId::Recognised(RowKey { region: 0, line: 0 }),
+                10,
+                30,
+                RowSpeaker::Single(2),
+            ),
+            edited_row(inserted(1), 20, 40, RowSpeaker::Overlap(vec![1, 2])),
+            edited_row(inserted(2), 30, 50, RowSpeaker::Unknown),
+        ];
+        assert_eq!(edited_speakers_present(&rows), vec![1, 2]);
+        let mut filter = SpeakerFilter::default();
+        filter.toggle(1);
+        assert_eq!(edited_shown_rows(&rows, &filter), vec![1]);
+        assert_eq!(edited_heard_row(&rows, SamplePos::new(25), None), Some(1));
+        assert_eq!(
+            edited_heard_row(&rows, SamplePos::new(20), Some(inserted(1))),
+            Some(1)
+        );
+        assert_eq!(
+            edited_heard_row(
+                &rows,
+                SamplePos::new(30),
+                Some(RowId::Recognised(RowKey { region: 0, line: 0 }))
+            ),
+            Some(2)
+        );
+        assert_eq!(edited_heard_row(&rows, SamplePos::new(0), None), None);
     }
 }

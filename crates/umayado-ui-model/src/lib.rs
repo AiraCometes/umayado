@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod edit;
 pub mod eta;
 pub mod jobs;
 pub mod layout;

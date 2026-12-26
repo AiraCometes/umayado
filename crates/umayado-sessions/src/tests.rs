@@ -1660,6 +1660,8 @@ fn session_from_bytes(bytes: &[u8]) -> Session {
         archived: byte(59) & 1 == 1,
         threads,
         unseen: byte(60) & 1 == 1,
+        txt_sha256: None,
+        txt_stale: false,
         last_viewed_row: (byte(61) & 1 == 0).then(|| RowKey {
             region: usize::from(byte(62)),
             line: usize::from(byte(63)),

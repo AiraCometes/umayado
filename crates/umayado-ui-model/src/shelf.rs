@@ -447,6 +447,7 @@ pub struct Row {
     pub recording_missing: bool,
     pub state: SessionState,
     pub end: RowEnd,
+    pub txt_stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -801,6 +802,7 @@ fn make_row(
         recording_missing: entry.recording_missing,
         state,
         end,
+        txt_stale: entry.session.txt_stale,
     }
 }
 

@@ -1,0 +1,970 @@
+//! Edits to a transcript, their history, and the transcript they produce.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::num::NonZeroUsize;
+
+use umayado_core::speakers::{Token, single_line};
+use umayado_core::{SamplePos, Span};
+
+use crate::projection::{RowKey, RowSpeaker, TranscriptProjection, said_until_in};
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InsertedRowId(u64);
+
+impl InsertedRowId {
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for InsertedRowId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowId {
+    Recognised(RowKey),
+    Inserted(InsertedRowId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpeakerId(NonZeroUsize);
+
+impl SpeakerId {
+    #[must_use]
+    pub fn new(value: usize) -> Option<Self> {
+        NonZeroUsize::new(value).map(Self)
+    }
+
+    #[must_use]
+    pub const fn value(self) -> usize {
+        self.0.get()
+    }
+
+    #[must_use]
+    pub fn default_name(self) -> String {
+        format!("話者{}", self.0)
+    }
+}
+
+impl fmt::Display for SpeakerId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SpeakerChoice {
+    Plain,
+    Single(SpeakerId),
+    Unknown,
+}
+
+impl From<SpeakerChoice> for RowSpeaker {
+    fn from(choice: SpeakerChoice) -> Self {
+        match choice {
+            SpeakerChoice::Plain => Self::Plain,
+            SpeakerChoice::Single(speaker) => Self::Single(speaker.value()),
+            SpeakerChoice::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditOp {
+    SetRowText {
+        row: RowId,
+        text: String,
+    },
+    SetRowSpeaker {
+        row: RowId,
+        speaker: SpeakerChoice,
+    },
+    RenameSpeaker {
+        speaker: SpeakerId,
+        name: Option<String>,
+    },
+    DeleteRow {
+        row: RowId,
+    },
+    InsertRow {
+        id: InsertedRowId,
+        after: Option<RowId>,
+        span: Span,
+        speaker: SpeakerChoice,
+        text: String,
+    },
+    CreateSpeakerForRow {
+        row: RowId,
+        speaker: SpeakerId,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditHistory {
+    ops: Vec<EditOp>,
+    cursor: usize,
+}
+
+impl EditHistory {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            ops: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn ops(&self) -> &[EditOp] {
+        &self.ops
+    }
+
+    #[must_use]
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    #[must_use]
+    pub fn active_ops(&self) -> &[EditOp] {
+        &self.ops[..self.cursor]
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub fn push(&mut self, op: EditOp) {
+        self.ops.truncate(self.cursor);
+        self.ops.push(op);
+        self.cursor = self.ops.len();
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.cursor > 0
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.cursor < self.ops.len()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor -= 1;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.cursor >= self.ops.len() {
+            return false;
+        }
+        self.cursor += 1;
+        true
+    }
+
+    #[must_use]
+    pub fn next_inserted_row_id(&self) -> InsertedRowId {
+        let highest = self
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                EditOp::InsertRow { id, .. } => Some(id.value()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        InsertedRowId::new(highest.saturating_add(1))
+    }
+
+    #[must_use]
+    pub fn max_speaker_id(&self) -> Option<SpeakerId> {
+        let mut highest: Option<usize> = None;
+        let mut consider = |speaker: SpeakerId| {
+            let value = speaker.value();
+            highest = Some(highest.map_or(value, |current| current.max(value)));
+        };
+        for op in &self.ops {
+            match op {
+                EditOp::SetRowSpeaker {
+                    speaker: SpeakerChoice::Single(speaker),
+                    ..
+                }
+                | EditOp::InsertRow {
+                    speaker: SpeakerChoice::Single(speaker),
+                    ..
+                } => consider(*speaker),
+                EditOp::RenameSpeaker { speaker, .. }
+                | EditOp::CreateSpeakerForRow { speaker, .. } => consider(*speaker),
+                _ => {}
+            }
+        }
+        highest.and_then(SpeakerId::new)
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        out.push_str("version=1\n");
+        out.push_str(&encode_cursor(self.cursor));
+        out.push('\n');
+        for op in &self.ops {
+            out.push_str(&encode_record(op));
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn decode_strict(text: &str) -> Result<Self, EditsDecodeError> {
+        let decoded = Self::decode_lenient(text)?;
+        if decoded.damaged_lines > 0 || decoded.cursor_damaged {
+            return Err(EditsDecodeError::Damaged);
+        }
+        Ok(decoded.history)
+    }
+
+    pub fn decode_lenient(text: &str) -> Result<EditsDecode, EditsDecodeError> {
+        if text.is_empty() {
+            return Ok(EditsDecode {
+                history: Self::new(),
+                damaged_lines: 0,
+                cursor_damaged: false,
+            });
+        }
+        let mut lines = text.lines().filter(|line| !line.is_empty());
+        let header = lines.next().ok_or(EditsDecodeError::Damaged)?;
+        if header != "version=1" {
+            if header.starts_with("version=") {
+                return Err(EditsDecodeError::UnsupportedVersion);
+            }
+            return Err(EditsDecodeError::Damaged);
+        }
+
+        let mut damaged_lines = 0_usize;
+        let mut cursor_damaged = false;
+        let mut cursor_value: Option<usize> = None;
+        let mut lines = lines.peekable();
+        let has_cursor_line = lines.peek().is_some_and(|line| line.starts_with("cursor="));
+        if has_cursor_line {
+            if let Some(line) = lines.next() {
+                match parse_cursor_line(line) {
+                    Some(value) => cursor_value = Some(value),
+                    None => cursor_damaged = true,
+                }
+            }
+        } else {
+            cursor_damaged = true;
+        }
+
+        let mut ops = Vec::new();
+        for line in lines {
+            match parse_record_line(line) {
+                Some(op) => ops.push(op),
+                None => damaged_lines += 1,
+            }
+        }
+
+        let mut cursor = match cursor_value {
+            Some(value) => value,
+            None => {
+                cursor_damaged = true;
+                ops.len()
+            }
+        };
+        if cursor > ops.len() {
+            cursor = ops.len();
+            cursor_damaged = true;
+        }
+        Ok(EditsDecode {
+            history: Self { ops, cursor },
+            damaged_lines,
+            cursor_damaged,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditsDecode {
+    pub history: EditHistory,
+    pub damaged_lines: usize,
+    pub cursor_damaged: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditsDecodeError {
+    UnsupportedVersion,
+    Damaged,
+}
+
+impl EditsDecodeError {
+    #[must_use]
+    pub const fn japanese(&self) -> &'static str {
+        match self {
+            Self::UnsupportedVersion => "編集履歴ファイルの形式に対応していません。",
+            Self::Damaged => "編集履歴ファイルの内容を読み取れません。",
+        }
+    }
+}
+
+impl fmt::Display for EditsDecodeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
+    }
+}
+
+impl std::error::Error for EditsDecodeError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeakerNameError {
+    Empty,
+}
+
+impl SpeakerNameError {
+    #[must_use]
+    pub const fn japanese(&self) -> &'static str {
+        match self {
+            Self::Empty => "話者名を入力してください。",
+        }
+    }
+}
+
+impl fmt::Display for SpeakerNameError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.japanese())
+    }
+}
+
+impl std::error::Error for SpeakerNameError {}
+
+pub fn validate_speaker_name(name: &str) -> Result<String, SpeakerNameError> {
+    let cleaned = single_line(name);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(SpeakerNameError::Empty);
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[must_use]
+pub fn sanitize_row_text(text: &str) -> String {
+    single_line(text)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditedRow {
+    pub id: RowId,
+    pub ordinal_index: usize,
+    pub span: Span,
+    pub speaker: RowSpeaker,
+    pub text: String,
+    pub tokens: Vec<Token>,
+    pub provisional: bool,
+}
+
+impl EditedRow {
+    #[must_use]
+    pub fn said_until(&self, at: SamplePos) -> usize {
+        said_until_in(&self.text, &self.tokens, at)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeakerInfo {
+    pub id: SpeakerId,
+    pub name: String,
+    pub row_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditedTranscript {
+    rows: Vec<EditedRow>,
+    speaker_names: BTreeMap<SpeakerId, String>,
+    known_speakers: Vec<SpeakerInfo>,
+    history_max_speaker: Option<SpeakerId>,
+}
+
+impl EditedTranscript {
+    #[must_use]
+    pub fn build(projection: &TranscriptProjection, history: &EditHistory) -> Self {
+        let mut rows: Vec<EditedRow> = projection
+            .rows()
+            .iter()
+            .map(|row| EditedRow {
+                id: RowId::Recognised(row.id),
+                ordinal_index: row.ordinal_index,
+                span: row.span,
+                speaker: row.speaker.clone(),
+                text: row.text.clone(),
+                tokens: row.tokens.clone(),
+                provisional: row.provisional,
+            })
+            .collect();
+        let mut speaker_names: BTreeMap<SpeakerId, String> = BTreeMap::new();
+
+        for op in history.active_ops() {
+            match op {
+                EditOp::SetRowText { row, text } => {
+                    if let Some(entry) = rows.iter_mut().find(|entry| entry.id == *row) {
+                        entry.text = sanitize_row_text(text);
+                        entry.tokens.clear();
+                    }
+                }
+                EditOp::SetRowSpeaker { row, speaker } => {
+                    if let Some(entry) = rows.iter_mut().find(|entry| entry.id == *row) {
+                        entry.speaker = (*speaker).into();
+                        entry.provisional = false;
+                    }
+                }
+                EditOp::RenameSpeaker { speaker, name } => match name {
+                    Some(name) => {
+                        speaker_names.insert(*speaker, single_line(name).trim().to_owned());
+                    }
+                    None => {
+                        speaker_names.remove(speaker);
+                    }
+                },
+                EditOp::DeleteRow { row } => {
+                    rows.retain(|entry| entry.id != *row);
+                }
+                EditOp::InsertRow {
+                    id,
+                    after,
+                    span,
+                    speaker,
+                    text,
+                } => {
+                    let row_id = RowId::Inserted(*id);
+                    let inserted = EditedRow {
+                        id: row_id,
+                        ordinal_index: 0,
+                        span: *span,
+                        speaker: (*speaker).into(),
+                        text: sanitize_row_text(text),
+                        tokens: Vec::new(),
+                        provisional: false,
+                    };
+                    if let Some(existing) = rows.iter_mut().find(|entry| entry.id == row_id) {
+                        *existing = inserted;
+                    } else {
+                        let position = match after {
+                            None => 0,
+                            Some(after) => match rows.iter().position(|entry| entry.id == *after) {
+                                Some(index) => index + 1,
+                                None => rows.len(),
+                            },
+                        };
+                        rows.insert(position, inserted);
+                    }
+                }
+                EditOp::CreateSpeakerForRow { row, speaker, name } => {
+                    speaker_names.insert(*speaker, single_line(name).trim().to_owned());
+                    if let Some(entry) = rows.iter_mut().find(|entry| entry.id == *row) {
+                        entry.speaker = RowSpeaker::Single(speaker.value());
+                        entry.provisional = false;
+                    }
+                }
+            }
+        }
+        for (index, row) in rows.iter_mut().enumerate() {
+            row.ordinal_index = index;
+        }
+
+        let mut known: BTreeSet<SpeakerId> = BTreeSet::new();
+        for row in &rows {
+            add_speaker_ids(&row.speaker, &mut known);
+        }
+        for row in projection.rows() {
+            add_speaker_ids(&row.speaker, &mut known);
+        }
+        known.extend(speaker_names.keys().copied());
+        let known_speakers = known
+            .into_iter()
+            .map(|id| {
+                let name = speaker_names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| id.default_name());
+                let row_count = rows
+                    .iter()
+                    .filter(|row| row_has_speaker(&row.speaker, id))
+                    .count();
+                SpeakerInfo {
+                    id,
+                    name,
+                    row_count,
+                }
+            })
+            .collect();
+
+        Self {
+            rows,
+            speaker_names,
+            known_speakers,
+            history_max_speaker: history.max_speaker_id(),
+        }
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> &[EditedRow] {
+        &self.rows
+    }
+
+    #[must_use]
+    pub fn row(&self, id: RowId) -> Option<&EditedRow> {
+        self.rows.iter().find(|row| row.id == id)
+    }
+
+    #[must_use]
+    pub fn speaker_name(&self, id: SpeakerId) -> String {
+        self.speaker_names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| id.default_name())
+    }
+
+    #[must_use]
+    pub fn format_speaker(&self, speaker: &RowSpeaker) -> String {
+        match speaker {
+            RowSpeaker::Plain => String::new(),
+            RowSpeaker::Pending => "判定中".to_owned(),
+            RowSpeaker::Unknown => "不明".to_owned(),
+            RowSpeaker::Single(number) => self.number_name(*number),
+            RowSpeaker::Overlap(numbers) => {
+                let names: Vec<String> = numbers
+                    .iter()
+                    .map(|number| self.number_name(*number))
+                    .collect();
+                format!("重複: {}", names.join(", "))
+            }
+        }
+    }
+
+    fn number_name(&self, number: usize) -> String {
+        match SpeakerId::new(number) {
+            Some(id) => self.speaker_name(id),
+            None => format!("話者{number}"),
+        }
+    }
+
+    #[must_use]
+    pub fn known_speakers(&self) -> &[SpeakerInfo] {
+        &self.known_speakers
+    }
+
+    #[must_use]
+    pub fn next_speaker_id(&self) -> SpeakerId {
+        let known_max = self
+            .known_speakers
+            .iter()
+            .map(|info| info.id.value())
+            .max()
+            .unwrap_or(0);
+        let history_max = self.history_max_speaker.map_or(0, SpeakerId::value);
+        let next = known_max.max(history_max).saturating_add(1);
+        match SpeakerId::new(next) {
+            Some(id) => id,
+            None => SpeakerId(NonZeroUsize::MIN),
+        }
+    }
+
+    #[must_use]
+    pub fn render_txt(&self) -> String {
+        let mut txt = String::new();
+        for row in &self.rows {
+            if !matches!(&row.speaker, RowSpeaker::Plain) {
+                txt.push('[');
+                txt.push_str(&self.format_speaker(&row.speaker));
+                txt.push_str("] ");
+            }
+            txt.push_str(&row.text);
+            txt.push('\n');
+        }
+        txt
+    }
+
+    #[must_use]
+    pub fn has_active_edits(&self, history: &EditHistory) -> bool {
+        !history.active_ops().is_empty()
+    }
+}
+
+fn add_speaker_ids(speaker: &RowSpeaker, ids: &mut BTreeSet<SpeakerId>) {
+    match speaker {
+        RowSpeaker::Single(number) => {
+            if let Some(id) = SpeakerId::new(*number) {
+                ids.insert(id);
+            }
+        }
+        RowSpeaker::Overlap(numbers) => {
+            for number in numbers {
+                if let Some(id) = SpeakerId::new(*number) {
+                    ids.insert(id);
+                }
+            }
+        }
+        RowSpeaker::Plain | RowSpeaker::Unknown | RowSpeaker::Pending => {}
+    }
+}
+
+fn row_has_speaker(speaker: &RowSpeaker, id: SpeakerId) -> bool {
+    match speaker {
+        RowSpeaker::Single(number) => *number == id.value(),
+        RowSpeaker::Overlap(numbers) => numbers.iter().any(|number| *number == id.value()),
+        RowSpeaker::Plain | RowSpeaker::Unknown | RowSpeaker::Pending => false,
+    }
+}
+
+fn encode_cursor(cursor: usize) -> String {
+    let body = format!("cursor={cursor}");
+    let checksum = checksum_hex(&body);
+    format!("{body}|crc={checksum}")
+}
+
+fn parse_cursor_line(line: &str) -> Option<usize> {
+    let (body, checksum) = line.rsplit_once("|crc=")?;
+    if checksum.len() != 32 || checksum_hex(body) != checksum {
+        return None;
+    }
+    parse_usize(body.strip_prefix("cursor=")?)
+}
+
+fn encode_record(op: &EditOp) -> String {
+    let (kind, fields): (&str, Vec<String>) = match op {
+        EditOp::SetRowText { row, text } => ("set_text", vec![row_id_text(*row), text.clone()]),
+        EditOp::SetRowSpeaker { row, speaker } => (
+            "set_speaker",
+            vec![row_id_text(*row), speaker_choice_text(*speaker)],
+        ),
+        EditOp::RenameSpeaker { speaker, name } => {
+            let (present, name) = match name {
+                Some(name) => ("some", name.clone()),
+                None => ("none", String::new()),
+            };
+            (
+                "rename_speaker",
+                vec![speaker.value().to_string(), present.to_owned(), name],
+            )
+        }
+        EditOp::DeleteRow { row } => ("delete_row", vec![row_id_text(*row)]),
+        EditOp::InsertRow {
+            id,
+            after,
+            span,
+            speaker,
+            text,
+        } => (
+            "insert_row",
+            vec![
+                id.value().to_string(),
+                after.map_or_else(
+                    || "none".to_owned(),
+                    |row| format!("row:{}", row_id_text(row)),
+                ),
+                span.start().index().to_string(),
+                span.end().index().to_string(),
+                speaker_choice_text(*speaker),
+                text.clone(),
+            ],
+        ),
+        EditOp::CreateSpeakerForRow { row, speaker, name } => (
+            "create_speaker",
+            vec![row_id_text(*row), speaker.value().to_string(), name.clone()],
+        ),
+    };
+    let mut body = String::from("op|");
+    body.push_str(kind);
+    for field in &fields {
+        body.push('|');
+        body.push_str(&escape_field(field));
+    }
+    let checksum = checksum_hex(&body);
+    format!("{body}|crc={checksum}")
+}
+
+fn parse_record_line(line: &str) -> Option<EditOp> {
+    let (body, checksum) = line.rsplit_once("|crc=")?;
+    if checksum.len() != 32 || checksum_hex(body) != checksum {
+        return None;
+    }
+    let mut parts = body.split('|');
+    if parts.next()? != "op" {
+        return None;
+    }
+    let kind = parts.next()?;
+    let mut fields = Vec::new();
+    for raw in parts {
+        fields.push(unescape_field(raw).ok()?);
+    }
+    let fields = fields.as_slice();
+    match kind {
+        "set_text" => {
+            let [row, text] = fields else {
+                return None;
+            };
+            Some(EditOp::SetRowText {
+                row: parse_row_id(row)?,
+                text: text.clone(),
+            })
+        }
+        "set_speaker" => {
+            let [row, speaker] = fields else {
+                return None;
+            };
+            Some(EditOp::SetRowSpeaker {
+                row: parse_row_id(row)?,
+                speaker: parse_speaker_choice(speaker)?,
+            })
+        }
+        "rename_speaker" => {
+            let [speaker, present, name] = fields else {
+                return None;
+            };
+            let speaker = parse_speaker_id(speaker)?;
+            let name = match present.as_str() {
+                "some" => Some(name.clone()),
+                "none" if name.is_empty() => None,
+                _ => return None,
+            };
+            Some(EditOp::RenameSpeaker { speaker, name })
+        }
+        "delete_row" => {
+            let [row] = fields else {
+                return None;
+            };
+            Some(EditOp::DeleteRow {
+                row: parse_row_id(row)?,
+            })
+        }
+        "insert_row" => {
+            let [id, after, start, end, speaker, text] = fields else {
+                return None;
+            };
+            let id = InsertedRowId::new(parse_u64(id)?);
+            let after = if after == "none" {
+                None
+            } else {
+                Some(parse_row_id(after.strip_prefix("row:")?)?)
+            };
+            let start = SamplePos::new(parse_u64(start)?);
+            let end = SamplePos::new(parse_u64(end)?);
+            Some(EditOp::InsertRow {
+                id,
+                after,
+                span: Span::new(start, end)?,
+                speaker: parse_speaker_choice(speaker)?,
+                text: text.clone(),
+            })
+        }
+        "create_speaker" => {
+            let [row, speaker, name] = fields else {
+                return None;
+            };
+            Some(EditOp::CreateSpeakerForRow {
+                row: parse_row_id(row)?,
+                speaker: parse_speaker_id(speaker)?,
+                name: name.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn row_id_text(row: RowId) -> String {
+    match row {
+        RowId::Recognised(key) => format!("r:{}:{}", key.region, key.line),
+        RowId::Inserted(id) => format!("i:{}", id.value()),
+    }
+}
+
+fn parse_row_id(text: &str) -> Option<RowId> {
+    if let Some(rest) = text.strip_prefix("r:") {
+        let (region, line) = rest.split_once(':')?;
+        return Some(RowId::Recognised(RowKey {
+            region: parse_usize(region)?,
+            line: parse_usize(line)?,
+        }));
+    }
+    if let Some(rest) = text.strip_prefix("i:") {
+        return Some(RowId::Inserted(InsertedRowId::new(parse_u64(rest)?)));
+    }
+    None
+}
+
+fn speaker_choice_text(choice: SpeakerChoice) -> String {
+    match choice {
+        SpeakerChoice::Plain => "plain".to_owned(),
+        SpeakerChoice::Single(speaker) => format!("single:{}", speaker.value()),
+        SpeakerChoice::Unknown => "unknown".to_owned(),
+    }
+}
+
+fn parse_speaker_choice(text: &str) -> Option<SpeakerChoice> {
+    match text {
+        "plain" => Some(SpeakerChoice::Plain),
+        "unknown" => Some(SpeakerChoice::Unknown),
+        other => Some(SpeakerChoice::Single(parse_speaker_id(
+            other.strip_prefix("single:")?,
+        )?)),
+    }
+}
+
+fn parse_speaker_id(text: &str) -> Option<SpeakerId> {
+    SpeakerId::new(parse_usize(text)?)
+}
+
+fn escape_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '%' || ch == '|' || ch.is_control() {
+            let mut buffer = [0_u8; 4];
+            for byte in ch.encode_utf8(&mut buffer).as_bytes() {
+                out.push('%');
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 0x0f)] as char);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unescape_field(value: &str) -> Result<String, ()> {
+    let mut bytes = value.as_bytes().iter().copied();
+    let mut out = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = bytes.next().and_then(hex_value).ok_or(())?;
+            let low = bytes.next().and_then(hex_value).ok_or(())?;
+            out.push((high << 4) + low);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn checksum_hex(body: &str) -> String {
+    let mut low: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut high: u64 = 0x8422_2325_cbf2_9ce4;
+    for byte in body.bytes() {
+        low ^= u64::from(byte);
+        low = low.wrapping_mul(0x0000_0100_0000_01b3);
+        high ^= u64::from(byte).rotate_left(1);
+        high = high.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut out = String::with_capacity(32);
+    for value in [low, high] {
+        for shift in (0..16).rev() {
+            out.push(HEX[((value >> (shift * 4)) & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn parse_u64(text: &str) -> Option<u64> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_usize(text: &str) -> Option<usize> {
+    let value = parse_u64(text)?;
+    usize::try_from(value).ok()
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_op() -> EditOp {
+        EditOp::DeleteRow {
+            row: RowId::Inserted(InsertedRowId::new(kani::any())),
+        }
+    }
+
+    #[kani::proof]
+    fn history_cursor_never_exceeds_len() {
+        let mut history = EditHistory::new();
+        history.push(any_op());
+        if kani::any() {
+            history.push(any_op());
+        }
+        if kani::any() {
+            let _ = history.undo();
+        }
+        if kani::any() {
+            let _ = history.redo();
+        }
+        if kani::any() {
+            history.push(any_op());
+        }
+        assert!(history.cursor() <= history.ops().len());
+        assert_eq!(history.active_ops().len(), history.cursor());
+    }
+
+    #[kani::proof]
+    fn undo_then_redo_restores_cursor() {
+        let mut history = EditHistory::new();
+        history.push(any_op());
+        if kani::any() {
+            history.push(any_op());
+        }
+        if kani::any() {
+            let _ = history.undo();
+        }
+        if history.can_undo() {
+            let before = history.cursor();
+            assert!(history.undo());
+            assert_eq!(history.cursor(), before - 1);
+            assert!(history.redo());
+            assert_eq!(history.cursor(), before);
+        }
+    }
+
+    #[kani::proof]
+    fn push_truncates_undone_tail_and_sets_cursor_to_len() {
+        let mut history = EditHistory::new();
+        history.push(any_op());
+        if kani::any() {
+            history.push(any_op());
+        }
+        if kani::any() {
+            let _ = history.undo();
+        }
+        let active = history.cursor();
+        history.push(any_op());
+        assert_eq!(history.ops().len(), active + 1);
+        assert_eq!(history.cursor(), history.ops().len());
+    }
+}
+
+#[cfg(test)]
+#[path = "edit_tests.rs"]
+mod tests;
