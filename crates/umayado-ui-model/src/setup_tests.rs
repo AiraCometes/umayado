@@ -590,6 +590,42 @@ proptest! {
         );
     }
 
+    #[test]
+    fn free_session_name_is_free_and_reuses_the_lowest_gap(
+        base in proptest::collection::vec(proptest::char::range('a', 'z'), 1..12)
+            .prop_map(|chars| chars.into_iter().collect::<String>()),
+        suffix in proptest::option::of(2_u64..=7),
+        wanted_taken in any::<bool>(),
+        blocked in proptest::collection::vec(2_u64..=7, 0..6),
+    ) {
+        let wanted = match suffix {
+            Some(number) => format!("{base} ({number})"),
+            None => base.clone(),
+        };
+        let mut taken = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        if wanted_taken {
+            taken.insert(wanted.clone());
+            used.extend(blocked.iter().copied());
+            if let Some(number) = suffix {
+                used.insert(number);
+            }
+            for number in &blocked {
+                taken.insert(format!("{base} ({number})"));
+            }
+        }
+        let result = free_session_name(&wanted, |name| taken.contains(name));
+        prop_assert!(!taken.contains(&result));
+        if !wanted_taken {
+            prop_assert_eq!(result, wanted);
+        } else {
+            let mut number = 2_u64;
+            while used.contains(&number) {
+                number += 1;
+            }
+            prop_assert_eq!(result, format!("{base} ({number})"));
+        }
+    }
 }
 
 #[test]

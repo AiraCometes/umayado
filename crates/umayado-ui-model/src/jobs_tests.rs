@@ -225,6 +225,9 @@ impl World {
 
 fn check_step(before: &World, act: &Act, after: &World, effects: &[Effect]) {
     let (old, new) = (&before.jobs, &after.jobs);
+    if !matches!(act, Act::Limit(_)) {
+        assert_eq!(new.limit, old.limit, "{act:?} changed the limit");
+    }
     let limit = new.limit.get();
     let spawned = effects
         .iter()
@@ -986,4 +989,48 @@ proptest! {
         }
     }
 
+    #[test]
+    fn a_finished_failed_or_paused_job_starts_the_next_waiting_one(
+        waiting in session_list().prop_filter("at least two waiting", |order| order.len() >= 2),
+        says in prop_oneof![Just(Says::Paused), Just(Says::Refused), Just(Says::Finished)],
+    ) {
+        let mut jobs = Jobs::reopened(Limit::new(1).unwrap(), waiting.clone());
+        let started = jobs.release();
+        let spawned_first = started
+            .iter()
+            .any(|effect| matches!(effect, Effect::Spawn { session, .. } if *session == waiting[0]));
+        prop_assert!(spawned_first);
+        let first = waiting[0].clone();
+        let second = waiting[1].clone();
+        let id = jobs.running()[0].id;
+        let (event, outcome) = match says {
+            Says::Paused => (WorkerEvent::Paused, Outcome::Paused),
+            Says::Refused => (
+                WorkerEvent::Refused("理由".to_owned()),
+                Outcome::Failed(Failure::Refused("理由".to_owned())),
+            ),
+            Says::Finished => (WorkerEvent::Finished(summary()), Outcome::Done(summary())),
+            Says::Cancelled => (
+                WorkerEvent::Cancelled,
+                Outcome::Failed(Failure::Crashed { code: Some(0) }),
+            ),
+        };
+        jobs.hear(id, &event);
+        let effects = jobs.exited(id, Some(0));
+        let saved_first = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::SaveEnd { session, outcome: saved }
+                    if *session == first && *saved == outcome
+            )
+        });
+        prop_assert!(saved_first);
+        let spawned_second = effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Spawn { session, .. } if *session == second));
+        prop_assert!(spawned_second);
+        prop_assert_eq!(jobs.running().len(), 1);
+        prop_assert_eq!(&jobs.running()[0].session, &second);
+        prop_assert_eq!(jobs.waiting(), &waiting[2..]);
+    }
 }

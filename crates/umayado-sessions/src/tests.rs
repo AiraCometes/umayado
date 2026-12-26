@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
 use tempfile::TempDir;
 use umayado_core::SamplePos;
 use umayado_ui_model::jobs::Failure;
@@ -1095,7 +1096,7 @@ fn child_field(side: &str) {
             library
                 .update(&id, |session| {
                     session.length = Some(SamplePos::new(step));
-                    session.archived = step % 2 == 0;
+                    session.archived = step & 1 == 0;
                 })
                 .expect("field b");
         }
@@ -1578,6 +1579,211 @@ fn a_library_written_by_the_shipped_app_lists_and_opens_the_same_sessions() {
         );
     }
     assert_eq!(library.queue(), QueueRead::Missing);
+}
+
+fn storage_config() -> proptest::test_runner::Config {
+    proptest::test_runner::Config {
+        cases: 32,
+        failure_persistence: None,
+        ..Default::default()
+    }
+}
+
+fn session_from_bytes(bytes: &[u8]) -> Session {
+    let byte = |index: usize| bytes.get(index).copied().unwrap_or(0);
+    let number = |start: usize| -> u64 {
+        (0..8).fold(0_u64, |value, offset| {
+            (value << 8) | u64::from(byte(start + offset))
+        })
+    };
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    let special = format!("\n\r\t\\\"'=`%😀{text}");
+    let model = |flag: u8, path: &str| {
+        if flag & 1 == 0 {
+            ModelChoice::File(JobPath::from(path.to_owned()))
+        } else {
+            ModelChoice::Managed {
+                folder: JobPath::from(format!("{path}/folder")),
+                selector: format!("sel-{text}"),
+            }
+        }
+    };
+    let failure = if byte(1) & 1 == 0 {
+        Failure::Refused(special.clone())
+    } else {
+        Failure::Crashed {
+            code: (byte(2) & 1 == 0).then(|| i32::from(byte(3)) - 128),
+        }
+    };
+    let status = match byte(0) % 3 {
+        0 => SessionStatus::Interrupted {
+            reached: SamplePos::new(number(4)),
+            settled: SamplePos::new(number(12)),
+        },
+        1 => SessionStatus::Failed {
+            failure,
+            reached: SamplePos::new(number(4)),
+            settled: SamplePos::new(number(12)),
+        },
+        _ => SessionStatus::Done {
+            lines: number(4),
+            length: SamplePos::new(number(12)),
+            skipped: (byte(7) & 1 == 1).then(|| SkippedAudio {
+                count: number(8),
+                first_at: SamplePos::new(number(16)),
+            }),
+        },
+    };
+    let threads = if byte(31) & 1 == 0 {
+        std::num::NonZeroU32::new(u32::from(byte(32)) + 1)
+    } else {
+        None
+    };
+    Session {
+        name: special.clone(),
+        recording: format!("/missing/{text}"),
+        output: format!("/missing/{text}"),
+        models: ModelSelection {
+            asr: model(byte(24), "/m/asr"),
+            vad: model(byte(25), "/m/vad"),
+            diarization: (byte(26) & 1 == 0).then(|| model(byte(27), "/m/diar")),
+        },
+        model_ids: RunModels {
+            asr: special.clone(),
+            vad: text.clone(),
+            diarization: (byte(28) & 1 == 1).then(|| special.clone()),
+        },
+        created: number(33),
+        edited: number(41),
+        length: (byte(49) & 1 == 0).then(|| SamplePos::new(number(50))),
+        label: LabelId::new(1 + u64::from(byte(58) % 3)),
+        archived: byte(59) & 1 == 1,
+        threads,
+        unseen: byte(60) & 1 == 1,
+        last_viewed_row: (byte(61) & 1 == 0).then(|| RowKey {
+            region: usize::from(byte(62)),
+            line: usize::from(byte(63)),
+        }),
+        last_top_row: (byte(7) & 1 == 1).then(|| RowKey {
+            region: usize::from(byte(5)),
+            line: usize::from(byte(6)),
+        }),
+        status,
+    }
+}
+
+proptest! {
+    #![proptest_config(storage_config())]
+
+    #[test]
+    fn any_saved_session_loads_back_unchanged(
+        first_bytes in proptest::collection::vec(any::<u8>(), 0..64),
+        second_bytes in proptest::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let first = session_from_bytes(&first_bytes);
+        let second = session_from_bytes(&second_bytes);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let library = Library::open(&temp.path().join("data")).expect("open library");
+        let created = library.create(first.clone()).expect("create session");
+        prop_assert_eq!(library.load(&created).expect("load created"), first);
+        let updated = library
+            .update(&created, |session| *session = second.clone())
+            .expect("update session");
+        prop_assert_eq!(&updated, &second);
+        prop_assert_eq!(&library.load(&created).expect("load updated"), &second);
+        let listing = library.list().expect("list sessions");
+        prop_assert_eq!(listing.sessions.len(), 1);
+        prop_assert!(listing.unreadable.is_empty());
+        prop_assert_eq!(&listing.sessions[0].session, &second);
+        prop_assert_eq!(&listing.sessions[0].id, &created);
+    }
+
+    #[test]
+    fn any_bytes_in_the_queue_never_lose_a_session_and_keep_damage(
+        bytes in proptest::collection::vec(any::<u8>(), 0..96),
+    ) {
+        let (_temp, library) = open_temp();
+        let one = library
+            .create(sample_session("one", LabelId::new(1)))
+            .expect("create one");
+        let two = library
+            .create(sample_session("two", LabelId::new(2)))
+            .expect("create two");
+        let before = library.list().expect("list before");
+        let queue_path = library.root().join("queue");
+        fs::write(&queue_path, &bytes).expect("write queue bytes");
+        let read = library.queue();
+        if read == QueueRead::Unreadable {
+            let kept = damaged_queue_files(library.root());
+            prop_assert_eq!(kept.len(), 1);
+            let kept_bytes = fs::read(&kept[0]).expect("kept damaged queue");
+            prop_assert_eq!(kept_bytes.as_slice(), bytes.as_slice());
+            prop_assert!(!queue_path.exists());
+            prop_assert_eq!(library.queue(), QueueRead::Missing);
+        } else {
+            prop_assert!(matches!(read, QueueRead::Order(_)));
+            prop_assert!(damaged_queue_files(library.root()).is_empty());
+        }
+        prop_assert_eq!(library.list().expect("list after"), before);
+        prop_assert_eq!(library.load(&one).expect("load one").name, "one");
+        prop_assert_eq!(library.load(&two).expect("load two").name, "two");
+    }
+
+    #[test]
+    fn any_cut_or_changed_queue_file_is_kept_and_loses_no_session(
+        picks in proptest::collection::vec(0_u8..4, 1..=4),
+        cut_seed in any::<usize>(),
+        flip_seed in any::<usize>(),
+        xor in 1_u8..=255,
+        cut_file in any::<bool>(),
+    ) {
+        let (_temp, library) = open_temp();
+        let ids: Vec<SessionId> = (0..4_u8)
+            .map(|index| {
+                library
+                    .create(sample_session(&format!("saved-{index}"), LabelId::new(1)))
+                    .expect("create session")
+            })
+            .collect();
+        let mut order: Vec<SessionId> = Vec::new();
+        for pick in picks {
+            let id = ids[usize::from(pick % 4)].clone();
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        library.save_queue(&order).expect("save queue");
+        let before = library.list().expect("list before");
+        let queue_path = library.root().join("queue");
+        let original = fs::read(&queue_path).expect("saved queue bytes");
+        let damaged = if cut_file {
+            original[..cut_seed % original.len()].to_vec()
+        } else {
+            let mut changed = original.clone();
+            let at = flip_seed % changed.len();
+            changed[at] ^= xor;
+            changed
+        };
+        fs::write(&queue_path, &damaged).expect("damage queue");
+        match library.queue() {
+            QueueRead::Order(read) => {
+                prop_assert_eq!(read, order);
+                prop_assert!(damaged_queue_files(library.root()).is_empty());
+            }
+            QueueRead::Unreadable => {
+                let kept = damaged_queue_files(library.root());
+                prop_assert_eq!(kept.len(), 1);
+                prop_assert_eq!(fs::read(&kept[0]).expect("kept damaged queue"), damaged);
+                prop_assert!(!queue_path.exists());
+                prop_assert_eq!(library.queue(), QueueRead::Missing);
+            }
+            QueueRead::Missing => prop_assert!(false, "queue disappeared"),
+        }
+        prop_assert_eq!(library.list().expect("list after"), before);
+        for id in &ids {
+            prop_assert!(library.load(id).is_ok());
+        }
+    }
 }
 
 #[test]
