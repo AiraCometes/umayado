@@ -988,9 +988,17 @@ mod proofs {
         }
     }
 
+    fn bounded_history() -> EditHistory {
+        EditHistory {
+            ops: Vec::with_capacity(3),
+            cursor: 0,
+        }
+    }
+
     #[kani::proof]
+    #[kani::unwind(6)]
     fn history_cursor_never_exceeds_len() {
-        let mut history = EditHistory::new();
+        let mut history = bounded_history();
         history.push(any_op());
         if kani::any() {
             history.push(any_op());
@@ -1009,8 +1017,9 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(6)]
     fn undo_then_redo_restores_cursor() {
-        let mut history = EditHistory::new();
+        let mut history = bounded_history();
         history.push(any_op());
         if kani::any() {
             history.push(any_op());
@@ -1028,8 +1037,9 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(6)]
     fn push_truncates_undone_tail_and_sets_cursor_to_len() {
-        let mut history = EditHistory::new();
+        let mut history = bounded_history();
         history.push(any_op());
         if kani::any() {
             history.push(any_op());
