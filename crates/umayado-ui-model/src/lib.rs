@@ -16,6 +16,7 @@ pub mod session;
 pub mod settings;
 pub mod setup;
 pub mod shelf;
+pub mod shortcuts;
 pub mod shown;
 pub mod theme;
 

@@ -2,6 +2,9 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::layout::ViewPreset;
+use crate::shortcuts::{
+    EditPlaybackAction, EditPlaybackKeys, EditShortcut, ShortcutKey, validate_edit_shortcut,
+};
 use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
 
 fn installed(asr: &[&str], vad: &[&str], diarizer: &[&str]) -> InstalledModels {
@@ -35,6 +38,24 @@ fn clean_text() -> impl Strategy<Value = String> {
     )
 }
 
+const EDIT_KEY_TOKENS: &[&str] = &[
+    "alt+p",
+    "alt+up",
+    "alt+left",
+    "alt+right",
+    "ctrl+p",
+    "shift+enter",
+    "f5",
+    "ctrl+alt+p",
+    "shift+f1",
+    "ctrl+shift+enter",
+];
+
+fn edit_keys() -> impl Strategy<Value = EditPlaybackKeys> {
+    proptest::array::uniform4(proptest::sample::select(EDIT_KEY_TOKENS.to_vec()))
+        .prop_map(|slots| EditPlaybackKeys::decode_fields(slots.map(Some)))
+}
+
 fn settings() -> impl Strategy<Value = Settings> {
     let sidebar =
         (
@@ -62,7 +83,7 @@ fn settings() -> impl Strategy<Value = Settings> {
         proptest::sample::select([JkDirection::JUpKDown, JkDirection::JDownKUp].to_vec()),
         font,
         proptest::option::of(clean_text()),
-        sidebar,
+        (sidebar, edit_keys()),
     )
         .prop_map(
             |(
@@ -77,7 +98,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                 jk_direction,
                 font,
                 models_folder,
-                sidebar,
+                (sidebar, edit_keys),
             )| {
                 Settings {
                     job: JobSettings {
@@ -95,6 +116,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                     jk_direction,
                     models_folder,
                     sidebar,
+                    edit_keys,
                 }
             },
         )
@@ -307,6 +329,7 @@ fn empty_values_are_not_written_and_read_as_missing() {
         jk_direction: JkDirection::default(),
         models_folder: Some(String::new()),
         sidebar: SidebarSettings::default(),
+        edit_keys: EditPlaybackKeys::default(),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("asr="));
@@ -374,6 +397,7 @@ fn values_with_a_line_break_are_not_written() {
         jk_direction: JkDirection::default(),
         models_folder: Some("folder\nbreak".to_owned()),
         sidebar: SidebarSettings::default(),
+        edit_keys: EditPlaybackKeys::default(),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("break"));
@@ -408,6 +432,7 @@ fn a_diarizer_survives_an_off_and_on_round_trip() {
         jk_direction: JkDirection::default(),
         models_folder: None,
         sidebar: SidebarSettings::default(),
+        edit_keys: EditPlaybackKeys::default(),
     };
     let encoded = settings.encode();
     assert!(encoded.contains("diarize=false\n"));
@@ -528,6 +553,68 @@ fn sidebar_width_and_folded_round_trip_and_bad_values_give_defaults() {
     }
 }
 
+#[test]
+fn edit_keys_round_trip_and_bad_values_are_normalized() {
+    let settings = Settings {
+        edit_keys: EditPlaybackKeys::default()
+            .set(
+                EditPlaybackAction::Toggle,
+                EditShortcut::ctrl(ShortcutKey::Letter('P')),
+            )
+            .unwrap()
+            .set(
+                EditPlaybackAction::PlayRowStart,
+                EditShortcut::shift(ShortcutKey::Enter),
+            )
+            .unwrap(),
+        ..Settings::default()
+    };
+    let encoded = settings.encode();
+    assert!(encoded.contains("edit_key_toggle=ctrl+p\n"));
+    assert!(encoded.contains("edit_key_play_row_start=shift+enter\n"));
+    assert!(encoded.contains("edit_key_skip_back=alt+left\n"));
+    assert!(encoded.contains("edit_key_skip_forward=alt+right\n"));
+    assert_eq!(Settings::decode(&encoded), settings);
+    assert_eq!(
+        Settings::decode("edit_key_play_row_start=shift+enter\n").edit_keys,
+        EditPlaybackKeys::default()
+            .set(
+                EditPlaybackAction::PlayRowStart,
+                EditShortcut::shift(ShortcutKey::Enter)
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        Settings::decode(
+            "edit_key_toggle=p\nedit_key_play_row_start=ctrl+a\n\
+             edit_key_skip_back=alt+left\nedit_key_skip_forward=alt+right\n"
+        )
+        .edit_keys,
+        EditPlaybackKeys::default()
+    );
+    assert_eq!(
+        Settings::decode(
+            "edit_key_toggle=alt+p\nedit_key_play_row_start=alt+p\n\
+             edit_key_skip_back=alt+left\nedit_key_skip_forward=alt+right\n"
+        )
+        .edit_keys,
+        EditPlaybackKeys::default()
+    );
+    for text in [
+        "edit_key_toggle=\n",
+        "edit_key_toggle=ctrl+\n",
+        "edit_key_toggle=ctrl+ctrl+p\n",
+        "edit_key_toggle=shift+ctrl+p\n",
+        "edit_key_play_row_start=f13\n",
+    ] {
+        assert_eq!(
+            Settings::decode(text).edit_keys,
+            EditPlaybackKeys::default(),
+            "{text:?}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(crate::test_config())]
 
@@ -562,6 +649,15 @@ proptest! {
         prop_assert!(decoded.view.font.line_height_percent() <= FontConfig::MAX_LINE_HEIGHT_PERCENT);
         let one = installed(&["a"], &["v"], &["d"]);
         prop_assert!(matches!(decoded.job.settle(&one), ModelPlan::Ready(_)));
+        let keys = EditPlaybackAction::ALL.map(|action| decoded.edit_keys.get(action));
+        for shortcut in keys {
+            prop_assert!(validate_edit_shortcut(shortcut).is_ok());
+        }
+        for index in 0..keys.len() {
+            for other in index + 1..keys.len() {
+                prop_assert_ne!(keys[index], keys[other]);
+            }
+        }
         prop_assert_eq!(Settings::decode(&decoded.encode()), decoded);
     }
 }
