@@ -2842,3 +2842,82 @@ fn a_locked_journal_is_not_reconciled_into_a_finished_session() {
     ));
     assert!(!unlocked.txt_stale);
 }
+
+#[test]
+fn loaded_edits_notice_distinguishes_cursor_only_damage_from_line_damage() {
+    let cursor_only = crate::LoadedEdits {
+        history: EditHistory::new(),
+        status: EditsStatus::PartialDamage {
+            damaged_lines: 0,
+            cursor_damaged: true,
+        },
+    };
+    assert!(
+        cursor_only
+            .notice()
+            .is_some_and(|message| message.contains("位置情報"))
+    );
+
+    let both = crate::LoadedEdits {
+        history: EditHistory::new(),
+        status: EditsStatus::PartialDamage {
+            damaged_lines: 2,
+            cursor_damaged: true,
+        },
+    };
+    assert!(
+        both.notice()
+            .is_some_and(|message| message.contains("2 件"))
+    );
+
+    let lines_only = crate::LoadedEdits {
+        history: EditHistory::new(),
+        status: EditsStatus::PartialDamage {
+            damaged_lines: 1,
+            cursor_damaged: false,
+        },
+    };
+    assert!(
+        lines_only
+            .notice()
+            .is_some_and(|message| message.contains("1 件"))
+    );
+}
+
+#[test]
+fn edits_and_export_report_missing_sessions_and_io_errors_distinctly() {
+    let (_temp, library) = open_temp();
+    let missing = SessionId::parse("11111111111111111111111111111111").expect("id");
+    assert!(matches!(
+        library.save_edits(&missing, &EditHistory::new(), 10, true, false),
+        Err(LibraryError::NotFound(id)) if id == missing
+    ));
+    assert!(matches!(
+        library.export_txt(&missing, None, "x\n", None, false, ExportPolicy::ProtectExternal),
+        Err(LibraryError::NotFound(id)) if id == missing
+    ));
+
+    let id = library
+        .create(sample_session("dir-error", LabelId::new(1)))
+        .expect("create");
+    let edits_dir = library.edits_path(&id);
+    fs::create_dir(&edits_dir).expect("create dir at edits path");
+    assert!(matches!(library.load_edits(&id), Err(LibraryError::Io(_))));
+    assert!(matches!(
+        library.save_edits(&id, &EditHistory::new(), 20, true, true),
+        Err(LibraryError::Io(_))
+    ));
+    fs::remove_dir(&edits_dir).expect("remove dir");
+
+    library
+        .save_edits(&id, &remembered_edit("ok"), 30, true, true)
+        .expect("quarantine flag with missing edits file still saves");
+    assert!(
+        !library
+            .root()
+            .join("records")
+            .join(id.as_str())
+            .join("edits.damaged-1")
+            .exists()
+    );
+}
