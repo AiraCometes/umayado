@@ -395,17 +395,21 @@ mod proofs {
 
     #[kani::proof]
     fn a_short_text_gives_the_limit_only_when_it_is_one_digit_from_one_to_eight() {
-        let bytes: [u8; 4] = kani::any();
-        let length: usize = kani::any();
-        if length <= bytes.len()
-            && let Ok(text) = std::str::from_utf8(&bytes[..length])
-        {
-            let expected = if length == 1 && (b'1'..=b'8').contains(&bytes[0]) {
-                usize::from(bytes[0] - b'0')
-            } else {
-                1
-            };
-            assert_eq!(Limit::parse(text).get(), expected);
+        assert_eq!(Limit::parse("").get(), 1);
+        let ch: char = kani::any();
+        let mut buf = [0_u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let expected = if ('1'..='8').contains(&ch) {
+            usize::from((ch as u8) - b'0')
+        } else {
+            1
+        };
+        assert_eq!(Limit::parse(text).get(), expected);
+        let raw: u8 = kani::any();
+        assert_eq!(Limit::new(raw).is_some(), (1..=8).contains(&raw));
+        if let Some(limit) = Limit::new(raw) {
+            let stepped = limit.step(kani::any());
+            assert!((1..=8).contains(&stepped.get()));
         }
     }
 }

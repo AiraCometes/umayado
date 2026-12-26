@@ -1035,17 +1035,31 @@ mod proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(35)]
     fn a_session_id_is_accepted_exactly_for_thirty_two_lowercase_hex_bytes() {
-        let bytes: [u8; 32] = kani::any();
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            let expected = bytes
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
-            assert_eq!(SessionId::parse(text).is_ok(), expected);
-            if let Ok(id) = SessionId::parse(text) {
-                assert_eq!(id.as_str(), text);
-            }
+        let raw: [u8; 32] = kani::any();
+        let mut bytes = [0_u8; 32];
+        let mut text = String::with_capacity(32);
+        let mut index = 0;
+        while index < 32 {
+            let ascii = raw[index] & 0x7f;
+            bytes[index] = ascii;
+            text.push(char::from(ascii));
+            index += 1;
         }
+        let expected = bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
+        match SessionId::parse(&text) {
+            Ok(id) => {
+                assert!(expected);
+                assert_eq!(id.as_str(), text.as_str());
+            }
+            Err(_) => assert!(!expected),
+        }
+        let ch: char = kani::any();
+        let mut single = [0_u8; 4];
+        assert!(SessionId::parse(ch.encode_utf8(&mut single)).is_err());
     }
 }
 

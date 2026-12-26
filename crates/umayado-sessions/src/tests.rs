@@ -1838,9 +1838,19 @@ fn library_errors_explain_themselves_and_keep_their_cause() {
 #[test]
 fn default_data_root_uses_the_override_then_local_app_data() {
     let temp = tempfile::tempdir().expect("temp");
+    let override_dir = temp.path().join("override");
+    let local_dir = temp.path().join("local");
+    let override_text = override_dir.to_string_lossy().into_owned();
+    let local_text = local_dir.to_string_lossy().into_owned();
+    let expected_override = format!("ok:{}", override_dir.display());
+    let expected_local = format!("ok:{}", local_dir.join("umayado").display());
     for (index, (override_root, local, expected)) in [
-        ("C:\\override", "C:\\local", "ok:C:\\override"),
-        ("", "C:\\local", "ok:C:\\local\\umayado"),
+        (
+            override_text.as_str(),
+            local_text.as_str(),
+            expected_override.as_str(),
+        ),
+        ("", local_text.as_str(), expected_local.as_str()),
         ("", "", "missing"),
     ]
     .into_iter()
