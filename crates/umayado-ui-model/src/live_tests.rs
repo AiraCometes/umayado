@@ -1,4 +1,5 @@
 use proptest::prelude::*;
+use umayado_core::RATE;
 use umayado_core::SamplePos;
 use umayado_core::speakers::Recognition;
 
@@ -57,6 +58,195 @@ fn progress(replayed: bool) -> WorkerEvent {
         total: None,
         replayed,
     })
+}
+
+fn progress_at(decoded: SamplePos, total: SamplePos, replayed: bool) -> WorkerEvent {
+    WorkerEvent::Progress(EtaProgress {
+        decoded,
+        total: Some(total),
+        replayed,
+    })
+}
+
+#[test]
+fn progress_of_reports_the_saved_place_for_every_status() {
+    let mut interrupted = session(SessionStatus::Interrupted {
+        reached: SamplePos::new(16_000),
+        settled: SamplePos::ZERO,
+    });
+    interrupted.length = Some(SamplePos::new(32_000));
+    let progress = progress_of(&interrupted);
+    assert_eq!(progress.decoded, SamplePos::new(16_000));
+    assert_eq!(progress.total, Some(SamplePos::new(32_000)));
+    assert_eq!(progress.fraction_permille, Some(500));
+
+    let failed = session(SessionStatus::Failed {
+        failure: Failure::Crashed { code: Some(1) },
+        reached: SamplePos::new(8_000),
+        settled: SamplePos::ZERO,
+    });
+    let progress = progress_of(&failed);
+    assert_eq!(progress.decoded, SamplePos::new(8_000));
+    assert_eq!(progress.total, None);
+
+    let done = session(SessionStatus::Done {
+        lines: 1,
+        length: SamplePos::new(32_000),
+        skipped: None,
+    });
+    let progress = progress_of(&done);
+    assert_eq!(progress.decoded, SamplePos::new(32_000));
+    assert_eq!(progress.total, Some(SamplePos::new(32_000)));
+    assert_eq!(progress.fraction_permille, Some(1_000));
+}
+
+#[test]
+fn drain_and_finish_hand_out_buffered_replay_rows_and_relayout() {
+    let saved = session(SessionStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    });
+    let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
+    live.hear(vec![progress(true), heard(0)], 0);
+    let change = live.drain();
+    assert_eq!(
+        change,
+        Change {
+            rows: true,
+            relayout: false,
+            save: false,
+        }
+    );
+    assert_eq!(live.transcript().rows().len(), 1);
+    assert!(!live.drain().rows);
+
+    let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
+    live.hear(vec![progress(true), heard(1)], 0);
+    live.hear(
+        vec![WorkerEvent::TurnsSettled(SettledTurns {
+            turns: Vec::new(),
+            watermark: SamplePos::ZERO,
+        })],
+        0,
+    );
+    let change = live.finish();
+    assert_eq!(
+        change,
+        Change {
+            rows: true,
+            relayout: true,
+            save: false,
+        }
+    );
+    assert_eq!(live.transcript().rows().len(), 1);
+    assert!(!live.finish().rows);
+}
+
+#[test]
+fn pause_stops_the_eta_clock_until_the_live_resumes() {
+    let total = SamplePos::new(100 * u64::from(RATE));
+    let mut saved = session(SessionStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    });
+    saved.length = Some(total);
+    let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
+    live.hear(
+        vec![progress_at(
+            SamplePos::new(10 * u64::from(RATE)),
+            total,
+            false,
+        )],
+        0,
+    );
+    live.hear(
+        vec![progress_at(
+            SamplePos::new(20 * u64::from(RATE)),
+            total,
+            false,
+        )],
+        10_000,
+    );
+    assert_eq!(live.progress().eta_seconds, Some(40));
+    live.pause(10_000);
+    live.hear(
+        vec![progress_at(
+            SamplePos::new(30 * u64::from(RATE)),
+            total,
+            false,
+        )],
+        12_000,
+    );
+    assert_eq!(live.progress().eta_seconds, Some(35));
+}
+
+#[test]
+fn replay_delay_counts_down_to_the_buffered_batch_deadline() {
+    let saved = session(SessionStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    });
+    let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
+    live.hear(vec![progress(true), heard(0)], 1_000);
+    assert_eq!(live.replay_delay(1_000), Some(REPLAY_BATCH_DELAY_MS));
+    assert_eq!(live.replay_delay(1_049), Some(1));
+    assert!(live.flush_if_due(1_050).rows);
+    assert_eq!(live.replay_delay(1_050), None);
+}
+
+#[test]
+fn live_change_flags_report_rows_and_relayout() {
+    let saved = session(SessionStatus::Interrupted {
+        reached: SamplePos::ZERO,
+        settled: SamplePos::ZERO,
+    });
+    let mut live = Live::start(&saved, TranscriptProjection::new(Mode::Plain), 0);
+    let change = live.hear(vec![heard(0)], 0);
+    assert_eq!(
+        change,
+        Change {
+            rows: true,
+            relayout: false,
+            save: false,
+        }
+    );
+    let change = live.hear(
+        vec![WorkerEvent::TurnsSettled(SettledTurns {
+            turns: Vec::new(),
+            watermark: SamplePos::ZERO,
+        })],
+        0,
+    );
+    assert_eq!(
+        change,
+        Change {
+            rows: true,
+            relayout: true,
+            save: false,
+        }
+    );
+    let change = live.hear(vec![progress(false)], 0);
+    assert_eq!(
+        change,
+        Change {
+            rows: false,
+            relayout: false,
+            save: false,
+        }
+    );
+
+    let mut saved_rows = TranscriptProjection::new(Mode::Plain);
+    saved_rows.ingest([heard(0).into_fact().expect("heard event is a fact")]);
+    let mut live = Live::start(&saved, saved_rows, 0);
+    let change = live.hear(vec![progress(false)], 0);
+    assert_eq!(
+        change,
+        Change {
+            rows: true,
+            relayout: true,
+            save: false,
+        }
+    );
 }
 
 #[test]

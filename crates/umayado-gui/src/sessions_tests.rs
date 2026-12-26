@@ -5598,3 +5598,282 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_spawn_failure_returns_the_job_to_the_queue_and_holds_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let mut state = state_at(&root);
+    let unknown = SessionId::parse("00000000000000000000000000000000").unwrap();
+    let ask = state.jobs.ask(unknown.clone());
+    let spawn = ask
+        .into_iter()
+        .find_map(|effect| match effect {
+            umayado_ui_model::jobs::Effect::Spawn {
+                job,
+                session,
+                together,
+            } => Some(umayado_ui_model::jobs::Effect::Spawn {
+                job,
+                session,
+                together,
+            }),
+            _ => None,
+        })
+        .expect("asking starts a job");
+    assert_eq!(state.jobs.running().len(), 1);
+    state.apply_effects(vec![spawn]);
+    assert!(
+        state.jobs.running().is_empty(),
+        "a failed spawn stayed running"
+    );
+    assert_eq!(state.jobs.waiting(), std::slice::from_ref(&unknown));
+    assert!(state.jobs.is_held());
+    assert!(state.queue_stopped_notice);
+    assert!(state.transient_error.is_some());
+    state.release_queue();
+    assert!(
+        state.jobs.running().is_empty(),
+        "an unknown session started again"
+    );
+}
+
+#[test]
+fn a_finish_or_failure_elsewhere_keeps_the_open_sessions_hidden_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = paused_with_two_rows(&root, temp.path(), "A", 10);
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.open_session(&a);
+    state.resume_session(&a);
+    state.failure_hidden = true;
+    let job = job_of_session(&state, &a).unwrap();
+    state.worker_event(
+        job,
+        WorkerEvent::Finished(Summary {
+            lines: 2,
+            length: SamplePos::new(32_000),
+            skipped: None,
+        }),
+    );
+    state.worker_exited(job, Some(0));
+    assert!(
+        state.failure_hidden,
+        "finishing the open session reset its hidden failure"
+    );
+
+    state.open_session(&b);
+    state.resume_session(&a);
+    state.failure_hidden = true;
+    let job = job_of_session(&state, &a).unwrap();
+    state.worker_event(job, WorkerEvent::Refused("理由".to_owned()));
+    state.worker_exited(job, Some(0));
+    assert!(
+        state.failure_hidden,
+        "a background failure reset the open session's hidden failure"
+    );
+}
+
+#[test]
+fn a_finished_job_saves_the_summary_length_without_a_progress_total() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "会議.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let job = job_of_session(&state, &id).unwrap();
+    state.worker_event(job, region_heard(0, 16_000, "行"));
+    state.worker_event(
+        job,
+        WorkerEvent::Finished(Summary {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }),
+    );
+    state.worker_exited(job, Some(0));
+    state.flush_sessions();
+    let saved = load_session(&root, &id);
+    assert_eq!(saved.length, Some(SamplePos::new(16_000)));
+    assert_eq!(
+        saved.status,
+        SessionStatus::Done {
+            lines: 1,
+            length: SamplePos::new(16_000),
+            skipped: None,
+        }
+    );
+}
+
+#[test]
+fn stopping_during_replay_does_not_select_a_missing_saved_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "A.wav");
+    let library = open_library(&root);
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    session.output = temp.path().join("A.txt").to_string_lossy().into_owned();
+    session.last_viewed_row = Some(RowKey { region: 9, line: 0 });
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.write(&library.journal_path(&id));
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    assert_eq!(state.selected, None);
+    state.resume_session(&id);
+    let job = job_of_session(&state, &id).unwrap();
+    state.pause_session(&id);
+    state.worker_event(job, WorkerEvent::Paused);
+    state.worker_exited(job, Some(0));
+    assert_eq!(state.selected, None);
+    assert_eq!(state.pending_scroll, None);
+    assert_eq!(texts(&state), ["前", "後"]);
+}
+
+#[test]
+fn exiting_during_replay_flushes_buffered_rows_without_selecting_the_saved_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "A.wav");
+    let library = open_library(&root);
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    session.output = temp.path().join("A.txt").to_string_lossy().into_owned();
+    session.last_viewed_row = Some(RowKey { region: 0, line: 0 });
+    let id = library.create(session).unwrap();
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    assert!(texts(&state).is_empty());
+    state.resume_session(&id);
+    let job = job_of_session(&state, &id).unwrap();
+    state.worker_event(
+        job,
+        WorkerEvent::Progress(Progress {
+            decoded: SamplePos::ZERO,
+            total: Some(SamplePos::new(16_000)),
+            replayed: true,
+        }),
+    );
+    state.worker_event(job, region_heard(0, 16_000, "新"));
+    state.worker_exited(job, None);
+    assert_eq!(texts(&state), ["新"]);
+    assert_eq!(state.selected, None);
+}
+
+#[test]
+fn resuming_a_missing_recording_from_another_session_is_silent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let missing_audio = temp.path().join("消えた.wav");
+    let library = open_library(&root);
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &missing_audio,
+        temp.path(),
+        10,
+    );
+    session.output = temp.path().join("A.txt").to_string_lossy().into_owned();
+    let missing = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "残る");
+    fixture.write(&library.journal_path(&missing));
+    let present = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let mut state = state_at(&root);
+    state.open_session(&missing);
+    state.wait_for_presence();
+    assert!(state.recording_missing);
+    state.open_session(&present);
+    assert!(!state.recording_missing);
+    state.transient_error = None;
+    state.resume_session(&missing);
+    assert!(
+        !state
+            .jobs
+            .running()
+            .iter()
+            .any(|job| job.session == missing)
+    );
+    assert!(!state.jobs.waiting().contains(&missing));
+    assert!(
+        state.transient_error.is_none(),
+        "a hidden missing recording showed its error on another session"
+    );
+}
+
+#[test]
+fn live_changes_refresh_shown_rows_only_for_the_open_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let b = paused_with_two_rows(&root, temp.path(), "B", 20);
+    let audio = write_audio(temp.path(), "A.wav");
+    let mut state = state_at(&root);
+    start_demo_job(&mut state, &audio);
+    let a = state.open_session_id().cloned().unwrap();
+    let job_a = job_of_session(&state, &a).unwrap();
+    state.worker_event(job_a, region_heard(0, 16_000, "行"));
+    assert_eq!(
+        state.shown,
+        vec![0],
+        "live rows were not added to shown rows"
+    );
+    state.open_session(&b);
+    let version = state.rows_version;
+    state.worker_event(job_a, turns_settled(&[], 0));
+    assert_eq!(state.rows_version, version);
+    assert_eq!(state.open_session_id(), Some(&b));
+}
+
+#[test]
+fn opening_a_session_ignores_a_saved_scroll_row_that_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "A.wav");
+    let library = open_library(&root);
+    let mut session = stored_session(
+        SessionStatus::Interrupted {
+            reached: SamplePos::new(32_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    session.output = temp.path().join("A.txt").to_string_lossy().into_owned();
+    session.last_viewed_row = Some(RowKey { region: 9, line: 0 });
+    session.last_top_row = Some(RowKey {
+        region: 10,
+        line: 0,
+    });
+    let id = library.create(session).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "前");
+    fixture.region(1, 16_000, 32_000, "後");
+    fixture.write(&library.journal_path(&id));
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    assert_eq!(texts(&state), ["前", "後"]);
+    assert_eq!(state.selected, None);
+    assert_eq!(state.pending_scroll, None);
+}
