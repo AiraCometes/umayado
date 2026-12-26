@@ -252,6 +252,14 @@ fn typing_and_navigation_keys_are_rejected_except_shift_enter_and_functions() {
                 ));
                 assert_eq!(validate_edit_shortcut(shifted), Ok(()));
             }
+            6..=9 => {
+                assert_eq!(
+                    validate_edit_shortcut(plain),
+                    Err(ShortcutConflict::ReservedForEditing("日本語入力の変換")),
+                    "F{number}"
+                );
+                assert_eq!(validate_edit_shortcut(shifted), Ok(()), "Shift+F{number}");
+            }
             10 => {
                 assert!(matches!(
                     validate_edit_shortcut(plain),
@@ -310,6 +318,8 @@ fn app_system_and_editing_shortcuts_are_rejected_with_their_category() {
         EditShortcut::alt(ShortcutKey::Space),
         EditShortcut::alt(ShortcutKey::Escape),
         EditShortcut::ctrl(ShortcutKey::Escape),
+        EditShortcut::new(true, true, false, ShortcutKey::Tab),
+        EditShortcut::new(true, true, false, ShortcutKey::Delete),
         EditShortcut::new(false, false, false, ShortcutKey::Function(10)),
         EditShortcut::alt(ShortcutKey::Function(10)),
     ];
@@ -353,6 +363,8 @@ fn app_system_and_editing_shortcuts_are_rejected_with_their_category() {
         EditShortcut::new(true, false, true, ShortcutKey::Letter('Z')),
         EditShortcut::ctrl(ShortcutKey::Insert),
         EditShortcut::shift(ShortcutKey::Insert),
+        EditShortcut::ctrl(ShortcutKey::Up),
+        EditShortcut::new(true, false, true, ShortcutKey::Down),
         EditShortcut::ctrl(ShortcutKey::Left),
         EditShortcut::new(true, false, true, ShortcutKey::Right),
         EditShortcut::ctrl(ShortcutKey::Home),
@@ -361,6 +373,10 @@ fn app_system_and_editing_shortcuts_are_rejected_with_their_category() {
         EditShortcut::ctrl(ShortcutKey::Delete),
         EditShortcut::new(true, false, true, ShortcutKey::Backspace),
         EditShortcut::shift(ShortcutKey::Delete),
+        EditShortcut::new(false, false, false, ShortcutKey::Function(6)),
+        EditShortcut::new(false, false, false, ShortcutKey::Function(7)),
+        EditShortcut::new(false, false, false, ShortcutKey::Function(8)),
+        EditShortcut::new(false, false, false, ShortcutKey::Function(9)),
     ];
     for shortcut in editing {
         assert!(
@@ -390,7 +406,9 @@ fn app_system_and_editing_shortcuts_are_rejected_with_their_category() {
             false,
             ShortcutKey::Function(10)
         )),
-        Err(ShortcutConflict::ReservedBySystem("メニューバーの操作"))
+        Err(ShortcutConflict::ReservedBySystem(
+            "メニューバー・日本語入力の操作"
+        ))
     );
     assert_eq!(
         validate_edit_shortcut(EditShortcut::new(

@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use umayado_core::speakers::Turn;
 use umayado_ui_model::edit::{InsertAnchor, InsertedRowId};
 use umayado_ui_model::protocol::WorkerEvent;
+use umayado_ui_model::shortcuts::{EditShortcut, ShortcutKey};
 
 use super::*;
 
@@ -3345,4 +3346,103 @@ fn reset_edit_playback_keys_restores_defaults_and_persists() {
     );
     let saved = crate::settings_file::load(&settings_path).unwrap();
     assert_eq!(saved.edit_keys, EditPlaybackKeys::default());
+}
+
+#[test]
+fn ime_function_keys_ctrl_arrows_and_key_repeat_are_handled_safely() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let id = diarized_fixture(&root, temp.path(), "変換と連打", 12);
+    let settings_path = temp.path().join("settings.txt");
+    let (mut runtime, _fake) = open_runtime_with_settings(&root, &id, Some(settings_path.clone()));
+    open_controls_settings(&mut runtime);
+
+    for key in [
+        Key::Function(6),
+        Key::Function(7),
+        Key::Function(8),
+        Key::Function(9),
+    ] {
+        click(&mut runtime, "edit-key-toggle");
+        press_plain(&mut runtime, key);
+        assert!(
+            runtime
+                .state
+                .edit_key_error
+                .as_deref()
+                .is_some_and(|message| message.contains("日本語入力の変換"))
+        );
+        assert_eq!(
+            runtime.state.settings.edit_keys.toggle(),
+            EditShortcut::alt(ShortcutKey::Letter('P'))
+        );
+    }
+
+    click(&mut runtime, "edit-key-toggle");
+    press(&mut runtime, Key::Up, Mods::CMD | Mods::CTRL);
+    assert!(
+        runtime
+            .state
+            .edit_key_error
+            .as_deref()
+            .is_some_and(|message| message.contains("文字の選択・移動"))
+    );
+    assert_eq!(
+        runtime.state.settings.edit_keys.toggle(),
+        EditShortcut::alt(ShortcutKey::Letter('P'))
+    );
+
+    click(&mut runtime, "edit-key-toggle");
+    runtime.repeat_key(KeyEvent {
+        key: Key::Text(" ".to_owned()),
+        mods: Mods::default(),
+    });
+    settle(&mut runtime, 4);
+    assert_eq!(
+        runtime.state.capturing_edit_key,
+        Some(EditPlaybackAction::Toggle)
+    );
+    assert_eq!(runtime.state.edit_key_error, None);
+
+    press(&mut runtime, Key::Command('p'), Mods::CMD | Mods::CTRL);
+    assert_eq!(
+        runtime.state.settings.edit_keys.toggle(),
+        EditShortcut::ctrl(ShortcutKey::Letter('P'))
+    );
+
+    click(&mut runtime, "settings-back");
+    let first = runtime.state.edited.rows()[0].id;
+    runtime.update(|state, tx| state.start_row_edit(first, tx));
+    settle(&mut runtime, 4);
+    assert!(!runtime.state.listening.is_playing());
+
+    runtime.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::KeyP,
+        mods: Mods::CMD | Mods::CTRL,
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    settle(&mut runtime, 4);
+    assert!(runtime.state.listening.is_playing());
+
+    runtime.physical_input(PhysicalInput::Key {
+        key: PhysicalKeyCode::KeyP,
+        mods: Mods::CMD | Mods::CTRL,
+        pressed: true,
+        repeat: true,
+        text: None,
+        consumed_mods: Mods::default(),
+    });
+    settle(&mut runtime, 4);
+    assert!(runtime.state.listening.is_playing());
+    assert_eq!(
+        runtime
+            .state
+            .row_edit
+            .as_ref()
+            .map(|edit| edit.edit.text.as_str()),
+        Some("最初の発言")
+    );
 }

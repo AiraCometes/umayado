@@ -108,11 +108,12 @@ fn shortcut_key_from_physical_input(code: PhysicalKeyCode) -> Option<ShortcutKey
     }
 }
 
-fn edit_shortcut_from_physical(input: &PhysicalInput) -> Option<EditShortcut> {
+fn edit_shortcut_from_physical(input: &PhysicalInput) -> Option<(EditShortcut, bool)> {
     let PhysicalInput::Key {
         key,
         mods,
         pressed: true,
+        repeat,
         ..
     } = input
     else {
@@ -122,11 +123,9 @@ fn edit_shortcut_from_physical(input: &PhysicalInput) -> Option<EditShortcut> {
         return None;
     }
     let key = shortcut_key_from_physical_input(*key)?;
-    Some(EditShortcut::new(
-        mods.ctrl || mods.cmd,
-        mods.alt,
-        mods.shift,
-        key,
+    Some((
+        EditShortcut::new(mods.ctrl || mods.cmd, mods.alt, mods.shift, key),
+        *repeat,
     ))
 }
 
@@ -386,6 +385,9 @@ impl UiState {
         let Some(action) = self.capturing_edit_key else {
             return false;
         };
+        if tx.key_repeat() {
+            return true;
+        }
         match classify_edit_key(ev, tx.physical_key()) {
             CapturedEditKey::Ignore => true,
             CapturedEditKey::Cancel => {
@@ -401,7 +403,10 @@ impl UiState {
                 true
             }
             CapturedEditKey::Unsupported => {
-                self.edit_key_error = Some("このキーは選べません。".to_owned());
+                self.edit_key_error = Some(
+                    "このキーは選べません。Ctrl・Alt と英数字・矢印、Shift + Enter、ファンクションキーなどが使えます。"
+                        .to_owned(),
+                );
                 self.capturing_edit_key = None;
                 tx.instant();
                 true
@@ -429,7 +434,7 @@ impl UiState {
     }
 
     pub(crate) fn physical_edit_playback_key(&mut self, input: &PhysicalInput) -> bool {
-        let Some(shortcut) = edit_shortcut_from_physical(input) else {
+        let Some((shortcut, repeat)) = edit_shortcut_from_physical(input) else {
             return false;
         };
         let Some(action) = self.settings.edit_keys.action_for(shortcut) else {
@@ -440,7 +445,7 @@ impl UiState {
             Some(DialogKind::AdjustTime) => Some(self.adjust_preview_start()),
             _ => None,
         };
-        self.dispatch_edit_playback(action, start);
+        self.dispatch_edit_playback(action, start, repeat);
         true
     }
 
@@ -470,11 +475,24 @@ impl UiState {
         let Some(action) = self.settings.edit_keys.action_for(shortcut) else {
             return false;
         };
-        self.dispatch_edit_playback(action, start);
+        self.dispatch_edit_playback(action, start, tx.key_repeat());
         true
     }
 
-    fn dispatch_edit_playback(&mut self, action: EditPlaybackAction, start: Option<SamplePos>) {
+    fn dispatch_edit_playback(
+        &mut self,
+        action: EditPlaybackAction,
+        start: Option<SamplePos>,
+        repeat: bool,
+    ) {
+        if repeat
+            && matches!(
+                action,
+                EditPlaybackAction::Toggle | EditPlaybackAction::PlayRowStart
+            )
+        {
+            return;
+        }
         match action {
             EditPlaybackAction::Toggle => self.request_playback(Intent::Toggle),
             EditPlaybackAction::PlayRowStart => {

@@ -340,8 +340,16 @@ pub fn validate_edit_shortcut(shortcut: EditShortcut) -> Result<(), ShortcutConf
     if ctrl && !alt && matches!(key, ShortcutKey::Escape) {
         return Err(ShortcutConflict::ReservedBySystem("Windows の操作"));
     }
+    if ctrl && alt && matches!(key, ShortcutKey::Tab | ShortcutKey::Delete) {
+        return Err(ShortcutConflict::ReservedBySystem("Windows の操作"));
+    }
     if !ctrl && !shift && matches!(key, ShortcutKey::Function(10)) {
-        return Err(ShortcutConflict::ReservedBySystem("メニューバーの操作"));
+        return Err(ShortcutConflict::ReservedBySystem(
+            "メニューバー・日本語入力の操作",
+        ));
+    }
+    if !ctrl && !alt && !shift && matches!(key, ShortcutKey::Function(6..=9)) {
+        return Err(ShortcutConflict::ReservedForEditing("日本語入力の変換"));
     }
     if !ctrl && !alt && !shift && matches!(key, ShortcutKey::Escape) {
         return Err(ShortcutConflict::ReservedByApp("入力のキャンセル"));
@@ -392,7 +400,12 @@ pub fn validate_edit_shortcut(shortcut: EditShortcut) -> Result<(), ShortcutConf
         && !alt
         && matches!(
             key,
-            ShortcutKey::Left | ShortcutKey::Right | ShortcutKey::Home | ShortcutKey::End
+            ShortcutKey::Up
+                | ShortcutKey::Down
+                | ShortcutKey::Left
+                | ShortcutKey::Right
+                | ShortcutKey::Home
+                | ShortcutKey::End
         )
     {
         return Err(ShortcutConflict::ReservedForEditing("文字の選択・移動"));
@@ -610,13 +623,20 @@ mod proofs {
     #[kani::unwind(6)]
     fn set_always_keeps_all_four_keys_valid_and_distinct() {
         let keys = EditPlaybackKeys::default();
-        let action = any_action();
-        let shortcut = EditShortcut::new(kani::any(), kani::any(), kani::any(), any_key());
-        let updated = match keys.set(action, shortcut) {
+        let first_action = any_action();
+        let first_shortcut = EditShortcut::new(kani::any(), kani::any(), kani::any(), any_key());
+        let after_first = match keys.set(first_action, first_shortcut) {
             Ok(next) => next,
             Err(_) => keys,
         };
-        assert_all_valid_and_distinct(updated);
+        assert_all_valid_and_distinct(after_first);
+        let second_action = any_action();
+        let second_shortcut = EditShortcut::new(kani::any(), kani::any(), kani::any(), any_key());
+        let after_second = match after_first.set(second_action, second_shortcut) {
+            Ok(next) => next,
+            Err(_) => after_first,
+        };
+        assert_all_valid_and_distinct(after_second);
     }
 }
 

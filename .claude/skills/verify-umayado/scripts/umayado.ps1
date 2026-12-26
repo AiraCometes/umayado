@@ -1,4 +1,4 @@
-#Requires -Version 7
+﻿#Requires -Version 7
 <#
 Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
 
@@ -413,7 +413,7 @@ switch ($Command) {
         Initialize-Ui
         [void](Get-Window)
         $h = (Get-Gui).MainWindowHandle
-        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{LEFT}' = 0x25; '{RIGHT}' = 0x27; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F2}' = 0x71; '{F10}' = 0x79; 'tab' = 0x09 }
+        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{LEFT}' = 0x25; '{RIGHT}' = 0x27; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F1}' = 0x70; '{F2}' = 0x71; '{F3}' = 0x72; '{F4}' = 0x73; '{F5}' = 0x74; '{F6}' = 0x75; '{F7}' = 0x76; '{F8}' = 0x77; '{F9}' = 0x78; '{F10}' = 0x79; '{F11}' = 0x7A; '{F12}' = 0x7B; 'tab' = 0x09 }
         $send = {
             param([int]$code, [long]$extra = 0)
             $scan = [Verify.Win32]::MapVirtualKeyW($code, 0)
@@ -465,15 +465,15 @@ switch ($Command) {
                 $up = { param([long]$scan, [long]$extra = 0) [long](1 -bor ($scan -shl 16) -bor $extra -bor 0xC0000000L) }
                 if ($shifted) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x10, [IntPtr](& $down $scanShift))
-                    Start-Sleep -Milliseconds 30
+                    Start-Sleep -Milliseconds 60
                 }
                 if ($ctrlDown) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0100, [IntPtr]0x11, [IntPtr](& $down $scanCtrl))
-                    Start-Sleep -Milliseconds 30
+                    Start-Sleep -Milliseconds 80
                 }
                 if ($altDown) {
                     [void][Verify.Win32]::PostMessageW($h, 0x0104, [IntPtr]0x12, [IntPtr](& $down $scanAlt 0x20000000L))
-                    Start-Sleep -Milliseconds 30
+                    Start-Sleep -Milliseconds 60
                 }
                 $state[$vk] = 0x80
                 [void][Verify.Win32]::SetKeyboardState($state)
@@ -481,11 +481,11 @@ switch ($Command) {
                 $msgUp = if ($altDown) { 0x0105 } else { 0x0101 }
                 $altBit = if ($altDown) { 0x20000000L } else { 0L }
                 [void][Verify.Win32]::PostMessageW($h, $msgDown, [IntPtr]$vk, [IntPtr](& $down $scanKey ($extended -bor $altBit)))
-                Start-Sleep -Milliseconds 60
+                Start-Sleep -Milliseconds 140
                 $state[$vk] = 0x00
                 [void][Verify.Win32]::SetKeyboardState($state)
                 [void][Verify.Win32]::PostMessageW($h, $msgUp, [IntPtr]$vk, [IntPtr](& $up $scanKey ($extended -bor $altBit)))
-                Start-Sleep -Milliseconds 30
+                Start-Sleep -Milliseconds 60
                 if ($altDown) {
                     $state[0x12] = 0x00; $state[0xA4] = 0x00
                 }
