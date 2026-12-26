@@ -3117,3 +3117,386 @@ fn export_txt_guards_existing_explicit_targets_and_creates_missing_parent_dirs()
     assert!(loaded.txt_stale);
     fs::remove_dir(&edits_dir).expect("cleanup edits dir");
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ExportMachineStep {
+    WorkerFinish,
+    LockJournal,
+    UnlockJournal,
+    AutoExportFinished,
+    UserEdit(u8),
+    DamageEdits(u8),
+    ExternalWrite(bool, u8),
+    ExternalDelete(bool),
+    ExportManual,
+    ExportConfirmOverwrite,
+    ExportSaveAs,
+    MarkCancel,
+    DeleteSession,
+    Restart,
+}
+
+fn export_machine_step_strategy() -> impl Strategy<Value = ExportMachineStep> {
+    prop_oneof![
+        2 => Just(ExportMachineStep::WorkerFinish),
+        1 => Just(ExportMachineStep::LockJournal),
+        1 => Just(ExportMachineStep::UnlockJournal),
+        2 => Just(ExportMachineStep::AutoExportFinished),
+        2 => (0_u8..3).prop_map(ExportMachineStep::UserEdit),
+        1 => (0_u8..3).prop_map(ExportMachineStep::DamageEdits),
+        2 => (any::<bool>(), 0_u8..3).prop_map(|(b, v)| ExportMachineStep::ExternalWrite(b, v)),
+        1 => any::<bool>().prop_map(ExportMachineStep::ExternalDelete),
+        3 => Just(ExportMachineStep::ExportManual),
+        2 => Just(ExportMachineStep::ExportConfirmOverwrite),
+        2 => Just(ExportMachineStep::ExportSaveAs),
+        1 => Just(ExportMachineStep::MarkCancel),
+        1 => Just(ExportMachineStep::DeleteSession),
+        2 => Just(ExportMachineStep::Restart),
+    ]
+}
+
+fn rendered_for_edit(edit_variant: Option<u8>) -> String {
+    match edit_variant {
+        None => "前\n後\n".to_owned(),
+        Some(v) => format!("編集{v}\n後\n"),
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Default::default()
+    })]
+
+    #[test]
+    fn session_export_state_machine_protects_external_txt_and_recovers_cleanly(
+        start_damaged in any::<bool>(),
+        preexisting_external in any::<bool>(),
+        steps in proptest::collection::vec(export_machine_step_strategy(), 1..=14),
+    ) {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("data");
+        let recording = temp.path().join("recording.wav");
+        let path_a = temp.path().join("out_a.txt");
+        let path_b = temp.path().join("out_b.txt");
+        let recording_bytes = b"RIFF-fake-recording-bytes";
+        fs::write(&recording, recording_bytes).expect("write recording");
+
+        let mut library = Library::open(&root).expect("open library");
+        let mut init_session = interrupted_session("machine", &path_a);
+        init_session.recording = recording.to_string_lossy().into_owned();
+        init_session.txt_stale = true;
+        let id = library.create(init_session).expect("create session");
+
+        let mut external_owned: [Option<Vec<u8>>; 2] = [None, None];
+        if preexisting_external {
+            let bytes = b"pre-existing-external\n".to_vec();
+            fs::write(&path_a, &bytes).expect("write preexisting external");
+            external_owned[0] = Some(bytes);
+        }
+
+        let mut edits_damaged_bytes: Option<Vec<u8>> = None;
+        let mut quarantine_pending = false;
+        let mut quarantined_backups: Vec<Vec<u8>> = Vec::new();
+        if start_damaged {
+            let bad = b"bad edits header \xff\n".to_vec();
+            fs::write(library.edits_path(&id), &bad).expect("write damaged edits");
+            edits_damaged_bytes = Some(bad);
+            quarantine_pending = true;
+        }
+
+        let mut exists = true;
+        let mut journal_written = false;
+        let mut journal_lock: Option<fs::File> = None;
+        let mut cancel_marked = false;
+        let mut output_idx: usize = 0; // 0 = path_a, 1 = path_b
+        let mut edit_variant: Option<u8> = None;
+        let mut conflict_open = false;
+        let mut clock = 100_u64;
+
+        let path_for = |idx: usize| if idx == 0 { &path_a } else { &path_b };
+
+        for step in steps {
+            clock += 1;
+            match step {
+                ExportMachineStep::WorkerFinish => {
+                    if exists && !journal_written && journal_lock.is_none() {
+                        finished_journal().write(&library.journal_path(&id));
+                        journal_written = true;
+                    }
+                }
+                ExportMachineStep::LockJournal => {
+                    if exists && journal_lock.is_none() {
+                        let jp = library.journal_path(&id);
+                        if !jp.exists() {
+                            fs::write(&jp, b"partial-journal").expect("write partial journal");
+                        }
+                        let file = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&jp)
+                            .expect("open journal");
+                        fs2::FileExt::lock_exclusive(&file).expect("lock journal");
+                        journal_lock = Some(file);
+                    }
+                }
+                ExportMachineStep::UnlockJournal => {
+                    if let Some(file) = journal_lock.take() {
+                        fs2::FileExt::unlock(&file).expect("unlock journal");
+                    }
+                }
+                ExportMachineStep::AutoExportFinished => {
+                    if exists && journal_written && journal_lock.is_none() && !cancel_marked {
+                        let current = library.load(&id).expect("load before auto export");
+                        if matches!(current.status, SessionStatus::Done { .. }) {
+                            // Mirror work.rs::export_finished_txt: never auto-export with damaged edits.
+                            if edits_damaged_bytes.is_some() || quarantine_pending {
+                                library
+                                    .update(&id, |s| s.txt_stale = true)
+                                    .expect("mark stale on damaged edits");
+                            } else {
+                                let rendered = rendered_for_edit(edit_variant);
+                                match library
+                                    .export_txt(
+                                        &id,
+                                        None,
+                                        &rendered,
+                                        None,
+                                        false,
+                                        ExportPolicy::ProtectExternal,
+                                    )
+                                    .expect("auto export")
+                                {
+                                    ExportOutcome::Written { .. } => {
+                                        prop_assert!(
+                                            external_owned[output_idx].is_none(),
+                                            "auto export silently overwrote externally owned file"
+                                        );
+                                        conflict_open = false;
+                                    }
+                                    ExportOutcome::Conflict { .. } => {
+                                        library
+                                            .update(&id, |s| s.txt_stale = true)
+                                            .expect("mark stale on conflict");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ExportMachineStep::UserEdit(v) => {
+                    if exists && !cancel_marked {
+                        let history = remembered_edit(&format!("編集{v}"));
+                        let expected_backup = if quarantine_pending {
+                            edits_damaged_bytes.clone()
+                        } else {
+                            None
+                        };
+                        library
+                            .save_edits(&id, &history, clock, true, quarantine_pending)
+                            .expect("save edits");
+                        if let Some(bad) = expected_backup {
+                            quarantined_backups.push(bad);
+                        }
+                        edits_damaged_bytes = None;
+                        quarantine_pending = false;
+                        edit_variant = Some(v);
+                        conflict_open = false;
+                    }
+                }
+                ExportMachineStep::DamageEdits(v) => {
+                    if exists && !cancel_marked {
+                        let bad = format!("corrupt-edits-{v}\n").into_bytes();
+                        fs::write(library.edits_path(&id), &bad).expect("write damaged edits");
+                        let loaded = library.load_edits(&id).expect("load damaged edits");
+                        prop_assert_ne!(loaded.status, EditsStatus::Clean);
+                        edits_damaged_bytes = Some(bad);
+                        quarantine_pending = true;
+                        library
+                            .update(&id, |s| s.txt_stale = true)
+                            .expect("mark stale after edits damage");
+                        conflict_open = false;
+                    }
+                }
+                ExportMachineStep::ExternalWrite(use_b, v) => {
+                    let idx = usize::from(use_b);
+                    let bytes = format!("外部編集-{v}-{clock}\n").into_bytes();
+                    fs::write(path_for(idx), &bytes).expect("external write");
+                    external_owned[idx] = Some(bytes);
+                }
+                ExportMachineStep::ExternalDelete(use_b) => {
+                    let idx = usize::from(use_b);
+                    let target = path_for(idx);
+                    if target.exists() {
+                        fs::remove_file(target).expect("external delete");
+                    }
+                    external_owned[idx] = None;
+                }
+                ExportMachineStep::ExportManual => {
+                    if exists && !cancel_marked && edits_damaged_bytes.is_none() {
+                        let rendered = rendered_for_edit(edit_variant);
+                        match library
+                            .export_txt(
+                                &id,
+                                None,
+                                &rendered,
+                                Some("前\n後\n"),
+                                false,
+                                ExportPolicy::ProtectExternal,
+                            )
+                            .expect("manual export")
+                        {
+                            ExportOutcome::Written { .. } => {
+                                prop_assert!(
+                                    external_owned[output_idx].is_none(),
+                                    "manual ProtectExternal export silently overwrote externally owned file"
+                                );
+                                conflict_open = false;
+                            }
+                            ExportOutcome::Conflict { .. } => {
+                                library
+                                    .update(&id, |s| s.txt_stale = true)
+                                    .expect("mark stale on manual conflict");
+                                conflict_open = true;
+                            }
+                        }
+                    }
+                }
+                ExportMachineStep::ExportConfirmOverwrite => {
+                    if exists && conflict_open && edits_damaged_bytes.is_none() {
+                        let rendered = rendered_for_edit(edit_variant);
+                        let out = library
+                            .export_txt(
+                                &id,
+                                None,
+                                &rendered,
+                                None,
+                                false,
+                                ExportPolicy::OverwriteConfirmed,
+                            )
+                            .expect("confirmed overwrite");
+                        prop_assert!(
+                            matches!(out, ExportOutcome::Written { .. }),
+                            "confirmed overwrite must write"
+                        );
+                        external_owned[output_idx] = None;
+                        conflict_open = false;
+                    }
+                }
+                ExportMachineStep::ExportSaveAs => {
+                    if exists && conflict_open && edits_damaged_bytes.is_none() {
+                        let next_idx = 1 - output_idx;
+                        let rendered = rendered_for_edit(edit_variant);
+                        let out = library
+                            .export_txt(
+                                &id,
+                                Some(path_for(next_idx)),
+                                &rendered,
+                                None,
+                                true,
+                                ExportPolicy::OverwriteConfirmed,
+                            )
+                            .expect("save as");
+                        prop_assert!(
+                            matches!(out, ExportOutcome::Written { .. }),
+                            "confirmed overwrite must write"
+                        );
+                        output_idx = next_idx;
+                        external_owned[next_idx] = None;
+                        conflict_open = false;
+                    }
+                }
+                ExportMachineStep::MarkCancel => {
+                    if exists && !cancel_marked {
+                        library.mark_cancelled(&id).expect("mark cancelled");
+                        cancel_marked = true;
+                    }
+                }
+                ExportMachineStep::DeleteSession => {
+                    if exists {
+                        let res = library.delete(&id);
+                        if journal_lock.is_some() {
+                            prop_assert!(
+                                matches!(res, Err(LibraryError::JournalBusy)),
+                                "delete must fail with JournalBusy while journal is locked"
+                            );
+                        } else {
+                            prop_assert!(res.is_ok(), "delete failed when unlocked: {res:?}");
+                            exists = false;
+                            cancel_marked = false;
+                            conflict_open = false;
+                        }
+                    }
+                }
+                ExportMachineStep::Restart => {
+                    if let Some(file) = journal_lock.take() {
+                        fs2::FileExt::unlock(&file).expect("unlock on simulated crash");
+                    }
+                    conflict_open = false;
+                    library = Library::open(&root).expect("reopen library");
+                    let listing = library.list().expect("list after restart");
+                    if exists && cancel_marked {
+                        prop_assert!(
+                            listing.sessions.iter().all(|s| s.id != id),
+                            "cancelled session survived Library::open"
+                        );
+                        prop_assert!(!library.root().join("records").join(id.as_str()).exists());
+                        exists = false;
+                        cancel_marked = false;
+                    } else if exists {
+                        prop_assert!(
+                            listing.sessions.iter().any(|s| s.id == id),
+                            "non-cancelled session disappeared after restart"
+                        );
+                        quarantine_pending = edits_damaged_bytes.is_some();
+                    }
+                }
+            }
+
+            // ---- Invariants checked after EVERY real Library operation ----
+
+            // 1. Recording file is never modified or deleted.
+            prop_assert_eq!(fs::read(&recording).expect("recording intact"), recording_bytes);
+
+            // 2. Every externally owned TXT file keeps its exact bytes.
+            for (idx, expected) in external_owned.iter().enumerate() {
+                if let Some(expected) = expected {
+                    let actual = fs::read(path_for(idx)).expect("external txt must still exist");
+                    prop_assert_eq!(&actual, expected);
+                }
+            }
+
+            // 3. Every quarantined damaged edits backup remains intact on disk.
+            if exists {
+                let dir = library.root().join("records").join(id.as_str());
+                let backups = damaged_files(&dir, "edits.damaged-");
+                prop_assert_eq!(backups.len(), quarantined_backups.len());
+                for (path, expected) in backups.iter().zip(quarantined_backups.iter()) {
+                    prop_assert_eq!(&fs::read(path).expect("read backup"), expected);
+                }
+
+                // 4. When txt_stale is false, edits cannot be damaged, no conflict
+                //    dialog is open, txt_sha256 matches rendered text, and disk
+                //    matches unless externally modified or deleted afterwards.
+                let raw = raw_session(&library, &id);
+                if !raw.txt_stale {
+                    prop_assert!(edits_damaged_bytes.is_none());
+                    prop_assert!(!conflict_open);
+                    let rendered = rendered_for_edit(edit_variant);
+                    let expected_sha = sha256_hex(rendered.as_bytes());
+                    prop_assert_eq!(raw.txt_sha256.as_deref(), Some(expected_sha.as_str()));
+                    if external_owned[output_idx].is_none() {
+                        let out_path = path_for(output_idx);
+                        if out_path.exists() {
+                            prop_assert_eq!(
+                                fs::read_to_string(out_path).expect("read output"),
+                                rendered
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

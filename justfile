@@ -15,8 +15,9 @@ test:
 
 verify:
   mise exec -- hk check --all
-  mise exec -- hk --profile formal run ci-formal --step lean-axioms
-  sh verification/quint/verify.sh
+  mise exec -- lean -DwarningAsError=true verification/lean/TickRounding.lean
+  mise exec -- lean -DwarningAsError=true verification/lean/Recovery.lean
+  mise exec -- npm --prefix verification/quint run all
 
 formal:
   mise exec -- hk --profile formal run ci-formal

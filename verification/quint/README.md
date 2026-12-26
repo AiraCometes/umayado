@@ -1,31 +1,24 @@
 # Model checking
 
-Three Quint models share this folder and the full entry, `sh verification/quint/verify.sh`.
-Run it with Node 24 and Java 21; the script installs the locked dependencies and
-downloads Apalache on first use. `sh verification/quint/verify.sh tests` runs
-with Node 24 and `--backend=rust` without Java; the Apalache checks require
-Java 21. `models` and `journal-damaged` pass `apalache-invariant-after.json`
-(`search.invariant.mode=after`), which still checks every state from depth 0
-through `--max-steps` once per step after the transition disjunction.
-With no argument it runs every check in sequence. CI runs one named check per
-matrix job through `.github/workflows/quint.yml` and keeps the aggregate
-`quint` check; the journal's fresh-start verification is split into four
-`journal-verify-0` through `journal-verify-3` jobs. The matrix narrows to
-`tests` only when a pull request or push changes neither `verification/quint/`
-nor `.github/workflows/quint.yml`; any other change, or a comparison that
-cannot be made, runs all eight checks. The entry also runs `--check-anchors` on
-the three mutation scripts, which only checks that every fault still finds its
-anchor; a fault that no longer matches would otherwise leave its model
-unchanged and its check passing. The injections themselves need one
-`quint verify` per fault and are run by hand. Exit 0 from a fault script means
-each counterexample named the expected invariant; exit 1 means a mutation
-passed; exit 2 means injection or verification failed. Check the diagnostic
-before interpreting the result.
+Two Quint models (`journal.qnt` and `models.qnt`) share this folder and its
+standard `package.json` scripts. After one-time dependency installation
+(`npm --prefix verification/quint ci`), run `npm --prefix verification/quint run tests`
+with Node 24 (`--backend=rust`, no Java required), or
+`npm --prefix verification/quint run all` with Node 24 and Java 21 for the full
+Apalache verification suite. `models` and `journal-damaged` pass
+`apalache-invariant-after.json` (`search.invariant.mode=after`), which still
+checks every state from depth 0 through `--max-steps` once per step after the
+transition disjunction. CI runs one named script per matrix job through
+`.github/workflows/quint.yml` and keeps the aggregate `quint` check; the
+journal's fresh-start verification is split into four `journal-verify-0`
+through `journal-verify-3` jobs.
 
-The timeline is no longer modelled in Quint; the real-code `proptest`
-state-machine against a reference oracle in
-`crates/umayado-decode/src/timeline.rs` owns it, and `cargo-mutants` checks
-that the Rust tests catch mutations there.
+Both `timeline.qnt` and `diarization.qnt` have been retired in favor of fast
+real-code Rust verification with zero model-code gap: `timeline.rs` owns the
+timeline `proptest` state machine against a reference oracle, and
+`crates/umayado/src/resume_speakers_tests.rs` owns the exhaustive 32-case
+diarization numbering/late-turn/swap/crash-resume test. Real-code mutation
+testing is handled by `cargo-mutants` rather than custom Python fault scripts.
 
 ## Journal model
 
@@ -97,12 +90,6 @@ contradicts a settle. `tamperStale`, `tamperEnding` and `changeIdentity` are not
 in `step`: `verify` starts from the states those traces reach instead, and the
 three model a journal written by another version of the program.
 
-`python verification/quint/journal_faults.py` injects seventeen regressions a
-Rust change could make and requires the invariant it names to report each one.
-Each fault carries the shortest step bound that shows it (one step less and the
-invariant holds) and the starting set it needs. Each injection needs a separate
-verification run, so these checks stay out of CI.
-
 The model assumes the ASR answers the same audio with the same text, because
 the identity hash pins the input, both models, the DLL and the thread count;
 that `sync_all` either keeps a frame whole or leaves it torn; and that records
@@ -148,11 +135,10 @@ file as it is (Windows) and one that does not.
 `quint verify` checks every state within `MODELS_MAX_STEPS`, 10 by default, for
 two recognizers, two detectors, two contents under each name and two regions. A
 job that meets another model's journal is refused at step 7. `quint test`
-replays six traces: A to B to A with a detector switch, a refusal of B followed
-by A resuming, other weights under the same name, a new choice during a job, a
-model that is missing or does another task, and a candidate that cannot be read.
-`python verification/quint/models_faults.py` injects eight regressions, each
-with the step bound that shows it.
+replays six deterministic traces (`initWith(true)` / `initWith(false)`): A to B
+to A with a detector switch, a refusal of B followed by A resuming, other
+weights under the same name, a new choice during a job, a model that is missing
+or does another task (`.fail()`), and a candidate that cannot be read (`.fail()`).
 
 The model treats a hash as the content, so it assumes SHA-256 has no collision.
 It fixes both models in one step, and the load compares contents where
@@ -161,30 +147,3 @@ cannot be read is tracked by the `usable` map during pin. The model lets a file
 become unreadable only while no active job uses it; changes to a fixed file are
 covered by `rewrite` and refusal. Names that fit several files are left to Kani
 and the Rust unit tests.
-
-## Diarization model
-
-`diarization.qnt` follows a run that names speakers: `ResumeSpeakers` and
-`Journal` in `src/resume.rs` save turns and regions in one ordered journal, and
-`Labels` in `crates/umayado-core/src/speakers.rs` numbers the speakers when the transcript is
-written. A turn settles before or after the region it belongs to, a crash keeps
-any whole frames written since the last sync, and the model may number the two
-people the other way round in another run.
-
-| Invariant | What it says |
-| --- | --- |
-| `aJournalHoldsOneNumberingOfOneKey` | Every saved turn uses one numbering, and a journal holds turns only if it was started with speakers. |
-| `theTranscriptNamesTheSamePeople` | A published transcript numbers the people in the order it names them, whichever way the model numbered them. |
-| `theAsrRunsOnlyForUnsavedRegions` | A saved region is not recognised again. |
-| `durableEventsAreNeverLost` | A crash keeps every synced event. |
-
-`quint verify` checks every state within `DIARIZATION_MAX_STEPS`, 10 by default,
-for two people and three regions. A run publishes at step 8, and a journal that
-mixes two numberings would show at step 8. `quint test` replays six traces.
-`python verification/quint/diarization_faults.py` injects six regressions, each
-with the step bound that shows it.
-
-Overlapping and unknown sentences, and several sentences in one region, are
-left to Kani and the Rust property tests. Torn frames and settling after
-publication follow the journal model, since both kinds of event use the same
-frames.

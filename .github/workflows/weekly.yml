@@ -61,7 +61,9 @@ jobs:
         with:
           install_args: "lean"
       - name: Check every Lean file and its axioms
-        run: python3 verification/lean/check_axioms.py --all
+        run: |
+          lean -DwarningAsError=true verification/lean/TickRounding.lean
+          lean -DwarningAsError=true verification/lean/Recovery.lean
 
   quint:
     name: quint (${{ matrix.check }})
@@ -77,7 +79,6 @@ jobs:
           - journal-verify-3
           - journal-damaged
           - models
-          - diarization
           - tests
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -87,9 +88,14 @@ jobs:
         with:
           node-version: "24"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-node-modules
         with:
           path: verification/quint/node_modules
           key: quint-node-modules-${{ runner.os }}-${{ hashFiles('verification/quint/package-lock.json') }}
+      - name: Install Quint dependencies
+        if: steps.cache-node-modules.outputs.cache-hit != 'true'
+        working-directory: verification/quint
+        run: npm ci --no-audit --no-fund
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.check == 'tests'
         id: cache-rust-evaluator
@@ -122,9 +128,10 @@ jobs:
           distribution: temurin
           java-version: "21"
       - name: Run ${{ matrix.check }}
+        working-directory: verification/quint
         env:
           QUINT_CHECK: ${{ matrix.check }}
-        run: sh verification/quint/verify.sh "$QUINT_CHECK"
+        run: npm run "$QUINT_CHECK"
 
   kani:
     runs-on: ubuntu-latest

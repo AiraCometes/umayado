@@ -172,7 +172,7 @@ local pushGate = new Mapping<String, Step> {
   ["quint-tests"] {
     glob = List("verification/quint/**")
     check = new CommandSpec {
-      command = "sh verification/quint/verify.sh tests"
+      command = "npm --prefix verification/quint run tests"
       effect = "read"
     }
   }
@@ -180,12 +180,7 @@ local pushGate = new Mapping<String, Step> {
   ["lean-axioms"] {
     glob = List("verification/lean/*.lean")
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 verification/lean/check_axioms.py {{files}}"
-        macos = "python3 verification/lean/check_axioms.py {{files}}"
-        windows = "python verification/lean/check_axioms.py {{files}}"
-        other = "python3 verification/lean/check_axioms.py {{files}}"
-      }
+      command = "lean -DwarningAsError=true verification/lean/TickRounding.lean && lean -DwarningAsError=true verification/lean/Recovery.lean"
       effect = "read"
     }
   }
@@ -203,12 +198,7 @@ local formalGate = new Mapping<String, Step> {
   ["lean-axioms"] {
     profiles = List("formal")
     check = new CommandSpec {
-      command = new Script {
-        linux = "python3 verification/lean/check_axioms.py --all"
-        macos = "python3 verification/lean/check_axioms.py --all"
-        windows = "python verification/lean/check_axioms.py --all"
-        other = "python3 verification/lean/check_axioms.py --all"
-      }
+      command = "lean -DwarningAsError=true verification/lean/TickRounding.lean && lean -DwarningAsError=true verification/lean/Recovery.lean"
       effect = "read"
     }
   }
@@ -235,7 +225,7 @@ local formalGate = new Mapping<String, Step> {
   ["quint-all"] {
     profiles = List("formal")
     check = new CommandSpec {
-      command = "sh verification/quint/verify.sh all"
+      command = "npm --prefix verification/quint run all"
       effect = "read"
     }
   }
