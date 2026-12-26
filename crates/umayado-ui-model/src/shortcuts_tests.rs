@@ -401,6 +401,15 @@ fn app_system_and_editing_shortcuts_are_rejected_with_their_category() {
         )),
         Ok(())
     );
+    assert_eq!(
+        validate_edit_shortcut(EditShortcut::new(
+            true,
+            true,
+            true,
+            ShortcutKey::Letter('Z')
+        )),
+        Ok(())
+    );
 }
 
 #[test]
