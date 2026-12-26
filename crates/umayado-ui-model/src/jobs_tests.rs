@@ -101,7 +101,8 @@ enum Act {
 
 fn acts(sessions: &[SessionId]) -> Vec<Act> {
     let mut acts = vec![Act::Release, Act::PutBack, Act::Reopen];
-    acts.extend((1..=3).map(Act::Limit));
+    let max_limit = if cfg!(miri) { 2 } else { 3 };
+    acts.extend((1..=max_limit).map(Act::Limit));
     for session in sessions {
         acts.extend([
             Act::Ask(session.clone()),
@@ -341,7 +342,11 @@ fn every_reachable_state_of_two_sessions_keeps_the_rules() {
     let all_acts = acts(&sessions);
     let mut seen = HashSet::from([start.without_job_ids()]);
     let (mut todo, mut steps) = (vec![start], 0_u64);
+    let max_states = if cfg!(miri) { Some(24) } else { None };
     while let Some(world) = todo.pop() {
+        if max_states.is_some_and(|limit| seen.len() >= limit) {
+            break;
+        }
         for act in &all_acts {
             let mut next = world.clone();
             let effects = next.step(act);

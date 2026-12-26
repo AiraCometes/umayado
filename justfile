@@ -4,7 +4,7 @@ default:
   @just --list
 
 fmt:
-  mise exec -- hk run check --fix --all --step cargo-fmt --step taplo-fmt
+  mise exec -- hk fix --all
 
 check:
   mise exec -- hk check --all

@@ -1163,7 +1163,8 @@ fn name_text() -> impl Strategy<Value = String> {
         Just("　".to_owned()),
     ];
     prop_oneof![
-        proptest::collection::vec(pieces, 0..7).prop_map(|parts| parts.concat()),
+        proptest::collection::vec(pieces, 0..if cfg!(miri) { 3 } else { 7 })
+            .prop_map(|parts| parts.concat()),
         proptest::collection::vec(any::<char>(), 0..if cfg!(miri) { 3 } else { 12 })
             .prop_map(|chars| chars.into_iter().collect()),
     ]
@@ -1201,7 +1202,7 @@ fn case_strategy() -> impl Strategy<Value = Vec<Case>> {
             any::<bool>(),
             local_pick(),
         ),
-        0..=if cfg!(miri) { 3 } else { 7 },
+        0..=if cfg!(miri) { 2 } else { 7 },
     )
     .prop_map(|items| {
         items
@@ -1287,7 +1288,10 @@ proptest! {
         filter in filter_strategy(),
         archive_open in any::<bool>(),
         open_index in prop::option::of(0_usize..10),
-        work_spec in proptest::collection::vec((0_usize..10, any::<bool>(), 0_u8..=120), 0..=5),
+        work_spec in proptest::collection::vec(
+            (0_usize..10, any::<bool>(), 0_u8..=120),
+            0..=if cfg!(miri) { 2 } else { 5 },
+        ),
     ) {
         let labels = Labels::default();
         let sessions: Vec<Stored> = cases

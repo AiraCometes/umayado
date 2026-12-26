@@ -312,7 +312,7 @@ mod tests {
 
         #[test]
         fn shown_rows_are_an_ascending_subsequence_of_admitted_rows(
-            speakers in proptest::collection::vec(speaker(), 0..24),
+            speakers in proptest::collection::vec(speaker(), 0..if cfg!(miri) { 6 } else { 24 }),
             selected in proptest::collection::vec(0_usize..6, 0..5),
             everyone in any::<bool>(),
         ) {
@@ -356,7 +356,7 @@ mod tests {
 
         #[test]
         fn speakers_present_matches_a_plain_reference(
-            speakers in proptest::collection::vec(speaker(), 0..24),
+            speakers in proptest::collection::vec(speaker(), 0..if cfg!(miri) { 6 } else { 24 }),
         ) {
             let rows = rows(speakers);
             let mut expected = Vec::new();

@@ -2,4 +2,15 @@
 default-filter = "all()"
 
 [profile.fast]
-default-filter = "not test(=resume::speakers_tests::a_frame_torn_at_any_byte_or_zeroed_from_there_is_written_again)"
+default-filter = """
+not (
+  test(=resume::speakers_tests::a_frame_torn_at_any_byte_or_zeroed_from_there_is_written_again)
+  | test(=tests::killed_child_keeps_every_acknowledged_update)
+  | test(=tests::list_500_sessions_within_the_budget)
+  | test(=resume::tests::a_corrupted_journal_body_is_never_settled)
+  | test(=resume::speakers_tests::a_multi_turn_batch_truncated_at_every_byte_recovers_without_losing_committed_asr)
+  | test(=jobs::tests::every_reachable_state_of_two_sessions_keeps_the_rules)
+  | test(=resume::tests::arbitrary_journal_body_bytes_are_never_settled)
+  | test(=tests::any_cut_or_changed_queue_file_is_kept_and_loses_no_session)
+)
+"""

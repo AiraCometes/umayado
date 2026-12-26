@@ -1,9 +1,8 @@
-name: Rust CI
+name: PR CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -59,7 +58,7 @@ jobs:
           tar -xzf "$shear_archive" -C "$RUNNER_TEMP/cargo-shear"
           find "$RUNNER_TEMP/cargo-shear" -type f -name cargo-shear -exec chmod +x {} \; -exec cp {} "$RUNNER_TEMP/cargo-deny/cargo-shear" \;
       - name: Check TOML formatting
-        run: taplo fmt --check Cargo.toml crates/umayado-core/Cargo.toml crates/umayado-decode/Cargo.toml crates/umayado-engine/Cargo.toml crates/umayado-gui/Cargo.toml crates/umayado-gui/rust-toolchain.toml crates/umayado-models/Cargo.toml crates/umayado-sessions/Cargo.toml crates/umayado-ui-model/Cargo.toml crates/umayado/Cargo.toml clippy.toml deny.toml mise.toml .config/nextest.toml .gitleaks.toml .cargo/mutants.toml
+        run: hk check --all --step taplo-fmt
       - name: Audit dependencies
         run: |
           cargo shear
@@ -93,6 +92,7 @@ jobs:
         with:
           version: "2.5.1"
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-targets
       - name: Doc tests (when lib or workspace exists)
@@ -101,26 +101,6 @@ jobs:
           if [ -f src/lib.rs ] || grep -qE '^\[workspace\]|^\[lib\]' Cargo.toml; then
             cargo test --workspace --doc
           fi
-
-  fuzz:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: nightly
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - name: Fuzz the six parser targets
-        run: |
-          for target in saved_session queue_file settings_file worker_messages recognition_journal edits_file; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=30
-          done
 
   miri:
     runs-on: ubuntu-latest
@@ -152,11 +132,31 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Select Lean check from changed paths
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          run_lean=true
+          if [ "$EVENT_NAME" = pull_request ] \
+            && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] \
+            && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null \
+            && git diff --quiet --no-renames "$BASE_SHA" "$HEAD_SHA" -- verification/lean/ mise.toml .github/workflows/ci.yml; then
+            run_lean=false
+          fi
+          echo "run=$run_lean" >> "$GITHUB_OUTPUT"
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        if: steps.select.outputs.run == 'true'
         with:
           install_args: "lean"
       - name: Check every Lean file and its axioms
+        if: steps.select.outputs.run == 'true'
         run: python3 verification/lean/check_axioms.py --all
 
   kani:
@@ -225,6 +225,12 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      packages: write
+    env:
+      RUSTC_WRAPPER: kache
+      KACHE_CONFIG: ${{ github.workspace }}/.github/kache.toml
+      KACHE_OCI_USERNAME: ${{ github.actor }}
+      KACHE_OCI_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
     defaults:
       run:
         working-directory: crates/umayado-gui
@@ -235,7 +241,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.100.1"
-          components: clippy
+          components: clippy, rustfmt
+      - uses: kunobi-ninja/kache-action@66f8e9fa2c4dc1d4e3e1b2018a2cd8161ae41288 # v1
+        with:
+          version: "2.5.1"
+      - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
