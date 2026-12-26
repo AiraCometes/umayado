@@ -1498,3 +1498,31 @@ fn edited_heard_row_tracks_out_of_order_inserted_timestamps() {
         Some(1)
     );
 }
+
+#[test]
+fn estimate_reversed_neighbors_and_timestamp_error_cases() {
+    let rate = u64::from(umayado_core::RATE);
+    let reversed = estimate_inserted_span(
+        Some(span(10 * rate, 14 * rate)),
+        Some(span(6 * rate, 12 * rate)),
+        Some(SamplePos::new(13 * rate)),
+        None,
+    );
+    assert_eq!(reversed.start(), SamplePos::new(11 * rate));
+
+    assert_eq!(
+        parse_timestamp_input("+1:00", None),
+        Err(TimestampError::InvalidFormat)
+    );
+    assert_eq!(
+        parse_timestamp_input("01:+05", None),
+        Err(TimestampError::InvalidFormat)
+    );
+    assert!(TimestampError::Empty.japanese().contains("時刻"));
+    assert!(TimestampError::InvalidFormat.japanese().contains("分:秒"));
+    assert!(TimestampError::OutOfRange.japanese().contains("長さ"));
+    assert_eq!(
+        TimestampError::OutOfRange.to_string(),
+        TimestampError::OutOfRange.japanese()
+    );
+}
