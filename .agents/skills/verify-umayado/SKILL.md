@@ -1,6 +1,6 @@
 ---
 name: verify-umayado
-description: Drive the real umayado app on Windows (the desktop GUI, and the `umayado.exe` CLI) with real models and a two-speaker Japanese recording, and keep the evidence. Use when a change touches transcription, pause/resume, the speaker filter, playback, settings, the worker process or CLI output, or when asked to run, screenshot or prove umayado beyond its unit tests.
+description: Drive the real umayado app on Windows (the desktop GUI, and the `umayado.exe` CLI) with real models and a two-speaker Japanese recording, and keep the evidence. Use when a change touches transcription, pause/resume, the speaker filter, playback, sessions, transcript editing (inline edits, row insertion, timestamp adjustment, TXT export, in-edit playback keys), settings, the worker process or CLI output, or when asked to run, screenshot or prove umayado beyond its unit tests.
 ---
 
 # Verify umayado
@@ -11,7 +11,7 @@ same `umayado.exe` is also the CLI.
 
 The script drives the **release build, unmodified**, through Windows UI Automation.
 An element's `#id` in the UI tree is its `.key("...")` in
-`crates/umayado-gui/src/` (`app.rs`, `sidebar.rs`, `menus.rs`, `dialogs.rs`), so new controls are reachable without extra work.
+`crates/umayado-gui/src/` (`app.rs`, `sidebar.rs`, `menus.rs`, `dialogs.rs`, `undo.rs`), so new controls are reachable without extra work.
 
 Read [features/README.md](features/README.md) before driving a feature.
 
@@ -20,7 +20,7 @@ Read [features/README.md](features/README.md) before driving a feature.
 Everything goes through one script. Run it from the repo root:
 
 ```sh
-pwsh -NoProfile -File .claude/skills/verify-umayado/scripts/umayado.ps1 <command> -Run <id> ...
+pwsh -NoProfile -File .agents/skills/verify-umayado/scripts/umayado.ps1 <command> -Run <id> ...
 ```
 
 The rest of this skill and the feature files write that as `umayado.ps1 <command> ...`.
@@ -38,7 +38,7 @@ It works from the fastsh MCP `run` tool as is. The built-in Bash and PowerShell 
 | `rightclick -Id <key>` | Right-click from the element's centre with window messages |
 | `focus -Id <key>` | Give keyboard focus to the element |
 | `set -Id <key> -Text <text>` | Fill a text field |
-| `key -Text <key>` | Send one key: `j`, `1`, `ctrl+k`, `ctrl+z`, `alt+p`, `alt+{UP}`, `alt+{LEFT}`, `alt+{RIGHT}`, `shift+{F10}`, `{F2}`, `{DELETE}`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, `{LEFT}`, `{RIGHT}`, ... |
+| `key -Text <key>` | Send one key: `j`, `1`, `ctrl+k`, `ctrl+z`, `alt+p`, `alt+{UP}`, `alt+{LEFT}`, `alt+{RIGHT}`, `shift+{ENTER}`, `shift+{F10}`, `{F2}`, `{DELETE}`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, `{LEFT}`, `{RIGHT}`, ... |
 | `drag -Id <key> -Dx <px> -Dy <px>` | Drag from the element's centre by logical points |
 | `open -Path <file>` | Press the open button and pick the file in the Windows dialog |
 | `wait -Id <key>` or `-Text <text>` `[-Gone] [-Enabled] [-Timeout 60]` | Poll until it holds |
