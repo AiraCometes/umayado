@@ -2900,6 +2900,11 @@ fn edits_and_export_report_missing_sessions_and_io_errors_distinctly() {
     let id = library
         .create(sample_session("dir-error", LabelId::new(1)))
         .expect("create");
+    let absent = library
+        .load_edits(&id)
+        .expect("missing edits file is clean");
+    assert_eq!(absent.status, EditsStatus::Clean);
+    assert!(absent.history.is_empty());
     let edits_dir = library.edits_path(&id);
     fs::create_dir(&edits_dir).expect("create dir at edits path");
     assert!(matches!(library.load_edits(&id), Err(LibraryError::Io(_))));

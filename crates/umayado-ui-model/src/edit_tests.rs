@@ -665,3 +665,103 @@ proptest! {
         prop_assert!(transcript.known_speakers().windows(2).all(|pair| pair[0].id < pair[1].id));
     }
 }
+
+#[test]
+fn strict_decode_rejects_damaged_lines_and_malformed_rename_none() {
+    let mut history = EditHistory::new();
+    history.push(EditOp::DeleteRow {
+        row: RowId::Recognised(key(0, 0)),
+    });
+    let with_bad_line = format!(
+        "{}op|delete_row|r:0:0|crc=00000000000000000000000000000000\n",
+        history.encode()
+    );
+    assert_eq!(
+        EditHistory::decode_strict(&with_bad_line),
+        Err(EditsDecodeError::Damaged)
+    );
+    assert!(
+        EditsDecodeError::Damaged
+            .japanese()
+            .contains("読み取れません")
+    );
+    assert!(
+        EditsDecodeError::UnsupportedVersion
+            .japanese()
+            .contains("対応していません")
+    );
+
+    let body = "op|rename_speaker|1|none|unexpected";
+    let bad_none = format!(
+        "version=1\n{}\n{}|crc={}\n",
+        encode_cursor(1),
+        body,
+        checksum_hex(body)
+    );
+    assert_eq!(
+        EditHistory::decode_strict(&bad_none),
+        Err(EditsDecodeError::Damaged)
+    );
+}
+
+#[test]
+fn insert_row_after_middle_row_places_new_row_immediately_after_anchor() {
+    let mut projection = TranscriptProjection::new(Mode::Plain);
+    projection.ingest([
+        Fact::RegionHeard(HeardRegion {
+            span: span(0, 10),
+            heard: Recognition::from("行0".to_owned()),
+        }),
+        Fact::RegionHeard(HeardRegion {
+            span: span(20, 30),
+            heard: Recognition::from("行1".to_owned()),
+        }),
+        Fact::RegionHeard(HeardRegion {
+            span: span(40, 50),
+            heard: Recognition::from("行2".to_owned()),
+        }),
+        Fact::RegionHeard(HeardRegion {
+            span: span(60, 70),
+            heard: Recognition::from("行3".to_owned()),
+        }),
+        Fact::Finished,
+    ]);
+    assert_eq!(projection.rows().len(), 4);
+    let anchor = RowId::Recognised(projection.rows()[2].id);
+    let mut history = EditHistory::new();
+    history.push(EditOp::InsertRow {
+        id: inserted(7),
+        after: Some(anchor),
+        span: span(50, 55),
+        speaker: SpeakerChoice::Plain,
+        text: "割り込み".to_owned(),
+    });
+    let transcript = EditedTranscript::build(&projection, &history);
+    let ids: Vec<RowId> = transcript.rows().iter().map(|row| row.id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            RowId::Recognised(projection.rows()[0].id),
+            RowId::Recognised(projection.rows()[1].id),
+            RowId::Recognised(projection.rows()[2].id),
+            RowId::Inserted(inserted(7)),
+            RowId::Recognised(projection.rows()[3].id),
+        ]
+    );
+}
+
+#[test]
+fn uppercase_percent_escapes_and_checksum_bits_are_exact() {
+    assert_eq!(
+        unescape_field("%0A%7C%25%E3%81%82").ok().as_deref(),
+        Some("\n|%あ")
+    );
+    assert!(unescape_field("%AF%BE%CD%EF").is_err());
+    assert_eq!(hex_value(b'A'), Some(10));
+    assert_eq!(hex_value(b'F'), Some(15));
+    let c0 = checksum_hex("cursor=0");
+    let c1 = checksum_hex("cursor=1");
+    assert_eq!(c0.len(), 32);
+    assert_ne!(c0, c1);
+    assert_eq!(c0, "69a6d5cb52d394d2514dddcf31f55f4a");
+}
