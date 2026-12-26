@@ -7,8 +7,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use umayado::supervisor::WorkerSupervisor;
 use umayado_core::SamplePos;
+use umayado_supervisor::WorkerSupervisor;
 use umayado_ui_model::eta::Progress;
 use umayado_ui_model::jobs::JobId;
 pub(crate) use umayado_ui_model::jobs::Stop;

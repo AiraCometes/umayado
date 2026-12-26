@@ -7,6 +7,8 @@ examine_globs = [
   "crates/umayado-models/src/lib.rs",
   "crates/umayado-core/src/speakers.rs",
   "crates/umayado-sessions/src/lib.rs",
+  "crates/umayado-journal/src/lib.rs",
+  "crates/umayado-journal/src/reading.rs",
   "crates/umayado/src/resume.rs",
   "crates/umayado-ui-model/src/edit.rs",
   "crates/umayado-ui-model/src/eta.rs",

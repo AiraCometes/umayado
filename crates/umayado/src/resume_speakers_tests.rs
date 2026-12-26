@@ -13,6 +13,9 @@ use crate::decode::AudioSource;
 use crate::engine::EngineError;
 use crate::pipeline::{Detector, Regions, Transcript, run_detected};
 use crate::refuse::Refusal;
+use umayado_journal::{
+    Boundary, Frame, HEADER_LEN, Kind, Record, Settled, TOKEN_FIELDS, TURN_FIELDS, encode_timed,
+};
 
 const PLAIN: Hash = [42; 32];
 const MODEL: Hash = [7; 32];
@@ -235,7 +238,7 @@ fn end(journal: &mut Journal, run: &Transcript) -> Ending {
         count: journal.final_line_count().unwrap() as u64,
         length: run.length,
         max_window_samples: run.max_window_samples,
-        damage: run.damage,
+        damage: run.damage.map(skipped_audio),
     };
     journal.end(ending).unwrap();
     ending

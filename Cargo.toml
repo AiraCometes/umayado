@@ -4,8 +4,10 @@ members = [
   "crates/umayado-core",
   "crates/umayado-decode",
   "crates/umayado-engine",
+  "crates/umayado-journal",
   "crates/umayado-models",
   "crates/umayado-sessions",
+  "crates/umayado-supervisor",
   "crates/umayado-ui-model",
   "crates/umayado",
 ]
@@ -44,5 +46,7 @@ windows = "0.62"
 umayado-core = { path = "crates/umayado-core" }
 umayado-decode = { path = "crates/umayado-decode" }
 umayado-engine = { path = "crates/umayado-engine" }
+umayado-journal = { path = "crates/umayado-journal" }
 umayado-models = { path = "crates/umayado-models" }
+umayado-supervisor = { path = "crates/umayado-supervisor" }
 umayado-ui-model = { path = "crates/umayado-ui-model" }

@@ -10,7 +10,10 @@ use umayado_ui_model::protocol::JobPath;
 use super::*;
 use crate::engine::EngineError;
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
-use crate::reading::{Damaged, EndingSummary, ReadError, read_recognition};
+use umayado_journal::{
+    Boundary, Damaged, EndingSummary, Frame, HEADER_LEN, Kind, ReadError, Settled, encode_timed,
+    mismatch, read_recognition,
+};
 
 const PLAIN: Hash = [42; 32];
 const MODEL: Hash = [7; 32];
@@ -244,7 +247,7 @@ fn a_finished_plain_journal_rebuilds_the_live_rows_and_transcript() {
             count: count as u64,
             length: SamplePos::new(100),
             max_window_samples: 77,
-            damage: Some(Damage {
+            damage: Some(SkippedAudio {
                 count: 2,
                 first_at: SamplePos::new(7),
             }),

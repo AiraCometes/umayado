@@ -326,16 +326,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libloading"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1712,22 +1702,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "umayado"
-version = "0.1.0"
-dependencies = [
- "fs2",
- "getrandom 0.3.4",
- "sha2",
- "tempfile",
- "umayado-core",
- "umayado-decode",
- "umayado-engine",
- "umayado-models",
- "umayado-ui-model",
- "windows",
-]
-
-[[package]]
 name = "umayado-core"
 version = "0.1.0"
 
@@ -1743,14 +1717,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "umayado-engine"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "umayado-core",
-]
-
-[[package]]
 name = "umayado-gui"
 version = "0.1.0"
 dependencies = [
@@ -1758,12 +1724,23 @@ dependencies = [
  "rune",
  "sha2",
  "tempfile",
- "umayado",
  "umayado-core",
  "umayado-decode",
+ "umayado-journal",
  "umayado-models",
  "umayado-sessions",
+ "umayado-supervisor",
  "umayado-ui-model",
+]
+
+[[package]]
+name = "umayado-journal"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "umayado-core",
+ "umayado-ui-model",
+ "windows",
 ]
 
 [[package]]
@@ -1781,8 +1758,16 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "sha2",
- "umayado",
+ "umayado-journal",
  "umayado-ui-model",
+]
+
+[[package]]
+name = "umayado-supervisor"
+version = "0.1.0"
+dependencies = [
+ "umayado-ui-model",
+ "windows",
 ]
 
 [[package]]

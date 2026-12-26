@@ -260,7 +260,7 @@ impl UiState {
             .ok_or_else(|| "セッションの保存先を開けません。".to_owned())?;
         let journal = JobPath::try_from(journal_path)
             .map_err(|_| "セッションの保存先のパスを使えません。".to_owned())?;
-        let workers = umayado::app::worker_threads();
+        let workers = umayado_core::worker_threads();
         let saved = if self.sessions.journal_exists(&session) {
             saved
         } else {
@@ -723,7 +723,7 @@ impl UiState {
             self.transient_error = Some("セッションの保存先のパスを使えません。".to_owned());
             return;
         };
-        let spec = job_spec(&session, journal, umayado::app::worker_threads());
+        let spec = job_spec(&session, journal, umayado_core::worker_threads());
         let redo = if self.sessions.journal_exists(&id) {
             None
         } else {

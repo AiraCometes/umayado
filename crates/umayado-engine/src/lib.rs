@@ -437,9 +437,7 @@ impl Engine {
     /// Threads for a model: half the machine, at least one.
     #[must_use]
     pub fn worker_threads() -> i32 {
-        std::thread::available_parallelism()
-            .map_or(1, |count| count.get() / 2)
-            .max(1) as i32
+        umayado_core::worker_threads().get() as i32
     }
 }
 

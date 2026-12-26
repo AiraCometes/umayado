@@ -7,7 +7,11 @@
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping the supervisor kills any
 //! worker that is still alive.
 
+mod local_time;
+
 use std::ffi::OsStr;
+
+pub use local_time::local_time;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -101,7 +105,7 @@ impl Drop for WorkerSupervisor {
 /// Returns an error when the handle does not grant delete access or the
 /// system rejects the disposition request.
 #[cfg(all(windows, not(miri)))]
-pub(crate) fn delete_open_file(file: &File) -> io::Result<()> {
+pub fn delete_open_file(file: &File) -> io::Result<()> {
     win::delete_open_file(file)
 }
 

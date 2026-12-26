@@ -82,6 +82,10 @@ local fastGate = new Mapping<String, Step> {
       "crates/umayado-ui-model/Cargo.toml",
       "crates/umayado-sessions/**/*.rs",
       "crates/umayado-sessions/Cargo.toml",
+      "crates/umayado-journal/**/*.rs",
+      "crates/umayado-journal/Cargo.toml",
+      "crates/umayado-supervisor/**/*.rs",
+      "crates/umayado-supervisor/Cargo.toml",
     )
     check = new CommandSpec {
       command = new Script {
@@ -155,8 +159,10 @@ local pushGate = new Mapping<String, Step> {
       "crates/umayado-models/Cargo.toml",
       "crates/umayado-core/**/*.rs",
       "crates/umayado-core/Cargo.toml",
-      "crates/umayado/**/*.rs",
-      "crates/umayado/Cargo.toml",
+      "crates/umayado-journal/**/*.rs",
+      "crates/umayado-journal/Cargo.toml",
+      "crates/umayado-supervisor/**/*.rs",
+      "crates/umayado-supervisor/Cargo.toml",
     )
     check = new CommandSpec {
       command = new Script {

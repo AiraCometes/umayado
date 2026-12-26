@@ -912,7 +912,7 @@ impl UiState {
 
     fn shelf_now(&self) -> LocalTime {
         self.shelf_now_override
-            .unwrap_or_else(|| umayado::app::local_time(now_ms()))
+            .unwrap_or_else(|| umayado_supervisor::local_time(now_ms()))
     }
 
     pub(crate) fn transcript(&self) -> &TranscriptProjection {
@@ -2358,7 +2358,7 @@ impl UiState {
             self.read = loaded.projection;
             if setup_view {
                 let mut draft = Draft::from_job(
-                    &job_spec(&session, journal, umayado::app::worker_threads()),
+                    &job_spec(&session, journal, umayado_core::worker_threads()),
                     Some(id.clone()),
                 );
                 self.number_output(&mut draft, Some(id));
@@ -2425,9 +2425,9 @@ impl UiState {
             (Vec::new(), None, None)
         } else {
             match journal_path.as_deref() {
-                Some(path) => match umayado::read_recognition(path) {
+                Some(path) => match umayado_journal::read_recognition(path) {
                     Ok(recognised) => (recognised.facts, recognised.ending, None),
-                    Err(umayado::ReadError::Damaged(damaged)) => (
+                    Err(umayado_journal::ReadError::Damaged(damaged)) => (
                         damaged.read.facts,
                         damaged.read.ending,
                         Some(format!(
@@ -2626,7 +2626,7 @@ impl UiState {
             .map(|stored| ShelfSession {
                 id: &stored.id,
                 session: &stored.session,
-                edited_local: umayado::app::local_time(stored.session.edited),
+                edited_local: umayado_supervisor::local_time(stored.session.edited),
                 recording_missing: self.missing_for(&stored.id, &stored.session.recording),
                 unseen: stored.session.unseen,
             })

@@ -1,8 +1,18 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 
 pub mod speakers;
+
+/// Threads for a model: half the machine, at least one.
+#[must_use]
+pub fn worker_threads() -> NonZeroU32 {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get() / 2)
+        .max(1);
+    NonZeroU32::new(u32::try_from(threads).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN)
+}
 
 /// What a model must be able to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

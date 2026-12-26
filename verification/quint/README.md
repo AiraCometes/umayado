@@ -22,9 +22,10 @@ testing is handled by `cargo-mutants` rather than custom Python fault scripts.
 
 ## Journal model
 
-`journal.qnt` follows the durable journal in `src/resume.rs`, the publication
-and settle decisions in `src/app.rs`, and the `NoSpeech` refusal in
-`src/pipeline.rs`. One step is one region or one event: recognising a region
+`journal.qnt` follows the durable journal in `crates/umayado/src/resume.rs` and
+its wire format in `crates/umayado-journal/src/lib.rs`, the publication and
+settle decisions in `crates/umayado/src/app.rs`, and the `NoSpeech` refusal in
+`crates/umayado/src/pipeline.rs`. One step is one region or one event: recognising a region
 and writing its synced record, replaying a record, opening the journal after a
 crash, writing the ending, publishing, probing a journal when the output is
 already there, settling, or a crash.

@@ -11,5 +11,5 @@ fuzz_target!(|data: &[u8]| {
     if file.write_all(data).is_err() {
         return;
     }
-    let _ = umayado::read_recognition(file.path());
+    let _ = umayado_journal::read_recognition(file.path());
 });

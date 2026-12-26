@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 tempfile = "3"
-umayado = { path = "../crates/umayado" }
+umayado-journal = { path = "../crates/umayado-journal" }
 umayado-ui-model = { path = "../crates/umayado-ui-model" }
 
 [workspace]

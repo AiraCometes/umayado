@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 fs2.workspace = true
 sha2.workspace = true
-umayado = { path = "../umayado" }
+umayado-journal.workspace = true
 umayado-ui-model.workspace = true
 
 [dev-dependencies]

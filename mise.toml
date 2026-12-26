@@ -41,6 +41,7 @@ else
   awk '/#\\[kani::proof\\]/{found=1; next} found && /fn /{name=$2; sub(/\\(.*/, "", name); print "  " FILENAME ": " name; found=0}' crates/*/src/*.rs
 fi
 """
+run_windows = '''pwsh -NoProfile -Command "Write-Host 'Kani is Linux-only; it runs in CI (HK_PROFILE=formal). Harnesses:'; foreach ($f in Get-ChildItem crates/*/src/*.rs) { $found = $false; foreach ($line in Get-Content $f.FullName) { if ($line -match '#\[kani::proof\]') { $found = $true } elseif ($found -and $line -match 'fn\s+([a-zA-Z0-9_]+)') { Write-Host ('  {0}: {1}' -f (Resolve-Path -Relative $f.FullName), $Matches[1]); $found = $false } } }"'''
 
 [tasks.audit]
 description = "Run dependency audit via hk"

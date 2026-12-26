@@ -42,7 +42,7 @@ const USAGE: &str = "\
 ";
 
 fn main() -> ExitCode {
-    match umayado::supervisor::adopt_inherited_worker_pipes() {
+    match umayado_supervisor::adopt_inherited_worker_pipes() {
         Ok(Some((commands, events))) => return worker_pipes(commands, events),
         Ok(None) => {}
         Err(error) => {

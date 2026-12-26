@@ -10,11 +10,12 @@ rust-version = "1.100.1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "2955c02222", features = [
   "native-file-dialog",
 ] }
-umayado = { path = "../umayado" }
 umayado-core = { path = "../umayado-core" }
 umayado-decode = { path = "../umayado-decode" }
+umayado-journal = { path = "../umayado-journal" }
 umayado-models = { path = "../umayado-models" }
 umayado-sessions = { path = "../umayado-sessions" }
+umayado-supervisor = { path = "../umayado-supervisor" }
 umayado-ui-model = { path = "../umayado-ui-model" }
 sha2 = "0.10"
 tempfile = "3"
