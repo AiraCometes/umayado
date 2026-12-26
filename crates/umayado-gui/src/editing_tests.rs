@@ -1250,3 +1250,79 @@ fn mid_transcription_manual_export_then_finish_writes_final_edited_txt() {
     assert!(txt.contains("途中で直した行"));
     assert!(txt.contains("続きの行"));
 }
+
+#[test]
+fn background_completion_with_damaged_edits_keeps_txt_stale_without_writing_raw_txt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (mut runtime, job, _fake, bg_id) = running_state(&root, temp.path());
+    send_event(&mut runtime, job, region_event(0, 16_000, "背景の行"));
+    send_event(&mut runtime, job, turns_event(&[(0, 16_000, 1)], 16_000));
+
+    let other_recording = temp.path().join("other.wav");
+    fs::write(&other_recording, b"audio").unwrap();
+    let other_output = temp.path().join("other.txt");
+    let mut other_id = None;
+    runtime.update(|state, _| {
+        let (selection, model_ids) = state.ready_selection().expect("models");
+        let other = Session::new(
+            other_recording.to_string_lossy().into_owned(),
+            other_output.to_string_lossy().into_owned(),
+            selection,
+            model_ids,
+            state.sessions.default_label(),
+            now_ms(),
+        );
+        let id = state.sessions.create(other).expect("other session");
+        state.open_session(&id);
+        other_id = Some(id);
+    });
+    let other_id = other_id.expect("other session id");
+    settle(&mut runtime, 4);
+    assert_eq!(runtime.state.open_session_id(), Some(&other_id));
+
+    let bg_output = PathBuf::from(
+        runtime
+            .state
+            .saved_session(&bg_id)
+            .expect("bg session")
+            .output
+            .clone(),
+    );
+    let bg_edits = root.join("records").join(bg_id.as_str()).join("edits");
+    fs::write(&bg_edits, b"not a valid edits file\n").unwrap();
+
+    runtime.update(move |state, _| {
+        state.worker_event(
+            job,
+            WorkerEvent::Finished(umayado_ui_model::protocol::Summary {
+                lines: 1,
+                length: SamplePos::new(16_000),
+                skipped: None,
+            }),
+        );
+    });
+    settle(&mut runtime, 2);
+    runtime.update(move |state, _| state.worker_exited(job, Some(0)));
+    settle(&mut runtime, 4);
+
+    assert!(
+        !bg_output.exists(),
+        "raw TXT must not be written when edits are damaged"
+    );
+    let saved = umayado_sessions::Library::open(&root)
+        .unwrap()
+        .load(&bg_id)
+        .unwrap();
+    assert!(matches!(saved.status, SessionStatus::Done { .. }));
+    assert!(saved.txt_stale);
+
+    runtime.update(|state, _| state.open_session(&bg_id));
+    settle(&mut runtime, 4);
+    assert!(
+        runtime
+            .state
+            .notice()
+            .is_some_and(|(notice, _)| notice == Notice::EditsDamaged)
+    );
+}

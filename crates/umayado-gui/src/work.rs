@@ -385,12 +385,25 @@ impl UiState {
             },
         };
         let history = if open_matches {
+            if self.edits_quarantine_pending {
+                let _ = self
+                    .sessions
+                    .update_now(session, |session| session.txt_stale = true);
+                return;
+            }
             self.edits.clone()
         } else {
-            self.sessions
-                .load_edits(session)
-                .map(|loaded| loaded.history)
-                .unwrap_or_default()
+            match self.sessions.load_edits(session) {
+                Ok(loaded) if loaded.status == umayado_sessions::EditsStatus::Clean => {
+                    loaded.history
+                }
+                Ok(_) | Err(_) => {
+                    let _ = self
+                        .sessions
+                        .update_now(session, |session| session.txt_stale = true);
+                    return;
+                }
+            }
         };
         let rendered = EditedTranscript::build(&projection, &history).render_txt();
         match self.sessions.export_txt(

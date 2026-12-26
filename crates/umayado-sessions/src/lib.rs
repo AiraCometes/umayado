@@ -1120,12 +1120,25 @@ fn session_may_be_published(dir: &Path, session: &Session) -> bool {
         && is_regular_file(&dir.join(JOURNAL_FILE))
 }
 
-fn decode_edits_in(dir: &Path) -> Option<EditHistory> {
-    let bytes = fs::read(dir.join(EDITS_FILE)).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    EditHistory::decode_lenient(text)
-        .ok()
-        .map(|decoded| decoded.history)
+enum StoredEditsState {
+    Absent,
+    Clean(EditHistory),
+    Damaged,
+}
+
+fn read_edits_state_in(dir: &Path) -> StoredEditsState {
+    let bytes = match fs::read(dir.join(EDITS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return StoredEditsState::Absent,
+        Err(_) => return StoredEditsState::Damaged,
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return StoredEditsState::Damaged;
+    };
+    match EditHistory::decode_strict(text) {
+        Ok(history) => StoredEditsState::Clean(history),
+        Err(_) => StoredEditsState::Damaged,
+    }
 }
 
 fn apply_published(dir: &Path, session: &mut Session) -> bool {
@@ -1158,14 +1171,13 @@ fn apply_published(dir: &Path, session: &mut Session) -> bool {
     if lines != ending.lines {
         return false;
     }
-    let rendered = match decode_edits_in(dir) {
-        Some(history) => EditedTranscript::build(&projection, &history).render_txt(),
-        None => {
-            let Some(rendered) = projection.render_final_txt() else {
-                return false;
-            };
-            rendered
+    let edits_state = read_edits_state_in(dir);
+    let rendered = match &edits_state {
+        StoredEditsState::Clean(history) => {
+            Some(EditedTranscript::build(&projection, history).render_txt())
         }
+        StoredEditsState::Absent => projection.render_final_txt(),
+        StoredEditsState::Damaged => None,
     };
     session.status = SessionStatus::Done {
         lines: ending.lines,
@@ -1173,8 +1185,8 @@ fn apply_published(dir: &Path, session: &mut Session) -> bool {
         skipped: ending.skipped,
     };
     session.length = Some(ending.length);
-    match fs::read(Path::new(&session.output)) {
-        Ok(bytes) if bytes == rendered.as_bytes() => {
+    match (rendered, fs::read(Path::new(&session.output))) {
+        (Some(rendered), Ok(bytes)) if bytes == rendered.as_bytes() => {
             session.txt_sha256 = Some(sha256_hex(&bytes));
             session.txt_stale = false;
         }

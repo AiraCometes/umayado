@@ -98,6 +98,13 @@ pub enum EditOp {
     DeleteRow {
         row: RowId,
     },
+    SetRegionText {
+        region: usize,
+        text: String,
+    },
+    DeleteRegion {
+        region: usize,
+    },
     InsertRow {
         id: InsertedRowId,
         after: Option<RowId>,
@@ -273,24 +280,34 @@ impl EditHistory {
         }
 
         let mut ops = Vec::new();
+        let mut total_raw = 0_usize;
+        let mut active_before_cursor = 0_usize;
         for line in lines {
+            let raw_index = total_raw;
+            total_raw += 1;
             match parse_record_line(line) {
-                Some(op) => ops.push(op),
+                Some(op) => {
+                    if cursor_value.is_some_and(|raw_cursor| raw_index < raw_cursor) {
+                        active_before_cursor += 1;
+                    }
+                    ops.push(op);
+                }
                 None => damaged_lines += 1,
             }
         }
 
-        let mut cursor = match cursor_value {
-            Some(value) => value,
+        let cursor = match cursor_value {
+            Some(raw_cursor) => {
+                if raw_cursor > total_raw {
+                    cursor_damaged = true;
+                }
+                active_before_cursor.min(ops.len())
+            }
             None => {
                 cursor_damaged = true;
                 ops.len()
             }
         };
-        if cursor > ops.len() {
-            cursor = ops.len();
-            cursor_damaged = true;
-        }
         Ok(EditsDecode {
             history: Self { ops, cursor },
             damaged_lines,
@@ -441,6 +458,47 @@ impl EditedTranscript {
                 },
                 EditOp::DeleteRow { row } => {
                     rows.retain(|entry| entry.id != *row);
+                }
+                EditOp::SetRegionText { region, text } => {
+                    let mut first_index: Option<usize> = None;
+                    let mut combined_span: Option<Span> = None;
+                    for (index, entry) in rows.iter().enumerate() {
+                        if matches!(entry.id, RowId::Recognised(key) if key.region == *region) {
+                            if first_index.is_none() {
+                                first_index = Some(index);
+                            }
+                            combined_span = Some(
+                                combined_span.map_or(entry.span, |span| span.hull(entry.span)),
+                            );
+                        }
+                    }
+                    if let (Some(first_index), Some(span)) = (first_index, combined_span) {
+                        let kept_id = RowId::Recognised(RowKey {
+                            region: *region,
+                            line: 0,
+                        });
+                        if let Some(entry) = rows.get_mut(first_index) {
+                            entry.id = kept_id;
+                            entry.span = span;
+                            entry.text = sanitize_row_text(text);
+                            entry.tokens.clear();
+                        }
+                        let mut seen = false;
+                        rows.retain(|entry| {
+                            if matches!(entry.id, RowId::Recognised(key) if key.region == *region) {
+                                if seen {
+                                    return false;
+                                }
+                                seen = true;
+                            }
+                            true
+                        });
+                    }
+                }
+                EditOp::DeleteRegion { region } => {
+                    rows.retain(|entry| {
+                        !matches!(entry.id, RowId::Recognised(key) if key.region == *region)
+                    });
                 }
                 EditOp::InsertRow {
                     id,
@@ -662,6 +720,10 @@ fn encode_record(op: &EditOp) -> String {
             )
         }
         EditOp::DeleteRow { row } => ("delete_row", vec![row_id_text(*row)]),
+        EditOp::SetRegionText { region, text } => {
+            ("set_region_text", vec![region.to_string(), text.clone()])
+        }
+        EditOp::DeleteRegion { region } => ("delete_region", vec![region.to_string()]),
         EditOp::InsertRow {
             id,
             after,
@@ -749,6 +811,23 @@ fn parse_record_line(line: &str) -> Option<EditOp> {
             };
             Some(EditOp::DeleteRow {
                 row: parse_row_id(row)?,
+            })
+        }
+        "set_region_text" => {
+            let [region, text] = fields else {
+                return None;
+            };
+            Some(EditOp::SetRegionText {
+                region: parse_usize(region)?,
+                text: text.clone(),
+            })
+        }
+        "delete_region" => {
+            let [region] = fields else {
+                return None;
+            };
+            Some(EditOp::DeleteRegion {
+                region: parse_usize(region)?,
             })
         }
         "insert_row" => {

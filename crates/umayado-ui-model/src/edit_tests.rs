@@ -319,7 +319,7 @@ fn empty_and_damaged_files_report_damage_without_losing_good_records() {
     assert_eq!(decoded.damaged_lines, 2);
     assert_eq!(decoded.history.ops().len(), 2);
     assert_eq!(decoded.history.cursor(), 2);
-    assert!(decoded.cursor_damaged);
+    assert!(!decoded.cursor_damaged);
     assert_eq!(
         EditHistory::decode_strict(&damaged),
         Err(EditsDecodeError::Damaged)
@@ -603,6 +603,9 @@ fn op_strategy() -> impl Strategy<Value = EditOp> {
             }
         }),
         row_id_strategy().prop_map(|row| EditOp::DeleteRow { row }),
+        (0_usize..100, text_strategy())
+            .prop_map(|(region, text)| EditOp::SetRegionText { region, text }),
+        (0_usize..100).prop_map(|region| EditOp::DeleteRegion { region }),
         (
             any::<u64>(),
             prop::option::of(row_id_strategy()),
@@ -764,4 +767,99 @@ fn uppercase_percent_escapes_and_checksum_bits_are_exact() {
     assert_eq!(c0.len(), 32);
     assert_ne!(c0, c1);
     assert_eq!(c0, "69a6d5cb52d394d2514dddcf31f55f4a");
+}
+
+#[test]
+fn damaged_line_before_cursor_does_not_resurrect_undone_ops() {
+    let mut history = EditHistory::new();
+    for step in 0..5_usize {
+        history.push(EditOp::SetRowText {
+            row: RowId::Recognised(key(0, 0)),
+            text: format!("step-{step}"),
+        });
+    }
+    assert!(history.undo());
+    assert!(history.undo());
+    assert_eq!(history.cursor(), 3);
+
+    let encoded = history.encode();
+    let mut lines: Vec<String> = encoded.lines().map(str::to_owned).collect();
+    // Corrupt the first op line (index 2 after version and cursor).
+    lines[2].push('x');
+    let damaged = format!("{}\n", lines.join("\n"));
+
+    let decoded = EditHistory::decode_lenient(&damaged).expect("lenient decode");
+    assert_eq!(decoded.damaged_lines, 1);
+    assert!(!decoded.cursor_damaged);
+    assert_eq!(decoded.history.ops().len(), 4);
+    assert_eq!(decoded.history.cursor(), 2);
+    assert_eq!(
+        decoded.history.active_ops(),
+        &[
+            EditOp::SetRowText {
+                row: RowId::Recognised(key(0, 0)),
+                text: "step-1".to_owned(),
+            },
+            EditOp::SetRowText {
+                row: RowId::Recognised(key(0, 0)),
+                text: "step-2".to_owned(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn provisional_region_edit_and_delete_survive_speaker_split_without_duplication() {
+    let mut projection = TranscriptProjection::new(Mode::Diarized);
+    let pieces = [
+        (span(0, 50), "前半です。".to_owned()),
+        (span(60, 110), "後半です。".to_owned()),
+    ];
+    projection.apply(Fact::RegionHeard(HeardRegion {
+        span: span(0, 120),
+        heard: Recognition::from_pieces("前半です。後半です。".to_owned(), &pieces),
+    }));
+    assert_eq!(projection.rows().len(), 1);
+    assert!(projection.rows()[0].provisional);
+
+    let mut edited_history = EditHistory::new();
+    edited_history.push(EditOp::SetRegionText {
+        region: 0,
+        text: "修正後の全文です。".to_owned(),
+    });
+    let mut deleted_history = EditHistory::new();
+    deleted_history.push(EditOp::DeleteRegion { region: 0 });
+
+    projection.apply(Fact::TurnsSettled(SettledTurns {
+        turns: vec![
+            Turn {
+                span: span(0, 55),
+                speaker: 0,
+            },
+            Turn {
+                span: span(55, 120),
+                speaker: 1,
+            },
+        ],
+        watermark: SamplePos::new(120),
+    }));
+    projection.apply(Fact::Finished);
+    assert_eq!(projection.rows().len(), 2);
+
+    let after_edit = EditedTranscript::build(&projection, &edited_history);
+    assert_eq!(after_edit.rows().len(), 1);
+    assert_eq!(after_edit.rows()[0].id, RowId::Recognised(key(0, 0)));
+    assert_eq!(after_edit.rows()[0].text, "修正後の全文です。");
+    assert_eq!(after_edit.rows()[0].span, span(0, 110));
+
+    edited_history.undo();
+    let after_undo = EditedTranscript::build(&projection, &edited_history);
+    assert_eq!(after_undo.rows().len(), 2);
+
+    let after_delete = EditedTranscript::build(&projection, &deleted_history);
+    assert!(after_delete.rows().is_empty());
+
+    deleted_history.undo();
+    let after_delete_undo = EditedTranscript::build(&projection, &deleted_history);
+    assert_eq!(after_delete_undo.rows().len(), 2);
 }

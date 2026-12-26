@@ -164,18 +164,24 @@ impl UiState {
             return;
         }
         let cleaned = sanitize_row_text(&edit.edit.text);
-        let current = self
-            .edited
-            .row(edit.row)
+        let current_row = self.edited.row(edit.row);
+        let current = current_row
             .map(|row| row.text.clone())
             .unwrap_or(edit.original);
         if current == cleaned {
             return;
         }
-        self.edits.push(EditOp::SetRowText {
-            row: edit.row,
-            text: cleaned,
-        });
+        let op = match (edit.row, current_row.is_some_and(|row| row.provisional)) {
+            (RowId::Recognised(key), true) => EditOp::SetRegionText {
+                region: key.region,
+                text: cleaned,
+            },
+            _ => EditOp::SetRowText {
+                row: edit.row,
+                text: cleaned,
+            },
+        };
+        self.edits.push(op);
         let _ = self.persist_edits();
         self.rows_version = self.rows_version.wrapping_add(1);
         self.refresh_shown();
@@ -383,13 +389,17 @@ impl UiState {
 
     pub(crate) fn delete_transcript_row(&mut self, row: RowId, tx: &mut Tx) {
         self.popup_menu = None;
-        if self.edited.row(row).is_none() {
+        let Some(provisional) = self.edited.row(row).map(|entry| entry.provisional) else {
             return;
-        }
+        };
         if self.row_edit.as_ref().is_some_and(|edit| edit.row == row) {
             self.row_edit = None;
         }
-        let _ = self.push_edit_op(EditOp::DeleteRow { row });
+        let op = match (row, provisional) {
+            (RowId::Recognised(key), true) => EditOp::DeleteRegion { region: key.region },
+            _ => EditOp::DeleteRow { row },
+        };
+        let _ = self.push_edit_op(op);
         tx.instant();
     }
 
