@@ -1004,7 +1004,9 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                             text("反応の遅れを見込んでおおよその時間を付けています。後からでも合わせ直せます。")
                                 .font(TextStyle::new(12.0, 400.0).lh(17.0))
                                 .color(color(t.ink_secondary))
-                                .wrap(),
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
                         ),
                 );
             if let Some(error) = &draft.error {
@@ -1169,7 +1171,9 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                             text("時間を変えても、行の並び順は変わりません。")
                                 .font(TextStyle::new(12.0, 400.0).lh(17.0))
                                 .color(color(t.ink_secondary))
-                                .wrap(),
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
                         ),
                 );
             if let Some(error) = &draft.error {
