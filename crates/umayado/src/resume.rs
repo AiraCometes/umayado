@@ -432,7 +432,9 @@ impl Record {
             .checked_mul(TOKEN_FIELDS)?;
         let (tokens, text) = rest.split_at_checked(size)?;
         let tokens = tokens
-            .chunks_exact(TOKEN_FIELDS)
+            .as_chunks::<TOKEN_FIELDS>()
+            .0
+            .iter()
             .map(|token| {
                 let number = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| token[at + i]));
                 let span = Span::new(SamplePos::new(number(0)), SamplePos::new(number(8)))?;
@@ -822,8 +824,8 @@ impl Journal {
         self.audio.update((samples.len() as u64).to_le_bytes());
         let mut bytes = [0; 4096];
         for block in samples.chunks(bytes.len() / 4) {
-            for (target, sample) in bytes.chunks_exact_mut(4).zip(block) {
-                target.copy_from_slice(&sample.to_le_bytes());
+            for (target, sample) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(block) {
+                *target = sample.to_le_bytes();
             }
             self.audio.update(&bytes[..block.len() * 4]);
         }
@@ -1078,12 +1080,12 @@ impl Journal {
             writer.write_all(single_line(text).as_bytes())?;
             writer.write_all(b"\n")
         })?;
-        if let Some(ending) = self.ending {
-            if count as u64 != ending.count {
-                return Err(mismatch(
-                    "復旧ファイルの終了情報と記録された区間が一致しません",
-                ));
-            }
+        if let Some(ending) = self.ending
+            && count as u64 != ending.count
+        {
+            return Err(mismatch(
+                "復旧ファイルの終了情報と記録された区間が一致しません",
+            ));
         }
         writer.flush()?;
         writer.get_ref().sync_all()?;
@@ -1542,11 +1544,11 @@ impl<'a, D: Diarizer, F> ResumeSpeakers<'a, D, F> {
         };
         let advanced = next_watermark > self.watermark;
         self.watermark = next_watermark;
-        if let Some(observer) = self.observer {
-            if advanced || at_end || !settled.is_empty() {
-                let turns = settled.iter().map(|settled| settled.turn).collect();
-                observer.turns_settled(turns, self.watermark);
-            }
+        if let Some(observer) = self.observer
+            && (advanced || at_end || !settled.is_empty())
+        {
+            let turns = settled.iter().map(|settled| settled.turn).collect();
+            observer.turns_settled(turns, self.watermark);
         }
         Ok(())
     }

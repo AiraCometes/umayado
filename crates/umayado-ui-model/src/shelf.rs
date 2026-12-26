@@ -577,15 +577,15 @@ impl Shelf {
             if !matches_terms(&chars, &terms) {
                 continue;
             }
-            if self.filter.states.is_empty() || self.filter.states.contains(&state) {
-                if let Some(count) = labels.get_mut(&label) {
-                    *count += 1;
-                }
+            if (self.filter.states.is_empty() || self.filter.states.contains(&state))
+                && let Some(count) = labels.get_mut(&label)
+            {
+                *count += 1;
             }
-            if self.filter.labels.is_empty() || self.filter.labels.contains(&label) {
-                if let Some(count) = states.get_mut(&state) {
-                    *count += 1;
-                }
+            if (self.filter.labels.is_empty() || self.filter.labels.contains(&label))
+                && let Some(count) = states.get_mut(&state)
+            {
+                *count += 1;
             }
         }
         FilterCounts { labels, states }

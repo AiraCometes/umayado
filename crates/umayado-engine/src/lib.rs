@@ -981,10 +981,10 @@ impl<'m> Diarization<'m> {
             // call only writes.
             let speaking =
                 unsafe { (self.fns.diarization_speaking)(self.ptr, speaker, &mut start) };
-            if speaking > 0 {
-                if let Some(at) = SamplePos::from_seconds(start) {
-                    earliest = Some(earliest.map_or(at, |current| current.min(at)));
-                }
+            if speaking > 0
+                && let Some(at) = SamplePos::from_seconds(start)
+            {
+                earliest = Some(earliest.map_or(at, |current| current.min(at)));
             }
         }
         earliest

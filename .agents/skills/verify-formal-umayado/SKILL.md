@@ -25,7 +25,7 @@ with **no custom wrapper scripts or verification harnesses**.
    (`crates/umayado-sessions/src/tests.rs` is `#![cfg(not(miri))]`).
 3. **Kani 0.68.0 (`cargo kani --workspace -Z stubbing`, Linux CI — 35 harnesses).**
    Full-domain bit, integer, decoder, cursor, span, and shortcut invariants
-   directly on Rust code. On Windows, list harnesses with `just kani`; CI runs
+   directly on Rust code. On Windows, list harnesses with `mise run kani`; CI runs
    them under `HK_PROFILE=formal`. Always audit `kani::assume` and
    `#[kani::stub]` for vacuity (see Section 4).
 4. **Fuzzing (`cargo-fuzz`, Linux CI, 6 targets) & Mutation testing (`cargo-mutants`, 24 modules).**
@@ -89,7 +89,7 @@ git diff --stat 42ad81cebd4fd6157857cf629cfc7f34257b38c8 -- \
 | Verifier | Scope | Command | Notes |
 | --- | --- | --- | --- |
 | **Miri** | Workspace pure library tests (`umayado-core`, `umayado-ui-model`, `umayado-models`, non-FFI `umayado-decode` / `umayado`) | `cargo +nightly miri test --workspace --lib` | Skips `#![cfg(not(miri))]` OS/FS tests and native FFI (`speech.dll`, Windows COM). |
-| **Kani 0.68.0** | 35 `#[kani::proof]` harnesses across `umayado-core` (7), `umayado-decode/timeline.rs` (5), `umayado-models/gguf.rs` (1), `umayado/resume.rs` (3), `umayado-ui-model` (19: `edit.rs` 5, `eta.rs` 3, `protocol.rs` 3, `projection.rs` 2, `shortcuts.rs` 2, `theme.rs` 1, `jobs.rs` 1, `listen.rs` 1, `settings.rs` 1) | Linux CI: `cargo kani --workspace -Z stubbing`<br>Windows inventory: `just kani` | Check vacuity of every `kani::assume` / `#[kani::stub]` whenever touching those functions (Section 4). |
+| **Kani 0.68.0** | 35 `#[kani::proof]` harnesses across `umayado-core` (7), `umayado-decode/timeline.rs` (5), `umayado-models/gguf.rs` (1), `umayado/resume.rs` (3), `umayado-ui-model` (19: `edit.rs` 5, `eta.rs` 3, `protocol.rs` 3, `projection.rs` 2, `shortcuts.rs` 2, `theme.rs` 1, `jobs.rs` 1, `listen.rs` 1, `settings.rs` 1) | Linux CI: `cargo kani --workspace -Z stubbing`<br>Windows inventory: `mise run kani` | Check vacuity of every `kani::assume` / `#[kani::stub]` whenever touching those functions (Section 4). |
 | **cargo-fuzz** | 6 libFuzzer targets in `fuzz/fuzz_targets/`: `saved_session`, `queue_file`, `settings_file`, `worker_messages`, `recognition_journal`, `edits_file` | Linux CI: `cargo +nightly fuzz run <target> -- -max_total_time=30` | Asserts no panic on arbitrary bytes and round-trip invariants where defined. |
 | **cargo-mutants** | 24 pure/storage modules in `.cargo/mutants.toml` | Targeted: `cargo mutants -f crates/umayado-sessions/src/lib.rs -- --lib`<br>Full: `cargo mutants --workspace` | Proves real tests fail when production code is mutated. |
 

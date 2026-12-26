@@ -164,10 +164,10 @@ impl JobSettings {
             Slot::Vad => (self.vad.as_deref(), &installed.vad),
             Slot::Diarizer => (self.diarizer.as_deref(), &installed.diarizer),
         };
-        if let Some(id) = remembered {
-            if let Some(found) = available.iter().find(|candidate| candidate.as_str() == id) {
-                return Some(found.as_str());
-            }
+        if let Some(id) = remembered
+            && let Some(found) = available.iter().find(|candidate| candidate.as_str() == id)
+        {
+            return Some(found.as_str());
         }
         match available.as_slice() {
             [only] => Some(only.as_str()),

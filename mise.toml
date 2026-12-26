@@ -5,3 +5,51 @@ gitleaks = "8.30.1"
 lean = "4.34.1"
 node = "24.22.1"
 "cargo:cargo-nextest" = "0.9.152"
+
+[tasks.fmt]
+description = "Format Rust and TOML files"
+run = "hk fix --all"
+
+[tasks.check]
+description = "Run all fast hk checks"
+run = "hk check --all"
+
+[tasks.test]
+description = "Run workspace library and doc tests"
+run = ["cargo nextest run --workspace --lib", "cargo test --workspace --doc"]
+
+[tasks.verify]
+description = "Run hk checks, Lean proofs, and Quint verification"
+run = [
+  "hk check --all",
+  "lean -DwarningAsError=true verification/lean/TickRounding.lean",
+  "lean -DwarningAsError=true verification/lean/Recovery.lean",
+  "npm --prefix verification/quint run all",
+]
+
+[tasks.formal]
+description = "Run formal verification profile via hk"
+run = "hk --profile formal run ci-formal"
+
+[tasks.kani]
+description = "Run Kani proofs on Linux or list harnesses elsewhere"
+run = """
+if [ "$(uname -s)" = "Linux" ]; then
+  hk --profile formal run ci-formal --step kani
+else
+  echo "Kani is Linux-only; it runs in CI (HK_PROFILE=formal). Harnesses:"
+  awk '/#\\[kani::proof\\]/{found=1; next} found && /fn /{name=$2; sub(/\\(.*/, "", name); print "  " FILENAME ": " name; found=0}' crates/*/src/*.rs
+fi
+"""
+
+[tasks.audit]
+description = "Run dependency audit via hk"
+run = "hk run audit"
+
+[tasks.mutants]
+description = "Run mutation testing across the workspace"
+run = "cargo mutants --workspace"
+
+[tasks.cov]
+description = "Collect workspace coverage"
+run = "cargo llvm-cov --all-features --workspace"
