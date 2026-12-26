@@ -1138,3 +1138,32 @@ fn cut_or_altered_session_text_never_gives_a_wrong_session() {
         );
     }
 }
+
+#[test]
+fn session_id_accepts_exactly_thirty_two_lowercase_hex_bytes() {
+    for length in 0..=64 {
+        let candidate = "a".repeat(length);
+        assert_eq!(SessionId::parse(&candidate).is_ok(), length == 32);
+    }
+    let positions: Vec<usize> = if cfg!(miri) {
+        vec![0, 15, 31]
+    } else {
+        (0..32).collect()
+    };
+    for pos in positions {
+        for byte in 0_u8..=127 {
+            let mut buf = [b'0'; 32];
+            buf[pos] = byte;
+            let text = std::str::from_utf8(&buf).expect("ascii");
+            let expected = byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+            match SessionId::parse(text) {
+                Ok(id) => {
+                    assert!(expected, "accepted byte {byte:#x} at {pos}");
+                    assert_eq!(id.as_str(), text);
+                }
+                Err(_) => assert!(!expected, "rejected byte {byte:#x} at {pos}"),
+            }
+        }
+    }
+    assert!(SessionId::parse(&format!("{}あ", "a".repeat(29))).is_err());
+}
