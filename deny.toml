@@ -25,6 +25,7 @@ multiple-versions = "deny"
 wildcards = "allow"
 skip = [
   { crate = "windows-link", version = "=0.2.1", reason = "libloading and windows-sys 0.61 still depend on windows-link 0.2 alongside windows 0.101" },
+  { crate = "windows-sys", version = "=0.61.2", reason = "errno 0.3 and tempfile 3.27 still depend on windows-sys 0.61 alongside rustix 1.1.7" },
 ]
 
 [bans.workspace-dependencies]
