@@ -23,6 +23,9 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "deny"
 wildcards = "allow"
+skip = [
+  { crate = "windows-link", version = "=0.2.1", reason = "libloading and windows-sys 0.61 still depend on windows-link 0.2 alongside windows 0.101" },
+]
 
 [bans.workspace-dependencies]
 duplicates = "deny"

@@ -898,9 +898,9 @@ mod tests {
     }
 
     fn failure(code: u32) -> io::Error {
-        win32_error(windows::core::Error::from_hresult(HRESULT::from_win32(
-            code,
-        )))
+        win32_error(windows::core::Error::from_hresult(
+            HRESULT::from_components(1, 7, code & 0xffff),
+        ))
     }
 
     #[test]
