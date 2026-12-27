@@ -3894,10 +3894,9 @@ fn transcript_el(
                     .shown
                     .get(index)
                     .and_then(|&row_index| state.edited.rows().get(row_index))
-                    .map_or_else(
-                        || Cow::Borrowed("row-missing"),
-                        |row| Cow::Owned(row_widget_key(row.id)),
-                    )
+                    .map_or(Cow::Borrowed("row-missing"), |row| {
+                        Cow::Owned(row_widget_key(row.id))
+                    })
             },
             move |state: &UiState, index| row_el(state, &ctx_for_rows, index),
         )

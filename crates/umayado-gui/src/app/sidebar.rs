@@ -1287,10 +1287,13 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
                 count,
                 ROW_STEP,
                 |state: &UiState, index| {
-                    state.shelf_view_cached().main.get(index).map_or_else(
-                        || Cow::Borrowed("session-missing"),
-                        |row| Cow::Owned(session_widget_key(&row.id)),
-                    )
+                    state
+                        .shelf_view_cached()
+                        .main
+                        .get(index)
+                        .map_or(Cow::Borrowed("session-missing"), |row| {
+                            Cow::Owned(session_widget_key(&row.id))
+                        })
                 },
                 move |state: &UiState, index| {
                     let view = state.shelf_view_cached();
