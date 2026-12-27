@@ -1,4 +1,81 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"]
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigestsToSemver"],
+  "timezone": "Asia/Tokyo",
+  "schedule": ["before 6am on Monday"],
+  "prConcurrentLimit": 10,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "schedule": ["at any time"],
+    "minimumReleaseAge": "0 days"
+  },
+  "abandonmentThreshold": "2 years",
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on Monday"]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^hk\\.pkl$/"],
+      "matchStrings": ["v(?<currentValue>\\d+\\.\\d+\\.\\d+)/hk@"],
+      "depNameTemplate": "hk",
+      "packageNameTemplate": "jdx/hk",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^hk\\.pkl$/"],
+      "matchStrings": ["/hk@(?<currentValue>\\d+\\.\\d+\\.\\d+)#"],
+      "depNameTemplate": "hk",
+      "packageNameTemplate": "jdx/hk",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^verification/lean/lean-toolchain$/"],
+      "matchStrings": ["leanprover/lean4:v(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "lean",
+      "packageNameTemplate": "leanprover/lean4",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["crate", "npm", "github-releases", "github-tags"],
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchDatasources": ["git-refs"],
+      "matchPackageNames": ["https://github.com/anomalyco/rune", "rune"],
+      "enabled": false
+    },
+    {
+      "matchDepNames": ["hk"],
+      "groupName": "hk"
+    },
+    {
+      "matchDepNames": ["lean"],
+      "groupName": "lean"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["symphonia", "symphonia-opus"],
+      "groupName": "symphonia"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["proptest", "tempfile", "libfuzzer-sys"],
+      "groupName": "rust dev and fuzz dependencies"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "github-actions"
+    }
+  ]
 }
