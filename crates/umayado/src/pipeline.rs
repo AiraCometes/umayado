@@ -395,3 +395,16 @@ fn cancelled_or_engine(error: EngineError) -> PipelineError {
         PipelineError::Engine(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_SPEECH_S;
+    use umayado_core::RATE;
+    use umayado_ui_model::review::CUT_SAMPLES;
+
+    #[test]
+    fn cut_samples_stays_half_a_second_below_max_speech() {
+        let cut_s = CUT_SAMPLES as f64 / f64::from(RATE);
+        assert_eq!(cut_s, MAX_SPEECH_S - 0.5);
+    }
+}
