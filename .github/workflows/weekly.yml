@@ -162,8 +162,10 @@ jobs:
           install_args: "github:rust-fuzz/cargo-fuzz"
       - name: Deep fuzz the seven parser targets
         run: |
+          set -euo pipefail
+          host_target="$(rustc +nightly -vV | awk '/^host:/ { print $2 }')"
           for target in saved_session queue_file settings_file worker_messages recognition_journal edits_file review_file; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=120
+            cargo +nightly fuzz run --target "$host_target" "$target" -- -max_total_time=120
           done
 
   mutants:
