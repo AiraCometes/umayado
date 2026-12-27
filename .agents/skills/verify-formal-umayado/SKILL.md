@@ -46,13 +46,16 @@ with **no custom wrapper scripts or verification harnesses**.
 ## 2. Did your change touch verified code?
 
 All checks below are synchronized at commit
-**`50ec97f416d7b17c0ecd31326a43973a46e2c46c`** (plus the real-code session
+**`1976222f13276feab37f21d01b6fe35fbccd43db`** (plus the real-code session
 export, exhaustive diarization, and review tests in `umayado-sessions`,
-`umayado-ui-model`, and `umayado`).
+`umayado-ui-model`, and `umayado`). Real-code state machines, Miri, Lean,
+Quint fast tests, and the fuzz compile check were verified locally on that
+commit; Kani and full cargo-fuzz target execution remain Linux-CI-only as noted
+in Section 3B.
 Check whether a branch or working tree touched any covered file:
 
 ```sh
-git diff --stat 50ec97f416d7b17c0ecd31326a43973a46e2c46c -- \
+git diff --stat 1976222f13276feab37f21d01b6fe35fbccd43db -- \
   crates/umayado-sessions/src/lib.rs \
   crates/umayado-ui-model/src/edit.rs \
   crates/umayado-ui-model/src/jobs.rs \
@@ -83,8 +86,8 @@ git diff --stat 50ec97f416d7b17c0ecd31326a43973a46e2c46c -- \
 | Area | Covered code & test | Promise (plain words) | Harm if broken | Command |
 | --- | --- | --- | --- | --- |
 | Session persistence & TXT external-edit protection | `crates/umayado-sessions/src/lib.rs` (`open`, `save_edits`, `export_txt`, `mark_cancelled`, `delete`, `apply_published`) via `tests::session_export_state_machine_protects_external_txt_and_recovers_cleanly` | Across arbitrary sequences of edits, damaged `edits`, external TXT writes/deletes, auto/manual/overwrite/SaveAs exports, journal locks, cancel markers, deletes, and restarts: externally owned TXT bytes are never silently overwritten, recordings stay intact, damaged `edits` are quarantined before overwrite, `txt_stale == false` implies consistent hash/content, locked journals block delete, and cancelled sessions vanish on restart. | Silent overwrite of a user's externally edited TXT, lost damaged backups, or zombie cancelled sessions. | `cargo nextest run -p umayado-sessions --lib session_export_state_machine` (~2 s) |
-| Suspicious-row review queue & decisions | `crates/umayado-ui-model/src/review.rs` via `review_tests.rs` (`proptest` state machine + unit tests) | Scores and suspect reasons stay consistent, place/suppression matching never resurfaces cleared decisions, QuickFixes reject stale rows, queue navigation/ruler/budget/filter-hidden/decision encoding round-trip, and baseline states stay correct across edits. | Wrong rows flagged, lost decisions, or a QuickFix overwriting a changed row. | `cargo nextest run -p umayado-ui-model --lib review` |
-| Review sidecar damage quarantine | `crates/umayado-sessions/src/lib.rs` (`load_review`, `save_review`) via `tests::review_sidecar_state_machine_quarantines_damage_and_never_touches_session_files` | Across arbitrary save/load/corrupt/flip/restart sequences, damaged `review` bytes are quarantined as `review.damaged-<n>` before overwrite, clean decisions round-trip, and `record`, `edits`, `.txt`, journal, and recording stay byte-identical. | Lost damaged review bytes or collateral damage to session files. | `cargo nextest run -p umayado-sessions --lib review_sidecar_state_machine` |
+| Suspicious-row review queue & decisions | `crates/umayado-ui-model/src/review.rs` via `review_tests.rs` (`proptest` state machine + unit tests) | Scores and suspect reasons stay consistent, including post-edit suspect-word rates computed from the current row text (`reasons_for`) and non-empty zero-said/zero-hull reasons, place/suppression matching never resurfaces cleared decisions, QuickFixes reject stale rows, queue navigation/ruler/budget/filter-hidden/decision encoding round-trip, and baseline states stay correct across edits. | Wrong rows flagged, lost decisions, misleading reasons, or a QuickFix overwriting a changed row. | `cargo nextest run -p umayado-ui-model --lib review` |
+| Review sidecar damage quarantine & locked updates | `crates/umayado-sessions/src/lib.rs` (`load_review`, `save_review`, `update_review`) via `tests::review_sidecar_state_machine_quarantines_damage_and_never_touches_session_files` plus `update_review_*` unit tests | Across arbitrary save/update/corrupt/flip/restart sequences (including alternating two library handles), damaged `review` bytes are quarantined as `review.damaged-<n>` before overwrite, `update_review` read-modify-writes under `record.lock` into the latest disk marks and keeps readable partial-damage marks, clean decisions round-trip, and `record`, `edits`, `.txt`, journal, and recording stay byte-identical. | Lost damaged review bytes, stale-handle updates dropping each other's decisions, or collateral damage to session files. | `cargo nextest run -p umayado-sessions --lib review_sidecar_state_machine` |
 | Speaker diarization numbering, late turns, swaps & crash resume | `crates/umayado-journal/src/lib.rs`, `crates/umayado/src/resume.rs`, `crates/umayado-core/src/speakers.rs` via `resume::speakers_tests::exhaustive_diarization_numbering_late_turns_swaps_and_crash_resume` | All 32 combinations of 3-utterance speaker assignments, early/late turn settlement, and swapped model IDs produce appearance-order labels, refuse swapped re-runs after mid-journal cuts, and never re-run ASR on saved regions. | Speakers swap mid-transcript or ASR re-runs on saved regions. | `cargo nextest run -p umayado --lib exhaustive_diarization` (~5 s) |
 | Multi-job queue & scheduler | `crates/umayado-ui-model/src/jobs.rs` via `jobs_tests.rs` (exhaustive world model + randomized + `proptest`) | Concurrency limit `1..=8`, no duplicate running sessions, queue reorder, take-out undo, hold after reopen/save failure, and cancel/crash slot release. | Duplicate workers corrupting one session or stalled queues. | `cargo nextest run -p umayado-ui-model --lib jobs` |
 | Edit history & transcript replay | `crates/umayado-ui-model/src/edit.rs` via `edit_tests.rs` (`proptest` + unit tests) | `SetRowSpan` never reorders rows, `EditHistory` round-trips strictly/leniently, decoded edits render one line per row, timestamp/span bounds hold. | Timestamp edits scramble transcript/TXT order or corrupt `edits`. | `cargo nextest run -p umayado-ui-model --lib edit` |
@@ -141,7 +144,7 @@ Whenever you edit a file containing `#[kani::proof]`, verify that no `assume`
 over-constrains inputs into vacuity and every `#[kani::stub]` over-approximates
 the real function's range:
 
-- `crates/umayado-decode/src/timeline.rs:1645,1678,1728`:
+- `crates/umayado-decode/src/timeline.rs:1645,1663-1664,1678,1728`:
   - `#[kani::stub(frames_to_ticks, any_length)]` — replaces `frames_to_ticks` with any nonnegative `i64`; justified by `TickRounding.lean`.
   - `#[kani::stub(ticks_to_samples, any_samples)]` — replaces `ticks_to_samples` with any `u64`; confirm `ticks_to_samples` cannot violate its range assumptions.
   - `kani::assume(stated > 0 && stated <= i64::MAX as u64)` — matches valid container duration domain.

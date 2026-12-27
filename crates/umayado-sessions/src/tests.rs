@@ -3767,8 +3767,9 @@ fn update_review_merges_into_the_latest_disk_marks() {
     library
         .save_review(&id, &review_store(1))
         .expect("seed review");
+    let other = Library::open(library.root()).expect("open second handle");
     let added = review_suppressions(2)[0];
-    let updated = library
+    let updated = other
         .update_review(&id, |store| store.decide(added))
         .expect("update review");
     assert_eq!(updated.status, ReviewStatus::Clean);
@@ -4020,6 +4021,8 @@ fn review_io_errors_and_unsafe_session_paths_are_rejected() {
 #[derive(Clone, Debug)]
 enum ReviewMachineStep {
     Save(u8),
+    Update(u8),
+    OtherUpdate(u8),
     Load,
     Corrupt(u8),
     FlipByte(usize),
@@ -4028,8 +4031,10 @@ enum ReviewMachineStep {
 
 fn review_machine_step_strategy() -> impl Strategy<Value = ReviewMachineStep> {
     prop_oneof![
-        3 => (0_u8..4).prop_map(ReviewMachineStep::Save),
-        2 => Just(ReviewMachineStep::Load),
+        2 => (0_u8..4).prop_map(ReviewMachineStep::Save),
+        3 => (0_u8..5).prop_map(ReviewMachineStep::Update),
+        2 => (0_u8..5).prop_map(ReviewMachineStep::OtherUpdate),
+        1 => Just(ReviewMachineStep::Load),
         2 => (0_u8..5).prop_map(ReviewMachineStep::Corrupt),
         1 => any::<usize>().prop_map(ReviewMachineStep::FlipByte),
         2 => Just(ReviewMachineStep::Restart),
@@ -4055,6 +4060,7 @@ proptest! {
         fs::write(&recording, recording_bytes).expect("write recording");
 
         let mut library = Library::open(&root).expect("open library");
+        let mut other_library = Library::open(&root).expect("open second handle");
         let mut session = interrupted_session("review-machine", &out);
         session.recording = recording.to_string_lossy().into_owned();
         let id = library.create(session).expect("create session");
@@ -4095,6 +4101,48 @@ proptest! {
                     }
                     expected_store = store;
                 }
+                ReviewMachineStep::Update(variant) => {
+                    let added = review_suppressions(variant)[0];
+                    let before = library.load_review(&id).expect("load before update");
+                    let mut model = if let Some(bytes) = disk_damaged.take() {
+                        prop_assert_ne!(before.status, ReviewStatus::Clean);
+                        quarantined.push(bytes);
+                        before.store
+                    } else {
+                        prop_assert_eq!(before.status, ReviewStatus::Clean);
+                        prop_assert_eq!(before.store, expected_store.clone());
+                        expected_store
+                    };
+                    model.decide(added);
+                    let loaded = library
+                        .update_review(&id, |store| store.decide(added))
+                        .expect("update review");
+                    prop_assert_eq!(loaded.status, ReviewStatus::Clean);
+                    prop_assert_eq!(loaded.store, model.clone());
+                    expected_store = model;
+                }
+                ReviewMachineStep::OtherUpdate(variant) => {
+                    let added = review_suppressions(variant)[0];
+                    let before = other_library
+                        .load_review(&id)
+                        .expect("load before second handle update");
+                    let mut model = if let Some(bytes) = disk_damaged.take() {
+                        prop_assert_ne!(before.status, ReviewStatus::Clean);
+                        quarantined.push(bytes);
+                        before.store
+                    } else {
+                        prop_assert_eq!(before.status, ReviewStatus::Clean);
+                        prop_assert_eq!(before.store, expected_store.clone());
+                        expected_store
+                    };
+                    model.decide(added);
+                    let loaded = other_library
+                        .update_review(&id, |store| store.decide(added))
+                        .expect("update review through second handle");
+                    prop_assert_eq!(loaded.status, ReviewStatus::Clean);
+                    prop_assert_eq!(loaded.store, model.clone());
+                    expected_store = model;
+                }
                 ReviewMachineStep::Load => {}
                 ReviewMachineStep::Corrupt(kind) => {
                     let bad = match kind % 5 {
@@ -4125,6 +4173,7 @@ proptest! {
                 }
                 ReviewMachineStep::Restart => {
                     library = Library::open(&root).expect("reopen library");
+                    other_library = Library::open(&root).expect("reopen second handle");
                     let listing = library.list().expect("list after restart");
                     prop_assert!(listing.sessions.iter().any(|item| item.id == id));
                 }
