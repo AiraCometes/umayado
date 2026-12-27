@@ -1,0 +1,576 @@
+use umayado_sessions::ReviewStatus;
+use umayado_ui_model::review::{
+    BaselineState, Finding, MarkerKind, QuickFix, ReviewItem, Suppression, SuppressionKey,
+};
+
+use super::*;
+
+pub(crate) const ROW_REVIEW_LINE_HEIGHT_PX: f32 = 16.0;
+
+pub(crate) fn review_damage_notice(status: &ReviewStatus) -> Option<String> {
+    match status {
+        ReviewStatus::Clean => None,
+        ReviewStatus::PartialDamage { damaged_lines } if *damaged_lines == 0 => {
+            Some("要確認の印の件数が合いませんでした。読めた分だけ戻しています。".to_owned())
+        }
+        ReviewStatus::PartialDamage { damaged_lines } => Some(format!(
+            "壊れて読めない要確認の印がありました（{damaged_lines} 件）。読めた分だけ戻しています。"
+        )),
+        ReviewStatus::Unreadable(reason) => Some(format!(
+            "壊れて読めない要確認の印ファイルがありました: {reason}"
+        )),
+    }
+}
+
+impl UiState {
+    fn persist_review(&mut self, next: ReviewStore) -> bool {
+        let Some(id) = self.open_session_id().cloned() else {
+            return false;
+        };
+        let previous = self.review_store.clone();
+        self.review_store = next;
+        match self.sessions.save_review(&id, &self.review_store) {
+            Ok(()) => true,
+            Err(error) => {
+                self.review_store = previous;
+                self.transient_error = Some(format!("要確認の印を保存できませんでした: {error}"));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn review_step(&mut self, step: Step, tx: &mut Tx) {
+        let from = self.selected.and_then(|row| {
+            let at = self
+                .edited
+                .row(row)
+                .map(|entry| entry.span.start())
+                .or_else(|| self.review.item(row).map(|item| item.at))?;
+            Some((at, row))
+        });
+        if let Some(row) = self.review.step(from, step) {
+            self.review_go_to(row, tx);
+        }
+    }
+
+    pub(crate) fn review_go_to(&mut self, row: RowId, tx: &mut Tx) {
+        if self.edited.row(row).is_none() {
+            return;
+        }
+        if self.row_edit.is_some() {
+            self.commit_row_edit_no_tx();
+        }
+        let hidden = self
+            .edited
+            .row(row)
+            .is_some_and(|entry| !self.speaker_filter.admits(&entry.speaker));
+        if hidden {
+            self.clear_speaker_filter();
+        }
+        if self.edited.row(row).is_none() {
+            return;
+        }
+        self.selected = Some(row);
+        self.following.stop();
+        self.cancel_pending_scroll();
+        self.pending_scroll = Some(PendingScroll::Reveal(row));
+        self.pending_scroll_delay = 1;
+        tx.instant();
+    }
+
+    pub(crate) fn review_decide(&mut self, decision: Decision, tx: &mut Tx) {
+        if self.row_edit.is_some() {
+            self.commit_row_edit_no_tx();
+        }
+        let Some(row) = self.selected else {
+            return;
+        };
+        let keys: Vec<SuppressionKey> = self
+            .review
+            .item(row)
+            .map(|item| {
+                item.findings
+                    .iter()
+                    .filter(|finding| finding.decision.is_none())
+                    .map(|finding| finding.key)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return;
+        }
+        let mut next = self.review_store.clone();
+        for key in keys {
+            next.decide(Suppression { key, decision });
+        }
+        if !self.persist_review(next) {
+            tx.instant();
+            return;
+        }
+        self.review_last = Some(row);
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.refresh_shown();
+        self.review_step(Step::Next, tx);
+        tx.instant();
+    }
+
+    pub(crate) fn review_clear(&mut self, row: RowId, tx: &mut Tx) {
+        if self.row_edit.is_some() {
+            self.commit_row_edit_no_tx();
+        }
+        let keys: Vec<SuppressionKey> = self
+            .review
+            .item(row)
+            .map(|item| item.findings.iter().map(|finding| finding.key).collect())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return;
+        }
+        let mut next = self.review_store.clone();
+        for key in keys {
+            next.clear(key);
+        }
+        if !self.persist_review(next) {
+            tx.instant();
+            return;
+        }
+        if self.review_last == Some(row) {
+            self.review_last = None;
+        }
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.refresh_shown();
+        tx.instant();
+    }
+
+    pub(crate) fn review_reopen_last(&mut self, tx: &mut Tx) {
+        let Some(row) = self.review_last else {
+            return;
+        };
+        if self.row_edit.is_some() {
+            self.commit_row_edit_no_tx();
+        }
+        let keys: Vec<SuppressionKey> = self
+            .review
+            .item(row)
+            .map(|item| item.findings.iter().map(|finding| finding.key).collect())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            self.review_last = None;
+            return;
+        }
+        let mut next = self.review_store.clone();
+        for key in keys {
+            next.clear(key);
+        }
+        if !self.persist_review(next) {
+            tx.instant();
+            return;
+        }
+        self.review_last = None;
+        self.rows_version = self.rows_version.wrapping_add(1);
+        self.refresh_shown();
+        self.review_go_to(row, tx);
+        tx.instant();
+    }
+
+    pub(crate) fn review_apply(&mut self, fix: &QuickFix, tx: &mut Tx) {
+        if self.row_edit.is_some() {
+            self.commit_row_edit_no_tx();
+        }
+        match fix.to_edit(&self.edited) {
+            Ok(op) => {
+                let _ = self.push_edit_op(op);
+            }
+            Err(_) => {
+                self.transient_error = Some("行が変わったため、この候補は使えません。".to_owned());
+            }
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn review_reveal_hidden(&mut self, tx: &mut Tx) {
+        let Some(row) = self.review.first_hidden(None) else {
+            return;
+        };
+        self.clear_speaker_filter();
+        self.review_go_to(row, tx);
+        tx.instant();
+    }
+}
+
+pub(crate) fn row_review_text(s: &UiState, row: &EditedRow) -> Option<String> {
+    let item = s.review.item(row.id)?;
+    if !item.is_open() {
+        return None;
+    }
+    let reasons = item_reasons(s, item, true);
+    (!reasons.is_empty()).then(|| reasons.join("・"))
+}
+
+fn item_reasons(s: &UiState, item: &ReviewItem, open_only: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for finding in &item.findings {
+        if open_only && finding.decision.is_some() {
+            continue;
+        }
+        let mut reasons = finding
+            .diagnostic
+            .reasons(|speaker| speaker_display(s, speaker.value()));
+        if finding.state == BaselineState::Updated {
+            for reason in &mut reasons {
+                reason.push_str("（直した後）");
+            }
+        }
+        out.extend(reasons);
+    }
+    out
+}
+
+fn decided_label(item: &ReviewItem) -> &'static str {
+    let mut confirmed = false;
+    let mut dismissed = false;
+    for finding in &item.findings {
+        match finding.decision {
+            Some(Decision::Confirmed) => confirmed = true,
+            Some(Decision::Dismissed) => dismissed = true,
+            None => {}
+        }
+    }
+    match (confirmed, dismissed) {
+        (true, false) => "確認済み",
+        (false, true) => "印を消しました",
+        (true, true) => "確認済み・印を消しました",
+        (false, false) => "",
+    }
+}
+
+fn row_has_decision(item: &ReviewItem) -> bool {
+    item.findings
+        .iter()
+        .any(|finding| finding.decision.is_some())
+}
+
+fn review_count_text(s: &UiState) -> String {
+    let shown_open: Vec<&ReviewItem> = s
+        .review
+        .items()
+        .iter()
+        .filter(|item| item.is_open() && item.shown)
+        .collect();
+    if let Some(selected) = s.selected
+        && let Some(index) = shown_open.iter().position(|item| item.row == selected)
+    {
+        return format!("{} / {}", index + 1, shown_open.len());
+    }
+    format!("要確認 {} 件", s.review.open())
+}
+
+fn review_coverage_text(s: &UiState) -> String {
+    let mut parts = Vec::new();
+    let finished = s.transcript().is_finished();
+    if !finished {
+        parts.push("最後まで処理すると、話速と単語時刻からも調べます。".to_owned());
+    } else if s.detected.untimed_rows > 0 {
+        parts.push(format!(
+            "単語時刻のない {} 行は話速と時刻の空白を調べられませんでした。",
+            s.detected.untimed_rows
+        ));
+    }
+    if finished && s.review.open() == 0 {
+        if s.review.items().is_empty() {
+            parts.push("印の付く行はありませんでした。".to_owned());
+        } else {
+            parts.push("印の付いた行はすべて確認しました。".to_owned());
+        }
+    }
+    parts.push("印のない行にも誤りが残ることがあります".to_owned());
+    parts.join("")
+}
+
+fn review_button(
+    key: &str,
+    label: &str,
+    visible: &str,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(8.0)
+        .py(3.0)
+        .radius(4.0)
+        .fill(color(t.bg_chrome))
+        .border(1.0, color(t.border_subtle))
+        .hover_fill(color(resolved.flat(t.bg_chrome, Interaction::Hover).fill))
+        .press_fill(color(resolved.flat(t.bg_chrome, Interaction::Active).fill))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .center()
+        .child(
+            text(visible.to_owned())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn ruler_el(s: &UiState, t: &SemanticTokens, main_width: f32) -> El {
+    let cells = ((main_width / 8.0) as u32).clamp(24, 160);
+    let mut ruler = row()
+        .key("review-ruler")
+        .w_full()
+        .h(14.0)
+        .gap(0.0)
+        .items_end();
+    let mut markers = s
+        .open_audio_length()
+        .filter(|length| length.index() > 0)
+        .map(|length| s.review.overview(length, cells).into_iter().peekable());
+    for cell in 0..cells {
+        let marker = markers
+            .as_mut()
+            .and_then(|iter| iter.peek().copied())
+            .filter(|marker| marker.cell == cell);
+        if let Some(marker) = marker {
+            if let Some(iter) = &mut markers {
+                iter.next();
+            }
+            let time = s
+                .review
+                .item(marker.row)
+                .map_or(SamplePos::ZERO, |item| item.at);
+            let kind = match marker.kind {
+                MarkerKind::Open => "要確認",
+                MarkerKind::Hidden => "フィルタ外",
+                MarkerKind::Checked => "確認済み",
+            };
+            let label = format!("{} {kind} {} 件", fmt_timestamp(time), marker.count);
+            let selected = s.selected == Some(marker.row);
+            let height = match marker.kind {
+                MarkerKind::Open => 14.0,
+                MarkerKind::Hidden => 7.0,
+                MarkerKind::Checked => 4.0,
+            };
+            let width = if selected { 4.0 } else { 2.0 };
+            let fill = if selected || marker.kind == MarkerKind::Open {
+                t.accent_primary
+            } else {
+                t.ink_muted
+            };
+            let row_id = marker.row;
+            ruler = ruler.child(
+                col()
+                    .key(format!("review-tick-{}", row_widget_key(marker.row)))
+                    .role("button")
+                    .label(label)
+                    .cursor(Cursor::Pointer)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(14.0)
+                    .justify_end()
+                    .items_center()
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.review_go_to(row_id, tx);
+                    })
+                    .child(el().w(width).h(height).radius(1.0).fill(color(fill))),
+            );
+        } else {
+            ruler = ruler.child(col().grow(1.0).min_w(0.0).h(14.0).a11y_hidden());
+        }
+    }
+    ruler
+}
+
+pub(crate) fn review_bar_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) -> El {
+    let t = resolved.tokens;
+    let selected_item = s.selected.and_then(|row| s.review.item(row));
+    let mut controls = row()
+        .w_full()
+        .min_h(26.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            review_button("review-prev", "前の要確認", "前へ", &t, resolved).on_press(
+                |state: &mut UiState, tx: &mut Tx| {
+                    state.review_step(Step::Previous, tx);
+                },
+            ),
+        )
+        .child(
+            review_button("review-next", "次の要確認", "次へ", &t, resolved).on_press(
+                |state: &mut UiState, tx: &mut Tx| {
+                    state.review_step(Step::Next, tx);
+                },
+            ),
+        )
+        .child(
+            text(review_count_text(s))
+                .key("review-count")
+                .font(TextStyle::new(12.0, 600.0).mono())
+                .color(color(t.ink_primary))
+                .help("印のない行にも誤りが残ることがあります"),
+        );
+    if let Some(item) = selected_item {
+        let reasons = item_reasons(s, item, false);
+        if !item.is_open() {
+            let label = decided_label(item);
+            if !label.is_empty() {
+                controls = controls.child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(color(t.ink_secondary)),
+                );
+            }
+        }
+        if !reasons.is_empty() {
+            controls = controls.child(
+                text(reasons.join("・"))
+                    .key("review-reason")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(color(t.ink_secondary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_fade(),
+            );
+        } else {
+            controls = controls.child(spacer());
+        }
+    } else {
+        controls = controls.child(spacer());
+    }
+    if s.review.hidden_open() > 0 {
+        let label = format!("フィルタ外に {} 件", s.review.hidden_open());
+        controls = controls.child(
+            review_button("review-hidden", &label, &label, &t, resolved).on_press(
+                |state: &mut UiState, tx: &mut Tx| {
+                    state.review_reveal_hidden(tx);
+                },
+            ),
+        );
+    }
+    let reopen_last = s.review_last.and_then(|row| {
+        s.review
+            .item(row)
+            .filter(|item| row_has_decision(item))
+            .map(|_| row)
+    });
+    if reopen_last.is_some() {
+        controls = controls.child(
+            review_button(
+                "review-reopen-last",
+                "1つ前を取り消す",
+                "1つ前を取り消す",
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState, tx: &mut Tx| {
+                state.review_reopen_last(tx);
+            }),
+        );
+    }
+
+    let mut actions = row().w_full().min_h(26.0).gap(6.0).items_center();
+    if let Some(item) = selected_item.filter(|item| item.is_open()) {
+        let mut text_index = 0_usize;
+        for fix in item.fixes(&s.edited) {
+            match &fix {
+                QuickFix::AssignSpeaker { speaker, .. } => {
+                    let label = speaker_display(s, speaker.value());
+                    let key = format!("review-fix-speaker-{}", speaker.value());
+                    let fix = fix.clone();
+                    actions =
+                        actions.child(review_button(&key, &label, &label, &t, resolved).on_press(
+                            move |state: &mut UiState, tx: &mut Tx| {
+                                state.review_apply(&fix, tx);
+                            },
+                        ));
+                }
+                QuickFix::ReplaceText { with, .. } => {
+                    let key = format!("review-fix-text-{text_index}");
+                    text_index += 1;
+                    let fix = fix.clone();
+                    actions =
+                        actions.child(review_button(&key, with, with, &t, resolved).on_press(
+                            move |state: &mut UiState, tx: &mut Tx| {
+                                state.review_apply(&fix, tx);
+                            },
+                        ));
+                }
+            }
+        }
+        let offers_speaker_menu = item.findings.iter().any(|finding| {
+            finding.decision.is_none()
+                && matches!(
+                    finding.diagnostic.finding,
+                    Finding::SpeakerUnknown | Finding::SpeakerOverlap(_)
+                )
+        });
+        if offers_speaker_menu {
+            let row = item.row;
+            actions = actions.child(
+                review_button("review-speaker-more", "ほか…", "ほか…", &t, resolved).on_press(
+                    move |state: &mut UiState, tx: &mut Tx| {
+                        state.open_row_speaker_menu(
+                            row,
+                            MenuAnchor::Key("review-speaker-more".to_owned()),
+                            tx,
+                        );
+                    },
+                ),
+            );
+        }
+    }
+    actions = actions.child(spacer());
+    if let Some(item) = selected_item {
+        let row = item.row;
+        if row_has_decision(item) {
+            actions = actions.child(
+                review_button("review-clear", "取り消す", "取り消す", &t, resolved).on_press(
+                    move |state: &mut UiState, tx: &mut Tx| {
+                        state.review_clear(row, tx);
+                    },
+                ),
+            );
+        }
+        if item.is_open() {
+            actions = actions.child(
+                review_button("review-dismiss", "印を消す", "印を消す", &t, resolved).on_press(
+                    |state: &mut UiState, tx: &mut Tx| {
+                        state.review_decide(Decision::Dismissed, tx);
+                    },
+                ),
+            );
+            actions = actions.child(
+                review_button("review-confirm", "確認済み", "確認済み", &t, resolved).on_press(
+                    |state: &mut UiState, tx: &mut Tx| {
+                        state.review_decide(Decision::Confirmed, tx);
+                    },
+                ),
+            );
+        }
+    }
+
+    col()
+        .key("review-bar")
+        .role("group")
+        .label("要確認の行")
+        .w_full()
+        .px(12.0)
+        .py(5.0)
+        .gap(3.0)
+        .fill(color(t.bg_surface))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(t.border_subtle))
+        .child(ruler_el(s, &t, main_width))
+        .child(controls)
+        .child(actions)
+        .child(
+            text(review_coverage_text(s))
+                .key("review-coverage")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
+}

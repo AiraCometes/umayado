@@ -2472,6 +2472,7 @@ fn height_cache_invalidates_when_font_metrics_change() {
             body_width,
             stack,
             editing: None,
+            review: None,
         }
     }
     cache.prepare(

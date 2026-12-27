@@ -592,7 +592,6 @@ impl SessionStore {
         Ok(updated)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn load_review(&mut self, id: &SessionId) -> Result<LoadedReview, String> {
         let _ = self.flush();
         let Some(library) = &self.library else {
@@ -604,7 +603,6 @@ impl SessionStore {
         library.load_review(id).map_err(|error| error.japanese())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn save_review(
         &mut self,
         id: &SessionId,

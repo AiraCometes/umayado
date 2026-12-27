@@ -67,11 +67,11 @@ fn state_with(host: impl WorkerHost + 'static, root: &Path) -> UiState {
     )
 }
 
-fn state_at(root: &Path) -> UiState {
+pub(super) fn state_at(root: &Path) -> UiState {
     state_with(ScriptedHost::new().0, root)
 }
 
-fn write_audio(dir: &Path, name: &str) -> PathBuf {
+pub(super) fn write_audio(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, b"audio").unwrap();
     path
@@ -85,7 +85,7 @@ fn start_demo_job(state: &mut UiState, audio: &Path) {
     state.start_job();
 }
 
-fn open_library(root: &Path) -> umayado_sessions::Library {
+pub(super) fn open_library(root: &Path) -> umayado_sessions::Library {
     umayado_sessions::Library::open(root).unwrap()
 }
 
@@ -122,7 +122,7 @@ fn plain_models() -> (ModelSelection, RunModels) {
     )
 }
 
-fn stored_session(
+pub(super) fn stored_session(
     status: SessionStatus,
     recording: &Path,
     directory: &Path,
@@ -142,13 +142,13 @@ fn stored_session(
     session
 }
 
-struct JournalFixture {
+pub(super) struct JournalFixture {
     nonce: [u8; 16],
     bytes: Vec<u8>,
 }
 
 impl JournalFixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let nonce = [0x5a_u8; 16];
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"UMAYADO1");
@@ -159,7 +159,7 @@ impl JournalFixture {
         Self { nonce, bytes }
     }
 
-    fn region(&mut self, ordinal: u64, start: u64, end: u64, text: &str) {
+    pub(super) fn region(&mut self, ordinal: u64, start: u64, end: u64, text: &str) {
         let mut body = Vec::new();
         for number in [ordinal, start, end, end] {
             body.extend_from_slice(&number.to_le_bytes());
@@ -176,7 +176,7 @@ impl JournalFixture {
         self.bytes.extend_from_slice(&hash.finalize());
     }
 
-    fn turns(&mut self, turns: &[(u64, u64, u32)]) {
+    pub(super) fn turns(&mut self, turns: &[(u64, u64, u32)]) {
         let mut body = Vec::new();
         for (index, &(start, end, speaker)) in turns.iter().enumerate() {
             let ordinal = u64::try_from(index).unwrap();
@@ -197,7 +197,7 @@ impl JournalFixture {
         self.bytes.extend_from_slice(&hash.finalize());
     }
 
-    fn ending(&mut self, lines: u64, length: u64) {
+    pub(super) fn ending(&mut self, lines: u64, length: u64) {
         let mut body = vec![0xff_u8; 8];
         for number in [lines, length, 0] {
             body.extend_from_slice(&number.to_le_bytes());
@@ -212,7 +212,7 @@ impl JournalFixture {
         self.bytes.extend_from_slice(&hash.finalize());
     }
 
-    fn write(&self, path: &Path) {
+    pub(super) fn write(&self, path: &Path) {
         fs::write(path, &self.bytes).unwrap();
     }
 }
@@ -1435,7 +1435,7 @@ fn store_interrupted_with_two_rows(
     (id, audio, library)
 }
 
-fn with_speakers(mut session: Session) -> Session {
+pub(super) fn with_speakers(mut session: Session) -> Session {
     let path = |name: &str| JobPath::from(name.to_owned());
     session.models.diarization = Some(ModelChoice::File(path("diar.gguf")));
     session.model_ids.diarization = Some("diar".to_owned());
