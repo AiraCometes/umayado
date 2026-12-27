@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/arbitre/main/schema/arbitre-config.json
+profile: default
+
+rules:
+  ref-version-mismatch: error
+  missing-version-comment: error
+
+ignores:
+  - rule: stale-action-refs
+    file: .github/workflows/*.yml
+    uses: model-checking/kani-github-action
+    reason: Kani 0.68.0 version-parsing fix (#58) is on the v1 branch without a release tag yet

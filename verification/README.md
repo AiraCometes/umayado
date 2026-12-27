@@ -70,7 +70,7 @@ post-merge checks on `main` (`post-merge.yml`: Linux/Windows/GUI integration
 tests with `mbx` cache updates and 30 s parser fuzzing), and weekly scheduled checks
 (`weekly.yml`: dependency/advisory audit, full Lean/Quint/Kani/Miri runs, 120 s
 deep fuzzing, and 4-shard `cargo-mutants`). The consolidated `workflow_lint` job
-runs actionlint, pinact and zizmor on every workflow.
+runs `arbitre --online` on every workflow.
 
 ## Recovery and publication
 
@@ -140,14 +140,12 @@ ranking, overlap, and numbering properties.
 
 ## Checking the workflows
 
-Run these commands from the repository root. CI runs all three in the single
+Run these commands from the repository root. CI runs the check in the single
 `workflow_lint` Linux job.
 
 | Check | Command | Coverage |
 | --- | --- | --- |
-| actionlint 1.7.12 | `actionlint -no-color` | Workflow syntax, expressions, job dependencies, and shell scripts when ShellCheck is installed. |
-| pinact 5.0.2 | `pinact run --check --verify-comment` | Checks action commit pins and their version comments. |
-| zizmor 1.33.1 | `uvx zizmor@1.33.1 --no-progress --persona=regular .` | Audits workflow permissions, credentials, action references, and other security risks. |
+| arbitre 3.2.0 | `arbitre --online --format github` | Workflow syntax, expressions, job dependencies, shell scripts when ShellCheck is installed, action commit pins and version comments, and workflow permissions, credentials and action reference security risks. |
 
 ## Running the real-model tests
 

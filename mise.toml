@@ -4,7 +4,11 @@ taplo = "0.10.0"
 gitleaks = "8.30.1"
 lean = "4.34.1"
 node = "24.22.1"
-"cargo:cargo-nextest" = "0.9.152"
+"packslip:jdx/arbitre" = "3.2.0"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.3"
+"github:Boshen/cargo-shear" = "1.14.1"
+"github:sourcefrog/cargo-mutants" = { version = "27.1.0", lazy = true }
 
 [tasks.fmt]
 description = "Format Rust and TOML files"
