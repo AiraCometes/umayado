@@ -117,6 +117,14 @@ local fastGate = new Mapping<String, Step> {
     }
   }
 
+  ["arbitre"] {
+    glob = List(".github/workflows/*.yml", ".github/workflows/*.yaml", ".github/arbitre.yaml")
+    check = new CommandSpec {
+      command = "arbitre"
+      effect = "read"
+    }
+  }
+
   ["gitleaks"] = Builtins.gitleaks
 }
 
@@ -132,6 +140,7 @@ local pushGate = new Mapping<String, Step> {
   ["clippy"] = fastGate["clippy"]
   ["gui-clippy"] = fastGate["gui-clippy"]
   ["cargo-shear"] = fastGate["cargo-shear"]
+  ["arbitre"] = fastGate["arbitre"]
   ["gitleaks"] = fastGate["gitleaks"]
 
   ["tests-full"] {
