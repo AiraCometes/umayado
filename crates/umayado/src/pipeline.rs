@@ -361,25 +361,9 @@ impl<D: Detector> Pass<D> {
 }
 
 pub(crate) fn recognise(asr: &Model, samples: &[f32]) -> Result<String, PipelineError> {
-    recognise_cancellable(asr, samples, None)
-}
-
-pub(crate) fn recognise_cancellable(
-    asr: &Model,
-    samples: &[f32],
-    cancel: Option<&CancelFlag>,
-) -> Result<String, PipelineError> {
-    if cancel.is_some_and(CancelFlag::is_cancelled) {
-        return Err(PipelineError::Cancelled);
-    }
     let request = asr.request()?;
     request.set_audio(samples)?;
-    match cancel {
-        Some(cancel) => request
-            .transcribe_cancellable(cancel)
-            .map_err(cancelled_or_engine),
-        None => Ok(request.transcribe()?),
-    }
+    Ok(request.transcribe()?)
 }
 
 pub(crate) fn recognise_timed_cancellable(
@@ -409,5 +393,18 @@ fn cancelled_or_engine(error: EngineError) -> PipelineError {
         PipelineError::Cancelled
     } else {
         PipelineError::Engine(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_SPEECH_S;
+    use umayado_core::RATE;
+    use umayado_ui_model::review::CUT_SAMPLES;
+
+    #[test]
+    fn cut_samples_stays_half_a_second_below_max_speech() {
+        let cut_s = CUT_SAMPLES as f64 / f64::from(RATE);
+        assert_eq!(cut_s, MAX_SPEECH_S - 0.5);
     }
 }

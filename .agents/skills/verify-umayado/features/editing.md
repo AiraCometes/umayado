@@ -46,3 +46,4 @@ Preconditions:
 - `#row-time-<row-key>` is not rendered in `対談` layout (default is `卓`), and timestamp adjustment is disabled on provisional (`仮`) rows.
 - In a completed session's sidebar row, `#txt-stale` is `a11y_hidden()` and `TXT未更新` is exposed on the row's label; during live transcription, the running session is in `#work-section` and `#txt-stale` is exposed on `#strip`.
 - Stop playback promptly with `alt+p` once `止める` is verified so audio does not keep playing through the user's speakers.
+- Applying a review QuickFix (`#review-fix-speaker-<n>` or `#review-fix-text-<index>`) pushes one `EditOp` into `EditHistory` (persisted to `edits`, sets `TXT未更新`, undoable with `Ctrl+Z` together with its review finding), and row text/speaker/timestamp edits immediately recompute `#review-bar` and `#row-review-<row-key>` (see [review.md](./review.md)).

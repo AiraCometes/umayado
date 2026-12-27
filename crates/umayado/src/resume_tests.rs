@@ -156,9 +156,13 @@ fn drive_with(
         journal,
         observer: None,
         cancel: None,
-        recognise: |samples: &[f32]| {
+        recognise: |region: &Region<'_>| {
             calls.set(calls.get() + 1);
-            let sample = samples.get(samples.len() / 2).copied().unwrap_or(0.0);
+            let sample = region
+                .samples
+                .get(region.samples.len() / 2)
+                .copied()
+                .unwrap_or(0.0);
             let text = if sample.abs() < 0.01 {
                 WHITESPACE_TEXT
             } else if sample > 0.0 {
@@ -166,7 +170,7 @@ fn drive_with(
             } else {
                 OTHER_TEXT
             };
-            Ok(text.to_owned())
+            Ok(Recognition::from(text.to_owned()))
         },
     };
     run_detected(&mut source, detector, &mut resume, progress)
@@ -455,6 +459,66 @@ fn quint_journal_recovery_traces() {
         );
         assert!(!state.exists(), "{}", trace.name);
     }
+}
+
+#[test]
+fn a_paused_plain_journal_replays_timed_regions_without_running_the_asr_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audio.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    let calls = Cell::new(0);
+    {
+        let mut resume = Resume {
+            journal: &mut journal,
+            observer: None,
+            cancel: None,
+            recognise: |region: &Region<'_>| {
+                calls.set(calls.get() + 1);
+                let text = format!("発話{}", region.ordinal);
+                Ok(Recognition::from_pieces(
+                    text.clone(),
+                    &[(region.span, text)],
+                ))
+            },
+        };
+        resume.pushed(&[0.0; 100]).unwrap();
+        assert!(resume.region(region_at(0)).unwrap());
+        assert!(resume.region(region_at(1)).unwrap());
+        assert_eq!(calls.get(), 2);
+        resume.finish().unwrap();
+    }
+    let saved = records(&mut journal);
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().all(|record| !record.heard.tokens().is_empty()));
+    drop(journal);
+
+    let mut journal = Journal::open(path.clone(), ID).unwrap();
+    {
+        let mut resume = Resume {
+            journal: &mut journal,
+            observer: None,
+            cancel: None,
+            recognise: |_: &Region<'_>| panic!("a saved timed region ran the ASR again"),
+        };
+        resume.pushed(&[0.0; 100]).unwrap();
+        assert!(resume.region(region_at(0)).unwrap());
+        assert!(resume.region(region_at(1)).unwrap());
+        resume.finish().unwrap();
+        assert_eq!(journal.replayed(), 2);
+        assert_eq!(records(&mut journal), saved);
+        journal
+            .end(Ending {
+                count: 2,
+                length: SamplePos::new(100),
+                max_window_samples: 0,
+                damage: None,
+            })
+            .unwrap();
+        journal.publish(&output, Retention::Remove).unwrap();
+    }
+    assert_eq!(fs::read_to_string(&output).unwrap(), "発話0\n発話1\n");
+    assert!(!path.exists());
 }
 
 #[test]
@@ -1446,7 +1510,7 @@ fn measure_recovery_and_sync() {
 #[ignore = "uses UMAYADO_DLL, UMAYADO_ASR, UMAYADO_VAD and UMAYADO_MEDIA"]
 fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
     use crate::engine::{Engine, Model, Task};
-    use crate::pipeline::{recognise, run_with};
+    use crate::pipeline::{recognise_timed_cancellable, run_with};
 
     let asset = |name| PathBuf::from(std::env::var_os(name).expect(name));
     let engine = Engine::load_from(&asset("UMAYADO_DLL")).unwrap();
@@ -1463,9 +1527,9 @@ fn real_opus_recovery_reuses_recognition_and_preserves_bytes() {
             journal,
             observer: None,
             cancel: None,
-            recognise: |samples: &[f32]| {
+            recognise: |region: &Region<'_>| {
                 calls.set(calls.get() + 1);
-                recognise(&asr, samples)
+                recognise_timed_cancellable(&asr, region, None)
             },
         };
         run_with(&mut source, &vad, &mut resume, &mut |_, _| {}).unwrap()

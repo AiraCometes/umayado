@@ -11,7 +11,7 @@ Drives the real umayado GUI and CLI for verification. See ../SKILL.md.
   umayado.ps1 rightclick -Run <id> -Id <key>     right-click from the element's centre
   umayado.ps1 focus   -Run <id> -Id <key>          give keyboard focus to the element
   umayado.ps1 set     -Run <id> -Id <key> -Text <text>
-  umayado.ps1 key     -Run <id> -Text <keys>       e.g. j, k, p, 1, 2, 3, ctrl+k, shift+{F10}, {DELETE}, {SPACE}, {ENTER}, {ESC}, {UP}, {DOWN}
+  umayado.ps1 key     -Run <id> -Text <keys>       e.g. j, k, p, 1, 2, 3, [, ], ctrl+k, shift+{F10}, {DELETE}, {SPACE}, {ENTER}, {ESC}, {UP}, {DOWN}
   umayado.ps1 drag    -Run <id> -Id <key> -Dx <px> -Dy <px>   drag from the element's centre
   umayado.ps1 open    -Run <id> -Path <file> [-Id workbench-open]
   umayado.ps1 wait    -Run <id> -Id <key> | -Text <substring> [-Gone] [-Enabled] [-Timeout 60]
@@ -413,7 +413,7 @@ switch ($Command) {
         Initialize-Ui
         [void](Get-Window)
         $h = (Get-Gui).MainWindowHandle
-        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{LEFT}' = 0x25; '{RIGHT}' = 0x27; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F1}' = 0x70; '{F2}' = 0x71; '{F3}' = 0x72; '{F4}' = 0x73; '{F5}' = 0x74; '{F6}' = 0x75; '{F7}' = 0x76; '{F8}' = 0x77; '{F9}' = 0x78; '{F10}' = 0x79; '{F11}' = 0x7A; '{F12}' = 0x7B; 'tab' = 0x09 }
+        $named = @{ '{SPACE}' = 0x20; '{ENTER}' = 0x0D; '{ESC}' = 0x1B; '{UP}' = 0x26; '{DOWN}' = 0x28; '{LEFT}' = 0x25; '{RIGHT}' = 0x27; '{TAB}' = 0x09; '{PGUP}' = 0x21; '{PGDN}' = 0x22; '{HOME}' = 0x24; '{END}' = 0x23; '{DELETE}' = 0x2E; '{F1}' = 0x70; '{F2}' = 0x71; '{F3}' = 0x72; '{F4}' = 0x73; '{F5}' = 0x74; '{F6}' = 0x75; '{F7}' = 0x76; '{F8}' = 0x77; '{F9}' = 0x78; '{F10}' = 0x79; '{F11}' = 0x7A; '{F12}' = 0x7B; 'tab' = 0x09; '[' = 0xDB; ']' = 0xDD }
         $send = {
             param([int]$code, [long]$extra = 0)
             $scan = [Verify.Win32]::MapVirtualKeyW($code, 0)

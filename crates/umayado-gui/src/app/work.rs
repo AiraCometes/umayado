@@ -924,6 +924,7 @@ impl UiState {
         self.speaker_filter.clear();
         self.filter_menu_open = false;
         self.read = TranscriptProjection::new(mode);
+        self.load_review_for_session(&id);
         self.rows_version = self.rows_version.wrapping_add(1);
         self.refresh_shown();
         self.bump_shelf();

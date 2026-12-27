@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use umayado_ui_model::edit::{EditHistory, EditedTranscript};
 use umayado_ui_model::projection::{Mode, TranscriptProjection};
+use umayado_ui_model::review::ReviewStore;
 use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError,
     SessionNameError, SessionStatus, decode_queue, encode_queue, validate_session_name,
@@ -22,6 +23,8 @@ mod shipped_format {
     pub const RECORD_LOCK: &str = "record.lock";
     pub const EDITS_FILE: &str = "edits";
     pub const EDITS_DAMAGED_PREFIX: &str = "edits.damaged-";
+    pub const REVIEW_FILE: &str = "review";
+    pub const REVIEW_DAMAGED_PREFIX: &str = "review.damaged-";
     pub const LABELS_FILE: &str = "labels";
     pub const LABELS_LOCK: &str = "labels.lock";
     pub const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
@@ -32,7 +35,8 @@ mod shipped_format {
 
 use shipped_format::{
     CANCEL_FILE, EDITS_DAMAGED_PREFIX, EDITS_FILE, JOURNAL_FILE, LABELS_DAMAGED_PREFIX,
-    LABELS_FILE, LABELS_LOCK, RECORD_FILE, RECORD_LOCK, RECORDS_DIR, RECORDS_ENV, TOMBSTONE_PREFIX,
+    LABELS_FILE, LABELS_LOCK, RECORD_FILE, RECORD_LOCK, RECORDS_DIR, RECORDS_ENV,
+    REVIEW_DAMAGED_PREFIX, REVIEW_FILE, TOMBSTONE_PREFIX,
 };
 
 const QUEUE_FILE: &str = "queue";
@@ -210,6 +214,19 @@ impl LoadedEdits {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewStatus {
+    Clean,
+    PartialDamage { damaged_lines: usize },
+    Unreadable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedReview {
+    pub store: ReviewStore,
+    pub status: ReviewStatus,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportPolicy {
     ProtectExternal,
@@ -344,6 +361,11 @@ impl Library {
         self.session_dir(id).join(EDITS_FILE)
     }
 
+    #[must_use]
+    pub fn review_path(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join(REVIEW_FILE)
+    }
+
     pub fn load_edits(&self, id: &SessionId) -> Result<LoadedEdits, LibraryError> {
         let bytes = match fs::read(self.edits_path(id)) {
             Ok(bytes) => bytes,
@@ -383,32 +405,86 @@ impl Library {
         }
     }
 
+    pub fn load_review(&self, id: &SessionId) -> Result<LoadedReview, LibraryError> {
+        let bytes = match fs::read(self.review_path(id)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LoadedReview {
+                    store: ReviewStore::default(),
+                    status: ReviewStatus::Clean,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(decode_review(&bytes))
+    }
+
+    pub fn update_review(
+        &self,
+        id: &SessionId,
+        mutate: impl FnOnce(&mut ReviewStore),
+    ) -> Result<LoadedReview, LibraryError> {
+        let dir = self.session_dir(id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(LibraryError::UnsafePath),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LibraryError::NotFound(id.clone()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let _lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK))?;
+        let review_path = dir.join(REVIEW_FILE);
+        let mut store = match fs::read(&review_path) {
+            Ok(bytes) => {
+                let loaded = decode_review(&bytes);
+                if loaded.status != ReviewStatus::Clean {
+                    keep_damaged(&dir, REVIEW_DAMAGED_PREFIX, &bytes)?;
+                }
+                loaded.store
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ReviewStore::default(),
+            Err(error) => return Err(error.into()),
+        };
+        mutate(&mut store);
+        write_atomic(&review_path, store.encode().as_bytes())?;
+        Ok(LoadedReview {
+            store,
+            status: ReviewStatus::Clean,
+        })
+    }
+
+    pub fn save_review(&self, id: &SessionId, store: &ReviewStore) -> Result<(), LibraryError> {
+        let dir = self.session_dir(id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(LibraryError::UnsafePath),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LibraryError::NotFound(id.clone()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let _lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK))?;
+        let review_path = dir.join(REVIEW_FILE);
+        match fs::read(&review_path) {
+            Ok(bytes) => {
+                if !review_is_clean(&bytes) {
+                    keep_damaged(&dir, REVIEW_DAMAGED_PREFIX, &bytes)?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        write_atomic(&review_path, store.encode().as_bytes())?;
+        Ok(())
+    }
+
     fn labels_path(&self) -> PathBuf {
         self.root.join(LABELS_FILE)
     }
 
     fn queue_path(&self) -> PathBuf {
         self.root.join(QUEUE_FILE)
-    }
-
-    fn keep_damaged_queue(&self, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
-        let mut serial = 1_u64;
-        loop {
-            let path = self.root.join(format!("{QUEUE_DAMAGED_PREFIX}{serial}"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    return Ok(path);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    serial = serial.checked_add(1).ok_or_else(|| {
-                        LibraryError::Io(io::Error::other("no free name for damaged queue"))
-                    })?;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
     }
 
     #[must_use]
@@ -425,7 +501,7 @@ impl Library {
         match decoded {
             Ok(order) => QueueRead::Order(order),
             Err(_) => {
-                if self.keep_damaged_queue(&bytes).is_ok() {
+                if keep_damaged(&self.root, QUEUE_DAMAGED_PREFIX, &bytes).is_ok() {
                     let _ = fs::remove_file(&path);
                     let _ = sync_directory(&self.root);
                 }
@@ -452,26 +528,6 @@ impl Library {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LabelsRead::Missing),
             Err(error) => Err(error.into()),
-        }
-    }
-
-    fn keep_damaged_labels(&self, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
-        let mut serial = 1_u64;
-        loop {
-            let path = self.root.join(format!("{LABELS_DAMAGED_PREFIX}{serial}"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    return Ok(path);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    serial = serial.checked_add(1).ok_or_else(|| {
-                        LibraryError::Io(io::Error::other("no free name for damaged labels"))
-                    })?;
-                }
-                Err(error) => return Err(error.into()),
-            }
         }
     }
 
@@ -506,7 +562,7 @@ impl Library {
     fn repair_labels_locked(&self, bytes: &[u8]) -> Result<Labels, LibraryError> {
         let ids = self.readable_session_label_ids()?;
         let labels = Labels::rebuilt(ids);
-        let kept = self.keep_damaged_labels(bytes)?;
+        let kept = keep_damaged(&self.root, LABELS_DAMAGED_PREFIX, bytes)?;
         if let Err(error) = self.write_labels_file(&labels) {
             let _ = fs::remove_file(&kept);
             return Err(error);
@@ -801,7 +857,7 @@ impl Library {
             match fs::symlink_metadata(&edits_path) {
                 Ok(_) => {
                     let bytes = fs::read(&edits_path)?;
-                    keep_damaged_edits_in(&dir, &bytes)?;
+                    keep_damaged(&dir, EDITS_DAMAGED_PREFIX, &bytes)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -1093,22 +1149,57 @@ fn read_session_at(path: &Path) -> Result<Session, ReadError> {
     Session::decode(text).map_err(ReadError::Session)
 }
 
-fn keep_damaged_edits_in(dir: &Path, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
+fn decode_review(bytes: &[u8]) -> LoadedReview {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return LoadedReview {
+            store: ReviewStore::default(),
+            status: ReviewStatus::Unreadable(String::from("文字コードが不正です。")),
+        };
+    };
+    match ReviewStore::decode(text) {
+        Ok(decoded) => {
+            let status = if decoded.damaged_lines == 0 && !decoded.count_damaged {
+                ReviewStatus::Clean
+            } else {
+                ReviewStatus::PartialDamage {
+                    damaged_lines: decoded.damaged_lines,
+                }
+            };
+            LoadedReview {
+                store: decoded.store,
+                status,
+            }
+        }
+        Err(error) => LoadedReview {
+            store: ReviewStore::default(),
+            status: ReviewStatus::Unreadable(error.to_string()),
+        },
+    }
+}
+
+fn review_is_clean(bytes: &[u8]) -> bool {
+    decode_review(bytes).status == ReviewStatus::Clean
+}
+
+fn keep_damaged(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
     let mut serial = 1_u64;
     loop {
-        let path = dir.join(format!("{EDITS_DAMAGED_PREFIX}{serial}"));
+        let path = dir.join(format!("{prefix}{serial}"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 file.write_all(bytes)?;
                 file.sync_all()?;
                 return Ok(path);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                serial = serial.checked_add(1).ok_or_else(|| {
-                    LibraryError::Io(io::Error::other("no free name for damaged edits"))
-                })?;
+            Err(error) => {
+                if matches!(error.kind(), io::ErrorKind::AlreadyExists) {
+                    serial = serial.checked_add(1).ok_or_else(|| {
+                        LibraryError::Io(io::Error::other("no free name for damaged file"))
+                    })?;
+                    continue;
+                }
+                return Err(error.into());
             }
-            Err(error) => return Err(error.into()),
         }
     }
 }

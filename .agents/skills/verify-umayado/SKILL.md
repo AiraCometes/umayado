@@ -1,6 +1,6 @@
 ---
 name: verify-umayado
-description: Drive the real umayado app on Windows (the desktop GUI, and the `umayado.exe` CLI) with real models and a two-speaker Japanese recording, and keep the evidence. Use when a change touches transcription, pause/resume, the speaker filter, playback, sessions, transcript editing (inline edits, row insertion, timestamp adjustment, TXT export, in-edit playback keys), settings, the worker process or CLI output, or when asked to run, screenshot or prove umayado beyond its unit tests.
+description: Drive the real umayado app on Windows (the desktop GUI, and the `umayado.exe` CLI) with real models and a two-speaker Japanese recording, and keep the evidence. Use when a change touches transcription, pause/resume, the speaker filter, playback, sessions, transcript editing (inline edits, row insertion, timestamp adjustment, TXT export, in-edit playback keys), suspicious-row review (ruler, navigation, quick fixes, confirm/dismiss decisions, review sidecar quarantine), settings, the worker process or CLI output, or when asked to run, screenshot or prove umayado beyond its unit tests.
 ---
 
 # Verify umayado
@@ -11,7 +11,7 @@ same `umayado.exe` is also the CLI.
 
 The script drives the **release build, unmodified**, through Windows UI Automation.
 An element's `#id` in the UI tree is its `.key("...")` in
-`crates/umayado-gui/src/` (`app.rs`, `app/sidebar.rs`, `app/menus.rs`, `app/dialogs.rs`, `app/undo.rs`), so new controls are reachable without extra work.
+`crates/umayado-gui/src/` (`app.rs`, `app/sidebar.rs`, `app/menus.rs`, `app/dialogs.rs`, `app/undo.rs`, `app/review.rs`), so new controls are reachable without extra work.
 
 Read [features/README.md](features/README.md) before driving a feature.
 
@@ -38,7 +38,7 @@ It works from the fastsh MCP `run` tool as is. The built-in Bash and PowerShell 
 | `rightclick -Id <key>` | Right-click from the element's centre with window messages |
 | `focus -Id <key>` | Give keyboard focus to the element |
 | `set -Id <key> -Text <text>` | Fill a text field |
-| `key -Text <key>` | Send one key: `j`, `1`, `ctrl+k`, `ctrl+z`, `alt+p`, `alt+{UP}`, `alt+{LEFT}`, `alt+{RIGHT}`, `shift+{ENTER}`, `shift+{F10}`, `{F2}`, `{DELETE}`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, `{LEFT}`, `{RIGHT}`, ... |
+| `key -Text <key>` | Send one key: `j`, `1`, `[`, `]`, `ctrl+k`, `ctrl+z`, `alt+p`, `alt+{UP}`, `alt+{LEFT}`, `alt+{RIGHT}`, `shift+{ENTER}`, `shift+{F10}`, `{F2}`, `{DELETE}`, `{SPACE}`, `{ENTER}`, `{ESC}`, `{UP}`, `{DOWN}`, `{LEFT}`, `{RIGHT}`, ... |
 | `drag -Id <key> -Dx <px> -Dy <px>` | Drag from the element's centre by logical points |
 | `open -Path <file>` | Press the open button and pick the file in the Windows dialog |
 | `wait -Id <key>` or `-Text <text>` `[-Gone] [-Enabled] [-Timeout 60]` | Poll until it holds |
@@ -118,8 +118,8 @@ A proof has all of these:
 
 - The action and the state after it: `tree -Label` and `shot -Label` on both sides.
 - The side effect, read from disk: the `.txt` contents, the session folder under
-  `work\library\records` (its `record` and `recognition.rsm`), `settings.txt`. Copy the files that
-  prove it into `evidence`, because `cleanup` deletes `work`.
+  `work\library\records` (its `record`, `recognition.rsm`, `edits`, `review`, and any `*.damaged-*`
+  backups), `settings.txt`. Copy the files that prove it into `evidence`, because `cleanup` deletes `work`.
 - The real path: the open dialog, buttons and keys a user has. No edits to `settings.txt`,
   `record` or a `recognition.rsm` file to reach a state.
 

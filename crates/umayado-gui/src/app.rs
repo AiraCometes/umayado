@@ -34,6 +34,7 @@ use umayado_ui_model::projection::{
     Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
 use umayado_ui_model::protocol::{JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection};
+use umayado_ui_model::review::{Decision, Detected, ReviewQueue, ReviewStore, Step, detect};
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name_from_recording};
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
@@ -63,6 +64,7 @@ mod editing;
 mod editing_tests;
 mod fixtures;
 mod menus;
+mod review;
 mod sidebar;
 mod undo;
 mod work;
@@ -181,6 +183,7 @@ enum Notice {
     LabelsRebuilt,
     LabelsUnreadable,
     EditsDamaged,
+    ReviewDamaged,
     Settings,
     Local,
 }
@@ -226,6 +229,7 @@ struct RowHeightSlot {
     id: RowId,
     text_hash: u64,
     opens_turn: bool,
+    marked: bool,
     height: f32,
 }
 
@@ -243,6 +247,7 @@ struct HeightLayout<'a> {
     body_width: u32,
     stack: bool,
     editing: Option<(RowId, &'a str)>,
+    review: Option<&'a ReviewQueue>,
 }
 
 impl HeightCache {
@@ -253,6 +258,7 @@ impl HeightCache {
             body_width,
             stack,
             editing,
+            review,
         } = layout;
         let invalid = self.key.as_ref() != Some(&metrics.key)
             || self.body_width != body_width
@@ -278,19 +284,24 @@ impl HeightCache {
                 .filter(|(id, _)| *id == row.id)
                 .map_or(row.text.as_str(), |(_, text)| text);
             let text_hash = fnv1a(text.as_bytes());
+            let marked = review
+                .and_then(|queue| queue.item(row.id))
+                .is_some_and(|item| item.is_open());
             let reusable = self.slots.get(index).is_some_and(|slot| {
                 slot.id == row.id
                     && slot.text_hash == text_hash
                     && slot.opens_turn == look.opens_turn
+                    && slot.marked == marked
             });
             if reusable {
                 continue;
             }
-            let height = estimate_row_height(text, look, metrics, body_width, stack);
+            let height = estimate_row_height(text, look, metrics, body_width, stack, marked);
             let slot = RowHeightSlot {
                 id: row.id,
                 text_hash,
                 opens_turn: look.opens_turn,
+                marked,
                 height,
             };
             if let Some(existing) = self.slots.get_mut(index) {
@@ -321,11 +332,19 @@ fn estimate_row_height(
     metrics: &LayoutMetrics,
     body_width: u32,
     stack: bool,
+    marked: bool,
 ) -> f32 {
     let lines = estimate_lines(text, metrics.body_size_px as f32, body_width as f32);
+    let marked_extra = if marked {
+        review::ROW_REVIEW_LINE_HEIGHT_PX
+    } else {
+        0.0
+    };
     if stack {
-        let height =
-            metrics.line_height_px as f32 * lines as f32 + 30.0 + metrics.divider_px as f32;
+        let height = metrics.line_height_px as f32 * lines as f32
+            + 30.0
+            + metrics.divider_px as f32
+            + marked_extra;
         return height.max(18.0);
     }
     let gap = if look.opens_turn {
@@ -336,7 +355,8 @@ fn estimate_row_height(
     let height = metrics.line_height_px as f32 * lines as f32
         + 2.0 * metrics.row_padding_px as f32
         + gap as f32
-        + metrics.divider_px as f32;
+        + metrics.divider_px as f32
+        + marked_extra;
     height.max(18.0)
 }
 
@@ -520,6 +540,11 @@ pub(crate) struct UiState {
     edits_damaged_notice: Option<String>,
     edits_quarantine_pending: bool,
     edited: EditedTranscript,
+    detected: Detected,
+    review_store: ReviewStore,
+    review: ReviewQueue,
+    review_damaged_notice: Option<String>,
+    review_last: Option<review::LastReviewDecision>,
     row_edit: Option<RowBodyEdit>,
     header_rename: Option<HeaderRename>,
     insert_draft: Option<InsertRowDraft>,
@@ -787,6 +812,11 @@ impl UiState {
                 &TranscriptProjection::new(Mode::Diarized),
                 &EditHistory::new(),
             ),
+            detected: Detected::default(),
+            review_store: ReviewStore::default(),
+            review: ReviewQueue::default(),
+            review_damaged_notice: None,
+            review_last: None,
             row_edit: None,
             header_rename: None,
             insert_draft: None,
@@ -1874,6 +1904,11 @@ impl UiState {
             self.save_last_viewed_row(Some(&previous));
         }
         self.set_listening_path(next_audio);
+        self.detected = Detected::default();
+        self.review_store = ReviewStore::default();
+        self.review = ReviewQueue::default();
+        self.review_damaged_notice = None;
+        self.review_last = None;
     }
 
     fn restart_listening(&mut self) {
@@ -1905,8 +1940,22 @@ impl UiState {
         if !change.rows || self.open_session_id() != Some(session_id) {
             return;
         }
+        let before: Vec<RowId> = self
+            .review
+            .items()
+            .iter()
+            .filter(|item| item.is_open())
+            .map(|item| item.row)
+            .collect();
         self.refresh_shown();
-        if change.relayout {
+        let after: Vec<RowId> = self
+            .review
+            .items()
+            .iter()
+            .filter(|item| item.is_open())
+            .map(|item| item.row)
+            .collect();
+        if change.relayout || before != after {
             self.rows_version = self.rows_version.wrapping_add(1);
         }
     }
@@ -1968,6 +2017,11 @@ impl UiState {
         self.edits = EditHistory::new();
         self.edits_damaged_notice = None;
         self.edits_quarantine_pending = false;
+        self.detected = Detected::default();
+        self.review_store = ReviewStore::default();
+        self.review = ReviewQueue::default();
+        self.review_damaged_notice = None;
+        self.review_last = None;
         self.row_edit = None;
         self.header_rename = None;
         self.rows_version = self.rows_version.wrapping_add(1);
@@ -2017,6 +2071,16 @@ impl UiState {
         {
             self.header_rename = None;
         }
+        let detected = detect(self.transcript());
+        let review = ReviewQueue::build(
+            &detected.diagnostics,
+            &[],
+            &self.edited,
+            &self.review_store,
+            &self.speaker_filter,
+        );
+        self.detected = detected;
+        self.review = review;
     }
 
     fn filter_changed(&mut self) {
@@ -2184,6 +2248,9 @@ impl UiState {
         if let Some(message) = &self.edits_damaged_notice {
             return Some((Notice::EditsDamaged, message.clone()));
         }
+        if let Some(message) = &self.review_damaged_notice {
+            return Some((Notice::ReviewDamaged, message.clone()));
+        }
         if let Some(error) = &self.session_notice {
             return Some((Notice::Session, error.clone()));
         }
@@ -2207,6 +2274,7 @@ impl UiState {
             Notice::LabelsRebuilt => self.sessions.dismiss_labels_rebuilt(),
             Notice::LabelsUnreadable => self.sessions.dismiss_labels_unreadable(),
             Notice::EditsDamaged => self.edits_damaged_notice = None,
+            Notice::ReviewDamaged => self.review_damaged_notice = None,
             Notice::Settings => self.persistent_settings_error = None,
             Notice::Local => self.transient_error = None,
         }
@@ -2326,6 +2394,7 @@ impl UiState {
         } else {
             self.set_listening_path(Some(PathBuf::from(&recording)));
         }
+        self.load_review_for_session(id);
         if session.unseen {
             self.sessions.enqueue(id.clone(), SessionEdit::Seen(false));
         }
@@ -3196,6 +3265,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             body_width,
             stack: !s.folded && main_width < 560.0,
             editing,
+            review: Some(&s.review),
         },
     );
 
@@ -3223,6 +3293,12 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             }
         } else if !s.edited.rows().is_empty() {
             main = main.child(strip_el(s, &resolved));
+        }
+        if s.screen == ActiveScreen::Workspace
+            && s.open_session_id().is_some()
+            && !s.edited.rows().is_empty()
+        {
+            main = main.child(review::review_bar_el(s, &resolved, main_width));
         }
         if s.open_session_id().is_some()
             || s.setup_input().is_some()
@@ -3890,17 +3966,51 @@ fn row_el(s: &UiState, ctx: &RowBuildCtx, index: usize) -> El {
     let look = RowLook::new(ctx.preset, above, &row.speaker);
     let selected = s.selected == Some(row.id);
     let speaker_label = s.edited.format_speaker(&row.speaker);
+    let review_line = review::row_review_text(s, row);
+    let review_line = review_line.as_deref();
     let editing = s
         .row_edit
         .as_ref()
         .filter(|edit| edit.row == row.id && s.open_session_id() == Some(&edit.session));
     if ctx.stack {
-        return stack_row_el(row, look, selected, ctx, &speaker_label, editing);
+        return stack_row_el(
+            row,
+            look,
+            selected,
+            ctx,
+            &speaker_label,
+            editing,
+            review_line,
+        );
     }
     match ctx.preset {
-        ViewPreset::Taku => taku_row_el(row, look, selected, ctx, &speaker_label, editing),
-        ViewPreset::Standard => standard_row_el(row, look, selected, ctx, &speaker_label, editing),
-        ViewPreset::Taidan => taidan_row_el(row, look, selected, ctx, &speaker_label, editing),
+        ViewPreset::Taku => taku_row_el(
+            row,
+            look,
+            selected,
+            ctx,
+            &speaker_label,
+            editing,
+            review_line,
+        ),
+        ViewPreset::Standard => standard_row_el(
+            row,
+            look,
+            selected,
+            ctx,
+            &speaker_label,
+            editing,
+            review_line,
+        ),
+        ViewPreset::Taidan => taidan_row_el(
+            row,
+            look,
+            selected,
+            ctx,
+            &speaker_label,
+            editing,
+            review_line,
+        ),
     }
 }
 
@@ -4039,6 +4149,7 @@ fn body_cell(
     ctx: &RowBuildCtx,
     max_width: Option<f32>,
     editing: Option<&RowBodyEdit>,
+    review_line: Option<&str>,
 ) -> El {
     let t = ctx.resolved.tokens;
     let style = body_text_style(&ctx.metrics, &ctx.font);
@@ -4062,14 +4173,14 @@ fn body_cell(
     } else {
         t.ink_primary
     };
-    if let Some(row_edit) = editing {
+    let content = if let Some(row_edit) = editing {
         let row_id = row.id;
-        let mut cell = text_input(&row_edit.edit, style)
+        text_input(&row_edit.edit, style)
             .key("row-body-edit")
             .label("本文を編集")
             .color(color(ink))
             .wrap()
-            .grow(1.0)
+            .w_full()
             .min_w(0.0)
             .px(2.0)
             .radius(3.0)
@@ -4086,24 +4197,34 @@ fn body_cell(
                 if !focused {
                     state.row_edit_blurred(row_id, tx);
                 }
-            });
-        if let Some(max) = max_width {
-            cell = cell.max_w(max);
+            })
+    } else {
+        let mut cell = text(row.text.as_str())
+            .key("row-body")
+            .font(style)
+            .color(color(ink))
+            .wrap()
+            .w_full()
+            .min_w(0.0);
+        if !spans.is_empty() {
+            cell = cell.color_spans_shared(Rc::from(spans));
         }
-        return cell;
-    }
-    let mut cell = text(row.text.as_str())
-        .key("row-body")
-        .font(style)
-        .color(color(ink))
-        .wrap()
-        .grow(1.0)
-        .min_w(0.0);
-    if !spans.is_empty() {
-        cell = cell.color_spans_shared(Rc::from(spans));
-    }
+        cell
+    };
+    let mut cell = col().grow(1.0).min_w(0.0).gap(2.0).child(content);
     if let Some(max) = max_width {
         cell = cell.max_w(max);
+    }
+    if let Some(reason) = review_line {
+        cell = cell.child(
+            text(reason.to_owned())
+                .key(format!("row-review-{}", row_widget_key(row.id)))
+                .font(TextStyle::new(11.0, 400.0).lh(14.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .min_w(0.0)
+                .truncate_fade(),
+        );
     }
     cell
 }
@@ -4164,6 +4285,7 @@ fn stack_row_el(
     ctx: &RowBuildCtx,
     speaker_label: &str,
     editing: Option<&RowBodyEdit>,
+    review_line: Option<&str>,
 ) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
@@ -4243,7 +4365,7 @@ fn stack_row_el(
         }
         element
     };
-    let body = body_cell(line, ctx, None, editing).grid_place(1, 2, 1, 1);
+    let body = body_cell(line, ctx, None, editing, review_line).grid_place(1, 2, 1, 1);
     styled
         .child(lane.grid_place(0, 1, 0, 2))
         .child(time)
@@ -4258,6 +4380,7 @@ fn taku_row_el(
     ctx: &RowBuildCtx,
     speaker_label: &str,
     editing: Option<&RowBodyEdit>,
+    review_line: Option<&str>,
 ) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
@@ -4320,7 +4443,7 @@ fn taku_row_el(
             ctx,
             speaker_label,
         ))
-        .child(body_cell(line, ctx, None, editing))
+        .child(body_cell(line, ctx, None, editing, review_line))
 }
 
 fn standard_row_el(
@@ -4330,6 +4453,7 @@ fn standard_row_el(
     ctx: &RowBuildCtx,
     speaker_label: &str,
     editing: Option<&RowBodyEdit>,
+    review_line: Option<&str>,
 ) -> El {
     let t = ctx.resolved.tokens;
     let metrics = &ctx.metrics;
@@ -4368,7 +4492,7 @@ fn standard_row_el(
             ctx,
             speaker_label,
         ))
-        .child(body_cell(line, ctx, Some(body_max), editing))
+        .child(body_cell(line, ctx, Some(body_max), editing, review_line))
         .child(marker_cell(line, ctx))
 }
 
@@ -4379,6 +4503,7 @@ fn taidan_row_el(
     ctx: &RowBuildCtx,
     speaker_label: &str,
     editing: Option<&RowBodyEdit>,
+    review_line: Option<&str>,
 ) -> El {
     let metrics = &ctx.metrics;
     let body_max = metrics
@@ -4399,7 +4524,7 @@ fn taidan_row_el(
             ctx,
             speaker_label,
         ))
-        .child(body_cell(line, ctx, Some(body_max), editing))
+        .child(body_cell(line, ctx, Some(body_max), editing, review_line))
         .child(marker_cell(line, ctx));
     let base_row = row()
         .key(row_widget_key(line.id))
@@ -5185,9 +5310,13 @@ fn preview_el(s: &UiState, resolved: &ResolvedTheme, metrics: &LayoutMetrics) ->
         let speaker_label = row.speaker.to_string();
         let look = RowLook::new(ctx.preset, above.as_ref(), &row.speaker);
         let row_el = match ctx.preset {
-            ViewPreset::Taku => taku_row_el(&row, look, false, &ctx, &speaker_label, None),
-            ViewPreset::Standard => standard_row_el(&row, look, false, &ctx, &speaker_label, None),
-            ViewPreset::Taidan => taidan_row_el(&row, look, false, &ctx, &speaker_label, None),
+            ViewPreset::Taku => taku_row_el(&row, look, false, &ctx, &speaker_label, None, None),
+            ViewPreset::Standard => {
+                standard_row_el(&row, look, false, &ctx, &speaker_label, None, None)
+            }
+            ViewPreset::Taidan => {
+                taidan_row_el(&row, look, false, &ctx, &speaker_label, None, None)
+            }
         };
         preview = preview.child(row_el);
         above = Some(row.speaker);
@@ -6385,6 +6514,27 @@ pub(crate) fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift);
+    if !ev.mods.logo && s.open_session_id().is_some() {
+        match &ev.key {
+            Key::Text(label) if label == "]" => {
+                s.review_step(Step::Next, tx);
+                return true;
+            }
+            Key::Text(label) if label == "[" => {
+                s.review_step(Step::Previous, tx);
+                return true;
+            }
+            Key::Text(label) if label.eq_ignore_ascii_case("c") => {
+                s.review_decide(Decision::Confirmed, tx);
+                return true;
+            }
+            Key::Text(label) if label.eq_ignore_ascii_case("x") => {
+                s.review_decide(Decision::Dismissed, tx);
+                return true;
+            }
+            _ => {}
+        }
+    }
     if plain
         && (matches!(ev.key, Key::Function(2))
             || matches!(&ev.key, Key::Text(label) if label.eq_ignore_ascii_case("e")))
@@ -6548,6 +6698,9 @@ pub(crate) fn host_for(demo: bool) -> Box<dyn WorkerHost> {
         Box::new(ProcessWorkerHost::new(worker_program()))
     }
 }
+
+#[cfg(test)]
+mod review_tests;
 
 #[cfg(test)]
 mod sessions_tests;

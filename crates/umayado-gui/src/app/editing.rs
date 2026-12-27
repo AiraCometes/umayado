@@ -334,7 +334,7 @@ impl UiState {
         tx.instant();
     }
 
-    fn commit_row_edit_no_tx(&mut self) {
+    pub(crate) fn commit_row_edit_no_tx(&mut self) {
         let Some(edit) = self.row_edit.take() else {
             return;
         };

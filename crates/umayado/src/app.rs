@@ -485,11 +485,12 @@ fn run_job(
     }
 
     let cancel = control.map(JobControl::cancel_flag);
+    let hear = |region: &Region<'_>| pipeline::recognise_timed_cancellable(&asr, region, cancel);
     let run = match &diarization {
         None => {
             let mut target = Resume {
                 journal: &mut journal,
-                recognise: |samples: &[f32]| pipeline::recognise_cancellable(&asr, samples, cancel),
+                recognise: hear,
                 observer,
                 cancel,
             };
@@ -499,7 +500,7 @@ fn run_job(
             let mut target = ResumeSpeakers::with_observer(
                 &mut journal,
                 Diarization::start(model).map_err(Refusal::engine)?,
-                |region: &Region<'_>| pipeline::recognise_timed_cancellable(&asr, region, cancel),
+                hear,
                 observer,
                 cancel,
             );
