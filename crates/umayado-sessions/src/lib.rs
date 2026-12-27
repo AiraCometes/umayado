@@ -391,26 +391,6 @@ impl Library {
         self.root.join(QUEUE_FILE)
     }
 
-    fn keep_damaged_queue(&self, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
-        let mut serial = 1_u64;
-        loop {
-            let path = self.root.join(format!("{QUEUE_DAMAGED_PREFIX}{serial}"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    return Ok(path);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    serial = serial.checked_add(1).ok_or_else(|| {
-                        LibraryError::Io(io::Error::other("no free name for damaged queue"))
-                    })?;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-
     #[must_use]
     pub fn queue(&self) -> QueueRead {
         let path = self.queue_path();
@@ -425,7 +405,7 @@ impl Library {
         match decoded {
             Ok(order) => QueueRead::Order(order),
             Err(_) => {
-                if self.keep_damaged_queue(&bytes).is_ok() {
+                if keep_damaged(&self.root, QUEUE_DAMAGED_PREFIX, &bytes).is_ok() {
                     let _ = fs::remove_file(&path);
                     let _ = sync_directory(&self.root);
                 }
@@ -452,26 +432,6 @@ impl Library {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LabelsRead::Missing),
             Err(error) => Err(error.into()),
-        }
-    }
-
-    fn keep_damaged_labels(&self, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
-        let mut serial = 1_u64;
-        loop {
-            let path = self.root.join(format!("{LABELS_DAMAGED_PREFIX}{serial}"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    return Ok(path);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    serial = serial.checked_add(1).ok_or_else(|| {
-                        LibraryError::Io(io::Error::other("no free name for damaged labels"))
-                    })?;
-                }
-                Err(error) => return Err(error.into()),
-            }
         }
     }
 
@@ -506,7 +466,7 @@ impl Library {
     fn repair_labels_locked(&self, bytes: &[u8]) -> Result<Labels, LibraryError> {
         let ids = self.readable_session_label_ids()?;
         let labels = Labels::rebuilt(ids);
-        let kept = self.keep_damaged_labels(bytes)?;
+        let kept = keep_damaged(&self.root, LABELS_DAMAGED_PREFIX, bytes)?;
         if let Err(error) = self.write_labels_file(&labels) {
             let _ = fs::remove_file(&kept);
             return Err(error);
@@ -801,7 +761,7 @@ impl Library {
             match fs::symlink_metadata(&edits_path) {
                 Ok(_) => {
                     let bytes = fs::read(&edits_path)?;
-                    keep_damaged_edits_in(&dir, &bytes)?;
+                    keep_damaged(&dir, EDITS_DAMAGED_PREFIX, &bytes)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -1093,10 +1053,10 @@ fn read_session_at(path: &Path) -> Result<Session, ReadError> {
     Session::decode(text).map_err(ReadError::Session)
 }
 
-fn keep_damaged_edits_in(dir: &Path, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
+fn keep_damaged(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, LibraryError> {
     let mut serial = 1_u64;
     loop {
-        let path = dir.join(format!("{EDITS_DAMAGED_PREFIX}{serial}"));
+        let path = dir.join(format!("{prefix}{serial}"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
                 file.write_all(bytes)?;
@@ -1105,7 +1065,7 @@ fn keep_damaged_edits_in(dir: &Path, bytes: &[u8]) -> Result<PathBuf, LibraryErr
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 serial = serial.checked_add(1).ok_or_else(|| {
-                    LibraryError::Io(io::Error::other("no free name for damaged edits"))
+                    LibraryError::Io(io::Error::other("no free name for damaged file"))
                 })?;
             }
             Err(error) => return Err(error.into()),
