@@ -120,8 +120,8 @@ jobs:
       - name: Install cargo-fuzz
         if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
         run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - name: Fuzz the six parser targets
+      - name: Fuzz the seven parser targets
         run: |
-          for target in saved_session queue_file settings_file worker_messages recognition_journal edits_file; do
+          for target in saved_session queue_file settings_file worker_messages recognition_journal edits_file review_file; do
             cargo +nightly fuzz run "$target" -- -max_total_time=30
           done

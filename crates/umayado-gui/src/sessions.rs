@@ -9,11 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use umayado_core::SamplePos;
 use umayado_sessions::{
-    ExportOutcome, ExportPolicy, Library, LibraryError, Listing, LoadedEdits, QueueRead,
-    StoredSession, default_data_root,
+    ExportOutcome, ExportPolicy, Library, LibraryError, Listing, LoadedEdits, LoadedReview,
+    QueueRead, StoredSession, default_data_root,
 };
 use umayado_ui_model::edit::EditHistory;
 use umayado_ui_model::projection::RowKey;
+use umayado_ui_model::review::ReviewStore;
 use umayado_ui_model::session::{LabelId, Labels, Session, SessionId, SessionStatus};
 
 pub(crate) enum SessionsOrigin {
@@ -589,6 +590,36 @@ impl SessionStore {
             .map_err(|error| error.japanese())?;
         self.cache_session(id, &updated);
         Ok(updated)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn load_review(&mut self, id: &SessionId) -> Result<LoadedReview, String> {
+        let _ = self.flush();
+        let Some(library) = &self.library else {
+            return Err(self
+                .open_error
+                .clone()
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
+        };
+        library.load_review(id).map_err(|error| error.japanese())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn save_review(
+        &mut self,
+        id: &SessionId,
+        store: &ReviewStore,
+    ) -> Result<(), String> {
+        let _ = self.flush();
+        let Some(library) = &self.library else {
+            return Err(self
+                .open_error
+                .clone()
+                .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
+        };
+        library
+            .save_review(id, store)
+            .map_err(|error| error.japanese())
     }
 
     pub(crate) fn rename_session(

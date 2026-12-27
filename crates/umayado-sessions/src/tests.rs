@@ -14,19 +14,23 @@ use umayado_core::SamplePos;
 use umayado_core::Span;
 use umayado_core::speakers::Recognition;
 use umayado_ui_model::edit::{
-    EditHistory, EditOp, EditedTranscript, InsertAnchor, InsertedRowId, RowId, SpeakerChoice,
+    EditHistory, EditOp, EditedRow, EditedTranscript, InsertAnchor, InsertedRowId, RowId,
+    SpeakerChoice,
 };
 use umayado_ui_model::jobs::Failure;
-use umayado_ui_model::projection::{Fact, HeardRegion, Mode, RowKey, TranscriptProjection};
+use umayado_ui_model::projection::{
+    Fact, HeardRegion, Mode, RowKey, RowSpeaker, TranscriptProjection,
+};
 use umayado_ui_model::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
+use umayado_ui_model::review::{Decision, Diagnostic, Finding, ReviewStore, Suppression, Timing};
 use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError, SessionStatus,
 };
 use umayado_ui_model::settings::RunModels;
 
 use crate::{
-    EditsStatus, ExportOutcome, ExportPolicy, Library, LibraryError, QueueRead, data_root_from,
-    sha256_hex,
+    EditsStatus, ExportOutcome, ExportPolicy, Library, LibraryError, LoadedReview, QueueRead,
+    ReviewStatus, data_root_from, sha256_hex,
 };
 
 const CHILD_MODE: &str = "UMAYADO_TEST_CHILD_MODE";
@@ -1892,6 +1896,16 @@ fn link_directory(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
+#[cfg(windows)]
+fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(unix)]
+fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
 #[test]
 fn open_leaves_a_session_symlink_alone() {
     let temp = tempfile::tempdir().expect("temp");
@@ -2281,6 +2295,50 @@ fn remembered_edit(text: &str) -> EditHistory {
         text: text.to_owned(),
     });
     history
+}
+
+fn review_store(variant: u8) -> ReviewStore {
+    let mut store = ReviewStore::default();
+    let region_small = variant % 4;
+    let region = usize::from(region_small);
+    let start = u64::from(region_small) * 32_000 + u64::from(variant) * 10;
+    let anchor = span(start, start + 8_000);
+    let row_key = RowKey { region, line: 0 };
+    let row = EditedRow {
+        id: RowId::Recognised(row_key),
+        ordinal_index: 0,
+        span: anchor,
+        speaker: RowSpeaker::Unknown,
+        text: format!("本文{variant}"),
+        tokens: Vec::new(),
+        provisional: false,
+    };
+    let unknown = Diagnostic::new(row_key, anchor, Finding::SpeakerUnknown, row.text.clone());
+    let words = Diagnostic::new(
+        row_key,
+        anchor,
+        Finding::SuspectWords(Timing {
+            chars: 3,
+            said: 16_000,
+            gap: 1_600,
+            tokens: 2,
+            zero_length: 0,
+        }),
+        row.text.clone(),
+    );
+    store.decide(Suppression {
+        key: unknown.key(&row),
+        decision: Decision::Confirmed,
+    });
+    store.decide(Suppression {
+        key: words.key(&row),
+        decision: if variant.is_multiple_of(2) {
+            Decision::Dismissed
+        } else {
+            Decision::Confirmed
+        },
+    });
+    store
 }
 
 #[test]
@@ -3497,6 +3555,429 @@ proptest! {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn review_round_trips_atomically_and_leaves_session_files_untouched() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let out = temp.path().join("out.txt");
+    let library = Library::open(&root).expect("open");
+    let id = library
+        .create(interrupted_session("review", &out))
+        .expect("create");
+    let absent = library.load_review(&id).expect("absent review");
+    assert_eq!(
+        absent,
+        LoadedReview {
+            store: ReviewStore::default(),
+            status: ReviewStatus::Clean,
+        }
+    );
+    let history = remembered_edit("直した文");
+    library
+        .save_edits(&id, &history, 555, true, false)
+        .expect("save edits");
+    library
+        .export_txt(
+            &id,
+            None,
+            "前\n後\n",
+            None,
+            false,
+            ExportPolicy::ProtectExternal,
+        )
+        .expect("export");
+    let journal = library.journal_path(&id);
+    fs::write(&journal, b"journal-bytes").expect("journal");
+    let dir = root.join("records").join(id.as_str());
+    let record_before = fs::read(dir.join("record")).expect("record before");
+    let edits_before = fs::read(library.edits_path(&id)).expect("edits before");
+    let txt_before = fs::read(&out).expect("txt before");
+    let journal_before = fs::read(&journal).expect("journal before");
+    let session_before = library.load(&id).expect("session before");
+
+    let first = review_store(1);
+    library.save_review(&id, &first).expect("save review");
+    assert!(library.review_path(&id).is_file());
+    assert!(temp_files(&dir).is_empty());
+    assert!(damaged_files(&dir, "review.damaged-").is_empty());
+    let store = review_store(2);
+    library
+        .save_review(&id, &store)
+        .expect("save over clean review");
+    assert!(temp_files(&dir).is_empty());
+    assert!(damaged_files(&dir, "review.damaged-").is_empty());
+    assert_eq!(
+        library.load_review(&id).expect("load review"),
+        LoadedReview {
+            store: store.clone(),
+            status: ReviewStatus::Clean,
+        }
+    );
+    let reopened = Library::open(&root).expect("reopen");
+    let loaded = reopened.load_review(&id).expect("load after reopen");
+    assert_eq!(loaded.store, store);
+    assert_eq!(loaded.status, ReviewStatus::Clean);
+    assert_eq!(
+        fs::read_to_string(reopened.review_path(&id)).expect("review wire"),
+        store.encode()
+    );
+    assert_eq!(
+        fs::read(dir.join("record")).expect("record after"),
+        record_before
+    );
+    assert_eq!(
+        fs::read(reopened.edits_path(&id)).expect("edits after"),
+        edits_before
+    );
+    assert_eq!(fs::read(&out).expect("txt after"), txt_before);
+    assert_eq!(fs::read(&journal).expect("journal after"), journal_before);
+    assert_eq!(reopened.load(&id).expect("session after"), session_before);
+}
+
+#[test]
+fn partial_and_count_damage_keep_readable_marks_and_quarantine_bytes() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("partial-review", LabelId::new(1)))
+        .expect("create");
+    let store = review_store(2);
+    let mut damaged = store.encode();
+    damaged.push_str("壊れた行\n");
+    fs::write(library.review_path(&id), damaged.as_bytes()).expect("damaged review");
+    let loaded = library.load_review(&id).expect("load partial damage");
+    assert_eq!(loaded.store, store);
+    assert_eq!(
+        loaded.status,
+        ReviewStatus::PartialDamage { damaged_lines: 1 }
+    );
+
+    let replacement = review_store(3);
+    library
+        .save_review(&id, &replacement)
+        .expect("save over partial damage");
+    let dir = library.root().join("records").join(id.as_str());
+    let kept = damaged_files(&dir, "review.damaged-");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        fs::read(&kept[0]).expect("kept partial"),
+        damaged.as_bytes()
+    );
+    assert!(temp_files(&dir).is_empty());
+    assert_eq!(
+        library.load_review(&id).expect("repaired review"),
+        LoadedReview {
+            store: replacement.clone(),
+            status: ReviewStatus::Clean,
+        }
+    );
+
+    let count_damaged = replacement.encode().replacen("count=2", "count=99", 1);
+    assert_ne!(count_damaged, replacement.encode());
+    fs::write(library.review_path(&id), count_damaged.as_bytes()).expect("count damaged review");
+    let loaded = library.load_review(&id).expect("load count damage");
+    assert_eq!(loaded.store, replacement);
+    assert_eq!(
+        loaded.status,
+        ReviewStatus::PartialDamage { damaged_lines: 0 }
+    );
+    let next = review_store(0);
+    library
+        .save_review(&id, &next)
+        .expect("save over count damage");
+    let kept = damaged_files(&dir, "review.damaged-");
+    assert_eq!(kept.len(), 2);
+    let mut kept_bytes: Vec<Vec<u8>> = kept
+        .iter()
+        .map(|path| fs::read(path).expect("kept bytes"))
+        .collect();
+    kept_bytes.sort();
+    let mut expected = vec![damaged.into_bytes(), count_damaged.into_bytes()];
+    expected.sort();
+    assert_eq!(kept_bytes, expected);
+    assert_eq!(
+        library.load_review(&id).expect("clean after count save"),
+        LoadedReview {
+            store: next,
+            status: ReviewStatus::Clean,
+        }
+    );
+}
+
+#[test]
+fn unreadable_review_files_quarantine_on_next_save() {
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        (vec![0xff, 0xfe], "文字コードが不正です。"),
+        (
+            b"version=2\n".to_vec(),
+            "レビュー判定ファイルの形式に対応していません。",
+        ),
+        (
+            b"garbage\n".to_vec(),
+            "レビュー判定ファイルの内容を読み取れません。",
+        ),
+    ];
+    for (index, (bytes, reason)) in cases.into_iter().enumerate() {
+        let (_temp, library) = open_temp();
+        let id = library
+            .create(sample_session(
+                &format!("bad-review-{index}"),
+                LabelId::new(1),
+            ))
+            .expect("create");
+        fs::write(library.review_path(&id), &bytes).expect("write unreadable review");
+        let loaded = library.load_review(&id).expect("load unreadable review");
+        assert_eq!(loaded.store, ReviewStore::default());
+        assert_eq!(loaded.status, ReviewStatus::Unreadable(reason.to_owned()));
+        let store = review_store(u8::try_from(index).expect("case index"));
+        library
+            .save_review(&id, &store)
+            .expect("save over unreadable");
+        let dir = library.root().join("records").join(id.as_str());
+        let kept = damaged_files(&dir, "review.damaged-");
+        assert_eq!(kept.len(), 1, "{reason}");
+        assert_eq!(fs::read(&kept[0]).expect("kept bytes"), bytes, "{reason}");
+        assert_eq!(
+            library.load_review(&id).expect("repaired review"),
+            LoadedReview {
+                store,
+                status: ReviewStatus::Clean,
+            }
+        );
+    }
+}
+
+#[test]
+fn keep_damaged_reports_io_errors_from_the_destination_folder() {
+    let temp = tempfile::tempdir().expect("temp");
+    let missing = temp.path().join("missing");
+    assert!(matches!(
+        crate::keep_damaged(&missing, "review.damaged-", b"bytes"),
+        Err(LibraryError::Io(_))
+    ));
+}
+
+#[test]
+fn review_io_errors_and_unsafe_session_paths_are_rejected() {
+    let (_temp, library) = open_temp();
+    let missing = SessionId::parse("22222222222222222222222222222222").expect("id");
+    assert_eq!(
+        library
+            .load_review(&missing)
+            .expect("missing session review"),
+        LoadedReview {
+            store: ReviewStore::default(),
+            status: ReviewStatus::Clean,
+        }
+    );
+    assert!(matches!(
+        library.save_review(&missing, &ReviewStore::default()),
+        Err(LibraryError::NotFound(id)) if id == missing
+    ));
+    let unsafe_id = SessionId::parse("33333333333333333333333333333333").expect("id");
+    let unsafe_path = library.root().join("records").join(unsafe_id.as_str());
+    fs::write(&unsafe_path, b"not a folder").expect("file at session path");
+    assert!(matches!(
+        library.save_review(&unsafe_id, &ReviewStore::default()),
+        Err(LibraryError::UnsafePath)
+    ));
+    assert_eq!(
+        fs::read(&unsafe_path).expect("file intact"),
+        b"not a folder"
+    );
+
+    let id = library
+        .create(sample_session("review-dir", LabelId::new(1)))
+        .expect("create");
+    let review_path = library.review_path(&id);
+    fs::create_dir(&review_path).expect("directory at review path");
+    assert!(matches!(library.load_review(&id), Err(LibraryError::Io(_))));
+    assert!(matches!(
+        library.save_review(&id, &ReviewStore::default()),
+        Err(LibraryError::Io(_))
+    ));
+    assert!(review_path.is_dir());
+    let dir = library.root().join("records").join(id.as_str());
+    assert!(damaged_files(&dir, "review.damaged-").is_empty());
+
+    let loop_id = library
+        .create(sample_session("review-loop", LabelId::new(1)))
+        .expect("create");
+    let review_link = library.review_path(&loop_id);
+    if link_file(&review_link, &review_link).is_ok() {
+        assert!(matches!(
+            library.load_review(&loop_id),
+            Err(LibraryError::Io(_))
+        ));
+        assert!(matches!(
+            library.save_review(&loop_id, &ReviewStore::default()),
+            Err(LibraryError::Io(_))
+        ));
+        let metadata = fs::symlink_metadata(&review_link).expect("review symlink kept");
+        assert!(metadata.file_type().is_symlink());
+        let _ = fs::remove_file(&review_link);
+    }
+
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let loop_library = Library::open(&root).expect("open");
+    let records = root.join("records");
+    fs::remove_dir(&records).expect("remove records");
+    if link_directory(&records, &records).is_ok() {
+        let id = SessionId::parse("44444444444444444444444444444444").expect("id");
+        assert!(matches!(
+            loop_library.save_review(&id, &ReviewStore::default()),
+            Err(LibraryError::Io(_))
+        ));
+        let _ = fs::remove_dir(&records);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ReviewMachineStep {
+    Save(u8),
+    Load,
+    Corrupt(u8),
+    FlipByte(usize),
+    Restart,
+}
+
+fn review_machine_step_strategy() -> impl Strategy<Value = ReviewMachineStep> {
+    prop_oneof![
+        3 => (0_u8..4).prop_map(ReviewMachineStep::Save),
+        2 => Just(ReviewMachineStep::Load),
+        2 => (0_u8..5).prop_map(ReviewMachineStep::Corrupt),
+        1 => any::<usize>().prop_map(ReviewMachineStep::FlipByte),
+        2 => Just(ReviewMachineStep::Restart),
+    ]
+}
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Default::default()
+    })]
+
+    #[test]
+    fn review_sidecar_state_machine_quarantines_damage_and_never_touches_session_files(
+        steps in proptest::collection::vec(review_machine_step_strategy(), 1..=18),
+    ) {
+        let temp = tempfile::tempdir().expect("temp");
+        let root = temp.path().join("data");
+        let out = temp.path().join("out.txt");
+        let recording = temp.path().join("recording.wav");
+        let recording_bytes = b"RIFF-review-machine";
+        fs::write(&recording, recording_bytes).expect("write recording");
+
+        let mut library = Library::open(&root).expect("open library");
+        let mut session = interrupted_session("review-machine", &out);
+        session.recording = recording.to_string_lossy().into_owned();
+        let id = library.create(session).expect("create session");
+        let history = remembered_edit("編集済み");
+        library
+            .save_edits(&id, &history, 555, true, false)
+            .expect("save edits");
+        library
+            .export_txt(
+                &id,
+                None,
+                "編集済み\n後\n",
+                None,
+                false,
+                ExportPolicy::ProtectExternal,
+            )
+            .expect("export txt");
+        let journal = library.journal_path(&id);
+        fs::write(&journal, b"journal-review-machine").expect("write journal");
+        let dir = root.join("records").join(id.as_str());
+        let record_before = fs::read(dir.join("record")).expect("record before");
+        let edits_before = fs::read(library.edits_path(&id)).expect("edits before");
+        let txt_before = fs::read(&out).expect("txt before");
+        let journal_before = fs::read(&journal).expect("journal before");
+
+        let mut expected_store = ReviewStore::default();
+        let mut disk_damaged: Option<Vec<u8>> = None;
+        let mut quarantined: Vec<Vec<u8>> = Vec::new();
+        let review_path = library.review_path(&id);
+
+        for step in steps {
+            match step {
+                ReviewMachineStep::Save(variant) => {
+                    let store = review_store(variant);
+                    library.save_review(&id, &store).expect("save review");
+                    if let Some(bytes) = disk_damaged.take() {
+                        quarantined.push(bytes);
+                    }
+                    expected_store = store;
+                }
+                ReviewMachineStep::Load => {}
+                ReviewMachineStep::Corrupt(kind) => {
+                    let bad = match kind % 5 {
+                        0 => vec![0xff, 0xfe],
+                        1 => b"version=2\n".to_vec(),
+                        2 => b"garbage\n".to_vec(),
+                        3 => {
+                            let mut bytes = fs::read(&review_path).unwrap_or_default();
+                            bytes.extend_from_slice(
+                                b"mark|confirmed|suspect_words|1|2|-\n",
+                            );
+                            bytes
+                        }
+                        _ => b"version=1\n".to_vec(),
+                    };
+                    fs::write(&review_path, &bad).expect("corrupt review");
+                    disk_damaged = Some(bad);
+                }
+                ReviewMachineStep::FlipByte(raw) => {
+                    let mut bytes = match fs::read(&review_path) {
+                        Ok(bytes) if !bytes.is_empty() => bytes,
+                        _ => b"version=9\n".to_vec(),
+                    };
+                    let index = raw % bytes.len();
+                    bytes[index] ^= 0xff;
+                    fs::write(&review_path, &bytes).expect("flip review byte");
+                    disk_damaged = Some(bytes);
+                }
+                ReviewMachineStep::Restart => {
+                    library = Library::open(&root).expect("reopen library");
+                    let listing = library.list().expect("list after restart");
+                    prop_assert!(listing.sessions.iter().any(|item| item.id == id));
+                }
+            }
+
+            let dir = library.root().join("records").join(id.as_str());
+            let loaded = library.load_review(&id).expect("load review");
+            if disk_damaged.is_some() {
+                prop_assert_ne!(loaded.status, ReviewStatus::Clean);
+            } else {
+                prop_assert_eq!(loaded.status, ReviewStatus::Clean);
+                prop_assert_eq!(loaded.store, expected_store.clone());
+            }
+            let record_now = fs::read(dir.join("record")).expect("record intact");
+            prop_assert_eq!(record_now.as_slice(), record_before.as_slice());
+            let edits_now = fs::read(library.edits_path(&id)).expect("edits intact");
+            prop_assert_eq!(edits_now.as_slice(), edits_before.as_slice());
+            let txt_now = fs::read(&out).expect("txt intact");
+            prop_assert_eq!(txt_now.as_slice(), txt_before.as_slice());
+            let journal_now = fs::read(&journal).expect("journal intact");
+            prop_assert_eq!(journal_now.as_slice(), journal_before.as_slice());
+            let recording_now = fs::read(&recording).expect("recording intact");
+            prop_assert_eq!(recording_now.as_slice(), recording_bytes.as_slice());
+            let backups = damaged_files(&dir, "review.damaged-");
+            prop_assert_eq!(backups.len(), quarantined.len());
+            let mut actual: Vec<Vec<u8>> = backups
+                .iter()
+                .map(|path| fs::read(path).expect("read review backup"))
+                .collect();
+            let mut expected = quarantined.clone();
+            actual.sort();
+            expected.sort();
+            prop_assert_eq!(actual, expected);
+            prop_assert!(temp_files(&dir).is_empty());
         }
     }
 }
