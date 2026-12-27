@@ -18,6 +18,47 @@ use umayado_core::{RATE, SamplePos, Span};
 /// The API major version this build speaks.
 pub const API_MAJOR: i32 = 4;
 
+/// The oldest API minor version this build accepts.
+pub const API_MINOR_MIN: i32 = 0;
+
+/// The version a loaded speech.dll reports for itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryVersion {
+    api_major: i32,
+    api_minor: i32,
+    release: Option<String>,
+}
+
+impl LibraryVersion {
+    #[must_use]
+    pub fn api_major(&self) -> i32 {
+        self.api_major
+    }
+
+    #[must_use]
+    pub fn api_minor(&self) -> i32 {
+        self.api_minor
+    }
+
+    #[must_use]
+    pub fn release(&self) -> Option<&str> {
+        self.release.as_deref()
+    }
+}
+
+impl fmt::Display for LibraryVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.release.as_deref() {
+            Some(release) => write!(
+                formatter,
+                "speech.cpp {release} (C API {}.{})",
+                self.api_major, self.api_minor
+            ),
+            None => write!(formatter, "C API {}.{}", self.api_major, self.api_minor),
+        }
+    }
+}
+
 /// VAD region options, in seconds and milliseconds.
 #[derive(Clone, Copy, Debug)]
 pub struct VadOptions {
@@ -37,7 +78,7 @@ fn task_code(task: Task) -> i32 {
     }
 }
 
-/// `speech_option` values from speech.h, C API 4.6.
+/// `speech_option` values from speech.h, C API 4.9 (speech.cpp 0.20.3).
 const OPT_TIMESTAMPS: i32 = 8;
 const OPT_MIN_SILENCE_DURATION_MS: i32 = 41;
 const OPT_SPEECH_PAD_MS: i32 = 42;
@@ -229,7 +270,6 @@ ffi! {
 }
 
 struct Fns {
-    api_major: FnStatus,
     last_error: FnLastError,
     load_params_new: FnLoadParamsNew,
     load_params_free: FnPtr,
@@ -310,6 +350,7 @@ pub struct Engine {
     fns: Fns,
     timing_fns: Option<TimingFns>,
     speaker_fns: Result<SpeakerFns, EngineError>,
+    version: LibraryVersion,
     _library: Library,
 }
 
@@ -329,13 +370,93 @@ fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, EngineError> {
     Ok(*found)
 }
 
+#[cfg(windows)]
+fn load_library(path: &Path) -> Result<Library, EngineError> {
+    use libloading::os::windows::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+
+    let resolved = std::path::absolute(path).map_err(|error| {
+        EngineError::new(format!(
+            "speech.dll のパスを解決できません ({}): {error}",
+            path.display()
+        ))
+    })?;
+    // SAFETY: loading a DLL runs its initializers, which is the point of this
+    // call; the search flags let the DLL's own folder satisfy its imports, and
+    // the handle is owned by `Engine` until it is dropped.
+    let library = unsafe {
+        libloading::os::windows::Library::load_with_flags(
+            &resolved,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+    }
+    .map_err(|error| EngineError::new(format!("speech.dll を読み込めません: {error}")))?;
+    Ok(library.into())
+}
+
+#[cfg(not(windows))]
+fn load_library(path: &Path) -> Result<Library, EngineError> {
+    // SAFETY: loading a shared library runs its initializers, which is the
+    // point of this call, and the handle is owned by `Engine` until dropped.
+    unsafe { Library::new(path) }
+        .map_err(|error| EngineError::new(format!("speech.dll を読み込めません: {error}")))
+}
+
+fn read_library_version(library: &Library) -> Result<LibraryVersion, EngineError> {
+    let api_major_fn: FnStatus = symbol(library, "speech_api_version_major")?;
+    let api_minor_fn: FnStatus = symbol(library, "speech_api_version_minor")?;
+    // SAFETY: the major version function takes no arguments and returns an int.
+    let api_major = unsafe { api_major_fn() };
+    // SAFETY: the minor version function takes no arguments and returns an int.
+    let api_minor = unsafe { api_minor_fn() };
+    let release = symbol::<FnLastError>(library, "speech_version")
+        .ok()
+        .and_then(|speech_version| {
+            // SAFETY: the release function takes no arguments and returns
+            // either NULL or a NUL-terminated UTF-8 string that lives for
+            // the process.
+            let pointer = unsafe { speech_version() };
+            if pointer.is_null() {
+                return None;
+            }
+            // SAFETY: `pointer` is non-NULL and NUL-terminated, as speech.h
+            // states, and it lives as long as the process.
+            let release = unsafe { CStr::from_ptr(pointer) }.to_str().ok()?;
+            (!release.is_empty()).then(|| release.to_owned())
+        });
+    Ok(LibraryVersion {
+        api_major,
+        api_minor,
+        release,
+    })
+}
+
+fn check_api_version(
+    version: &LibraryVersion,
+    expected_major: i32,
+    min_minor: i32,
+) -> Result<(), EngineError> {
+    if version.api_major != expected_major {
+        return Err(EngineError::new(format!(
+            "API のメジャーバージョンが一致しません（必要 {expected_major}、実際 {version}）"
+        )));
+    }
+    if version.api_minor < min_minor {
+        return Err(EngineError::new(format!(
+            "API のマイナーバージョンが古すぎます（必要 {expected_major}.{min_minor} 以上、実際 {version}）"
+        )));
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Loads the library at `path` and checks its API version.
     ///
     /// # Errors
     ///
     /// Returns an error when the library cannot be loaded, lacks a symbol this
-    /// program calls, or reports another API major version.
+    /// program calls, or reports another API version.
     pub fn load_from(path: &Path) -> Result<Arc<Self>, EngineError> {
         if !path.is_file() {
             return Err(EngineError::new(format!(
@@ -343,12 +464,10 @@ impl Engine {
                 path.display()
             )));
         }
-        // SAFETY: loading a DLL runs its initializers, which is the point of
-        // this call, and the handle is owned by `Engine` until it is dropped.
-        let library = unsafe { Library::new(path) }
-            .map_err(|error| EngineError::new(format!("speech.dll を読み込めません: {error}")))?;
+        let library = load_library(path)?;
+        let version = read_library_version(&library)?;
+        check_api_version(&version, API_MAJOR, API_MINOR_MIN)?;
         let fns = Fns {
-            api_major: symbol(&library, "speech_api_version_major")?,
             last_error: symbol(&library, "speech_last_error")?,
             load_params_new: symbol(&library, "speech_load_params_new")?,
             load_params_free: symbol(&library, "speech_load_params_free")?,
@@ -377,19 +496,19 @@ impl Engine {
             detection_region: symbol(&library, "speech_detection_region")?,
             detection_speaking: symbol(&library, "speech_detection_speaking")?,
         };
-        // SAFETY: the version function takes no arguments and returns an int.
-        let major = unsafe { (fns.api_major)() };
-        if major != API_MAJOR {
-            return Err(EngineError::new(format!(
-                "API のメジャーバージョンが一致しません（必要 {API_MAJOR}、実際 {major}）"
-            )));
-        }
         Ok(Arc::new(Self {
             fns,
             timing_fns: TimingFns::load(&library),
             speaker_fns: SpeakerFns::load(&library),
+            version,
             _library: library,
         }))
+    }
+
+    /// The version of the loaded library.
+    #[must_use]
+    pub fn version(&self) -> &LibraryVersion {
+        &self.version
     }
 
     fn timing_fns(&self) -> Option<TimingFns> {
@@ -1028,5 +1147,69 @@ impl<'m> Diarization<'m> {
                     "話者の区間が不正です: {start}..{end}（話者 {speaker}）"
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library_version(api_major: i32, api_minor: i32, release: Option<&str>) -> LibraryVersion {
+        LibraryVersion {
+            api_major,
+            api_minor,
+            release: release.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn version_exposes_components_and_formats_them() {
+        let with_release = library_version(4, 9, Some("0.20.3"));
+        assert_eq!(with_release.api_major(), 4);
+        assert_eq!(with_release.api_minor(), 9);
+        assert_eq!(with_release.release(), Some("0.20.3"));
+        assert_eq!(with_release.to_string(), "speech.cpp 0.20.3 (C API 4.9)");
+
+        let without_release = library_version(4, 9, None);
+        assert_eq!(without_release.release(), None);
+        assert_eq!(without_release.to_string(), "C API 4.9");
+    }
+
+    #[test]
+    fn exact_api_version_passes() {
+        let version = library_version(API_MAJOR, API_MINOR_MIN, None);
+        assert!(check_api_version(&version, API_MAJOR, API_MINOR_MIN).is_ok());
+    }
+
+    #[test]
+    fn higher_minor_api_version_passes() {
+        let version = library_version(API_MAJOR, API_MINOR_MIN + 9, None);
+        assert!(check_api_version(&version, API_MAJOR, API_MINOR_MIN).is_ok());
+    }
+
+    #[test]
+    fn lower_minor_api_version_is_rejected() {
+        let version = library_version(API_MAJOR, 1, None);
+        let result = check_api_version(&version, API_MAJOR, 2);
+        assert!(result.is_err());
+        if let Err(error) = result {
+            let message = error.detail();
+            assert!(message.contains("C API 4.1"), "{message}");
+            assert!(message.contains("4.2"), "{message}");
+        }
+    }
+
+    #[test]
+    fn major_version_mismatch_is_rejected_with_release() {
+        let version = library_version(5, 9, Some("0.20.3"));
+        let result = check_api_version(&version, API_MAJOR, API_MINOR_MIN);
+        assert!(result.is_err());
+        if let Err(error) = result {
+            let message = error.detail();
+            assert!(
+                message.contains("speech.cpp 0.20.3 (C API 5.9)"),
+                "{message}"
+            );
+        }
     }
 }

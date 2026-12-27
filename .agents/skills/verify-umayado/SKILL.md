@@ -58,7 +58,8 @@ umayado.ps1 launch -Run <id>
 ```
 
 `prepare` builds both release binaries (about 3 minutes cold, seconds when nothing
-changed) and copies them with `speech.dll` into `V:\tmp\umayado-verify\<id>\work\bin`.
+changed) and copies them with `speech.dll` and its sibling `ggml*.dll` into
+`V:\tmp\umayado-verify\<id>\work\bin`.
 It synthesizes the recordings into `work\media`:
 
 - `kaigi.wav`: 30 s, a woman and a man taking turns. 9 transcript rows, 話者1 has 5 and 話者2 has 4.
@@ -71,7 +72,7 @@ start empty, in `work\library\records`.
 
 These are not in git. `prepare` stops with a message when one is missing:
 
-- `speech.dll`: from `target\release`, or set `UMAYADO_DLL`. **A fresh worktree has none**, so point it at the main checkout's.
+- `speech.dll` and the `ggml*.dll` files beside it: from `mise -C <repo> where github:nyosegawa/speech.cpp` after `mise install github:nyosegawa/speech.cpp`; `UMAYADO_DLL` overrides that path, else `target\release\speech.dll`. Run `mise install github:nyosegawa/speech.cpp` once per machine and version (or set `UMAYADO_DLL`). `prepare` stages the sibling `ggml*.dll` files too.
 - Models: from `UMAYADO_MODELS`, else `V:\cache\umayado-models`. Needs a VAD and an ASR model, plus a diarization model for speakers.
 - One female and one male `ja-JP` Windows speech voice.
 

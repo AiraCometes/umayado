@@ -110,7 +110,7 @@ jobs:
             && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] \
             && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
             && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null \
-            && git diff --quiet --no-renames "$BASE_SHA" "$HEAD_SHA" -- verification/lean/ mise.toml .github/workflows/ci.yml; then
+            && git diff --quiet --no-renames "$BASE_SHA" "$HEAD_SHA" -- verification/lean/ mise.toml mise.lock .github/workflows/ci.yml; then
             run_lean=false
           fi
           echo "run=$run_lean" >> "$GITHUB_OUTPUT"
@@ -163,7 +163,7 @@ jobs:
           rustc --version --verbose
       - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
-          install_args: "mr-boxington"
+          install_args: "mr-boxington github:nyosegawa/speech.cpp"
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       # Windows Server ships without the codecs that the clock offset tests read.
       - name: Install Media Foundation
@@ -174,6 +174,18 @@ jobs:
           Install-WindowsFeature Server-Media-Foundation | Format-List Success, RestartNeeded, ExitCode
           if (-not (Get-WindowsFeature Server-Media-Foundation).Installed) { exit 1 }
       - run: mbx clippy --workspace --all-targets -- -D warnings
+      - name: Check speech.dll ABI without models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $speechDir = (mise where github:nyosegawa/speech.cpp).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $speechVer = (mise current github:nyosegawa/speech.cpp).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:UMAYADO_DLL = Join-Path $speechDir 'speech.dll'
+          $env:UMAYADO_REQUIRE_DLL = '1'
+          $env:UMAYADO_EXPECTED_SPEECH_VERSION = $speechVer
+          mbx test -p umayado-engine --test abi_smoke
       - run: mbx test --workspace --lib
       - run: mbx test -p umayado --test managed_models
       - run: mbx test -p umayado --test worker_supervisor

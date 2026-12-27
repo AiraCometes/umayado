@@ -76,6 +76,12 @@
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["minor", "patch", "digest"],
       "groupName": "github-actions"
+    },
+    {
+      "matchManagers": ["mise"],
+      "matchPackageNames": ["nyosegawa/speech.cpp"],
+      "dependencyDashboardApproval": true,
+      "minimumReleaseAge": "0 days"
     }
   ]
 }
