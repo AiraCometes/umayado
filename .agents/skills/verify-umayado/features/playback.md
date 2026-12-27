@@ -6,8 +6,8 @@ The user listens to the recording from any transcript row. The row being heard i
 
 - `play-row` starts at the pressed row's time with a 300 ms pre-roll lead-in (including inserted `#row-ins-<id>` rows, time-adjusted rows, and waiting sessions that already have saved recognized rows).
 - `play-toggle` stops and continues with `p` or `#play-button`; switching to another session stops playback. While editing a row or inside `#insert-row-dialog` / `#adjust-time-dialog`, use the customizable in-edit playback keys (see [editing.md](./editing.md) and [settings.md](./settings.md)).
-- `play-highlight` emphasizes the row being heard (token-by-token on unedited recognized rows, whole-row on edited/inserted/time-adjusted rows) and dims the rest.
-- `play-select` moves the row selection with the keyboard (`j`/`k`/arrows) and stops automatic following (`PageUp`/`PageDown`/`Home`/`End`, scrolling, and starting inline row edit also stop following).
+- `play-highlight` emphasizes the row being heard (token-by-token on recognized rows with word timestamps — including single-model plain rows via `Kind::Timed` and speaker-only edits — and whole-row on text-edited, inserted, time-adjusted, or untimed rows) and dims the rest.
+- `play-select` moves the row selection with the keyboard (`j`/`k`/arrows) and stops automatic following (`PageUp`/`PageDown`/`Home`/`End`, scrolling, starting inline row edit, and suspicious-row review jumps also stop following).
 
 ## How to get to it (user POV)
 

@@ -11,7 +11,7 @@ same `umayado.exe` is also the CLI.
 
 The script drives the **release build, unmodified**, through Windows UI Automation.
 An element's `#id` in the UI tree is its `.key("...")` in
-`crates/umayado-gui/src/` (`app.rs`, `app/sidebar.rs`, `app/menus.rs`, `app/dialogs.rs`, `app/undo.rs`), so new controls are reachable without extra work.
+`crates/umayado-gui/src/` (`app.rs`, `app/sidebar.rs`, `app/menus.rs`, `app/dialogs.rs`, `app/undo.rs`, `app/review.rs`), so new controls are reachable without extra work.
 
 Read [features/README.md](features/README.md) before driving a feature.
 
@@ -118,8 +118,8 @@ A proof has all of these:
 
 - The action and the state after it: `tree -Label` and `shot -Label` on both sides.
 - The side effect, read from disk: the `.txt` contents, the session folder under
-  `work\library\records` (its `record` and `recognition.rsm`), `settings.txt`. Copy the files that
-  prove it into `evidence`, because `cleanup` deletes `work`.
+  `work\library\records` (its `record`, `recognition.rsm`, `edits`, `review`, and any `*.damaged-*`
+  backups), `settings.txt`. Copy the files that prove it into `evidence`, because `cleanup` deletes `work`.
 - The real path: the open dialog, buttons and keys a user has. No edits to `settings.txt`,
   `record` or a `recognition.rsm` file to reach a state.
 
