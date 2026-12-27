@@ -542,6 +542,99 @@ fn diagnostic_codes_sources_tags_and_text_keys() {
 }
 
 #[test]
+fn edited_suspect_row_reasons_use_current_text_rate() {
+    let row_key = RowKey { region: 0, line: 0 };
+    let anchor = span(0, u64::from(RATE));
+    let timing = Timing {
+        chars: 40,
+        said: u64::from(RATE),
+        gap: 0,
+        tokens: 4,
+        zero_length: 0,
+    };
+    let diagnostic = Diagnostic::new(
+        row_key,
+        anchor,
+        Finding::SuspectWords(timing),
+        "あ".repeat(40),
+    );
+    let row = edited_row_for(
+        RowId::Recognised(row_key),
+        anchor,
+        RowSpeaker::Plain,
+        &"あ".repeat(20),
+    );
+    assert_eq!(diagnostic.state(Some(&row)), BaselineState::Updated);
+    let reasons = diagnostic.reasons_for(Some(&row), |_| String::new());
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("1秒に 20.0 文字")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().all(|reason| !reason.contains("40.0")),
+        "{reasons:?}"
+    );
+
+    let merged = edited_row_for(
+        RowId::Recognised(row_key),
+        span(0, u64::from(RATE) * 2),
+        RowSpeaker::Plain,
+        &"あ".repeat(20),
+    );
+    assert_eq!(diagnostic.state(Some(&merged)), BaselineState::Updated);
+    let merged_reasons = diagnostic.reasons_for(Some(&merged), |_| String::new());
+    assert!(
+        merged_reasons
+            .iter()
+            .any(|reason| reason.contains("1秒に 40.0 文字")),
+        "{merged_reasons:?}"
+    );
+    assert!(
+        merged_reasons.iter().all(|reason| !reason.contains("20.0")),
+        "{merged_reasons:?}"
+    );
+
+    let region = region_with_timing(0, &timing, 3_200);
+    let mut projection = TranscriptProjection::new(Mode::Plain);
+    projection.ingest([Fact::RegionHeard(region), Fact::Finished]);
+    let detected = detect(&projection);
+    let row_id = RowId::Recognised(row_key);
+    let mut history = EditHistory::new();
+    history.push(EditOp::SetRowText {
+        row: row_id,
+        text: "あ".repeat(20),
+    });
+    let edited = EditedTranscript::build(&projection, &history);
+    let queue = ReviewQueue::build(
+        &detected.diagnostics,
+        &[],
+        &edited,
+        &ReviewStore::default(),
+        &SpeakerFilter::default(),
+    );
+    let item = queue.item(row_id).expect("review item");
+    let finding = item
+        .findings
+        .iter()
+        .find(|finding| matches!(finding.diagnostic.finding, Finding::SuspectWords(_)))
+        .expect("suspect finding");
+    assert_eq!(finding.state, BaselineState::Updated);
+    let reasons = finding.reasons(edited.row(item.row), |id| id.default_name());
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("1秒に 20.0 文字")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().all(|reason| !reason.contains("40.0")),
+        "{reasons:?}"
+    );
+}
+
+#[test]
 fn reasons_are_non_empty_and_show_figures() {
     let fast = Finding::SuspectWords(Timing {
         chars: 10,
@@ -587,7 +680,22 @@ fn reasons_are_non_empty_and_show_figures() {
         zero_length: 0,
     });
     let reasons = zero_said.reasons(|_| String::new());
-    assert!(!reasons.is_empty());
+    assert_eq!(reasons, vec!["単語時刻の長さが 0 です"]);
+
+    let zero_hull = Finding::SuspectWords(Timing {
+        chars: 2,
+        said: 0,
+        gap: 0,
+        tokens: 1,
+        zero_length: 1,
+    });
+    let reasons = zero_hull.reasons(|_| String::new());
+    assert_eq!(reasons, vec!["長さのない単語が多い（100%）"]);
+    assert!(
+        reasons
+            .iter()
+            .all(|reason| !reason.contains("空白が大きい（0%）"))
+    );
 
     let combined = Finding::SuspectWords(fast_timing());
     let reasons = combined.reasons(|_| String::new());

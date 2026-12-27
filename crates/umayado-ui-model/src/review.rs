@@ -252,39 +252,7 @@ impl Finding {
     #[must_use]
     pub fn reasons(&self, speaker_name: impl Fn(SpeakerId) -> String) -> Vec<String> {
         match self {
-            Self::SuspectWords(timing) => timing
-                .score()
-                .signs()
-                .into_iter()
-                .map(|sign| match sign {
-                    Sign::FastSpeech => {
-                        let tenths = if timing.said == 0 {
-                            0
-                        } else {
-                            u128::from(timing.chars) * u128::from(RATE) * 10
-                                / u128::from(timing.said)
-                        };
-                        format!("話速が高い（1秒に {}.{} 文字）", tenths / 10, tenths % 10)
-                    }
-                    Sign::TimeGap => {
-                        let percent = if timing.said == 0 {
-                            0
-                        } else {
-                            u128::from(timing.gap.min(timing.said)) * 100 / u128::from(timing.said)
-                        };
-                        format!("単語時刻の空白が大きい（{percent}%）")
-                    }
-                    Sign::ZeroLengthWords => {
-                        let percent = if timing.tokens == 0 {
-                            0
-                        } else {
-                            u128::from(timing.zero_length.min(timing.tokens)) * 100
-                                / u128::from(timing.tokens)
-                        };
-                        format!("長さのない単語が多い（{percent}%）")
-                    }
-                })
-                .collect(),
+            Self::SuspectWords(timing) => timing_reasons(*timing),
             Self::RegionCut => vec!["VAD上限(25秒)で分割".to_owned()],
             Self::SpeakerUnknown => vec!["話者不明".to_owned()],
             Self::SpeakerOverlap(speakers) => {
@@ -307,6 +275,47 @@ impl Finding {
             }
         }
     }
+}
+
+fn timing_reasons(timing: Timing) -> Vec<String> {
+    let mut reasons: Vec<String> = timing
+        .score()
+        .signs()
+        .into_iter()
+        .filter_map(|sign| match sign {
+            Sign::FastSpeech => {
+                let tenths = if timing.said == 0 {
+                    0
+                } else {
+                    u128::from(timing.chars) * u128::from(RATE) * 10 / u128::from(timing.said)
+                };
+                Some(format!(
+                    "話速が高い（1秒に {}.{} 文字）",
+                    tenths / 10,
+                    tenths % 10
+                ))
+            }
+            Sign::TimeGap if timing.said == 0 => None,
+            Sign::TimeGap => {
+                let percent =
+                    u128::from(timing.gap.min(timing.said)) * 100 / u128::from(timing.said);
+                Some(format!("単語時刻の空白が大きい（{percent}%）"))
+            }
+            Sign::ZeroLengthWords => {
+                let percent = if timing.tokens == 0 {
+                    0
+                } else {
+                    u128::from(timing.zero_length.min(timing.tokens)) * 100
+                        / u128::from(timing.tokens)
+                };
+                Some(format!("長さのない単語が多い（{percent}%）"))
+            }
+        })
+        .collect();
+    if reasons.is_empty() {
+        reasons.push("単語時刻の長さが 0 です".to_owned());
+    }
+    reasons
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,7 +349,30 @@ impl Diagnostic {
 
     #[must_use]
     pub fn reasons(&self, speaker_name: impl Fn(SpeakerId) -> String) -> Vec<String> {
-        self.finding.reasons(speaker_name)
+        self.reasons_for(None, speaker_name)
+    }
+
+    #[must_use]
+    pub fn reasons_for(
+        &self,
+        row: Option<&EditedRow>,
+        speaker_name: impl Fn(SpeakerId) -> String,
+    ) -> Vec<String> {
+        match &self.finding {
+            Finding::SuspectWords(timing) => {
+                let timing = match row {
+                    Some(row) if row.span == self.anchor && row.text != self.baseline_text => {
+                        Timing {
+                            chars: count_chars(&row.text),
+                            ..*timing
+                        }
+                    }
+                    _ => *timing,
+                };
+                timing_reasons(timing)
+            }
+            _ => self.finding.reasons(speaker_name),
+        }
     }
 
     #[must_use]
@@ -887,6 +919,17 @@ pub struct ReviewFinding {
     pub state: BaselineState,
     pub key: SuppressionKey,
     pub decision: Option<Decision>,
+}
+
+impl ReviewFinding {
+    #[must_use]
+    pub fn reasons(
+        &self,
+        row: Option<&EditedRow>,
+        speaker_name: impl Fn(SpeakerId) -> String,
+    ) -> Vec<String> {
+        self.diagnostic.reasons_for(row, speaker_name)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

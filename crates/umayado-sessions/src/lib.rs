@@ -416,31 +416,42 @@ impl Library {
             }
             Err(error) => return Err(error.into()),
         };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Ok(LoadedReview {
-                store: ReviewStore::default(),
-                status: ReviewStatus::Unreadable(String::from("文字コードが不正です。")),
-            });
-        };
-        match ReviewStore::decode(text) {
-            Ok(decoded) => {
-                let status = if decoded.damaged_lines == 0 && !decoded.count_damaged {
-                    ReviewStatus::Clean
-                } else {
-                    ReviewStatus::PartialDamage {
-                        damaged_lines: decoded.damaged_lines,
-                    }
-                };
-                Ok(LoadedReview {
-                    store: decoded.store,
-                    status,
-                })
+        Ok(decode_review(&bytes))
+    }
+
+    pub fn update_review(
+        &self,
+        id: &SessionId,
+        mutate: impl FnOnce(&mut ReviewStore),
+    ) -> Result<LoadedReview, LibraryError> {
+        let dir = self.session_dir(id);
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(LibraryError::UnsafePath),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LibraryError::NotFound(id.clone()));
             }
-            Err(error) => Ok(LoadedReview {
-                store: ReviewStore::default(),
-                status: ReviewStatus::Unreadable(error.to_string()),
-            }),
+            Err(error) => return Err(error.into()),
         }
+        let _lock = ExclusiveLock::acquire(&dir.join(RECORD_LOCK))?;
+        let review_path = dir.join(REVIEW_FILE);
+        let mut store = match fs::read(&review_path) {
+            Ok(bytes) => {
+                let loaded = decode_review(&bytes);
+                if loaded.status != ReviewStatus::Clean {
+                    keep_damaged(&dir, REVIEW_DAMAGED_PREFIX, &bytes)?;
+                }
+                loaded.store
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ReviewStore::default(),
+            Err(error) => return Err(error.into()),
+        };
+        mutate(&mut store);
+        write_atomic(&review_path, store.encode().as_bytes())?;
+        Ok(LoadedReview {
+            store,
+            status: ReviewStatus::Clean,
+        })
     }
 
     pub fn save_review(&self, id: &SessionId, store: &ReviewStore) -> Result<(), LibraryError> {
@@ -1138,14 +1149,36 @@ fn read_session_at(path: &Path) -> Result<Session, ReadError> {
     Session::decode(text).map_err(ReadError::Session)
 }
 
-fn review_is_clean(bytes: &[u8]) -> bool {
+fn decode_review(bytes: &[u8]) -> LoadedReview {
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
+        return LoadedReview {
+            store: ReviewStore::default(),
+            status: ReviewStatus::Unreadable(String::from("文字コードが不正です。")),
+        };
     };
-    matches!(
-        ReviewStore::decode(text),
-        Ok(decoded) if decoded.damaged_lines == 0 && !decoded.count_damaged
-    )
+    match ReviewStore::decode(text) {
+        Ok(decoded) => {
+            let status = if decoded.damaged_lines == 0 && !decoded.count_damaged {
+                ReviewStatus::Clean
+            } else {
+                ReviewStatus::PartialDamage {
+                    damaged_lines: decoded.damaged_lines,
+                }
+            };
+            LoadedReview {
+                store: decoded.store,
+                status,
+            }
+        }
+        Err(error) => LoadedReview {
+            store: ReviewStore::default(),
+            status: ReviewStatus::Unreadable(error.to_string()),
+        },
+    }
+}
+
+fn review_is_clean(bytes: &[u8]) -> bool {
+    decode_review(bytes).status == ReviewStatus::Clean
 }
 
 fn keep_damaged(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, LibraryError> {

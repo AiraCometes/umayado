@@ -544,7 +544,7 @@ pub(crate) struct UiState {
     review_store: ReviewStore,
     review: ReviewQueue,
     review_damaged_notice: Option<String>,
-    review_last: Option<RowId>,
+    review_last: Option<review::LastReviewDecision>,
     row_edit: Option<RowBodyEdit>,
     header_rename: Option<HeaderRename>,
     insert_draft: Option<InsertRowDraft>,
@@ -2384,13 +2384,6 @@ impl UiState {
                 (EditHistory::new(), None, false)
             }
         };
-        let (review_store, review_notice) = match self.sessions.load_review(id) {
-            Ok(loaded) => (loaded.store, review::review_damage_notice(&loaded.status)),
-            Err(error) => {
-                self.transient_error = Some(error);
-                (ReviewStore::default(), None)
-            }
-        };
         self.edits = history;
         self.edits_damaged_notice = damaged_notice;
         self.edits_quarantine_pending = quarantine;
@@ -2401,9 +2394,7 @@ impl UiState {
         } else {
             self.set_listening_path(Some(PathBuf::from(&recording)));
         }
-        self.review_store = review_store;
-        self.review_damaged_notice = review_notice;
-        self.review_last = None;
+        self.load_review_for_session(id);
         if session.unseen {
             self.sessions.enqueue(id.clone(), SessionEdit::Seen(false));
         }

@@ -603,11 +603,11 @@ impl SessionStore {
         library.load_review(id).map_err(|error| error.japanese())
     }
 
-    pub(crate) fn save_review(
+    pub(crate) fn update_review(
         &mut self,
         id: &SessionId,
-        store: &ReviewStore,
-    ) -> Result<(), String> {
+        mutate: impl FnOnce(&mut ReviewStore),
+    ) -> Result<LoadedReview, String> {
         let _ = self.flush();
         let Some(library) = &self.library else {
             return Err(self
@@ -616,7 +616,7 @@ impl SessionStore {
                 .unwrap_or_else(|| "セッションの保存先を開けません。".to_owned()));
         };
         library
-            .save_review(id, store)
+            .update_review(id, mutate)
             .map_err(|error| error.japanese())
     }
 

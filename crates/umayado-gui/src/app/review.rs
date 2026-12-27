@@ -7,6 +7,12 @@ use super::*;
 
 pub(crate) const ROW_REVIEW_LINE_HEIGHT_PX: f32 = 16.0;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LastReviewDecision {
+    pub(crate) row: RowId,
+    pub(crate) keys: Vec<SuppressionKey>,
+}
+
 pub(crate) fn review_damage_notice(status: &ReviewStatus) -> Option<String> {
     match status {
         ReviewStatus::Clean => None,
@@ -23,19 +29,37 @@ pub(crate) fn review_damage_notice(status: &ReviewStatus) -> Option<String> {
 }
 
 impl UiState {
-    fn persist_review(&mut self, next: ReviewStore) -> bool {
-        let Some(id) = self.open_session_id().cloned() else {
-            return false;
-        };
-        let previous = self.review_store.clone();
-        self.review_store = next;
-        match self.sessions.save_review(&id, &self.review_store) {
-            Ok(()) => true,
-            Err(error) => {
-                self.review_store = previous;
-                self.transient_error = Some(format!("要確認の印を保存できませんでした: {error}"));
-                false
+    pub(crate) fn load_review_for_session(&mut self, id: &SessionId) {
+        self.review_last = None;
+        match self.sessions.load_review(id) {
+            Ok(loaded) => {
+                self.review_store = loaded.store;
+                self.review_damaged_notice = review_damage_notice(&loaded.status);
             }
+            Err(error) => {
+                self.transient_error = Some(error);
+                self.review_store = ReviewStore::default();
+                self.review_damaged_notice = None;
+            }
+        }
+    }
+
+    fn apply_review(&mut self, apply: impl FnOnce(&mut ReviewStore)) -> bool {
+        if let Some(id) = self.open_session_id().cloned() {
+            match self.sessions.update_review(&id, apply) {
+                Ok(loaded) => {
+                    self.review_store = loaded.store;
+                    true
+                }
+                Err(error) => {
+                    self.transient_error =
+                        Some(format!("要確認の印を保存できませんでした: {error}"));
+                    false
+                }
+            }
+        } else {
+            apply(&mut self.review_store);
+            true
         }
     }
 
@@ -99,15 +123,18 @@ impl UiState {
         if keys.is_empty() {
             return;
         }
-        let mut next = self.review_store.clone();
-        for key in keys {
-            next.decide(Suppression { key, decision });
-        }
-        if !self.persist_review(next) {
+        if !self.apply_review(|store| {
+            for key in &keys {
+                store.decide(Suppression {
+                    key: *key,
+                    decision,
+                });
+            }
+        }) {
             tx.instant();
             return;
         }
-        self.review_last = Some(row);
+        self.review_last = Some(LastReviewDecision { row, keys });
         self.rows_version = self.rows_version.wrapping_add(1);
         self.refresh_shown();
         self.review_step(Step::Next, tx);
@@ -126,15 +153,19 @@ impl UiState {
         if keys.is_empty() {
             return;
         }
-        let mut next = self.review_store.clone();
-        for key in keys {
-            next.clear(key);
-        }
-        if !self.persist_review(next) {
+        if !self.apply_review(|store| {
+            for key in &keys {
+                store.clear(*key);
+            }
+        }) {
             tx.instant();
             return;
         }
-        if self.review_last == Some(row) {
+        if self
+            .review_last
+            .as_ref()
+            .is_some_and(|last| last.row == row)
+        {
             self.review_last = None;
         }
         self.rows_version = self.rows_version.wrapping_add(1);
@@ -143,33 +174,26 @@ impl UiState {
     }
 
     pub(crate) fn review_reopen_last(&mut self, tx: &mut Tx) {
-        let Some(row) = self.review_last else {
+        let Some(last) = self.review_last.clone() else {
             return;
         };
         if self.row_edit.is_some() {
             self.commit_row_edit_no_tx();
         }
-        let keys: Vec<SuppressionKey> = self
-            .review
-            .item(row)
-            .map(|item| item.findings.iter().map(|finding| finding.key).collect())
-            .unwrap_or_default();
-        if keys.is_empty() {
-            self.review_last = None;
-            return;
-        }
-        let mut next = self.review_store.clone();
-        for key in keys {
-            next.clear(key);
-        }
-        if !self.persist_review(next) {
+        if !self.apply_review(|store| {
+            for key in &last.keys {
+                store.clear(*key);
+            }
+        }) {
             tx.instant();
             return;
         }
         self.review_last = None;
         self.rows_version = self.rows_version.wrapping_add(1);
         self.refresh_shown();
-        self.review_go_to(row, tx);
+        if self.edited.row(last.row).is_some() {
+            self.review_go_to(last.row, tx);
+        }
         tx.instant();
     }
 
@@ -209,13 +233,12 @@ pub(crate) fn row_review_text(s: &UiState, row: &EditedRow) -> Option<String> {
 
 fn item_reasons(s: &UiState, item: &ReviewItem, open_only: bool) -> Vec<String> {
     let mut out = Vec::new();
+    let row = s.edited.row(item.row);
     for finding in &item.findings {
         if open_only && finding.decision.is_some() {
             continue;
         }
-        let mut reasons = finding
-            .diagnostic
-            .reasons(|speaker| speaker_display(s, speaker.value()));
+        let mut reasons = finding.reasons(row, |speaker| speaker_display(s, speaker.value()));
         if finding.state == BaselineState::Updated {
             for reason in &mut reasons {
                 reason.push_str("（直した後）");
@@ -449,13 +472,12 @@ pub(crate) fn review_bar_el(s: &UiState, resolved: &ResolvedTheme, main_width: f
             ),
         );
     }
-    let reopen_last = s.review_last.and_then(|row| {
-        s.review
-            .item(row)
-            .filter(|item| row_has_decision(item))
-            .map(|_| row)
+    let reopen_last = s.review_last.as_ref().is_some_and(|last| {
+        last.keys
+            .iter()
+            .any(|&key| s.review_store.decision(key).is_some())
     });
-    if reopen_last.is_some() {
+    if reopen_last {
         controls = controls.child(
             review_button(
                 "review-reopen-last",

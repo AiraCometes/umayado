@@ -2297,8 +2297,7 @@ fn remembered_edit(text: &str) -> EditHistory {
     history
 }
 
-fn review_store(variant: u8) -> ReviewStore {
-    let mut store = ReviewStore::default();
+fn review_suppressions(variant: u8) -> Vec<Suppression> {
     let region_small = variant % 4;
     let region = usize::from(region_small);
     let start = u64::from(region_small) * 32_000 + u64::from(variant) * 10;
@@ -2326,18 +2325,27 @@ fn review_store(variant: u8) -> ReviewStore {
         }),
         row.text.clone(),
     );
-    store.decide(Suppression {
-        key: unknown.key(&row),
-        decision: Decision::Confirmed,
-    });
-    store.decide(Suppression {
-        key: words.key(&row),
-        decision: if variant.is_multiple_of(2) {
-            Decision::Dismissed
-        } else {
-            Decision::Confirmed
+    vec![
+        Suppression {
+            key: unknown.key(&row),
+            decision: Decision::Confirmed,
         },
-    });
+        Suppression {
+            key: words.key(&row),
+            decision: if variant.is_multiple_of(2) {
+                Decision::Dismissed
+            } else {
+                Decision::Confirmed
+            },
+        },
+    ]
+}
+
+fn review_store(variant: u8) -> ReviewStore {
+    let mut store = ReviewStore::default();
+    for suppression in review_suppressions(variant) {
+        store.decide(suppression);
+    }
     store
 }
 
@@ -3751,6 +3759,159 @@ fn unreadable_review_files_quarantine_on_next_save() {
 }
 
 #[test]
+fn update_review_merges_into_the_latest_disk_marks() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("merge-review", LabelId::new(1)))
+        .expect("create");
+    library
+        .save_review(&id, &review_store(1))
+        .expect("seed review");
+    let added = review_suppressions(2)[0];
+    let updated = library
+        .update_review(&id, |store| store.decide(added))
+        .expect("update review");
+    assert_eq!(updated.status, ReviewStatus::Clean);
+    assert!(updated.store.encode().contains("count=3|"));
+    for suppression in review_suppressions(1) {
+        assert_eq!(
+            updated.store.decision(suppression.key),
+            Some(suppression.decision)
+        );
+    }
+    assert_eq!(updated.store.decision(added.key), Some(added.decision));
+    assert_eq!(library.load_review(&id).expect("reload"), updated);
+
+    let third = review_suppressions(3)[0];
+    let second = library
+        .update_review(&id, |store| store.decide(third))
+        .expect("second update");
+    assert!(second.store.encode().contains("count=4|"));
+    for suppression in review_suppressions(1) {
+        assert_eq!(
+            second.store.decision(suppression.key),
+            Some(suppression.decision)
+        );
+    }
+    assert_eq!(second.store.decision(added.key), Some(added.decision));
+    assert_eq!(second.store.decision(third.key), Some(third.decision));
+    assert_eq!(library.load_review(&id).expect("reload second"), second);
+}
+
+#[test]
+fn update_review_quarantines_damage_and_keeps_readable_marks() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("update-partial", LabelId::new(1)))
+        .expect("create");
+    let damaged = {
+        let mut text = review_store(2).encode();
+        text.push_str("壊れた行\n");
+        text
+    };
+    fs::write(library.review_path(&id), damaged.as_bytes()).expect("write partial damage");
+    let added = review_suppressions(1)[0];
+    let loaded = library
+        .update_review(&id, |store| store.decide(added))
+        .expect("update partial damage");
+    assert_eq!(loaded.status, ReviewStatus::Clean);
+    for suppression in review_suppressions(2) {
+        assert_eq!(
+            loaded.store.decision(suppression.key),
+            Some(suppression.decision)
+        );
+    }
+    assert_eq!(loaded.store.decision(added.key), Some(added.decision));
+    let dir = library.root().join("records").join(id.as_str());
+    let kept = damaged_files(&dir, "review.damaged-");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        fs::read(&kept[0]).expect("kept partial"),
+        damaged.as_bytes()
+    );
+    assert!(temp_files(&dir).is_empty());
+    assert_eq!(library.load_review(&id).expect("reload partial"), loaded);
+
+    let id = library
+        .create(sample_session("update-count", LabelId::new(1)))
+        .expect("create");
+    let count_damaged = review_store(2).encode().replacen("count=2", "count=99", 1);
+    fs::write(library.review_path(&id), count_damaged.as_bytes()).expect("write count damage");
+    let added = review_suppressions(3)[0];
+    let loaded = library
+        .update_review(&id, |store| store.decide(added))
+        .expect("update count damage");
+    assert_eq!(loaded.status, ReviewStatus::Clean);
+    for suppression in review_suppressions(2) {
+        assert_eq!(
+            loaded.store.decision(suppression.key),
+            Some(suppression.decision)
+        );
+    }
+    assert_eq!(loaded.store.decision(added.key), Some(added.decision));
+    let dir = library.root().join("records").join(id.as_str());
+    let kept = damaged_files(&dir, "review.damaged-");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        fs::read(&kept[0]).expect("kept count"),
+        count_damaged.as_bytes()
+    );
+    assert_eq!(library.load_review(&id).expect("reload count"), loaded);
+
+    let id = library
+        .create(sample_session("update-unreadable", LabelId::new(1)))
+        .expect("create");
+    let bad = b"version=2\n";
+    fs::write(library.review_path(&id), bad).expect("write unreadable review");
+    let added = review_suppressions(0)[0];
+    let loaded = library
+        .update_review(&id, |store| store.decide(added))
+        .expect("update unreadable");
+    assert_eq!(loaded.status, ReviewStatus::Clean);
+    assert_eq!(loaded.store.decision(added.key), Some(added.decision));
+    assert_eq!(loaded.store.decision(review_suppressions(2)[0].key), None);
+    let dir = library.root().join("records").join(id.as_str());
+    let kept = damaged_files(&dir, "review.damaged-");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).expect("kept unreadable"), bad);
+    assert_eq!(library.load_review(&id).expect("reload unreadable"), loaded);
+}
+
+#[test]
+fn update_review_starts_from_empty_when_review_is_missing() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("missing-review", LabelId::new(1)))
+        .expect("create");
+    let added = review_suppressions(2)[0];
+    let updated = library
+        .update_review(&id, |store| store.decide(added))
+        .expect("update missing review");
+    assert_eq!(updated.status, ReviewStatus::Clean);
+    assert_eq!(updated.store.decision(added.key), Some(added.decision));
+    assert!(updated.store.encode().contains("count=1|"));
+    assert_eq!(library.load_review(&id).expect("reload"), updated);
+}
+
+#[test]
+fn update_review_read_error_returns_without_writing() {
+    let (_temp, library) = open_temp();
+    let id = library
+        .create(sample_session("update-io", LabelId::new(1)))
+        .expect("create");
+    let review_path = library.review_path(&id);
+    fs::create_dir(&review_path).expect("directory at review path");
+    let called = std::cell::Cell::new(false);
+    let result = library.update_review(&id, |_| called.set(true));
+    assert!(matches!(result, Err(LibraryError::Io(_))));
+    assert!(!called.get());
+    assert!(review_path.is_dir());
+    let dir = library.root().join("records").join(id.as_str());
+    assert!(damaged_files(&dir, "review.damaged-").is_empty());
+    assert!(temp_files(&dir).is_empty());
+}
+
+#[test]
 fn keep_damaged_reports_io_errors_from_the_destination_folder() {
     let temp = tempfile::tempdir().expect("temp");
     let missing = temp.path().join("missing");
@@ -3777,11 +3938,19 @@ fn review_io_errors_and_unsafe_session_paths_are_rejected() {
         library.save_review(&missing, &ReviewStore::default()),
         Err(LibraryError::NotFound(id)) if id == missing
     ));
+    assert!(matches!(
+        library.update_review(&missing, |_| {}),
+        Err(LibraryError::NotFound(id)) if id == missing
+    ));
     let unsafe_id = SessionId::parse("33333333333333333333333333333333").expect("id");
     let unsafe_path = library.root().join("records").join(unsafe_id.as_str());
     fs::write(&unsafe_path, b"not a folder").expect("file at session path");
     assert!(matches!(
         library.save_review(&unsafe_id, &ReviewStore::default()),
+        Err(LibraryError::UnsafePath)
+    ));
+    assert!(matches!(
+        library.update_review(&unsafe_id, |_| {}),
         Err(LibraryError::UnsafePath)
     ));
     assert_eq!(
@@ -3797,6 +3966,10 @@ fn review_io_errors_and_unsafe_session_paths_are_rejected() {
     assert!(matches!(library.load_review(&id), Err(LibraryError::Io(_))));
     assert!(matches!(
         library.save_review(&id, &ReviewStore::default()),
+        Err(LibraryError::Io(_))
+    ));
+    assert!(matches!(
+        library.update_review(&id, |_| {}),
         Err(LibraryError::Io(_))
     ));
     assert!(review_path.is_dir());
@@ -3816,6 +3989,10 @@ fn review_io_errors_and_unsafe_session_paths_are_rejected() {
             library.save_review(&loop_id, &ReviewStore::default()),
             Err(LibraryError::Io(_))
         ));
+        assert!(matches!(
+            library.update_review(&loop_id, |_| {}),
+            Err(LibraryError::Io(_))
+        ));
         let metadata = fs::symlink_metadata(&review_link).expect("review symlink kept");
         assert!(metadata.file_type().is_symlink());
         let _ = fs::remove_file(&review_link);
@@ -3830,6 +4007,10 @@ fn review_io_errors_and_unsafe_session_paths_are_rejected() {
         let id = SessionId::parse("44444444444444444444444444444444").expect("id");
         assert!(matches!(
             loop_library.save_review(&id, &ReviewStore::default()),
+            Err(LibraryError::Io(_))
+        ));
+        assert!(matches!(
+            loop_library.update_review(&id, |_| {}),
             Err(LibraryError::Io(_))
         ));
         let _ = fs::remove_dir(&records);
