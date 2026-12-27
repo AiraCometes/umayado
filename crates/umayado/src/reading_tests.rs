@@ -11,8 +11,8 @@ use super::*;
 use crate::engine::EngineError;
 use crate::pipeline::{Diarizer, PipelineError, Region, Regions};
 use umayado_journal::{
-    Boundary, Damaged, EndingSummary, Frame, HEADER_LEN, Kind, ReadError, Settled, encode_timed,
-    mismatch, read_recognition,
+    Boundary, Damaged, EndingSummary, Frame, HEADER_LEN, Kind, RECORD_FIELDS, ReadError, Settled,
+    encode_timed, mismatch, read_recognition,
 };
 
 const PLAIN: Hash = [42; 32];
@@ -213,11 +213,11 @@ fn a_finished_plain_journal_rebuilds_the_live_rows_and_transcript() {
     let live = Live::new(Mode::Plain);
     let mut target = Resume {
         journal: &mut journal,
-        recognise: |samples: &[f32]| {
-            if samples.first().copied().unwrap_or(0.0) < 0.5 {
-                Ok("\u{3000}".to_owned())
+        recognise: |region: &Region<'_>| {
+            if region.samples.first().copied().unwrap_or(0.0) < 0.5 {
+                Ok(Recognition::from("\u{3000}".to_owned()))
             } else {
-                Ok("同じ\r\n発話".to_owned())
+                Ok(Recognition::from("同じ\r\n発話".to_owned()))
             }
         },
         observer: Some(&live),
@@ -285,6 +285,158 @@ fn a_finished_plain_journal_rebuilds_the_live_rows_and_transcript() {
 }
 
 #[test]
+fn a_finished_plain_journal_with_mixed_timed_text_and_blank_records_rebuilds_identically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recognition.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(path.clone(), Key::from(PLAIN)).unwrap();
+    let live = Live::new(Mode::Plain);
+    let mut target = Resume {
+        journal: &mut journal,
+        recognise: |region: &Region<'_>| {
+            Ok(match region.ordinal {
+                0 => Recognition::from_pieces(
+                    "最初です。".to_owned(),
+                    &[
+                        (span(10, 40).unwrap(), "最初".to_owned()),
+                        (span(40, 90).unwrap(), "です。".to_owned()),
+                    ],
+                ),
+                1 => Recognition::from("\u{3000}".to_owned()),
+                2 => Recognition::from("時刻なし".to_owned()),
+                _ => Recognition::from_pieces(
+                    "最後です。".to_owned(),
+                    &[
+                        (span(320, 360).unwrap(), "最後".to_owned()),
+                        (span(360, 390).unwrap(), "です。".to_owned()),
+                    ],
+                ),
+            })
+        },
+        observer: Some(&live),
+        cancel: None,
+    };
+    target.pushed(&vec![0.0_f32; 400]).unwrap();
+    for (index, ordinal, start, end) in [
+        (0, 0, 10, 90),
+        (1, 1, 110, 150),
+        (2, 2, 210, 260),
+        (3, 3, 310, 390),
+    ] {
+        let heard = target
+            .region(region(index, ordinal, start, end, 400, &SPEECH).unwrap())
+            .unwrap();
+        assert_eq!(heard, ordinal != 1);
+    }
+    target.finish().unwrap();
+    let count = journal.final_line_count().unwrap();
+    assert_eq!(count, 3);
+    journal
+        .end(Ending {
+            count: count as u64,
+            length: SamplePos::new(400),
+            max_window_samples: 0,
+            damage: None,
+        })
+        .unwrap();
+    journal.publish(&output, Retention::Keep).unwrap();
+    live.projection.borrow_mut().apply(Fact::Finished);
+    let live_rows = live.projection.borrow().rows().to_vec();
+    let live_txt = live.projection.borrow().render_final_txt().unwrap();
+    assert_eq!(live_txt, "最初です。\n時刻なし\n最後です。\n");
+    assert_eq!(fs::read_to_string(&output).unwrap(), live_txt);
+    assert_eq!(
+        record_kinds(&path),
+        [
+            Kind::Timed.tag(),
+            Kind::Text.tag(),
+            Kind::Text.tag(),
+            Kind::Timed.tag()
+        ]
+    );
+    let read = read_recognition(&path).unwrap();
+    let heard: Vec<_> = read
+        .facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::RegionHeard(region) => Some(&region.heard),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heard.len(), 4);
+    assert_eq!(heard[0].tokens().len(), 2);
+    assert!(heard[1].is_blank());
+    assert!(heard[2].tokens().is_empty());
+    assert_eq!(heard[3].tokens().len(), 2);
+    let mut rebuilt = TranscriptProjection::new(Mode::Plain);
+    rebuilt.ingest(read.facts.iter().cloned());
+    assert_eq!(rebuilt.rows(), live_rows.as_slice());
+    assert_eq!(rebuilt.render_final_txt(), Some(live_txt));
+    assert_eq!(read_recognition(&path).unwrap(), read);
+}
+
+#[test]
+fn a_tokenless_plain_recognition_writes_text_and_keeps_the_exact_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recognition.rsm");
+    let output = dir.path().join("audio.txt");
+    let mut journal = Journal::open(path.clone(), Key::from(PLAIN)).unwrap();
+    let live = Live::new(Mode::Plain);
+    let text = "フォールバック本文";
+    let mut target = Resume {
+        journal: &mut journal,
+        recognise: |region: &Region<'_>| {
+            Ok(Recognition::from_pieces(
+                text.to_owned(),
+                &[(region.span, "食い違う".to_owned())],
+            ))
+        },
+        observer: Some(&live),
+        cancel: None,
+    };
+    target.pushed(&[0.0; 100]).unwrap();
+    assert!(
+        target
+            .region(region(0, 0, 10, 90, 100, &SPEECH).unwrap())
+            .unwrap()
+    );
+    target.finish().unwrap();
+    let count = journal.final_line_count().unwrap();
+    assert_eq!(count, 1);
+    journal
+        .end(Ending {
+            count: 1,
+            length: SamplePos::new(100),
+            max_window_samples: 0,
+            damage: None,
+        })
+        .unwrap();
+    journal.publish(&output, Retention::Keep).unwrap();
+    live.projection.borrow_mut().apply(Fact::Finished);
+    let live_rows = live.projection.borrow().rows().to_vec();
+    let live_txt = live.projection.borrow().render_final_txt().unwrap();
+    assert_eq!(live_txt, "フォールバック本文\n");
+    assert_eq!(fs::read_to_string(&output).unwrap(), live_txt);
+    assert_eq!(record_kinds(&path), [Kind::Text.tag()]);
+    let read = read_recognition(&path).unwrap();
+    let heard: Vec<_> = read
+        .facts
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::RegionHeard(region) => Some(&region.heard),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heard.len(), 1);
+    assert!(heard[0].tokens().is_empty());
+    assert_eq!(heard[0].text(), text);
+    let mut rebuilt = TranscriptProjection::new(Mode::Plain);
+    rebuilt.ingest(read.facts.iter().cloned());
+    assert_eq!(rebuilt.rows(), live_rows.as_slice());
+    assert_eq!(rebuilt.render_final_txt(), Some(live_txt));
+}
+
+#[test]
 fn a_finished_speaker_journal_rebuilds_the_live_rows_and_transcript() {
     let dir = tempfile::tempdir().unwrap();
     let (path, output) = speaker_finished(dir.path()).unwrap();
@@ -340,7 +492,7 @@ fn a_paused_plain_journal_keeps_every_settled_row() {
     {
         let mut target = Resume {
             journal: &mut journal,
-            recognise: |_: &[f32]| Ok("途中".to_owned()),
+            recognise: |_: &Region<'_>| Ok(Recognition::from("途中".to_owned())),
             observer: Some(&live),
             cancel: None,
         };
@@ -520,6 +672,31 @@ fn a_paused_diarized_journal_without_turns_or_timed_regions_reads_back_as_diariz
     assert_eq!(rebuilt.rows(), live_rows.as_slice());
     assert_eq!(rebuilt.rows()[0].speaker, RowSpeaker::Pending);
     assert!(rebuilt.rows()[0].provisional);
+}
+
+fn record_kinds(path: &Path) -> Vec<u32> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let mut at = HEADER_LEN as usize;
+    let mut kinds = Vec::new();
+    while let Some(header) = bytes.get(at..at + 8) {
+        if header == [0xff; 8] {
+            break;
+        }
+        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let check = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let Some(kind) = Kind::read(check ^ !len) else {
+            break;
+        };
+        kinds.push(kind.tag());
+        let body = match kind {
+            Kind::Text | Kind::Timed => RECORD_FIELDS + len as usize,
+            Kind::Turns => len as usize,
+        };
+        at += 8 + body + 32;
+    }
+    kinds
 }
 
 fn frame_offsets(path: &Path, key: Key) -> Result<Vec<usize>, String> {

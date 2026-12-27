@@ -900,7 +900,7 @@ pub(crate) struct Resume<'a, F> {
 
 impl<F> Regions for Resume<'_, F>
 where
-    F: FnMut(&[f32]) -> Result<String, PipelineError>,
+    F: FnMut(&Region<'_>) -> Result<Recognition, PipelineError>,
 {
     fn pushed(&mut self, samples: &[f32]) -> Result<(), PipelineError> {
         self.journal.pushed(samples);
@@ -916,9 +916,7 @@ where
         let span = region.span;
         let heard = {
             let recognise = &mut self.recognise;
-            self.journal.heard_recognition(&region, |region| {
-                recognise(region.samples).map(Recognition::from)
-            })?
+            self.journal.heard_recognition(&region, recognise)?
         };
         let blank = heard.is_blank();
         if let Some(observer) = self.observer {

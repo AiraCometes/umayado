@@ -260,11 +260,25 @@ struct Fns {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SpeakerFns {
+struct TimingFns {
     request_set_bool: FnRequestSetBool,
-    request_set_string: FnRequestSetString,
     result_token_count: FnResultTokenCount,
     result_token: FnResultToken,
+}
+
+impl TimingFns {
+    fn load(library: &Library) -> Option<Self> {
+        Some(Self {
+            request_set_bool: symbol(library, "speech_request_set_bool").ok()?,
+            result_token_count: symbol(library, "speech_result_token_count").ok()?,
+            result_token: symbol(library, "speech_result_token").ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpeakerFns {
+    request_set_string: FnRequestSetString,
     diarization_start: FnDiarizationStart,
     diarization_free: FnPtr,
     diarization_push: FnDiarizationPush,
@@ -278,10 +292,7 @@ struct SpeakerFns {
 impl SpeakerFns {
     fn load(library: &Library) -> Result<Self, EngineError> {
         Ok(Self {
-            request_set_bool: symbol(library, "speech_request_set_bool")?,
             request_set_string: symbol(library, "speech_request_set_string")?,
-            result_token_count: symbol(library, "speech_result_token_count")?,
-            result_token: symbol(library, "speech_result_token")?,
             diarization_start: symbol(library, "speech_diarization_start")?,
             diarization_free: symbol(library, "speech_diarization_free")?,
             diarization_push: symbol(library, "speech_diarization_push")?,
@@ -297,6 +308,7 @@ impl SpeakerFns {
 /// The library, once it has proved it speaks this program's API version.
 pub struct Engine {
     fns: Fns,
+    timing_fns: Option<TimingFns>,
     speaker_fns: Result<SpeakerFns, EngineError>,
     _library: Library,
 }
@@ -374,9 +386,14 @@ impl Engine {
         }
         Ok(Arc::new(Self {
             fns,
+            timing_fns: TimingFns::load(&library),
             speaker_fns: SpeakerFns::load(&library),
             _library: library,
         }))
+    }
+
+    fn timing_fns(&self) -> Option<TimingFns> {
+        self.timing_fns
     }
 
     fn speaker_fns(&self) -> Result<&SpeakerFns, EngineError> {
@@ -628,23 +645,12 @@ impl Request<'_> {
         self.recognise(None).map(|(text, _)| text)
     }
 
-    /// Runs the recognition and returns the text, stopping cooperatively when
-    /// `cancel` is raised from any thread.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the library cannot transcribe or reports no
-    /// result, or an error whose [`EngineError::is_cancelled`] is true when
-    /// the request was cancelled.
-    pub fn transcribe_cancellable(&self, cancel: &CancelFlag) -> Result<String, EngineError> {
-        self.recognise(Some(cancel)).map(|(text, _)| text)
-    }
-
     /// Runs the recognition and returns the text with the pieces it is made of
     /// and when each was said, counted from the start of the audio given.
     ///
-    /// There are no pieces when the model gives no times, or gives one that is
-    /// not a real place in the audio.
+    /// There are no pieces when the library lacks the timing symbols, refuses
+    /// timestamps, gives no times, or gives one that is not a real place in the
+    /// audio.
     ///
     /// # Errors
     ///
@@ -672,13 +678,15 @@ impl Request<'_> {
         &self,
         cancel: Option<&CancelFlag>,
     ) -> Result<(String, Vec<(Span, String)>), EngineError> {
-        let fns = self.model.engine.speaker_fns()?;
-        // SAFETY: `ptr` is a live request and the library copies the value.
-        let status = unsafe { (fns.request_set_bool)(self.ptr, OPT_TIMESTAMPS, 1) };
+        let timing = self.model.engine.timing_fns();
+        let status = timing.map(|fns| {
+            // SAFETY: `ptr` is a live request and the library copies the value.
+            unsafe { (fns.request_set_bool)(self.ptr, OPT_TIMESTAMPS, 1) }
+        });
         let (text, result) = self.recognise(cancel)?;
-        if status < 0 {
+        let Some(fns) = timing.filter(|_| status.is_some_and(|status| status >= 0)) else {
             return Ok((text, Vec::new()));
-        }
+        };
         // SAFETY: `result` belongs to this live request, which nothing has run
         // again since it was returned.
         let count = unsafe { (fns.result_token_count)(result) };
@@ -690,7 +698,13 @@ impl Request<'_> {
             // three values outlive the call, which only writes them.
             let status =
                 unsafe { (fns.result_token)(result, index, &mut start, &mut end, &mut piece) };
-            self.model.engine.check(status, "単語の時刻の取り出し")?;
+            if let Err(error) = self.model.engine.check(status, "単語の時刻の取り出し") {
+                return if error.is_cancelled() {
+                    Err(error)
+                } else {
+                    Ok((text, Vec::new()))
+                };
+            }
             let Some(span) = Span::from_seconds(start, end).filter(|_| !piece.is_null()) else {
                 return Ok((text, Vec::new()));
             };

@@ -361,25 +361,9 @@ impl<D: Detector> Pass<D> {
 }
 
 pub(crate) fn recognise(asr: &Model, samples: &[f32]) -> Result<String, PipelineError> {
-    recognise_cancellable(asr, samples, None)
-}
-
-pub(crate) fn recognise_cancellable(
-    asr: &Model,
-    samples: &[f32],
-    cancel: Option<&CancelFlag>,
-) -> Result<String, PipelineError> {
-    if cancel.is_some_and(CancelFlag::is_cancelled) {
-        return Err(PipelineError::Cancelled);
-    }
     let request = asr.request()?;
     request.set_audio(samples)?;
-    match cancel {
-        Some(cancel) => request
-            .transcribe_cancellable(cancel)
-            .map_err(cancelled_or_engine),
-        None => Ok(request.transcribe()?),
-    }
+    Ok(request.transcribe()?)
 }
 
 pub(crate) fn recognise_timed_cancellable(
