@@ -67,7 +67,7 @@ same whole-tree dir scan as `check`) on pull requests. GitHub Actions is split
 into three tiers: PR checks (`ci.yml` and `quint.yml`, where `lean` and
 `quint` skip unchanged model paths while keeping required status checks green),
 post-merge checks on `main` (`post-merge.yml`: Linux/Windows/GUI integration
-tests with `kache` updates and 30 s parser fuzzing), and weekly scheduled checks
+tests with `mbx` cache updates and 30 s parser fuzzing), and weekly scheduled checks
 (`weekly.yml`: dependency/advisory audit, full Lean/Quint/Kani/Miri runs, 120 s
 deep fuzzing, and 4-shard `cargo-mutants`). The consolidated `workflow_lint` job
 runs actionlint, pinact and zizmor on every workflow.
