@@ -320,7 +320,7 @@ mod win {
     pub(super) fn delete_open_file(file: &File) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
 
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: `file` owns a live handle opened with DELETE access, and
         // `info` lives for the call, so Windows marks that exact file for
         // deletion when the handle closes.
