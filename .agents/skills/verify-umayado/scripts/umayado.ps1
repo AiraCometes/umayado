@@ -227,8 +227,22 @@ function New-Recording([string]$File, [int]$Repeat) {
 
 switch ($Command) {
     'prepare' {
-        $dll = if ($env:UMAYADO_DLL) { $env:UMAYADO_DLL } else { "$Repo\target\release\speech.dll" }
-        if (-not (Test-Path $dll)) { Stop-Verify "speech.dll not found at $dll; set UMAYADO_DLL (it is not in git)" }
+        $dll = $env:UMAYADO_DLL
+        if (-not $dll -and (Get-Command mise -ErrorAction SilentlyContinue)) {
+            $speechDir = (mise -C $Repo where github:nyosegawa/speech.cpp 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $speechDir) {
+                $candidate = Join-Path $speechDir 'speech.dll'
+                if (Test-Path -LiteralPath $candidate) { $dll = $candidate }
+            }
+        }
+        if (-not $dll) {
+            $fallback = "$Repo\target\release\speech.dll"
+            if (Test-Path -LiteralPath $fallback) { $dll = $fallback }
+        }
+        if (-not $dll -or -not (Test-Path -LiteralPath $dll)) {
+            Stop-Verify "speech.dll not found; run 'mise install github:nyosegawa/speech.cpp' or set UMAYADO_DLL"
+        }
+        $dll = (Resolve-Path -LiteralPath $dll).Path
         if (-not (Get-ChildItem $ModelsDir -Filter *.gguf -ErrorAction SilentlyContinue)) { Stop-Verify "no .gguf models in $ModelsDir; set UMAYADO_MODELS" }
         $source = Get-SourceState
         foreach ($crate in @($Repo, "$Repo\crates\umayado-gui")) {
@@ -244,6 +258,7 @@ switch ($Command) {
         $script:Evidence = "$RunDir\evidence"
         New-Item -ItemType Directory -Force "$Work\bin", "$Work\media", "$Work\out", $script:Evidence | Out-Null
         Copy-Item "$Repo\target\release\umayado.exe", $dll, "$Repo\crates\umayado-gui\target\release\umayado-gui.exe" "$Work\bin"
+        Get-ChildItem -LiteralPath (Split-Path -Parent $dll) -Filter 'ggml*.dll' -File | Copy-Item -Destination "$Work\bin"
         New-Recording "$Work\media\kaigi.wav" 1
         New-Recording "$Work\media\kaigi-long.wav" 12
         Set-Content -LiteralPath "$Work\media\not-audio.wav" -Value 'this is not audio'
@@ -286,7 +301,7 @@ switch ($Command) {
         }
         $script:bad = 0
         & $check ($State.source -eq (Get-SourceState)) "staged build matches the checkout ($($State.source))"
-        foreach ($f in 'umayado.exe', 'umayado-gui.exe', 'speech.dll') { & $check (Test-Path "$Work\bin\$f") "staged $f" }
+        foreach ($f in 'umayado.exe', 'umayado-gui.exe', 'speech.dll', 'ggml.dll', 'ggml-base.dll') { & $check (Test-Path "$Work\bin\$f") "staged $f" }
         & $check ([bool](Get-ChildItem $State.models -Filter *.gguf -ErrorAction SilentlyContinue)) "models in $($State.models)"
         $gui = Get-Gui
         & $check ([bool]$gui) "GUI process is ours (pid $($State.pid))"

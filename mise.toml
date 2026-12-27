@@ -8,6 +8,9 @@ arbitre = "3.2.0"
 cargo-nextest = "0.9.152"
 cargo-deny = "0.22.3"
 "github:Boshen/cargo-shear" = "1.14.1"
+"github:nyosegawa/speech.cpp" = { version = "0.20.3", lazy = true, lazy_bins = [
+  "speech",
+] }
 java = { version = "temurin-21.0.13.1+2.0.LTS", lazy = true }
 "github:sourcefrog/cargo-mutants" = { version = "27.1.0", lazy = true, lazy_bins = [
   "cargo-mutants",
