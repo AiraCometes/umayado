@@ -229,6 +229,11 @@ impl TranscriptProjection {
     }
 
     #[must_use]
+    pub fn region_span(&self, region: usize) -> Option<Span> {
+        self.heard_regions.get(region).map(|r| r.span)
+    }
+
+    #[must_use]
     pub fn diar_watermark(&self) -> SamplePos {
         self.frontier.diar_watermark
     }

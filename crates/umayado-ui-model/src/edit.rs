@@ -1336,7 +1336,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn checksum_hex(body: &str) -> String {
+pub(crate) fn checksum_hex(body: &str) -> String {
     let mut low: u64 = 0xcbf2_9ce4_8422_2325;
     let mut high: u64 = 0x8422_2325_cbf2_9ce4;
     for byte in body.bytes() {
@@ -1354,7 +1354,7 @@ fn checksum_hex(body: &str) -> String {
     out
 }
 
-fn parse_u64(text: &str) -> Option<u64> {
+pub(crate) fn parse_u64(text: &str) -> Option<u64> {
     if !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
