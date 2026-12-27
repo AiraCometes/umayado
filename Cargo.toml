@@ -34,7 +34,7 @@ dbg_macro = "deny"
 
 [workspace.dependencies]
 fs2 = "0.4"
-getrandom = { version = "0.3", features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
 libloading = "0.8"
 proptest = "1"
 rubato = "5.1.1"

@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: "hk taplo gitleaks aqua:EmbarkStudios/cargo-deny github:Boshen/cargo-shear"
+          install_args: "hk taplo gitleaks cargo-deny github:Boshen/cargo-shear"
       - name: Install Rust toolchain from rust-toolchain.toml
         run: |
           rustup show active-toolchain
@@ -58,9 +58,10 @@ jobs:
         run: |
           rustup show active-toolchain
           rustc --version --verbose
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: "2.6.0"
+          install_args: "mr-boxington"
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
       - run: mbx clippy --workspace --all-targets --all-features -- -D warnings
@@ -132,13 +133,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: Verify the 16 kHz clock, sample ranges, recovery boundaries and speakers
-        uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # branch=v1
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          kani-version: "0.68.0"
-          # Three harnesses replace a conversion with `#[kani::stub]`, which
-          # Kani 0.68.0 refuses unless its unstable stubbing feature is on.
-          args: --workspace -Z stubbing
+          install_args: "cargo:kani-verifier"
+      - name: Setup Kani
+        run: cargo-kani setup
+      # Three harnesses replace a conversion with `#[kani::stub]`, which
+      # Kani refuses unless its unstable stubbing feature is on.
+      - name: Verify the 16 kHz clock, sample ranges, recovery boundaries and speakers
+        run: cargo kani --workspace -Z stubbing
 
   # The Media Foundation reader is Windows-only, and no other job builds it.
   windows:
@@ -154,9 +161,10 @@ jobs:
         run: |
           rustup show active-toolchain
           rustc --version --verbose
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: "2.6.0"
+          install_args: "mr-boxington"
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       # Windows Server ships without the codecs that the clock offset tests read.
       - name: Install Media Foundation
         shell: pwsh
@@ -186,9 +194,11 @@ jobs:
         run: |
           rustup show active-toolchain
           rustc --version --verbose
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: "mr-boxington"
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
-          version: "2.6.0"
           working-directory: crates/umayado-gui
       - run: cargo fmt -- --check
       - run: mbx clippy --all-targets -- -D warnings
@@ -205,7 +215,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: "packslip:jdx/arbitre"
+          install_args: "arbitre"
       - name: Lint and audit every workflow
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
