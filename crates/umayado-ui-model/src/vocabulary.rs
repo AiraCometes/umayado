@@ -1,7 +1,7 @@
 //! Registered recognition terms, their readings, and the text form both the
 //! engine and the session snapshot use.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
 
@@ -403,14 +403,14 @@ impl Vocabulary {
         Self::from_terms(terms).map_err(|_| VocabularyError::Damaged)
     }
 
-    /// Finds places in `text` that should become a registered term's written
-    /// form: explicit readings, aliases, and ASCII case variants. Matches
-    /// already in the exact written form are skipped, overlapping matches keep
-    /// the longest, and byte ranges always fall on character boundaries.
+    /// Compiles the term patterns once so many rows can be matched against
+    /// the same vocabulary without rebuilding them per call.
     #[must_use]
-    pub fn matches(&self, text: &str) -> Vec<GlossaryMatch> {
-        let mut candidates: Vec<(Range<usize>, &str, bool)> = Vec::new();
-        for term in &self.terms {
+    pub fn compile(&self) -> CompiledVocabulary {
+        let mut compiled = CompiledVocabulary::default();
+        let mut order = 0_usize;
+        for (term_index, term) in self.terms.iter().enumerate() {
+            compiled.written.push(term.written().to_owned());
             let mut patterns: Vec<&str> = Vec::with_capacity(term.readings().len() + 1);
             patterns.push(term.written());
             patterns.extend(term.readings().iter().map(String::as_str));
@@ -418,36 +418,130 @@ impl Vocabulary {
                 if pattern.is_empty() {
                     continue;
                 }
-                for range in find_matches(text, pattern) {
-                    let already = &text[range.clone()] == term.written();
-                    candidates.push((range, term.written(), already));
-                }
+                let chars: Vec<char> = pattern.chars().collect();
+                let normalized: Vec<char> = chars.iter().copied().map(normalized_char).collect();
+                let first = chars[0];
+                let last = chars[chars.len() - 1];
+                let japanese = chars.iter().copied().any(is_japanese_word_char);
+                let pattern_index = compiled.patterns.len();
+                compiled
+                    .by_first
+                    .entry(normalized[0])
+                    .or_default()
+                    .push(pattern_index);
+                compiled.patterns.push(CompiledPattern {
+                    term: term_index,
+                    order,
+                    normalized,
+                    first,
+                    last,
+                    japanese,
+                });
+                order += 1;
             }
         }
-        candidates.sort_by(|(a_range, _, a_already), (b_range, _, b_already)| {
-            b_range
-                .len()
-                .cmp(&a_range.len())
-                .then_with(|| a_range.start.cmp(&b_range.start))
-                .then_with(|| b_already.cmp(a_already))
-        });
-        let mut accepted: Vec<(Range<usize>, &str, bool)> = Vec::new();
-        for candidate in candidates {
+        compiled
+    }
+
+    /// Finds places in `text` that should become a registered term's written
+    /// form: explicit readings, aliases, and ASCII case variants. Matches
+    /// already in the exact written form are skipped, overlapping matches keep
+    /// the longest, and byte ranges always fall on character boundaries.
+    #[must_use]
+    pub fn matches(&self, text: &str) -> Vec<GlossaryMatch> {
+        self.compile().matches(text)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompiledPattern {
+    term: usize,
+    order: usize,
+    normalized: Vec<char>,
+    first: char,
+    last: char,
+    japanese: bool,
+}
+
+/// A vocabulary compiled once for matching many rows.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledVocabulary {
+    written: Vec<String>,
+    patterns: Vec<CompiledPattern>,
+    by_first: HashMap<char, Vec<usize>>,
+}
+
+impl CompiledVocabulary {
+    /// Finds the same matches as [`Vocabulary::matches`] using the compiled
+    /// patterns.
+    #[must_use]
+    pub fn matches(&self, text: &str) -> Vec<GlossaryMatch> {
+        let text_chars: Vec<(usize, char)> = text.char_indices().collect();
+        if text_chars.is_empty() || self.patterns.is_empty() {
+            return Vec::new();
+        }
+        let normalized_text: Vec<char> = text_chars
+            .iter()
+            .map(|&(_, ch)| normalized_char(ch))
+            .collect();
+        let mut candidates: Vec<(Range<usize>, usize, bool, usize)> = Vec::new();
+        for (start, &(start_byte, _)) in text_chars.iter().enumerate() {
+            let Some(pattern_indices) = self.by_first.get(&normalized_text[start]) else {
+                continue;
+            };
+            for &pattern_index in pattern_indices {
+                let pattern = &self.patterns[pattern_index];
+                let end_index = start + pattern.normalized.len();
+                if end_index > text_chars.len()
+                    || normalized_text[start..end_index] != pattern.normalized[..]
+                {
+                    continue;
+                }
+                let previous = start.checked_sub(1).map(|index| text_chars[index].1);
+                let next = text_chars.get(end_index).map(|&(_, ch)| ch);
+                if !boundary_before_ok(previous, pattern.first, pattern.japanese)
+                    || !boundary_after_ok(next, pattern.last, pattern.japanese)
+                {
+                    continue;
+                }
+                let end_byte = if end_index < text_chars.len() {
+                    text_chars[end_index].0
+                } else {
+                    text.len()
+                };
+                let range = start_byte..end_byte;
+                let written = &self.written[pattern.term];
+                let already = &text[range.clone()] == written.as_str();
+                candidates.push((range, pattern.term, already, pattern.order));
+            }
+        }
+        candidates.sort_by(
+            |(a_range, _, a_already, a_order), (b_range, _, b_already, b_order)| {
+                b_range
+                    .len()
+                    .cmp(&a_range.len())
+                    .then_with(|| a_range.start.cmp(&b_range.start))
+                    .then_with(|| b_already.cmp(a_already))
+                    .then_with(|| a_order.cmp(b_order))
+            },
+        );
+        let mut accepted: Vec<(Range<usize>, usize, bool)> = Vec::new();
+        for (range, term, already, _) in candidates {
             if accepted
                 .iter()
-                .any(|(range, _, _)| ranges_overlap(range, &candidate.0))
+                .any(|(accepted_range, _, _)| ranges_overlap(accepted_range, &range))
             {
                 continue;
             }
-            accepted.push(candidate);
+            accepted.push((range, term, already));
         }
         accepted.sort_by_key(|(range, _, _)| range.start);
         accepted
             .into_iter()
             .filter(|(_, _, already)| !already)
-            .map(|(range, written, _)| GlossaryMatch {
+            .map(|(range, term, _)| GlossaryMatch {
                 range,
-                written: written.to_owned(),
+                written: self.written[term].clone(),
             })
             .collect()
     }
@@ -572,46 +666,6 @@ fn boundary_after_ok(ch: Option<char>, last: char, japanese: bool) -> bool {
         return false;
     }
     true
-}
-
-fn find_matches(text: &str, pattern: &str) -> Vec<Range<usize>> {
-    let pattern_chars: Vec<char> = pattern.chars().collect();
-    if pattern_chars.is_empty() {
-        return Vec::new();
-    }
-    let text_chars: Vec<(usize, char)> = text.char_indices().collect();
-    if pattern_chars.len() > text_chars.len() {
-        return Vec::new();
-    }
-    let normalized_pattern: Vec<char> =
-        pattern_chars.iter().copied().map(normalized_char).collect();
-    let japanese = pattern_chars.iter().copied().any(is_japanese_word_char);
-    let first = pattern_chars[0];
-    let last = pattern_chars[pattern_chars.len() - 1];
-    let mut found = Vec::new();
-    for start in 0..=text_chars.len() - pattern_chars.len() {
-        let matches = text_chars[start..start + pattern_chars.len()]
-            .iter()
-            .zip(&normalized_pattern)
-            .all(|((_, ch), expected)| normalized_char(*ch) == *expected);
-        if !matches {
-            continue;
-        }
-        let start_byte = text_chars[start].0;
-        let end_index = start + pattern_chars.len();
-        let end_byte = if end_index < text_chars.len() {
-            text_chars[end_index].0
-        } else {
-            text.len()
-        };
-        let previous = text[..start_byte].chars().next_back();
-        let next = text[end_byte..].chars().next();
-        if boundary_before_ok(previous, first, japanese) && boundary_after_ok(next, last, japanese)
-        {
-            found.push(start_byte..end_byte);
-        }
-    }
-    found
 }
 
 fn push_line(out: &mut String, key: &str, value: &str) {
@@ -866,6 +920,21 @@ mod tests {
             assert_ne!(&text[item.range.clone()], item.written);
         }
         assert!(vocabulary.matches("Wi-Fiと光の玉とAPI").is_empty());
+    }
+
+    #[test]
+    fn compiled_patterns_are_reusable_across_rows() {
+        let vocabulary = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ,ヒカリ\nAPI=エーピーアイ")
+            .expect("vocab");
+        let compiled = vocabulary.compile();
+        for text in [
+            "彼はwi-fiとヒカリノタマ、それからヒカリとapi、Wi-Fiは正しい。",
+            "APIとエーピーアイと光の玉。",
+            "何もない",
+            "",
+        ] {
+            assert_eq!(compiled.matches(text), vocabulary.matches(text), "{text}");
+        }
     }
 }
 

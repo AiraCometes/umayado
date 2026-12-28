@@ -35,7 +35,7 @@ use umayado_ui_model::projection::{
 };
 use umayado_ui_model::protocol::{JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection};
 use umayado_ui_model::review::{
-    Decision, Detected, ReviewQueue, ReviewStore, Step, detect, glossary_diagnostics,
+    Decision, Detected, GlossaryCache, ReviewQueue, ReviewStore, Step, detect,
 };
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name_from_recording};
 use umayado_ui_model::settings::{
@@ -548,6 +548,7 @@ pub(crate) struct UiState {
     edits_quarantine_pending: bool,
     edited: EditedTranscript,
     detected: Detected,
+    glossary_cache: GlossaryCache,
     review_store: ReviewStore,
     review: ReviewQueue,
     review_damaged_notice: Option<String>,
@@ -829,6 +830,7 @@ impl UiState {
                 &EditHistory::new(),
             ),
             detected: Detected::default(),
+            glossary_cache: GlossaryCache::default(),
             review_store: ReviewStore::default(),
             review: ReviewQueue::default(),
             review_damaged_notice: None,
@@ -1924,6 +1926,7 @@ impl UiState {
         }
         self.set_listening_path(next_audio);
         self.detected = Detected::default();
+        self.glossary_cache.clear();
         self.review_store = ReviewStore::default();
         self.review = ReviewQueue::default();
         self.review_damaged_notice = None;
@@ -2037,6 +2040,7 @@ impl UiState {
         self.edits_damaged_notice = None;
         self.edits_quarantine_pending = false;
         self.detected = Detected::default();
+        self.glossary_cache.clear();
         self.review_store = ReviewStore::default();
         self.review = ReviewQueue::default();
         self.review_damaged_notice = None;
@@ -2091,11 +2095,27 @@ impl UiState {
             self.header_rename = None;
         }
         let detected = detect(self.transcript());
-        let glossary = self
-            .open_session_id()
-            .and_then(|id| self.saved_session(id))
-            .map(|session| glossary_diagnostics(&session.vocabulary, &self.edited))
-            .unwrap_or_default();
+        let glossary = match self.open_session_id().cloned() {
+            Some(id) => {
+                let vocabulary = self
+                    .sessions
+                    .sessions()
+                    .iter()
+                    .find(|stored| stored.id == id)
+                    .map(|stored| &stored.session.vocabulary);
+                match vocabulary {
+                    Some(vocabulary) => self.glossary_cache.diagnostics(vocabulary, &self.edited),
+                    None => {
+                        self.glossary_cache.clear();
+                        Vec::new()
+                    }
+                }
+            }
+            None => {
+                self.glossary_cache.clear();
+                Vec::new()
+            }
+        };
         let review = ReviewQueue::build(
             &detected.diagnostics,
             &glossary,

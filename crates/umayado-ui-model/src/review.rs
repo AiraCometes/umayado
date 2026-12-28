@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Range;
 
@@ -11,7 +11,7 @@ use crate::edit::{
 };
 use crate::projection::{DisplayRow, RowKey, RowSpeaker, TranscriptProjection};
 use crate::shown::SpeakerFilter;
-use crate::vocabulary::Vocabulary;
+use crate::vocabulary::{CompiledVocabulary, Vocabulary};
 
 const PACE_PER_CHAR: u128 = 13_594_233_723;
 const GAP_FULL: u128 = 19_299_788;
@@ -543,50 +543,158 @@ pub fn detect(projection: &TranscriptProjection) -> Detected {
 /// from the vocabulary frozen on the session.
 #[must_use]
 pub fn glossary_diagnostics(vocabulary: &Vocabulary, edited: &EditedTranscript) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for row in edited.rows() {
-        if row.provisional {
-            continue;
-        }
-        let RowId::Recognised(row_key) = row.id else {
-            continue;
-        };
-        let matches = vocabulary.matches(&row.text);
-        if matches.is_empty() {
-            continue;
-        }
-        let mut terms: Vec<&str> = Vec::new();
-        let fixes: Vec<QuickFix> = matches
-            .iter()
-            .map(|found| {
-                if !terms.contains(&found.written.as_str()) {
-                    terms.push(found.written.as_str());
-                }
-                QuickFix::ReplaceText {
-                    row: row.id,
-                    before: row.text.clone(),
-                    range: found.range.clone(),
-                    with: found.written.clone(),
-                }
-            })
-            .collect();
-        let quoted: Vec<String> = terms
-            .into_iter()
-            .map(|term| format!("「{term}」"))
-            .collect();
-        let reason = format!("登録用語 {} に置換", quoted.join("・"));
-        diagnostics.push(Diagnostic::new(
-            row_key,
-            row.span,
-            Finding::Candidate {
-                source: CandidateSource::Glossary,
-                reason,
-                fixes,
-            },
-            row.text.clone(),
-        ));
+    if vocabulary.is_empty() {
+        return Vec::new();
     }
-    diagnostics
+    let compiled = vocabulary.compile();
+    edited
+        .rows()
+        .iter()
+        .filter_map(|row| glossary_diagnostic(row, &compiled))
+        .collect()
+}
+
+/// Builds one row's glossary replacement candidate using compiled patterns.
+#[must_use]
+pub fn glossary_diagnostic(row: &EditedRow, compiled: &CompiledVocabulary) -> Option<Diagnostic> {
+    if row.provisional {
+        return None;
+    }
+    let RowId::Recognised(row_key) = row.id else {
+        return None;
+    };
+    let matches = compiled.matches(&row.text);
+    if matches.is_empty() {
+        return None;
+    }
+    let mut terms: Vec<&str> = Vec::new();
+    let fixes: Vec<QuickFix> = matches
+        .iter()
+        .map(|found| {
+            if !terms.contains(&found.written.as_str()) {
+                terms.push(found.written.as_str());
+            }
+            QuickFix::ReplaceText {
+                row: row.id,
+                before: row.text.clone(),
+                range: found.range.clone(),
+                with: found.written.clone(),
+            }
+        })
+        .collect();
+    let quoted: Vec<String> = terms
+        .into_iter()
+        .map(|term| format!("「{term}」"))
+        .collect();
+    let reason = format!("登録用語 {} に置換", quoted.join("・"));
+    Some(Diagnostic::new(
+        row_key,
+        row.span,
+        Finding::Candidate {
+            source: CandidateSource::Glossary,
+            reason,
+            fixes,
+        },
+        row.text.clone(),
+    ))
+}
+
+/// The most rows kept in one [`GlossaryCache`].
+pub const MAX_GLOSSARY_CACHE_ROWS: usize = 4096;
+
+#[derive(Clone, Debug)]
+struct CachedGlossaryRow {
+    text: String,
+    span: Span,
+    diagnostic: Option<Diagnostic>,
+    generation: u64,
+}
+
+/// Caches one row's glossary diagnostic by the session vocabulary, row id,
+/// and exact row text so an edit only recomputes the row it changed.
+#[derive(Clone, Debug, Default)]
+pub struct GlossaryCache {
+    vocabulary: Vocabulary,
+    compiled: CompiledVocabulary,
+    rows: HashMap<RowId, CachedGlossaryRow>,
+    generation: u64,
+}
+
+impl GlossaryCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    /// Returns the glossary candidates for every editable recognised row,
+    /// recomputing only rows whose text or span changed or whose vocabulary
+    /// changed.
+    pub fn diagnostics(
+        &mut self,
+        vocabulary: &Vocabulary,
+        edited: &EditedTranscript,
+    ) -> Vec<Diagnostic> {
+        if self.vocabulary != *vocabulary {
+            self.vocabulary = vocabulary.clone();
+            self.compiled = vocabulary.compile();
+            self.rows.clear();
+        }
+        if self.vocabulary.is_empty() {
+            self.rows.clear();
+            return Vec::new();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let mut diagnostics = Vec::new();
+        for row in edited.rows() {
+            if row.provisional || !matches!(row.id, RowId::Recognised(_)) {
+                continue;
+            }
+            let has_room = self.rows.len() < MAX_GLOSSARY_CACHE_ROWS;
+            match self.rows.entry(row.id) {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let cached = slot.get_mut();
+                    if cached.text == row.text && cached.span == row.span {
+                        cached.generation = generation;
+                        if let Some(diagnostic) = &cached.diagnostic {
+                            diagnostics.push(diagnostic.clone());
+                        }
+                    } else {
+                        let diagnostic = glossary_diagnostic(row, &self.compiled);
+                        cached.text.clear();
+                        cached.text.push_str(&row.text);
+                        cached.span = row.span;
+                        cached.generation = generation;
+                        if let Some(diagnostic) = &diagnostic {
+                            diagnostics.push(diagnostic.clone());
+                        }
+                        cached.diagnostic = diagnostic;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let diagnostic = glossary_diagnostic(row, &self.compiled);
+                    if let Some(diagnostic) = &diagnostic {
+                        diagnostics.push(diagnostic.clone());
+                    }
+                    if has_room {
+                        slot.insert(CachedGlossaryRow {
+                            text: row.text.clone(),
+                            span: row.span,
+                            diagnostic,
+                            generation,
+                        });
+                    }
+                }
+            }
+        }
+        self.rows
+            .retain(|_, cached| cached.generation == generation);
+        diagnostics
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

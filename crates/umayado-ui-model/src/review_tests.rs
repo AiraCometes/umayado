@@ -2832,3 +2832,117 @@ fn glossary_candidates_guard_word_interior_readings_but_keep_adjacent_particles_
     };
     assert_eq!(fixes.len(), 2);
 }
+
+#[test]
+fn glossary_cache_matches_fresh_results_across_edits_undo_spans_and_vocabulary() {
+    use crate::vocabulary::Vocabulary;
+
+    let projection = plain_projection(&[
+        (0, 8_000, "彼はwi-fiとヒカリノタマ。"),
+        (8_000, 16_000, "APIとapi。"),
+    ]);
+    let vocabulary = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ\nAPI").expect("vocab");
+    let row0_key = RowKey { region: 0, line: 0 };
+    let row0 = RowId::Recognised(row0_key);
+    let mut history = EditHistory::new();
+    let edited = EditedTranscript::build(&projection, &history);
+    let mut cache = super::GlossaryCache::new();
+
+    let cold = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(cold, super::glossary_diagnostics(&vocabulary, &edited));
+    assert_eq!(cold.len(), 2);
+    let cached = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(cached, cold);
+    assert_eq!(cached.len(), 2, "a cache hit did not duplicate rows");
+
+    history.push(EditOp::SetRowText {
+        row: row0,
+        text: "直した".to_owned(),
+    });
+    let edited = EditedTranscript::build(&projection, &history);
+    let after_edit = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(
+        after_edit,
+        super::glossary_diagnostics(&vocabulary, &edited)
+    );
+    assert_eq!(after_edit.len(), 1);
+    assert!(
+        after_edit
+            .iter()
+            .all(|diagnostic| diagnostic.row != row0_key)
+    );
+
+    assert!(history.undo());
+    let edited = EditedTranscript::build(&projection, &history);
+    let after_undo = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(after_undo, cold);
+
+    let moved = span(1_000, 7_000);
+    history.push(EditOp::SetRowSpan {
+        row: row0,
+        span: moved,
+    });
+    let edited = EditedTranscript::build(&projection, &history);
+    let after_span = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(
+        after_span,
+        super::glossary_diagnostics(&vocabulary, &edited)
+    );
+    assert_eq!(
+        after_span
+            .iter()
+            .find(|diagnostic| diagnostic.row == row0_key)
+            .map(|diagnostic| diagnostic.anchor),
+        Some(moved)
+    );
+
+    let changed = Vocabulary::decode("Wi-Fi\nAPI").expect("vocab");
+    let after_vocabulary = cache.diagnostics(&changed, &edited);
+    assert_eq!(
+        after_vocabulary,
+        super::glossary_diagnostics(&changed, &edited)
+    );
+    assert!(!after_vocabulary.is_empty());
+}
+
+#[test]
+fn glossary_cache_prunes_deleted_rows_and_stays_bounded() {
+    use crate::vocabulary::Vocabulary;
+
+    let texts: Vec<String> = (0..=super::MAX_GLOSSARY_CACHE_ROWS)
+        .map(|index| format!("行{index}、wi-fi。"))
+        .collect();
+    let regions: Vec<(u64, u64, &str)> = texts
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let start = index as u64 * 10_000;
+            (start, start + 5_000, text.as_str())
+        })
+        .collect();
+    let projection = plain_projection(&regions);
+    let vocabulary = Vocabulary::decode("Wi-Fi").expect("vocab");
+    let history = EditHistory::new();
+    let edited = EditedTranscript::build(&projection, &history);
+    let mut cache = super::GlossaryCache::new();
+    let diagnostics = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(diagnostics.len(), texts.len());
+    assert!(cache.rows.len() <= super::MAX_GLOSSARY_CACHE_ROWS);
+
+    let mut deleted = EditHistory::new();
+    deleted.push(EditOp::DeleteRow {
+        row: RowId::Recognised(RowKey { region: 0, line: 0 }),
+    });
+    let edited = EditedTranscript::build(&projection, &deleted);
+    let after_delete = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(after_delete.len(), texts.len() - 1);
+    assert!(
+        !cache
+            .rows
+            .contains_key(&RowId::Recognised(RowKey { region: 0, line: 0 }))
+    );
+    assert_eq!(
+        after_delete,
+        super::glossary_diagnostics(&vocabulary, &edited)
+    );
+}

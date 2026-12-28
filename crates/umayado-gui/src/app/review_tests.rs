@@ -90,6 +90,115 @@ fn key_event(label: &str) -> KeyEvent {
     }
 }
 
+fn glossary_fixture(
+    temp: &Path,
+    root: &Path,
+    name: &str,
+    vocabulary: &str,
+    rows: &[(u64, u64, u32, &str)],
+) -> SessionId {
+    let audio = write_audio(temp, &format!("{name}.wav"));
+    let library = open_library(root);
+    let length = SamplePos::new(rows.len() as u64 * 16_000);
+    let mut session = with_speakers(stored_session(
+        SessionStatus::Done {
+            lines: rows.len() as u64,
+            length,
+            skipped: None,
+        },
+        &audio,
+        temp,
+        1_700_000_000_000,
+    ));
+    session.length = Some(length);
+    session.vocabulary = Vocabulary::decode(vocabulary).expect("vocabulary");
+    let id = library.create(session).expect("create session");
+    let mut fixture = JournalFixture::new();
+    for (index, &(start, end, _, text)) in rows.iter().enumerate() {
+        fixture.region(index as u64, start, end, text);
+    }
+    let turns: Vec<(u64, u64, u32)> = rows
+        .iter()
+        .map(|&(start, end, speaker, _)| (start, end, speaker))
+        .collect();
+    fixture.turns(&turns);
+    fixture.ending(rows.len() as u64, length.index());
+    fixture.write(&library.journal_path(&id));
+    id
+}
+
+#[test]
+fn glossary_cache_refreshes_review_on_edit_undo_filter_and_session_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let a = glossary_fixture(
+        temp.path(),
+        &root,
+        "A",
+        "Wi-Fi\n光の玉=ヒカリノタマ",
+        &[
+            (0, 16_000, 1, "彼はwi-fi。"),
+            (16_000, 32_000, 2, "ヒカリノタマ。"),
+        ],
+    );
+    let b = glossary_fixture(
+        temp.path(),
+        &root,
+        "B",
+        "API",
+        &[(0, 16_000, 1, "彼はwi-fi。")],
+    );
+    let mut state = state_at(&root);
+    state.open_session(&a);
+    assert_eq!(state.review.open(), 2);
+    let fixes = state
+        .review
+        .item(row(0))
+        .expect("row 0 glossary item")
+        .fixes(&state.edited);
+    assert!(matches!(
+        fixes.as_slice(),
+        [QuickFix::ReplaceText { with, .. }] if with == "Wi-Fi"
+    ));
+
+    state.toggle_speaker(1);
+    assert_eq!(state.review.open(), 2);
+    assert_eq!(state.review.hidden_open(), 1);
+    assert!(state.review.item(row(0)).is_some());
+    assert!(state.review.item(row(1)).is_some());
+    state.clear_speaker_filter();
+    assert_eq!(state.review.hidden_open(), 0);
+
+    state.apply_edit_op(EditOp::SetRowText {
+        row: row(0),
+        text: "直した".to_owned(),
+    });
+    assert!(state.review.item(row(0)).is_none());
+    assert!(state.review.item(row(1)).is_some());
+    let mut tx = Tx::default();
+    state.undo_transcript_edit(&mut tx);
+    assert!(state.review.item(row(0)).is_some());
+
+    let moved = Span::new(SamplePos::new(1_000), SamplePos::new(12_000)).unwrap();
+    state.apply_edit_op(EditOp::SetRowSpan {
+        row: row(0),
+        span: moved,
+    });
+    assert_eq!(
+        state
+            .review
+            .item(row(0))
+            .map(|item| item.findings[0].diagnostic.anchor),
+        Some(moved)
+    );
+
+    state.open_session(&b);
+    assert!(state.review.item(row(0)).is_none());
+    state.open_session(&a);
+    assert!(state.review.item(row(0)).is_some());
+    assert!(state.review.item(row(1)).is_some());
+}
+
 #[test]
 fn review_step_walks_open_rows_in_audio_order_and_wraps() {
     let Some((_temp, _root, _id, mut state)) = open_review_fixture() else {
