@@ -1,7 +1,9 @@
 use std::io;
 
 pub use crate::core::SPEECH_PAD_MS;
-use crate::core::speakers::{Recognition, Token, Turn, has_internal_sentence_boundary};
+use crate::core::speakers::{
+    Recognition, Token, Turn, ends_sentence, has_internal_sentence_boundary,
+};
 use crate::core::{SamplePos, Span, Utterance, Window, WindowError, trim_target};
 use crate::decode::{AudioSource, Damage, DecodeError};
 use crate::engine::{
@@ -663,20 +665,6 @@ fn fill_unplaced(
             placed[start..end].fill(Some(chosen));
         }
     }
-}
-
-/// Whether `umayado_core`'s sentence splitter sees a boundary at `at`.
-fn ends_sentence(text: &str, at: usize) -> bool {
-    let stop = |c: char| matches!(c, '。' | '！' | '？' | '!' | '?');
-    let closing =
-        |c: char| matches!(c, '」' | '』' | '）' | ')' | '】' | '》' | '〉') || c.is_whitespace();
-    let (before, after) = text.split_at(at);
-    before.trim_end_matches(closing).ends_with(stop)
-        && after
-            .trim_start()
-            .chars()
-            .next()
-            .is_some_and(|next| !stop(next) && !closing(next))
 }
 
 fn timed_tokens(timed: &Recognition) -> Vec<(std::ops::Range<usize>, Span)> {

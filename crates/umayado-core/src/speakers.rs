@@ -119,11 +119,15 @@ pub fn has_internal_sentence_boundary(text: &str) -> bool {
     boundaries.any(|(at, _)| ends_sentence(text, at))
 }
 
-fn ends_sentence(text: &str, at: usize) -> bool {
+/// Checks for a sentence break at a UTF-8 byte offset in the transcript.
+#[must_use]
+pub fn ends_sentence(text: &str, at: usize) -> bool {
     let stop = |c: char| matches!(c, '。' | '！' | '？' | '!' | '?');
     let closing =
         |c: char| matches!(c, '」' | '』' | '）' | ')' | '】' | '》' | '〉') || c.is_whitespace();
-    let (before, after) = text.split_at(at);
+    let Some((before, after)) = text.split_at_checked(at) else {
+        return false;
+    };
     before.trim_end_matches(closing).ends_with(stop)
         && after
             .trim_start()
