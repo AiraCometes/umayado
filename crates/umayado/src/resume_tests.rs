@@ -1896,3 +1896,30 @@ proptest! {
         drop(journal);
     }
 }
+
+#[test]
+fn identity_mixes_only_nonempty_canonical_vocabulary() {
+    use umayado_ui_model::vocabulary::Vocabulary;
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("audio.txt");
+    let files = [[1_u8; 32]; 5];
+    let plain = crate::resume::identity(&output, files, 1).unwrap();
+    assert_eq!(
+        crate::resume::identity_with_vocabulary(&output, files, 1, Some(&Vocabulary::new()),)
+            .unwrap(),
+        plain
+    );
+    let one = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ,ヒカリ").unwrap();
+    let reordered = Vocabulary::decode("光の玉=ヒカリ,ヒカリノタマ\nWi-Fi").unwrap();
+    let with_one = crate::resume::identity_with_vocabulary(&output, files, 1, Some(&one)).unwrap();
+    let with_reordered =
+        crate::resume::identity_with_vocabulary(&output, files, 1, Some(&reordered)).unwrap();
+    assert_ne!(with_one, plain);
+    assert_eq!(with_one, with_reordered);
+    let changed = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").unwrap();
+    assert_ne!(
+        with_one,
+        crate::resume::identity_with_vocabulary(&output, files, 1, Some(&changed)).unwrap()
+    );
+}

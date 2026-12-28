@@ -34,7 +34,9 @@ use umayado_ui_model::projection::{
     Fact, Mode, RowKey, RowSpeaker, SettledTurns, TranscriptProjection,
 };
 use umayado_ui_model::protocol::{JobPath, JobSpec, JournalPlace, ModelChoice, ModelSelection};
-use umayado_ui_model::review::{Decision, Detected, ReviewQueue, ReviewStore, Step, detect};
+use umayado_ui_model::review::{
+    Decision, Detected, ReviewQueue, ReviewStore, Step, detect, glossary_diagnostics,
+};
 use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus, name_from_recording};
 use umayado_ui_model::settings::{
     InstalledModels, JkDirection, JobSettings, ModelPlan, RunModels, Settings, Slot, ViewSettings,
@@ -50,6 +52,7 @@ use umayado_ui_model::shown::{
 use umayado_ui_model::theme::{
     Interaction, PaletteId, Polarity, ResolvedTheme, Rgb, SemanticTokens, ThemeMode, ThemeSelection,
 };
+use umayado_ui_model::vocabulary::Vocabulary;
 
 use crate::audio::{AudioOut, FakeAudio, FakeAudioState, RuneAudio, spawn_offset_probe};
 use crate::bridge::{DemoWorkerHost, FromWorker, ProcessWorkerHost, WorkerHost, WorkerSink};
@@ -67,6 +70,9 @@ mod menus;
 mod review;
 mod sidebar;
 mod undo;
+mod vocabulary;
+#[cfg(test)]
+mod vocabulary_tests;
 mod work;
 
 use dialogs::{DialogKind, DialogState};
@@ -160,6 +166,7 @@ struct LoadedTranscript {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
     Transcript,
+    Vocabulary,
     Appearance,
     Controls,
     Models,
@@ -575,6 +582,9 @@ pub(crate) struct UiState {
     dialog: Option<DialogState>,
     label_edits: Vec<(LabelId, TextEdit)>,
     label_add_edit: TextEdit,
+    vocabulary_edits: Vec<TextEdit>,
+    vocabulary_add_edit: TextEdit,
+    vocabulary_error: Option<String>,
     undo_note: Option<UndoNote>,
     fixture_media: Option<tempfile::TempDir>,
     pub(crate) flow: FlowState,
@@ -783,6 +793,12 @@ impl UiState {
             });
         });
         let sessions = SessionStore::open(sessions_origin);
+        let vocabulary_edits = sessions
+            .vocabulary()
+            .terms()
+            .iter()
+            .map(|term| TextEdit::new(term.encode_line()))
+            .collect();
         let waiting = restore(sessions.initial_queue(), |id| sessions.can_wait(id));
         let jobs = Jobs::reopened(settings.job.at_once, waiting);
         let mut state = Self {
@@ -847,6 +863,9 @@ impl UiState {
             dialog: None,
             label_edits: Vec::new(),
             label_add_edit: TextEdit::new(""),
+            vocabulary_edits,
+            vocabulary_add_edit: TextEdit::new(""),
+            vocabulary_error: None,
             undo_note: None,
             fixture_media: None,
             flow: FlowState::new(),
@@ -2072,9 +2091,14 @@ impl UiState {
             self.header_rename = None;
         }
         let detected = detect(self.transcript());
+        let glossary = self
+            .open_session_id()
+            .and_then(|id| self.saved_session(id))
+            .map(|session| glossary_diagnostics(&session.vocabulary, &self.edited))
+            .unwrap_or_default();
         let review = ReviewQueue::build(
             &detected.diagnostics,
-            &[],
+            &glossary,
             &self.edited,
             &self.review_store,
             &self.speaker_filter,
@@ -2982,6 +3006,7 @@ impl UiState {
             models,
             threads: NonZeroU32::MIN,
             journal: JournalPlace::BesideOutput,
+            vocabulary: umayado_ui_model::vocabulary::Vocabulary::new(),
         }
     }
 
@@ -6327,6 +6352,18 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
         )
         .child(
             nav_option(
+                "settings-nav-vocabulary",
+                "用語",
+                section == SettingsSection::Vocabulary,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Vocabulary));
+            }),
+        )
+        .child(
+            nav_option(
                 "settings-nav-appearance",
                 "表示とフォント",
                 section == SettingsSection::Appearance,
@@ -6367,6 +6404,7 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
     let t = resolved.tokens;
     let content = match section {
         SettingsSection::Transcript => transcript_settings_el(s, resolved),
+        SettingsSection::Vocabulary => vocabulary::vocabulary_settings_el(s, resolved),
         SettingsSection::Appearance => appearance_settings_el(s, resolved),
         SettingsSection::Controls => controls_settings_el(s, resolved),
         SettingsSection::Models => models_settings_el(s, resolved),

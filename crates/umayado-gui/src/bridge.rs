@@ -510,6 +510,7 @@ mod tests {
             },
             threads: std::num::NonZeroU32::MIN,
             journal,
+            vocabulary: umayado_ui_model::vocabulary::Vocabulary::new(),
         }
     }
 
@@ -592,6 +593,7 @@ mod tests {
             },
             threads: std::num::NonZeroU32::MIN,
             journal: JournalPlace::Kept(JobPath::from("output.txt.rsm".to_owned())),
+            vocabulary: umayado_ui_model::vocabulary::Vocabulary::new(),
         };
         host.spawn(JobId(1), spec, sink);
         assert!(

@@ -10,12 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use umayado_core::SamplePos;
 use umayado_sessions::{
     ExportOutcome, ExportPolicy, Library, LibraryError, Listing, LoadedEdits, LoadedReview,
-    QueueRead, StoredSession, default_data_root,
+    QueueRead, StoredSession, VocabularyStatus, default_data_root,
 };
 use umayado_ui_model::edit::EditHistory;
 use umayado_ui_model::projection::RowKey;
 use umayado_ui_model::review::ReviewStore;
 use umayado_ui_model::session::{LabelId, Labels, Session, SessionId, SessionStatus};
+use umayado_ui_model::vocabulary::Vocabulary;
 
 pub(crate) enum SessionsOrigin {
     Default,
@@ -235,6 +236,8 @@ pub(crate) struct SessionStore {
     queue_damaged_hidden: bool,
     open_error: Option<String>,
     open_error_hidden: bool,
+    vocabulary: Vocabulary,
+    vocabulary_notice: Option<String>,
     save_error: Arc<Mutex<Option<String>>>,
     saver: Option<Saver>,
 }
@@ -281,6 +284,22 @@ impl SessionStore {
             Some(QueueRead::Unreadable) => (Vec::new(), true),
             Some(QueueRead::Missing) | None => (Vec::new(), false),
         };
+        let (vocabulary, vocabulary_notice) = match library.as_ref().map(Library::load_vocabulary) {
+            Some(Ok(loaded)) => {
+                let notice = match loaded.status {
+                    VocabularyStatus::Clean => None,
+                    VocabularyStatus::Unreadable(reason) => {
+                        Some(format!("用語ファイルを読み取れませんでした: {reason}"))
+                    }
+                };
+                (loaded.vocabulary, notice)
+            }
+            Some(Err(error)) => (
+                Vocabulary::new(),
+                Some(format!("用語を読み込めませんでした: {}", error.japanese())),
+            ),
+            None => (Vocabulary::new(), None),
+        };
         let save_error = Arc::new(Mutex::new(None));
         let saver = library
             .as_ref()
@@ -299,6 +318,8 @@ impl SessionStore {
             queue_damaged_hidden: false,
             open_error,
             open_error_hidden: false,
+            vocabulary,
+            vocabulary_notice,
             save_error,
             saver,
         }
@@ -732,6 +753,31 @@ impl SessionStore {
             }
         }
         Ok(labels)
+    }
+
+    pub(crate) fn vocabulary(&self) -> &Vocabulary {
+        &self.vocabulary
+    }
+
+    pub(crate) fn vocabulary_notice(&self) -> Option<String> {
+        self.vocabulary_notice.clone()
+    }
+
+    pub(crate) fn clear_vocabulary_notice(&mut self) {
+        self.vocabulary_notice = None;
+    }
+
+    pub(crate) fn save_vocabulary(&mut self, vocabulary: Vocabulary) -> Result<(), String> {
+        let _ = self.flush();
+        let Some(library) = &self.library else {
+            return Err("用語の保存先を開けません。".to_owned());
+        };
+        library
+            .save_vocabulary(&vocabulary)
+            .map_err(|error| error.japanese())?;
+        self.vocabulary = vocabulary;
+        self.vocabulary_notice = None;
+        Ok(())
     }
 
     fn set_save_error(&self, error: String) {

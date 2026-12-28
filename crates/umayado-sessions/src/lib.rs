@@ -15,6 +15,7 @@ use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError,
     SessionNameError, SessionStatus, decode_queue, encode_queue, validate_session_name,
 };
+use umayado_ui_model::vocabulary::{Vocabulary, VocabularyError};
 
 mod shipped_format {
     pub const RECORDS_DIR: &str = "records";
@@ -28,6 +29,9 @@ mod shipped_format {
     pub const LABELS_FILE: &str = "labels";
     pub const LABELS_LOCK: &str = "labels.lock";
     pub const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
+    pub const VOCABULARY_FILE: &str = "vocabulary";
+    pub const VOCABULARY_LOCK: &str = "vocabulary.lock";
+    pub const VOCABULARY_DAMAGED_PREFIX: &str = "vocabulary.damaged-";
     pub const TOMBSTONE_PREFIX: &str = ".deleting-";
     pub const CANCEL_FILE: &str = "cancel";
     pub const RECORDS_ENV: &str = "UMAYADO_RECORDS";
@@ -36,7 +40,8 @@ mod shipped_format {
 use shipped_format::{
     CANCEL_FILE, EDITS_DAMAGED_PREFIX, EDITS_FILE, JOURNAL_FILE, LABELS_DAMAGED_PREFIX,
     LABELS_FILE, LABELS_LOCK, RECORD_FILE, RECORD_LOCK, RECORDS_DIR, RECORDS_ENV,
-    REVIEW_DAMAGED_PREFIX, REVIEW_FILE, TOMBSTONE_PREFIX,
+    REVIEW_DAMAGED_PREFIX, REVIEW_FILE, TOMBSTONE_PREFIX, VOCABULARY_DAMAGED_PREFIX,
+    VOCABULARY_FILE, VOCABULARY_LOCK,
 };
 
 const QUEUE_FILE: &str = "queue";
@@ -53,6 +58,7 @@ pub enum LibraryError {
     Session(SessionError),
     SessionName(SessionNameError),
     Labels(LabelError),
+    Vocabulary(VocabularyError),
 }
 
 impl LibraryError {
@@ -68,6 +74,7 @@ impl LibraryError {
             Self::Session(error) => error.japanese().to_owned(),
             Self::SessionName(error) => error.japanese().to_owned(),
             Self::Labels(error) => error.japanese().to_owned(),
+            Self::Vocabulary(error) => error.japanese().to_owned(),
         }
     }
 }
@@ -85,6 +92,7 @@ impl std::error::Error for LibraryError {
             Self::Session(error) => Some(error),
             Self::SessionName(error) => Some(error),
             Self::Labels(error) => Some(error),
+            Self::Vocabulary(error) => Some(error),
             Self::SessionId(error) => Some(error),
             Self::MissingDataRoot | Self::NotFound(_) | Self::JournalBusy | Self::UnsafePath => {
                 None
@@ -114,6 +122,12 @@ impl From<SessionNameError> for LibraryError {
 impl From<LabelError> for LibraryError {
     fn from(error: LabelError) -> Self {
         Self::Labels(error)
+    }
+}
+
+impl From<VocabularyError> for LibraryError {
+    fn from(error: VocabularyError) -> Self {
+        Self::Vocabulary(error)
     }
 }
 
@@ -225,6 +239,18 @@ pub enum ReviewStatus {
 pub struct LoadedReview {
     pub store: ReviewStore,
     pub status: ReviewStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VocabularyStatus {
+    Clean,
+    Unreadable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedVocabulary {
+    pub vocabulary: Vocabulary,
+    pub status: VocabularyStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,6 +502,60 @@ impl Library {
             Err(error) => return Err(error.into()),
         }
         write_atomic(&review_path, store.encode().as_bytes())?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn vocabulary_path(&self) -> PathBuf {
+        self.root.join(VOCABULARY_FILE)
+    }
+
+    pub fn load_vocabulary(&self) -> Result<LoadedVocabulary, LibraryError> {
+        let bytes = match fs::read(self.vocabulary_path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LoadedVocabulary {
+                    vocabulary: Vocabulary::new(),
+                    status: VocabularyStatus::Clean,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(LoadedVocabulary {
+                vocabulary: Vocabulary::new(),
+                status: VocabularyStatus::Unreadable(String::from("文字コードが不正です。")),
+            });
+        };
+        match Vocabulary::decode_stored(text) {
+            Ok(vocabulary) => Ok(LoadedVocabulary {
+                vocabulary,
+                status: VocabularyStatus::Clean,
+            }),
+            Err(error) => Ok(LoadedVocabulary {
+                vocabulary: Vocabulary::new(),
+                status: VocabularyStatus::Unreadable(error.japanese().to_owned()),
+            }),
+        }
+    }
+
+    pub fn save_vocabulary(&self, vocabulary: &Vocabulary) -> Result<(), LibraryError> {
+        let _lock = ExclusiveLock::acquire(&self.root.join(VOCABULARY_LOCK))?;
+        let path = self.vocabulary_path();
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let valid = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| Vocabulary::decode_stored(text).ok())
+                    .is_some();
+                if !valid {
+                    keep_damaged(&self.root, VOCABULARY_DAMAGED_PREFIX, &bytes)?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        write_atomic(&path, vocabulary.encode_stored().as_bytes())?;
         Ok(())
     }
 

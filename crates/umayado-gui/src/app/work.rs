@@ -863,11 +863,12 @@ impl UiState {
             None => {
                 self.recording_missing = false;
                 self.session_notice = None;
-                let mut session = Session::new(
+                let mut session = Session::new_with_vocabulary(
                     recording,
                     output_text,
                     models,
                     model_ids,
+                    self.sessions.vocabulary().clone(),
                     self.sessions.default_label(),
                     now_ms(),
                 );

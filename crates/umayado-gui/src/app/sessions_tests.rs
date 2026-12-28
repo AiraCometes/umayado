@@ -5885,3 +5885,31 @@ fn opening_a_session_ignores_a_saved_scroll_row_that_is_gone() {
     assert_eq!(state.selected, None);
     assert_eq!(state.pending_scroll, None);
 }
+
+#[test]
+fn new_session_freezes_vocabulary_and_later_changes_do_not_alter_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "freeze.wav");
+    let (host, scripted) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    let vocabulary = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").unwrap();
+    state
+        .sessions
+        .save_vocabulary(vocabulary.clone())
+        .expect("save vocabulary");
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let specs = scripted.lock().unwrap().specs.clone();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].vocabulary, vocabulary);
+    assert_eq!(load_session(&root, &id).vocabulary, vocabulary);
+
+    let changed = Vocabulary::decode("API").unwrap();
+    state
+        .sessions
+        .save_vocabulary(changed.clone())
+        .expect("change vocabulary");
+    assert_eq!(state.sessions.vocabulary(), &changed);
+    assert_eq!(load_session(&root, &id).vocabulary, vocabulary);
+}

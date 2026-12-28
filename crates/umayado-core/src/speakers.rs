@@ -111,6 +111,14 @@ impl Recognition {
     }
 }
 
+/// Whether `text` has a sentence boundary before its end, as the transcript's
+/// sentence splitter sees one.
+#[must_use]
+pub fn has_internal_sentence_boundary(text: &str) -> bool {
+    let mut boundaries = text.char_indices().skip(1);
+    boundaries.any(|(at, _)| ends_sentence(text, at))
+}
+
 fn ends_sentence(text: &str, at: usize) -> bool {
     let stop = |c: char| matches!(c, '。' | '！' | '？' | '!' | '?');
     let closing =

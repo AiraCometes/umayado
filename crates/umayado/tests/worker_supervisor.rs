@@ -25,6 +25,7 @@ fn missing_job(directory: &Path) -> JobSpec {
         },
         threads: umayado_core::worker_threads(),
         journal: JournalPlace::BesideOutput,
+        vocabulary: umayado_ui_model::vocabulary::Vocabulary::new(),
     }
 }
 

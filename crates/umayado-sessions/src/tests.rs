@@ -1684,6 +1684,7 @@ fn session_from_bytes(bytes: &[u8]) -> Session {
             line: usize::from(byte(6)),
         }),
         status,
+        vocabulary: umayado_ui_model::vocabulary::Vocabulary::new(),
     }
 }
 
@@ -4210,4 +4211,51 @@ proptest! {
             prop_assert!(temp_files(&dir).is_empty());
         }
     }
+}
+
+#[test]
+fn vocabulary_is_stored_independently_atomically_and_damage_is_kept() {
+    use umayado_ui_model::vocabulary::Vocabulary;
+
+    let (_temp, library) = open_temp();
+    let loaded = library.load_vocabulary().expect("empty vocabulary");
+    assert!(loaded.vocabulary.is_empty());
+    assert_eq!(loaded.status, crate::VocabularyStatus::Clean);
+
+    let vocabulary = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").expect("vocabulary");
+    library
+        .save_vocabulary(&vocabulary)
+        .expect("save vocabulary");
+    let loaded = library.load_vocabulary().expect("load vocabulary");
+    assert_eq!(loaded.vocabulary, vocabulary);
+    assert_eq!(loaded.status, crate::VocabularyStatus::Clean);
+    assert_eq!(
+        fs::read_to_string(library.vocabulary_path()).expect("stored vocabulary"),
+        vocabulary.encode_stored()
+    );
+
+    let original = vocabulary.encode_stored();
+    fs::write(library.vocabulary_path(), b"not a vocabulary").expect("damage vocabulary");
+    let loaded = library
+        .load_vocabulary()
+        .expect("damaged vocabulary loads as notice");
+    assert!(loaded.vocabulary.is_empty());
+    assert!(matches!(
+        loaded.status,
+        crate::VocabularyStatus::Unreadable(_)
+    ));
+
+    let changed = Vocabulary::decode("API").expect("changed vocabulary");
+    library.save_vocabulary(&changed).expect("replace damage");
+    assert_eq!(
+        library.load_vocabulary().expect("load changed").vocabulary,
+        changed
+    );
+    let damaged = damaged_files(library.root(), "vocabulary.damaged-");
+    assert_eq!(damaged.len(), 1);
+    assert_eq!(
+        fs::read(&damaged[0]).expect("kept damaged"),
+        b"not a vocabulary"
+    );
+    assert_ne!(original, changed.encode_stored());
 }

@@ -20,6 +20,7 @@ pub mod shelf;
 pub mod shortcuts;
 pub mod shown;
 pub mod theme;
+pub mod vocabulary;
 
 /// Miri's isolation refuses proptest's on-disk failure file.
 #[cfg(test)]

@@ -10,6 +10,7 @@ use crate::jobs::Failure;
 use crate::projection::RowKey;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
 use crate::settings::RunModels;
+use crate::vocabulary::{Term, Vocabulary};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -459,6 +460,9 @@ pub struct Session {
     pub last_viewed_row: Option<RowKey>,
     pub last_top_row: Option<RowKey>,
     pub status: SessionStatus,
+    /// The vocabulary frozen when this session was created; empty for older
+    /// sessions and sessions created without terms.
+    pub vocabulary: Vocabulary,
 }
 
 impl Session {
@@ -468,6 +472,27 @@ impl Session {
         output: impl Into<String>,
         models: ModelSelection,
         model_ids: RunModels,
+        label: LabelId,
+        now_ms: u64,
+    ) -> Self {
+        Self::new_with_vocabulary(
+            recording,
+            output,
+            models,
+            model_ids,
+            Vocabulary::new(),
+            label,
+            now_ms,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_vocabulary(
+        recording: impl Into<String>,
+        output: impl Into<String>,
+        models: ModelSelection,
+        model_ids: RunModels,
+        vocabulary: Vocabulary,
         label: LabelId,
         now_ms: u64,
     ) -> Self {
@@ -494,6 +519,7 @@ impl Session {
                 reached: SamplePos::ZERO,
                 settled: SamplePos::ZERO,
             },
+            vocabulary,
         }
     }
 
@@ -552,6 +578,18 @@ impl Session {
         push_line(&mut body, "last_top.present", top_present);
         push_line(&mut body, "last_top.region", &top_region);
         push_line(&mut body, "last_top.line", &top_line);
+        push_line(
+            &mut body,
+            "vocabulary.count",
+            &self.vocabulary.len().to_string(),
+        );
+        for (index, term) in self.vocabulary.terms().iter().enumerate() {
+            push_line(
+                &mut body,
+                &format!("vocabulary.{index}"),
+                &escape(&term.encode_line()),
+            );
+        }
         match &self.status {
             SessionStatus::Interrupted { reached, settled } => {
                 push_line(&mut body, "status", "interrupted");
@@ -709,6 +747,24 @@ impl Session {
             }
             None
         };
+        let vocabulary = match fields.remove("vocabulary.count") {
+            None => Vocabulary::new(),
+            Some(text) => {
+                let count = parse_usize(text).ok_or(SessionError::Damaged)?;
+                if count > crate::vocabulary::MAX_TERMS {
+                    return Err(SessionError::Damaged);
+                }
+                let mut terms: Vec<Term> = Vec::with_capacity(count);
+                for index in 0..count {
+                    let line = take_string(&mut fields, &format!("vocabulary.{index}"))?;
+                    terms.push(Term::parse(&line).map_err(|_| SessionError::Damaged)?);
+                }
+                Vocabulary::from_terms(terms).map_err(|_| SessionError::Damaged)?
+            }
+        };
+        if fields.keys().any(|key| key.starts_with("vocabulary.")) {
+            return Err(SessionError::Damaged);
+        }
         let status = match take(&mut fields, "status")? {
             "interrupted" => SessionStatus::Interrupted {
                 reached: SamplePos::new(take_number(&mut fields, "interrupted.reached")?),
@@ -789,6 +845,7 @@ impl Session {
             last_viewed_row,
             last_top_row,
             status,
+            vocabulary,
         })
     }
 }

@@ -10,11 +10,12 @@ use umayado_ui_model::projection::{HeardRegion, SettledTurns};
 use umayado_ui_model::protocol::{
     JournalPlace, ModelChoice, ModelSelection, Summary as WireSummary, WorkerEvent,
 };
+use umayado_ui_model::vocabulary::Vocabulary;
 
 use crate::core::speakers::{Recognition, Turn};
 use crate::core::{SamplePos, Span};
 use crate::decode::{AudioSource, Damage};
-use crate::engine::{CancelFlag, Diarization, Engine, Model, Task};
+use crate::engine::{CancelFlag, Diarization, Engine, Model, RecognitionMode, Task};
 use crate::models::{Catalog, ModelSource, PinnedModel, Selector};
 use crate::pipeline::{self, PipelineError, Region};
 use crate::refuse::Refusal;
@@ -30,6 +31,8 @@ pub struct Models {
     pub vad: ModelSource,
     /// Names the speaker of every line when given.
     pub diarization: Option<ModelSource>,
+    /// Frozen terms for this job; empty keeps the timed recognition path.
+    pub vocabulary: Vocabulary,
 }
 
 /// What a finished run wrote.
@@ -71,6 +74,7 @@ pub fn transcribe(
         asr: asr_model.into(),
         vad: vad_model.into(),
         diarization: None,
+        vocabulary: Vocabulary::new(),
     };
     transcribe_with(input, models, output, dll, progress)
 }
@@ -411,8 +415,17 @@ fn run_job(
     }
 
     let executable = std::env::current_exe().map_err(|error| Refusal::output(output, error))?;
+    let vocabulary = models.vocabulary.clone();
     let pinned = pin_models(models)?;
-    let key = compute_key(input, &pinned, output, dll, &executable, threads)?;
+    let key = compute_key(
+        input,
+        &pinned,
+        &vocabulary,
+        output,
+        dll,
+        &executable,
+        threads,
+    )?;
     let Pinned {
         asr: asr_model,
         vad: vad_model,
@@ -485,7 +498,15 @@ fn run_job(
     }
 
     let cancel = control.map(JobControl::cancel_flag);
-    let hear = |region: &Region<'_>| pipeline::recognise_timed_cancellable(&asr, region, cancel);
+    let keywords = (asr.takes_keywords() && !vocabulary.is_empty()).then(|| vocabulary.encode());
+    let split_speakers = diarization.is_some();
+    let hear = |region: &Region<'_>| {
+        let mode = match keywords.as_deref() {
+            Some(keywords) => RecognitionMode::Keywords(keywords),
+            None => RecognitionMode::Timed,
+        };
+        pipeline::recognise_region(&asr, region, mode, split_speakers, cancel)
+    };
     let run = match &diarization {
         None => {
             let mut target = Resume {
@@ -590,6 +611,7 @@ struct Pinned {
 fn compute_key(
     input: &Path,
     pinned: &Pinned,
+    vocabulary: &Vocabulary,
     output: &Path,
     dll: &Path,
     executable: &Path,
@@ -599,7 +621,7 @@ fn compute_key(
         path: input.to_path_buf(),
         detail: error.to_string(),
     })?;
-    let identity = resume::identity(
+    let identity = resume::identity_with_vocabulary(
         output,
         [
             input_hash,
@@ -609,6 +631,7 @@ fn compute_key(
             resume::file_hash(executable).map_err(|error| Refusal::output(output, error))?,
         ],
         threads,
+        Some(vocabulary),
     )
     .map_err(|error| Refusal::output(output, error))?;
     let key = match &pinned.diarization {
@@ -618,11 +641,15 @@ fn compute_key(
     Ok(key)
 }
 
-pub(crate) fn models_from_spec(selection: ModelSelection) -> Result<Models, String> {
+pub(crate) fn models_from_spec(
+    selection: ModelSelection,
+    vocabulary: Vocabulary,
+) -> Result<Models, String> {
     Ok(Models {
         asr: model_source(selection.asr)?,
         vad: model_source(selection.vad)?,
         diarization: selection.diarization.map(model_source).transpose()?,
+        vocabulary,
     })
 }
 
@@ -638,6 +665,12 @@ fn model_source(choice: ModelChoice) -> Result<ModelSource, String> {
 }
 
 fn pin_models(models: Models) -> Result<Pinned, Refusal> {
+    let Models {
+        asr,
+        vad,
+        diarization,
+        vocabulary: _,
+    } = models;
     let mut catalog = None;
     let mut pin = |source: ModelSource, task| match source {
         ModelSource::File(path) => PinnedModel::open(&path).map_err(|error| asset(&path, error)),
@@ -652,10 +685,9 @@ fn pin_models(models: Models) -> Result<Pinned, Refusal> {
         }
     };
     Ok(Pinned {
-        asr: pin(models.asr, Task::Recognition)?,
-        vad: pin(models.vad, Task::Detection)?,
-        diarization: models
-            .diarization
+        asr: pin(asr, Task::Recognition)?,
+        vad: pin(vad, Task::Detection)?,
+        diarization: diarization
             .map(|source| pin(source, Task::Diarization))
             .transpose()?,
     })
@@ -1297,6 +1329,7 @@ mod state_tests {
         compute_key(
             input,
             &pinned,
+            &Vocabulary::new(),
             output,
             dll,
             worker_exe,
@@ -1318,8 +1351,31 @@ mod state_tests {
             asr: ModelSource::File(model.clone()),
             vad: ModelSource::File(model),
             diarization: None,
+            vocabulary: Vocabulary::new(),
         };
         (input, output, dll, models)
+    }
+
+    #[test]
+    fn a_job_key_mixes_only_nonempty_canonical_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, models) = prepare_job(dir.path());
+        let pinned = pin_models(models).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let empty =
+            compute_key(&input, &pinned, &Vocabulary::new(), &output, &dll, &exe, 4).unwrap();
+        let one = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ,ヒカリ").unwrap();
+        let reordered = Vocabulary::decode("光の玉=ヒカリ,ヒカリノタマ\nWi-Fi").unwrap();
+        let with_one = compute_key(&input, &pinned, &one, &output, &dll, &exe, 4).unwrap();
+        let with_reordered =
+            compute_key(&input, &pinned, &reordered, &output, &dll, &exe, 4).unwrap();
+        assert_ne!(empty, with_one);
+        assert_eq!(with_one, with_reordered);
+        let changed = Vocabulary::decode("Wi-Fi").unwrap();
+        assert_ne!(
+            with_one,
+            compute_key(&input, &pinned, &changed, &output, &dll, &exe, 4).unwrap()
+        );
     }
 
     #[test]
@@ -1328,8 +1384,9 @@ mod state_tests {
         let (input, output, dll, models) = prepare_job(dir.path());
         let pinned = pin_models(models).unwrap();
         let exe = std::env::current_exe().unwrap();
-        let two = compute_key(&input, &pinned, &output, &dll, &exe, 2).unwrap();
-        let four = compute_key(&input, &pinned, &output, &dll, &exe, 4).unwrap();
+        let two = compute_key(&input, &pinned, &Vocabulary::new(), &output, &dll, &exe, 2).unwrap();
+        let four =
+            compute_key(&input, &pinned, &Vocabulary::new(), &output, &dll, &exe, 4).unwrap();
         assert_ne!(two, four);
         let state = state_path(&output);
         drop(Journal::open(state.clone(), two).unwrap());

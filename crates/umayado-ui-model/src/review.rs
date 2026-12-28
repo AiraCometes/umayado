@@ -11,6 +11,7 @@ use crate::edit::{
 };
 use crate::projection::{DisplayRow, RowKey, RowSpeaker, TranscriptProjection};
 use crate::shown::SpeakerFilter;
+use crate::vocabulary::Vocabulary;
 
 const PACE_PER_CHAR: u128 = 13_594_233_723;
 const GAP_FULL: u128 = 19_299_788;
@@ -536,6 +537,56 @@ pub fn detect(projection: &TranscriptProjection) -> Detected {
         .diagnostics
         .sort_by_key(|diagnostic| (diagnostic.row, diagnostic.finding.code()));
     found
+}
+
+/// Builds glossary replacement candidates for every editable recognised row
+/// from the vocabulary frozen on the session.
+#[must_use]
+pub fn glossary_diagnostics(vocabulary: &Vocabulary, edited: &EditedTranscript) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for row in edited.rows() {
+        if row.provisional {
+            continue;
+        }
+        let RowId::Recognised(row_key) = row.id else {
+            continue;
+        };
+        let matches = vocabulary.matches(&row.text);
+        if matches.is_empty() {
+            continue;
+        }
+        let mut terms: Vec<&str> = Vec::new();
+        let fixes: Vec<QuickFix> = matches
+            .iter()
+            .map(|found| {
+                if !terms.contains(&found.written.as_str()) {
+                    terms.push(found.written.as_str());
+                }
+                QuickFix::ReplaceText {
+                    row: row.id,
+                    before: row.text.clone(),
+                    range: found.range.clone(),
+                    with: found.written.clone(),
+                }
+            })
+            .collect();
+        let quoted: Vec<String> = terms
+            .into_iter()
+            .map(|term| format!("「{term}」"))
+            .collect();
+        let reason = format!("登録用語 {} に置換", quoted.join("・"));
+        diagnostics.push(Diagnostic::new(
+            row_key,
+            row.span,
+            Finding::Candidate {
+                source: CandidateSource::Glossary,
+                reason,
+                fixes,
+            },
+            row.text.clone(),
+        ));
+    }
+    diagnostics
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

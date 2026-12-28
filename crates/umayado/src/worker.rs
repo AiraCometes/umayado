@@ -190,7 +190,7 @@ fn run_job<W: Write>(
     writer: &Mutex<W>,
     dll: &Path,
 ) -> io::Result<()> {
-    let models = match app::models_from_spec(spec.models) {
+    let models = match app::models_from_spec(spec.models, spec.vocabulary.clone()) {
         Ok(models) => models,
         Err(reason) => return write_event(writer, &WorkerEvent::Refused(reason)),
     };
@@ -314,6 +314,7 @@ mod tests {
             },
             threads: NonZeroU32::MIN,
             journal: JournalPlace::BesideOutput,
+            vocabulary: umayado_ui_model::vocabulary::Vocabulary::new(),
         }
     }
 
