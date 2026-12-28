@@ -3,3 +3,4 @@
 .gitattributes text eol=lf
 # A library written by the shipped app. Its checksums cover the exact bytes.
 crates/umayado-sessions/tests/fixtures/shipped-library/** -text
+crates/umayado-sessions/tests/fixtures/vocabulary-library/** -text

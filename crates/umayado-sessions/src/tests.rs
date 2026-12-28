@@ -27,10 +27,11 @@ use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError, SessionStatus,
 };
 use umayado_ui_model::settings::RunModels;
+use umayado_ui_model::vocabulary::{Term, Vocabulary};
 
 use crate::{
     EditsStatus, ExportOutcome, ExportPolicy, Library, LibraryError, LoadedReview, QueueRead,
-    ReviewStatus, data_root_from, sha256_hex,
+    ReviewStatus, VocabularyStatus, data_root_from, sha256_hex,
 };
 
 const CHILD_MODE: &str = "UMAYADO_TEST_CHILD_MODE";
@@ -112,6 +113,10 @@ fn raw_session(library: &Library, id: &SessionId) -> Session {
         .join("record");
     let text = fs::read_to_string(path).expect("raw session");
     Session::decode(&text).expect("raw session decodes")
+}
+
+fn term_lines(vocabulary: &Vocabulary) -> Vec<String> {
+    vocabulary.terms().iter().map(Term::encode_line).collect()
 }
 
 fn temp_files(folder: &Path) -> Vec<PathBuf> {
@@ -1026,6 +1031,8 @@ fn child_helper() {
         "update" => child_update(),
         "field" => child_field(&env_text(CHILD_SIDE)),
         "labels" => child_labels(&env_text(CHILD_SIDE)),
+        "vocabulary" => child_vocabulary(&env_text(CHILD_SIDE)),
+        "vocabulary_kill" => child_vocabulary_kill(),
         "root" => child_root(),
         "create_blocked" => child_create_blocked(),
         other => assert_eq!(other, "update", "unknown child mode"),
@@ -1131,6 +1138,56 @@ fn child_labels(side: &str) {
             .expect("add label");
     }
     fs::write(&done, b"done").expect("done");
+}
+
+fn child_vocabulary(side: &str) {
+    let root = env_path(CHILD_ROOT);
+    let ready = env_path(CHILD_READY);
+    let go = env_path(CHILD_GO);
+    let done = env_path(CHILD_DONE);
+    let library = Library::open(&root).expect("open");
+    fs::write(&ready, b"ready").expect("ready");
+    wait_for_path(&go, Duration::from_secs(5));
+    for step in 1..=20_u64 {
+        let mut vocabulary = library
+            .load_vocabulary()
+            .expect("load vocabulary")
+            .vocabulary;
+        vocabulary
+            .add(Term::parse(&format!("{side}-{step}")).expect("term"))
+            .expect("add term");
+        library
+            .save_vocabulary(&vocabulary)
+            .expect("save vocabulary");
+    }
+    fs::write(&done, b"done").expect("done");
+}
+
+fn child_vocabulary_kill() {
+    let root = env_path(CHILD_ROOT);
+    let ack = env_path(CHILD_ACK);
+    let library = Library::open(&root).expect("open");
+    let mut vocabulary = library
+        .load_vocabulary()
+        .expect("load vocabulary")
+        .vocabulary;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ack)
+        .expect("ack file");
+    let mut step = 0_u64;
+    loop {
+        step += 1;
+        vocabulary
+            .add(Term::parse(&format!("語{step}")).expect("term"))
+            .expect("add term");
+        library
+            .save_vocabulary(&vocabulary)
+            .expect("save vocabulary");
+        writeln!(file, "{step}").expect("write ack");
+        file.flush().expect("flush ack");
+    }
 }
 
 fn spawn_child(mode: &str, side: Option<&str>, env: &[(&str, String)]) -> std::process::Child {
@@ -1259,6 +1316,165 @@ fn two_processes_adding_labels_without_loss() {
     let mut ids = std::collections::BTreeSet::new();
     for label in labels.entries() {
         assert!(ids.insert(label.id), "duplicate label id");
+    }
+}
+
+#[test]
+fn two_processes_adding_vocabulary_without_loss() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let _library = Library::open(&root).expect("open");
+    let go = temp.path().join("go");
+    let ready_a = temp.path().join("ready-a");
+    let ready_b = temp.path().join("ready-b");
+    let done_a = temp.path().join("done-a");
+    let done_b = temp.path().join("done-b");
+    let common = [
+        (CHILD_ROOT, root.to_string_lossy().into_owned()),
+        (CHILD_GO, go.to_string_lossy().into_owned()),
+    ];
+    let env_a: Vec<(&str, String)> = common
+        .iter()
+        .cloned()
+        .chain([
+            (CHILD_READY, ready_a.to_string_lossy().into_owned()),
+            (CHILD_DONE, done_a.to_string_lossy().into_owned()),
+        ])
+        .collect();
+    let env_b: Vec<(&str, String)> = common
+        .iter()
+        .cloned()
+        .chain([
+            (CHILD_READY, ready_b.to_string_lossy().into_owned()),
+            (CHILD_DONE, done_b.to_string_lossy().into_owned()),
+        ])
+        .collect();
+    let mut child_a = spawn_child("vocabulary", Some("A"), &env_a);
+    let mut child_b = spawn_child("vocabulary", Some("B"), &env_b);
+    wait_for_path(&ready_a, Duration::from_secs(5));
+    wait_for_path(&ready_b, Duration::from_secs(5));
+    fs::write(&go, b"go").expect("go");
+    assert!(child_a.wait().expect("wait a").success());
+    assert!(child_b.wait().expect("wait b").success());
+    wait_for_path(&done_a, Duration::from_secs(5));
+    wait_for_path(&done_b, Duration::from_secs(5));
+
+    let library = Library::open(&root).expect("reopen");
+    let loaded = library.load_vocabulary().expect("load vocabulary");
+    assert_eq!(loaded.status, VocabularyStatus::Clean);
+    assert_eq!(loaded.vocabulary.len(), 40);
+    let lines = term_lines(&loaded.vocabulary);
+    for step in 1..=20 {
+        assert!(lines.contains(&format!("A-{step}")));
+        assert!(lines.contains(&format!("B-{step}")));
+    }
+}
+
+#[test]
+fn killed_child_keeps_every_acknowledged_vocabulary_term() {
+    let temp = tempfile::tempdir().expect("temp");
+    let root = temp.path().join("data");
+    let _library = Library::open(&root).expect("open");
+    let ack = temp.path().join("acks");
+    let mut seed = 0x5eed_1234_u64;
+
+    for trial in 0..200 {
+        let _ = fs::remove_file(&ack);
+        let _ = fs::remove_file(root.join("vocabulary"));
+        let _ = fs::remove_file(root.join("vocabulary.tmp"));
+        let env = vec![
+            (CHILD_ROOT, root.to_string_lossy().into_owned()),
+            (CHILD_ACK, ack.to_string_lossy().into_owned()),
+        ];
+        let mut child = spawn_child("vocabulary_kill", None, &env);
+        wait_for_path_with_text(&ack, Duration::from_secs(5));
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        std::thread::sleep(Duration::from_millis(seed % 4));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let text = fs::read_to_string(&ack).unwrap_or_default();
+        let last_ack = text
+            .split_inclusive('\n')
+            .filter_map(|line| line.strip_suffix('\n'))
+            .filter_map(|line| line.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            last_ack > 0,
+            "trial {trial}: no vocabulary save was acknowledged"
+        );
+        let library = Library::open(&root).expect("reopen");
+        let loaded = library
+            .load_vocabulary()
+            .expect("stored vocabulary decodes");
+        assert_eq!(loaded.status, VocabularyStatus::Clean, "trial {trial}");
+        let lines = term_lines(&loaded.vocabulary);
+        for step in 1..=last_ack {
+            let expected = format!("語{step}");
+            assert!(
+                lines.contains(&expected),
+                "trial {trial}: missing {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vocabulary_save_failure_leaves_file_unchanged_and_retry_keeps_old_terms() {
+    let (_temp, library) = open_temp();
+    let old = Vocabulary::decode("旧=フルイ").expect("old vocabulary");
+    library.save_vocabulary(&old).expect("save old vocabulary");
+    let path = library.vocabulary_path();
+    let before = fs::read(&path).expect("read old file");
+    let desired = Vocabulary::decode("旧=フルイ\n新=アタラシイ").expect("desired vocabulary");
+    let blocker = library.root().join("vocabulary.tmp");
+    fs::create_dir(&blocker).expect("block vocabulary temporary path");
+    let result = library.save_vocabulary(&desired);
+    assert!(matches!(&result, Err(LibraryError::Io(_))), "{result:?}");
+    assert_eq!(fs::read(&path).expect("read after failure"), before);
+    fs::remove_dir(&blocker).expect("remove blocker");
+    library.save_vocabulary(&desired).expect("retry save");
+    let reopened = Library::open(library.root()).expect("reopen");
+    let loaded = reopened.load_vocabulary().expect("load after retry");
+    assert_eq!(loaded.status, VocabularyStatus::Clean);
+    assert_eq!(
+        term_lines(&loaded.vocabulary),
+        ["旧=フルイ", "新=アタラシイ"]
+    );
+}
+
+#[test]
+fn vocabulary_conflicts_leave_the_file_unchanged() {
+    let cases = [
+        ("A=エー\nB=ビー", "A=エー2\nB=ビー", "B=ビー"),
+        ("A=エー\nB=ビー", "B=ビー", "A=エー2\nB=ビー"),
+        ("用語=ヨウゴ", "用語甲=ヨウゴ", "用語乙=ヨウゴ"),
+    ];
+    for (initial, winner, loser) in cases {
+        let (_temp, library) = open_temp();
+        library
+            .save_vocabulary(&Vocabulary::decode(initial).expect("initial vocabulary"))
+            .expect("save initial vocabulary");
+        let one = Library::open(library.root()).expect("open one");
+        one.load_vocabulary().expect("load one");
+        let two = Library::open(library.root()).expect("open two");
+        two.load_vocabulary().expect("load two");
+        one.save_vocabulary(&Vocabulary::decode(winner).expect("winning vocabulary"))
+            .expect("first save");
+        let path = library.vocabulary_path();
+        let before_conflict = fs::read(&path).expect("read first save");
+        let result = two.save_vocabulary(&Vocabulary::decode(loser).expect("losing vocabulary"));
+        assert!(
+            matches!(result, Err(LibraryError::VocabularyConflict)),
+            "{winner:?} then {loser:?}: {result:?}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("read after conflict"),
+            before_conflict
+        );
     }
 }
 
@@ -1586,12 +1802,74 @@ fn a_library_written_by_the_shipped_app_lists_and_opens_the_same_sessions() {
     for stored in &listing.sessions {
         assert_eq!(stored.session.threads, None);
         assert!(!stored.session.unseen);
+        assert!(stored.session.vocabulary.is_empty());
         assert_eq!(
             library.load(&stored.id).expect("open fixture"),
             stored.session
         );
     }
+    let loaded = library.load_vocabulary().expect("load vocabulary");
+    assert_eq!(loaded.status, VocabularyStatus::Clean);
+    assert!(loaded.vocabulary.is_empty());
     assert_eq!(library.queue(), QueueRead::Missing);
+}
+
+#[test]
+fn vocabulary_fixture_keeps_saved_terms_sessions_and_hand_edit() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("vocabulary-library");
+    let temp = tempfile::tempdir().expect("temp dir");
+    copy_tree(&fixture, temp.path());
+    let library = Library::open(temp.path()).expect("open fixture");
+    let loaded = library.load_vocabulary().expect("load vocabulary");
+    assert_eq!(loaded.status, VocabularyStatus::Clean);
+    assert_eq!(
+        term_lines(&loaded.vocabulary),
+        [
+            "Wi-Fi=ワイファイ",
+            "光の玉=ヒカリノタマ,ヒカリ",
+            "API=エーピーアイ"
+        ]
+    );
+    let done = SessionId::parse("c4ba2f0f35bf0e14613060f1b166fe0b").expect("done id");
+    let paused = SessionId::parse("d301239a8601836ab97666f39d1d02bb").expect("paused id");
+    for id in [&done, &paused] {
+        let session = library.load(id).expect("load fixture session");
+        assert_eq!(
+            term_lines(&session.vocabulary),
+            ["Wi-Fi=ワイファイ", "光の玉=ヒカリノタマ,ヒカリ"]
+        );
+    }
+    let edits = library.load_edits(&done).expect("load hand edit");
+    assert_eq!(edits.status, EditsStatus::Clean);
+    assert_eq!(
+        edits.history.active_ops(),
+        [EditOp::SetRowText {
+            row: RowId::Recognised(RowKey { region: 0, line: 0 }),
+            text: "手で直した行です。ワイファイの確認です。".to_owned(),
+        }]
+    );
+    let mut vocabulary = loaded.vocabulary;
+    vocabulary
+        .add(Term::parse("新語=シンゴ").expect("new term"))
+        .expect("add term");
+    library
+        .save_vocabulary(&vocabulary)
+        .expect("save vocabulary");
+    let reopened = Library::open(temp.path()).expect("reopen fixture");
+    let saved = reopened.load_vocabulary().expect("load saved vocabulary");
+    assert_eq!(saved.status, VocabularyStatus::Clean);
+    assert_eq!(
+        term_lines(&saved.vocabulary),
+        [
+            "Wi-Fi=ワイファイ",
+            "光の玉=ヒカリノタマ,ヒカリ",
+            "API=エーピーアイ",
+            "新語=シンゴ",
+        ]
+    );
 }
 
 fn storage_config() -> proptest::test_runner::Config {
