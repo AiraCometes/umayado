@@ -598,7 +598,7 @@ fn place_keyword_chars(
             }
         }
     }
-    fill_unplaced(&mut placed, keyword_text, keyword_bytes);
+    fill_unplaced(&mut placed, keyword_text, keyword_bytes, &mut next_group);
     placed.into_iter().collect()
 }
 
@@ -642,6 +642,7 @@ fn fill_unplaced(
     placed: &mut [Option<KeywordPlacement>],
     keyword_text: &str,
     keyword_bytes: &[usize],
+    next_group: &mut usize,
 ) {
     let mut index = 0;
     while index < placed.len() {
@@ -656,13 +657,39 @@ fn fill_unplaced(
         let end = index;
         let previous = placed[..start].iter().rev().find_map(|slot| *slot);
         let next = placed[end..].iter().find_map(|slot| *slot);
-        let chosen = if ends_sentence(keyword_text, keyword_bytes[start]) {
-            next.or(previous)
-        } else {
-            previous.or(next)
-        };
-        if let Some(chosen) = chosen {
-            placed[start..end].fill(Some(chosen));
+        let mut segment_start = start;
+        let mut after_stop = ends_sentence(keyword_text, keyword_bytes[start]);
+        let mut last_group = previous
+            .filter(|_| after_stop && !ends_sentence(keyword_text, keyword_bytes[start - 1]))
+            .map(|placement| placement.group);
+        for (at, &byte) in keyword_bytes
+            .iter()
+            .enumerate()
+            .take(end + 1)
+            .skip(start + 1)
+        {
+            let boundary = ends_sentence(keyword_text, byte);
+            let split = boundary && !after_stop;
+            after_stop = boundary;
+            if at != end && !split {
+                continue;
+            }
+            let chosen = if ends_sentence(keyword_text, keyword_bytes[segment_start]) {
+                next.or(previous)
+            } else {
+                previous.or(next)
+            };
+            let Some(mut placement) = chosen else {
+                break;
+            };
+            let joins_next = at == end && split && next.is_some_and(|p| p.group == placement.group);
+            if last_group == Some(placement.group) || joins_next {
+                placement.group = *next_group;
+                *next_group += 1;
+            }
+            placed[segment_start..at].fill(Some(placement));
+            last_group = Some(placement.group);
+            segment_start = at;
         }
     }
 }
@@ -1073,6 +1100,56 @@ mod b9_tests {
             ];
             let lines = Labels::new(&turns).lines(span(0, 800), &aligned);
             assert_eq!(lines, [first, second], "lines for {keyword_text:?}");
+        }
+    }
+
+    #[test]
+    fn pure_insertion_with_internal_sentence_boundary_keeps_speakers_apart() {
+        let tokenizations = [
+            vec![
+                (span(0, 100), "は".to_owned()),
+                (span(100, 200), "い".to_owned()),
+                (span(600, 700), "で".to_owned()),
+                (span(700, 800), "す".to_owned()),
+            ],
+            vec![
+                (span(0, 200), "はい".to_owned()),
+                (span(600, 800), "です".to_owned()),
+            ],
+        ];
+        for pieces in tokenizations {
+            let timed = Recognition::from_pieces("はいです".to_owned(), &pieces);
+            assert!(!timed.tokens().is_empty());
+            let aligned = align_keyword_recognition("はいHaas。Kamiです", &timed);
+            assert_eq!(aligned.text(), "はいHaas。Kamiです");
+            let boundary = "はいHaas。".len();
+            assert!(
+                aligned
+                    .tokens()
+                    .iter()
+                    .any(|token| token.text_end == boundary)
+            );
+            let allowed: Vec<Span> = timed.tokens().iter().map(|token| token.span).collect();
+            assert!(
+                aligned
+                    .tokens()
+                    .iter()
+                    .all(|token| allowed.contains(&token.span))
+            );
+            let turns = [
+                Turn {
+                    span: span(0, 300),
+                    speaker: 1,
+                },
+                Turn {
+                    span: span(600, 800),
+                    speaker: 2,
+                },
+            ];
+            assert_eq!(
+                Labels::new(&turns).lines(span(0, 800), &aligned),
+                ["[話者1] はいHaas。", "[話者2] Kamiです"]
+            );
         }
     }
 

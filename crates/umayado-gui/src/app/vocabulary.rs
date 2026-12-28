@@ -12,7 +12,7 @@ pub(super) struct VocabularyConflict {
 
 #[derive(Clone, Debug)]
 pub(super) struct VocabularyRowState {
-    id: u64,
+    pub(super) id: u64,
     term_key: Option<String>,
     conflict: Option<VocabularyConflict>,
 }
@@ -57,7 +57,7 @@ fn conflict_error_message(lines: &[Option<String>]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" / ");
-    format!("{CONFLICT_PREFIX}{details}。下書きは保持しています。確認してもう一度お試しください。")
+    format!("{CONFLICT_PREFIX}{details}。下書きは保持しています。")
 }
 
 impl UiState {
@@ -283,13 +283,6 @@ impl UiState {
         self.vocabulary_next_row_id = next_id;
     }
 
-    fn compact_vocabulary_row_ids(&mut self) {
-        for (index, row) in self.vocabulary_rows.iter_mut().enumerate() {
-            row.id = index as u64;
-        }
-        self.vocabulary_next_row_id = self.vocabulary_rows.len() as u64;
-    }
-
     fn pending_validation_error(&self) -> Option<String> {
         let vocabulary = self.sessions.vocabulary();
         for (index, row) in self.vocabulary_rows.iter().enumerate() {
@@ -462,23 +455,26 @@ impl UiState {
         };
         let mut vocabulary = self.sessions.vocabulary().clone();
         let parsed_key = vocabulary_term_key(&term);
-        let replace_index = term_key
-            .as_deref()
-            .and_then(|key| {
-                vocabulary
-                    .terms()
-                    .iter()
-                    .position(|candidate| vocabulary_term_key(candidate) == key)
-            })
-            .or_else(|| {
-                vocabulary
-                    .terms()
-                    .iter()
-                    .position(|candidate| vocabulary_term_key(candidate) == parsed_key)
-            });
-        let replaced = if let Some(index) = replace_index {
-            vocabulary.replace(index, term)
+        let replace_index = term_key.as_deref().and_then(|key| {
+            vocabulary
+                .terms()
+                .iter()
+                .position(|candidate| vocabulary_term_key(candidate) == key)
+        });
+        let replaced = if let Some(replace_index) = replace_index {
+            vocabulary.replace(replace_index, term)
         } else {
+            if let Some(existing) = vocabulary
+                .terms()
+                .iter()
+                .find(|candidate| vocabulary_term_key(candidate) == parsed_key)
+            {
+                self.vocabulary_rows[index].conflict = Some(VocabularyConflict {
+                    current: Some(existing.encode_line()),
+                });
+                self.show_conflict_error();
+                return;
+            }
             vocabulary.add(term)
         };
         if let Err(error) = replaced {
@@ -512,15 +508,18 @@ impl UiState {
         }
     }
 
-    fn remove_vocabulary_row(&mut self, row_id: u64) {
+    pub(super) fn remove_vocabulary_row(&mut self, row_id: u64) {
         let Some(index) = self.row_index(row_id) else {
             return;
         };
+        if self.vocabulary_rows[index].conflict.is_some() {
+            self.show_conflict_error();
+            return;
+        }
         let term_key = self.vocabulary_rows[index].term_key.clone();
         let Some(term_key) = term_key else {
             self.vocabulary_edits.remove(index);
             self.vocabulary_rows.remove(index);
-            self.compact_vocabulary_row_ids();
             self.refresh_vocabulary_error_after_escape();
             return;
         };
@@ -532,7 +531,6 @@ impl UiState {
         else {
             self.vocabulary_edits.remove(index);
             self.vocabulary_rows.remove(index);
-            self.compact_vocabulary_row_ids();
             self.refresh_vocabulary_error_after_escape();
             return;
         };
@@ -541,12 +539,7 @@ impl UiState {
             self.vocabulary_error = Some(error.japanese().to_owned());
             return;
         }
-        if matches!(
-            self.save_vocabulary_attempt(desired, None, Some(row_id), Some(row_id), None),
-            VocabularySaveAttempt::Saved
-        ) {
-            self.compact_vocabulary_row_ids();
-        }
+        let _ = self.save_vocabulary_attempt(desired, None, Some(row_id), Some(row_id), None);
     }
 
     fn reset_vocabulary_row(&mut self, row_id: u64) {
@@ -572,7 +565,6 @@ impl UiState {
         } else {
             self.vocabulary_edits.remove(index);
             self.vocabulary_rows.remove(index);
-            self.compact_vocabulary_row_ids();
         }
         self.refresh_vocabulary_error_after_escape();
     }
@@ -762,9 +754,19 @@ pub(crate) fn vocabulary_settings_el(s: &UiState, resolved: &ResolvedTheme) -> E
                     .child(remove),
             );
         if let Some(conflict) = &row_state.conflict {
-            let note = match &conflict.current {
-                Some(line) => format!("現在の内容: {line}"),
-                None => "現在の内容: 削除または名前が変更されています".to_owned(),
+            let note = match (&conflict.current, &row_state.term_key) {
+                (Some(line), Some(_)) => {
+                    format!("現在の内容: {line}。Enter で上書き、Esc で現在の内容に戻します。")
+                }
+                (Some(line), None) => {
+                    format!(
+                        "登録済み: {line}。別の名前で Enter を押すと登録、Esc で下書きを破棄します。"
+                    )
+                }
+                (None, _) => {
+                    "削除または改名されています。Enter で新規登録、Esc で下書きを破棄します。"
+                        .to_owned()
+                }
             };
             row_column = row_column.child(
                 text(note)
