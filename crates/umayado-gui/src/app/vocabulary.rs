@@ -17,19 +17,82 @@ impl UiState {
             .collect();
     }
 
-    fn save_vocabulary_change(&mut self, vocabulary: Vocabulary, reset_edits: bool) -> bool {
+    fn vocabulary_term_key(term: &Term) -> String {
+        term.written().to_ascii_lowercase()
+    }
+
+    fn reconcile_vocabulary_edits(
+        &mut self,
+        previous: &Vocabulary,
+        old_edits: Vec<TextEdit>,
+        canonical_keys: &[String],
+    ) {
+        let terms = self.sessions.vocabulary().terms();
+        let old_terms = previous.terms();
+        let mut next = Vec::with_capacity(terms.len());
+        for term in terms {
+            let key = Self::vocabulary_term_key(term);
+            let found = old_terms
+                .iter()
+                .position(|old| Self::vocabulary_term_key(old) == key);
+            if let Some(index) = found {
+                let mut edit = old_edits
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| TextEdit::new(term.encode_line()));
+                let canonical = edit.text == old_terms[index].encode_line();
+                if canonical || canonical_keys.iter().any(|changed| changed == &key) {
+                    edit.replace_text(term.encode_line());
+                }
+                next.push(edit);
+            } else {
+                next.push(TextEdit::new(term.encode_line()));
+            }
+        }
+        self.vocabulary_edits = next;
+    }
+
+    fn save_vocabulary_change(
+        &mut self,
+        vocabulary: Vocabulary,
+        canonical_keys: &[String],
+    ) -> bool {
+        let previous = self.sessions.vocabulary().clone();
+        let old_edits = self.vocabulary_edits.clone();
         match self.sessions.save_vocabulary(vocabulary) {
             Ok(()) => {
-                self.vocabulary_error = None;
-                if reset_edits {
-                    self.reset_vocabulary_edits();
-                }
+                self.reconcile_vocabulary_edits(&previous, old_edits, canonical_keys);
                 true
             }
             Err(error) => {
+                self.reconcile_vocabulary_edits(&previous, old_edits, &[]);
                 self.vocabulary_error = Some(format!("用語を保存できませんでした: {error}"));
                 false
             }
+        }
+    }
+
+    fn vocabulary_has_pending_invalid(&self) -> bool {
+        let vocabulary = self.sessions.vocabulary();
+        let row_pending = vocabulary.terms().iter().enumerate().any(|(index, term)| {
+            self.vocabulary_edits
+                .get(index)
+                .is_some_and(|edit| edit.text != term.encode_line())
+        });
+        let add_pending = if self.vocabulary_add_edit.text.is_empty() {
+            false
+        } else {
+            match Term::parse(&self.vocabulary_add_edit.text) {
+                Err(_) => true,
+                Ok(term) => vocabulary.clone().add(term).is_err(),
+            }
+        };
+        row_pending || add_pending
+    }
+
+    fn clear_vocabulary_error_when_resolved(&mut self) {
+        if !self.vocabulary_has_pending_invalid() {
+            self.vocabulary_error = None;
         }
     }
 
@@ -51,11 +114,14 @@ impl UiState {
         let mut vocabulary = self.sessions.vocabulary().clone();
         match vocabulary.replace(index, term) {
             Ok(()) => {
-                if self.save_vocabulary_change(vocabulary, false)
-                    && let Some(edit) = self.vocabulary_edits.get_mut(index)
-                    && let Some(term) = self.sessions.vocabulary().terms().get(index)
-                {
-                    edit.replace_text(term.encode_line());
+                let key = vocabulary
+                    .terms()
+                    .get(index)
+                    .map(Self::vocabulary_term_key)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                if self.save_vocabulary_change(vocabulary, &key) {
+                    self.clear_vocabulary_error_when_resolved();
                 }
             }
             Err(error) => self.vocabulary_error = Some(error.japanese().to_owned()),
@@ -74,8 +140,15 @@ impl UiState {
         let mut vocabulary = self.sessions.vocabulary().clone();
         match vocabulary.add(term) {
             Ok(()) => {
-                if self.save_vocabulary_change(vocabulary, true) {
+                let key = vocabulary
+                    .terms()
+                    .last()
+                    .map(Self::vocabulary_term_key)
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                if self.save_vocabulary_change(vocabulary, &key) {
                     self.vocabulary_add_edit.replace_text("");
+                    self.clear_vocabulary_error_when_resolved();
                 }
             }
             Err(error) => self.vocabulary_error = Some(error.japanese().to_owned()),
@@ -86,7 +159,9 @@ impl UiState {
         let mut vocabulary = self.sessions.vocabulary().clone();
         match vocabulary.remove(index) {
             Ok(_) => {
-                let _ = self.save_vocabulary_change(vocabulary, true);
+                if self.save_vocabulary_change(vocabulary, &[]) {
+                    self.clear_vocabulary_error_when_resolved();
+                }
             }
             Err(error) => self.vocabulary_error = Some(error.japanese().to_owned()),
         }
@@ -296,7 +371,8 @@ pub(crate) fn vocabulary_settings_el(s: &UiState, resolved: &ResolvedTheme) -> E
                         .color(color(t.ink_primary)),
                 )
                 .child(
-                    text("登録した用語は次の認識に反映されます。用語の指定に対応しないモデルでは、要確認の候補として示します。進行中のセッションは作成時の用語のままです。")
+                    text("登録した用語は次の認識に反映されます。用語の指定に対応しないモデルでは、要確認の候補として示します。進行中のセッションは作成時の用語のままです。用語を認識に使うと、行ごとの再生はできますが、単語の追従と話速のチェックが一部または全体で使えなくなります。")
+                        .key("vocabulary-help")
                         .font(TextStyle::new(11.5, 400.0))
                         .color(color(t.ink_secondary))
                         .w_full()

@@ -4259,3 +4259,68 @@ fn vocabulary_is_stored_independently_atomically_and_damage_is_kept() {
     );
     assert_ne!(original, changed.encode_stored());
 }
+
+#[test]
+fn vocabulary_saves_merge_concurrent_changes_and_surface_conflicts() {
+    use umayado_ui_model::vocabulary::Vocabulary;
+
+    let (_temp, first) = open_temp();
+    first.load_vocabulary().expect("load first");
+    let second = Library::open(first.root()).expect("open second handle");
+    second.load_vocabulary().expect("load second");
+    let wifi = Vocabulary::decode("Wi-Fi").expect("wifi");
+    let orb = Vocabulary::decode("光の玉=ヒカリノタマ").expect("orb");
+    first.save_vocabulary(&wifi).expect("save wifi");
+    second.save_vocabulary(&orb).expect("save orb");
+    let merged = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").expect("merged");
+    assert_eq!(first.load_vocabulary().expect("reload").vocabulary, merged);
+    let wifi_read = Vocabulary::decode("Wi-Fi=ワイファイ\n光の玉=ヒカリノタマ").expect("wifi read");
+    first
+        .save_vocabulary(&wifi_read)
+        .expect("edit wifi while preserving orb");
+    assert_eq!(
+        first.load_vocabulary().expect("reload edit").vocabulary,
+        Vocabulary::decode("Wi-Fi=ワイファイ\n光の玉=ヒカリノタマ").expect("edited")
+    );
+
+    let (_temp, library) = open_temp();
+    let seed = Vocabulary::decode("Wi-Fi").expect("seed");
+    library.save_vocabulary(&seed).expect("seed");
+    let left = Library::open(library.root()).expect("left");
+    let right = Library::open(library.root()).expect("right");
+    left.load_vocabulary().expect("left load");
+    right.load_vocabulary().expect("right load");
+    let left_edit = Vocabulary::decode("Wi-Fi=ワイファイ").expect("left edit");
+    let right_edit = Vocabulary::decode("Wi-Fi=ワイファイ2").expect("right edit");
+    left.save_vocabulary(&left_edit).expect("left save");
+    assert!(matches!(
+        right.save_vocabulary(&right_edit),
+        Err(LibraryError::VocabularyConflict)
+    ));
+    assert_eq!(
+        library.load_vocabulary().expect("disk").vocabulary,
+        left_edit
+    );
+}
+
+#[test]
+fn vocabulary_save_after_read_failure_preserves_the_good_file() {
+    use umayado_ui_model::vocabulary::Vocabulary;
+
+    let (temp, library) = open_temp();
+    let good = Vocabulary::decode("既存=キゾン").expect("good");
+    library.save_vocabulary(&good).expect("seed");
+    let path = library.vocabulary_path();
+    let backup = temp.path().join("vocabulary.backup");
+    fs::rename(&path, &backup).expect("move good vocabulary aside");
+    fs::create_dir(&path).expect("block vocabulary read");
+    assert!(library.load_vocabulary().is_err());
+    fs::remove_dir(&path).expect("unblock vocabulary read");
+    fs::rename(&backup, &path).expect("restore good vocabulary");
+    let added = Vocabulary::decode("新規=シンキ").expect("added");
+    library.save_vocabulary(&added).expect("save after failure");
+    assert_eq!(
+        library.load_vocabulary().expect("reload").vocabulary,
+        Vocabulary::decode("既存=キゾン\n新規=シンキ").expect("both")
+    );
+}

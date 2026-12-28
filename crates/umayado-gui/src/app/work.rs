@@ -836,12 +836,14 @@ impl UiState {
         });
         let (id, saved) = match reuse {
             Some(id) => {
+                let vocabulary = self.sessions.vocabulary().clone();
                 let update = self.sessions.update_now(&id, |session| {
                     session.name = name.clone();
                     session.recording = recording.clone();
                     session.output = output_text.clone();
                     session.models = models.clone();
                     session.model_ids = model_ids.clone();
+                    session.vocabulary = vocabulary.clone();
                     session.length = None;
                     session.unseen = false;
                     session.status = SessionStatus::Interrupted {

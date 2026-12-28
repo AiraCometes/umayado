@@ -59,6 +59,7 @@ fn vocabulary_settings_adds_edits_removes_and_clears_errors() {
     let root = temp.path().join("data");
     let mut runtime = open_vocabulary(&root);
     assert!(element(&runtime, "settings-nav-vocabulary").is_some());
+    assert!(element(&runtime, "vocabulary-help").is_some());
     assert!(element(&runtime, "vocabulary-add-input").is_some());
     assert!(element(&runtime, "vocabulary-empty").is_some());
 
@@ -166,4 +167,172 @@ fn vocabulary_input_guards_ime_and_persists_japanese() {
     press_plain(&mut runtime, Key::Enter);
     let edited = Vocabulary::decode("Wi-Fi=ワイファイ,ワイフィ").unwrap();
     assert_eq!(runtime.state.sessions.vocabulary(), &edited);
+}
+
+#[test]
+fn vocabulary_recovers_after_a_transient_startup_read_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = Library::open(&root).unwrap();
+    let good = Vocabulary::decode("既存=キゾン").unwrap();
+    library.save_vocabulary(&good).unwrap();
+    let path = library.vocabulary_path();
+    let backup = temp.path().join("vocabulary.backup");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut runtime = open_vocabulary(&root);
+    assert!(runtime.state.sessions.vocabulary().is_empty());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+
+    click(&mut runtime, "vocabulary-add-input");
+    runtime.update(|state, _| {
+        state.vocabulary_add_edit.replace_text("新規=シンキ");
+    });
+    click(&mut runtime, "vocabulary-add-button");
+    let expected = Vocabulary::decode("既存=キゾン\n新規=シンキ").unwrap();
+    assert_eq!(runtime.state.sessions.vocabulary(), &expected);
+    assert_eq!(
+        Library::open(&root)
+            .unwrap()
+            .load_vocabulary()
+            .unwrap()
+            .vocabulary,
+        expected
+    );
+    assert!(element(&runtime, "vocabulary-term-0").is_some());
+    assert!(element(&runtime, "vocabulary-term-1").is_some());
+}
+
+#[test]
+fn vocabulary_concurrent_sessions_merge_and_conflicts_keep_pending_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let mut a = open_vocabulary(&root);
+    let mut b = open_vocabulary(&root);
+    click(&mut a, "vocabulary-add-input");
+    a.update(|state, _| {
+        state.vocabulary_add_edit.replace_text("A=エー");
+    });
+    click(&mut a, "vocabulary-add-button");
+    click(&mut b, "vocabulary-add-input");
+    b.update(|state, _| {
+        state.vocabulary_add_edit.replace_text("B=ビー");
+    });
+    click(&mut b, "vocabulary-add-button");
+    let both = Vocabulary::decode("A=エー\nB=ビー").unwrap();
+    assert_eq!(b.state.sessions.vocabulary(), &both);
+    assert_eq!(
+        Library::open(&root)
+            .unwrap()
+            .load_vocabulary()
+            .unwrap()
+            .vocabulary,
+        both
+    );
+    click(&mut a, "vocabulary-add-input");
+    a.update(|state, _| {
+        state.vocabulary_add_edit.replace_text("C=シー");
+    });
+    click(&mut a, "vocabulary-add-button");
+    let all = Vocabulary::decode("A=エー\nB=ビー\nC=シー").unwrap();
+    assert_eq!(a.state.sessions.vocabulary(), &all);
+    assert_eq!(
+        Library::open(&root)
+            .unwrap()
+            .load_vocabulary()
+            .unwrap()
+            .vocabulary,
+        all
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = Library::open(&root).unwrap();
+    library
+        .save_vocabulary(&Vocabulary::decode("用語").unwrap())
+        .unwrap();
+    let mut a = open_vocabulary(&root);
+    let mut b = open_vocabulary(&root);
+    click(&mut a, "vocabulary-term-0");
+    a.update(|state, _| {
+        state.vocabulary_edits[0].replace_text("用語=ヨウゴ");
+    });
+    press_plain(&mut a, Key::Enter);
+    let edited_a = Vocabulary::decode("用語=ヨウゴ").unwrap();
+    assert_eq!(a.state.sessions.vocabulary(), &edited_a);
+
+    click(&mut b, "vocabulary-term-0");
+    b.update(|state, _| {
+        state.vocabulary_edits[0].replace_text("用語=ヨウゴ2");
+    });
+    press_plain(&mut b, Key::Enter);
+    assert!(element(&b, "vocabulary-error").is_some());
+    assert_eq!(b.state.sessions.vocabulary(), &edited_a);
+    assert_eq!(b.state.vocabulary_edits[0].text, "用語=ヨウゴ2");
+    assert_eq!(
+        Library::open(&root)
+            .unwrap()
+            .load_vocabulary()
+            .unwrap()
+            .vocabulary,
+        edited_a
+    );
+    press_plain(&mut b, Key::Enter);
+    let edited_b = Vocabulary::decode("用語=ヨウゴ2").unwrap();
+    assert_eq!(b.state.sessions.vocabulary(), &edited_b);
+    assert_eq!(b.state.vocabulary_edits[0].text, "用語=ヨウゴ2");
+    assert!(element(&b, "vocabulary-error").is_none());
+    assert_eq!(
+        Library::open(&root)
+            .unwrap()
+            .load_vocabulary()
+            .unwrap()
+            .vocabulary,
+        edited_b
+    );
+}
+
+#[test]
+fn vocabulary_add_and_remove_preserve_invalid_pending_edits_and_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let mut runtime = open_vocabulary(&root);
+    for text in ["A", "B"] {
+        click(&mut runtime, "vocabulary-add-input");
+        runtime.update(|state, _| {
+            state.vocabulary_add_edit.replace_text(text);
+        });
+        click(&mut runtime, "vocabulary-add-button");
+    }
+    click(&mut runtime, "vocabulary-term-0");
+    runtime.update(|state, _| {
+        state.vocabulary_edits[0].replace_text("A=");
+    });
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "vocabulary-error").is_some());
+
+    click(&mut runtime, "vocabulary-add-input");
+    runtime.update(|state, _| {
+        state.vocabulary_add_edit.replace_text("C");
+    });
+    click(&mut runtime, "vocabulary-add-button");
+    assert_eq!(
+        runtime.state.sessions.vocabulary(),
+        &Vocabulary::decode("A\nB\nC").unwrap()
+    );
+    assert_eq!(runtime.state.vocabulary_edits[0].text, "A=");
+    assert!(runtime.state.vocabulary_error.is_some());
+    assert!(element(&runtime, "vocabulary-error").is_some());
+
+    click(&mut runtime, "vocabulary-remove-1");
+    assert_eq!(
+        runtime.state.sessions.vocabulary(),
+        &Vocabulary::decode("A\nC").unwrap()
+    );
+    assert_eq!(runtime.state.vocabulary_edits.len(), 2);
+    assert_eq!(runtime.state.vocabulary_edits[0].text, "A=");
+    assert_eq!(runtime.state.vocabulary_edits[1].text, "C");
+    assert!(runtime.state.vocabulary_error.is_some());
+    assert!(element(&runtime, "vocabulary-error").is_some());
 }

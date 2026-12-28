@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use umayado_core::SamplePos;
 use umayado_sessions::{
     ExportOutcome, ExportPolicy, Library, LibraryError, Listing, LoadedEdits, LoadedReview,
-    QueueRead, StoredSession, VocabularyStatus, default_data_root,
+    QueueRead, StoredSession, VocabularySave, VocabularyStatus, default_data_root,
 };
 use umayado_ui_model::edit::EditHistory;
 use umayado_ui_model::projection::RowKey;
@@ -237,6 +237,7 @@ pub(crate) struct SessionStore {
     open_error: Option<String>,
     open_error_hidden: bool,
     vocabulary: Vocabulary,
+    vocabulary_baseline: Option<Vocabulary>,
     vocabulary_notice: Option<String>,
     save_error: Arc<Mutex<Option<String>>>,
     saver: Option<Saver>,
@@ -284,22 +285,26 @@ impl SessionStore {
             Some(QueueRead::Unreadable) => (Vec::new(), true),
             Some(QueueRead::Missing) | None => (Vec::new(), false),
         };
-        let (vocabulary, vocabulary_notice) = match library.as_ref().map(Library::load_vocabulary) {
-            Some(Ok(loaded)) => {
-                let notice = match loaded.status {
-                    VocabularyStatus::Clean => None,
-                    VocabularyStatus::Unreadable(reason) => {
-                        Some(format!("用語ファイルを読み取れませんでした: {reason}"))
+        let (vocabulary, vocabulary_baseline, vocabulary_notice) =
+            match library.as_ref().map(Library::load_vocabulary) {
+                Some(Ok(loaded)) => match loaded.status {
+                    VocabularyStatus::Clean => {
+                        let baseline = loaded.vocabulary.clone();
+                        (loaded.vocabulary, Some(baseline), None)
                     }
-                };
-                (loaded.vocabulary, notice)
-            }
-            Some(Err(error)) => (
-                Vocabulary::new(),
-                Some(format!("用語を読み込めませんでした: {}", error.japanese())),
-            ),
-            None => (Vocabulary::new(), None),
-        };
+                    VocabularyStatus::Unreadable(reason) => (
+                        Vocabulary::new(),
+                        None,
+                        Some(format!("用語ファイルを読み取れませんでした: {reason}")),
+                    ),
+                },
+                Some(Err(error)) => (
+                    Vocabulary::new(),
+                    None,
+                    Some(format!("用語を読み込めませんでした: {}", error.japanese())),
+                ),
+                None => (Vocabulary::new(), None, None),
+            };
         let save_error = Arc::new(Mutex::new(None));
         let saver = library
             .as_ref()
@@ -319,6 +324,7 @@ impl SessionStore {
             open_error,
             open_error_hidden: false,
             vocabulary,
+            vocabulary_baseline,
             vocabulary_notice,
             save_error,
             saver,
@@ -772,12 +778,22 @@ impl SessionStore {
         let Some(library) = &self.library else {
             return Err("用語の保存先を開けません。".to_owned());
         };
-        library
-            .save_vocabulary(&vocabulary)
-            .map_err(|error| error.japanese())?;
-        self.vocabulary = vocabulary;
-        self.vocabulary_notice = None;
-        Ok(())
+        match library.save_vocabulary_checked(self.vocabulary_baseline.as_ref(), &vocabulary) {
+            Ok(VocabularySave::Written { vocabulary }) => {
+                self.vocabulary_baseline = Some(vocabulary.clone());
+                self.vocabulary = vocabulary;
+                self.vocabulary_notice = None;
+                Ok(())
+            }
+            Ok(VocabularySave::Conflict { current }) => {
+                self.vocabulary_baseline = Some(current.clone());
+                self.vocabulary = current;
+                self.vocabulary_notice = None;
+                Err("用語が別の画面で変更されています。最新の内容を読み込んだので、確認してもう一度お試しください。"
+                    .to_owned())
+            }
+            Err(error) => Err(error.japanese()),
+        }
     }
 
     fn set_save_error(&self, error: String) {
