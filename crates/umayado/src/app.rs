@@ -1330,7 +1330,7 @@ mod state_tests {
         compute_key(
             input,
             &pinned,
-            &Vocabulary::new(),
+            &models.vocabulary,
             output,
             dll,
             worker_exe,
@@ -1381,6 +1381,80 @@ mod state_tests {
         assert_ne!(
             with_one,
             compute_key(&input, &pinned, &lower, &output, &dll, &exe, 4).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_worker_job_with_terms_settles_only_the_journal_made_with_them() {
+        use std::num::NonZeroU32;
+
+        use umayado_ui_model::protocol::{
+            HostCommand, JobSpec, ModelChoice, ModelSelection, WorkerEvent, decode_frame,
+            encode_frame,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (input, output, dll, mut models) = prepare_job(dir.path());
+        let (place, kept) = kept_place(dir.path()).unwrap();
+        models.vocabulary = Vocabulary::decode("Wi-Fi=ワイファイ").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let key = job_key(&input, &models, &output, &dll, &exe);
+        let mut journal = Journal::open(kept, key).unwrap();
+        journal
+            .end(Ending {
+                count: 0,
+                length: SamplePos::ZERO,
+                max_window_samples: 0,
+                damage: None,
+            })
+            .unwrap();
+        drop(journal);
+        fs::write(&output, "").unwrap();
+        let model = dir.path().join("model.gguf");
+        let run = |vocabulary: Vocabulary| -> Vec<WorkerEvent> {
+            let spec = JobSpec {
+                input: JobPath::try_from(input.clone()).unwrap(),
+                output: JobPath::try_from(output.clone()).unwrap(),
+                models: ModelSelection {
+                    asr: ModelChoice::File(JobPath::try_from(model.clone()).unwrap()),
+                    vad: ModelChoice::File(JobPath::try_from(model.clone()).unwrap()),
+                    diarization: None,
+                },
+                threads: NonZeroU32::new(u32::try_from(Engine::worker_threads()).unwrap()).unwrap(),
+                journal: place.clone(),
+                vocabulary,
+            };
+            let commands = encode_frame(&HostCommand::Start(Box::new(spec))).unwrap();
+            let events_path = dir.path().join("events");
+            crate::worker::serve(
+                io::Cursor::new(commands),
+                fs::File::create(&events_path).unwrap(),
+                &dll,
+            )
+            .unwrap();
+            let bytes = fs::read(&events_path).unwrap();
+            let mut rest = bytes.as_slice();
+            let mut events = Vec::new();
+            while !rest.is_empty() {
+                let (event, used) = decode_frame::<WorkerEvent>(rest).unwrap();
+                events.push(event);
+                rest = &rest[used..];
+            }
+            events
+        };
+        let same = run(Vocabulary::decode("Wi-Fi=ワイファイ").unwrap());
+        assert!(
+            matches!(same.last(), Some(WorkerEvent::Finished(_))),
+            "{same:?}"
+        );
+        let other = run(Vocabulary::new());
+        assert!(
+            matches!(
+                other.last(),
+                Some(WorkerEvent::Refused(reason))
+                    if reason == "続きから再開できません。アプリ、録音、モデルのどれかが変わっています。"
+            ),
+            "{other:?}"
         );
     }
 
