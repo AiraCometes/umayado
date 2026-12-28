@@ -495,8 +495,11 @@ fn align_keyword_recognition(keyword_text: &str, timed: &Recognition) -> Recogni
     }
     let mapping = ascii_lcs_mapping(&timed_chars, &keyword_chars);
     let timed_owner = timed_char_owners(timed.text(), &timed_spans, timed_chars.len());
+    let keyword_bytes = keyword_char_bytes(keyword_text);
     let Some(placed) = place_keyword_chars(
+        keyword_text,
         &keyword_chars,
+        &keyword_bytes,
         &mapping,
         &timed_owner,
         timed_chars.len(),
@@ -504,7 +507,6 @@ fn align_keyword_recognition(keyword_text: &str, timed: &Recognition) -> Recogni
     ) else {
         return untimed();
     };
-    let keyword_bytes = keyword_char_bytes(keyword_text);
     let mut tokens = Vec::new();
     let mut index = 0;
     while index < placed.len() {
@@ -528,7 +530,9 @@ struct KeywordPlacement {
 }
 
 fn place_keyword_chars(
+    keyword_text: &str,
     keyword_chars: &[char],
+    keyword_bytes: &[usize],
     mapping: &[Option<usize>],
     timed_owner: &[Option<usize>],
     timed_len: usize,
@@ -559,7 +563,7 @@ fn place_keyword_chars(
             continue;
         }
         if is_inserted_punctuation(keyword_chars[index]) {
-            if index > 0 {
+            if index > 0 && !ends_sentence(keyword_text, keyword_bytes[index]) {
                 placed[index] = placed[index - 1];
             }
             index += 1;
@@ -592,7 +596,7 @@ fn place_keyword_chars(
             }
         }
     }
-    fill_unplaced(&mut placed);
+    fill_unplaced(&mut placed, keyword_text, keyword_bytes);
     placed.into_iter().collect()
 }
 
@@ -632,23 +636,47 @@ fn is_inserted_punctuation(c: char) -> bool {
         )
 }
 
-fn fill_unplaced(placed: &mut [Option<KeywordPlacement>]) {
-    let mut previous = None;
-    for slot in placed.iter_mut() {
-        if slot.is_some() {
-            previous = *slot;
+fn fill_unplaced(
+    placed: &mut [Option<KeywordPlacement>],
+    keyword_text: &str,
+    keyword_bytes: &[usize],
+) {
+    let mut index = 0;
+    while index < placed.len() {
+        if placed[index].is_some() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < placed.len() && placed[index].is_none() {
+            index += 1;
+        }
+        let end = index;
+        let previous = placed[..start].iter().rev().find_map(|slot| *slot);
+        let next = placed[end..].iter().find_map(|slot| *slot);
+        let chosen = if ends_sentence(keyword_text, keyword_bytes[start]) {
+            next.or(previous)
         } else {
-            *slot = previous;
+            previous.or(next)
+        };
+        if let Some(chosen) = chosen {
+            placed[start..end].fill(Some(chosen));
         }
     }
-    let mut next = None;
-    for slot in placed.iter_mut().rev() {
-        if slot.is_some() {
-            next = *slot;
-        } else if next.is_some() {
-            *slot = next;
-        }
-    }
+}
+
+/// Whether `umayado_core`'s sentence splitter sees a boundary at `at`.
+fn ends_sentence(text: &str, at: usize) -> bool {
+    let stop = |c: char| matches!(c, '。' | '！' | '？' | '!' | '?');
+    let closing =
+        |c: char| matches!(c, '」' | '』' | '）' | ')' | '】' | '》' | '〉') || c.is_whitespace();
+    let (before, after) = text.split_at(at);
+    before.trim_end_matches(closing).ends_with(stop)
+        && after
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|next| !stop(next) && !closing(next))
 }
 
 fn timed_tokens(timed: &Recognition) -> Vec<(std::ops::Range<usize>, Span)> {
@@ -746,6 +774,7 @@ mod tests {
 #[cfg(test)]
 mod b9_tests {
     use super::*;
+    use crate::core::speakers::Labels;
 
     fn span(start: u64, end: u64) -> Span {
         Span::new(SamplePos::new(start), SamplePos::new(end)).expect("span")
@@ -866,6 +895,197 @@ mod b9_tests {
             .find(|token| aligned.text()[..token.text_end].ends_with("Haas"))
             .expect("changed token");
         assert_eq!(changed.span, span(100, 260));
+    }
+
+    #[test]
+    fn pure_insertion_after_sentence_boundary_keeps_next_speaker_line() {
+        let pieces = vec![
+            (span(0, 100), "は".to_owned()),
+            (span(100, 200), "い".to_owned()),
+            (span(200, 300), "。".to_owned()),
+            (span(600, 700), "で".to_owned()),
+            (span(700, 800), "す".to_owned()),
+        ];
+        let timed = Recognition::from_pieces("はい。です".to_owned(), &pieces);
+        let aligned = align_keyword_recognition("はい。Haasです", &timed);
+        assert_eq!(aligned.text(), "はい。Haasです");
+        assert!(
+            aligned
+                .tokens()
+                .iter()
+                .any(|token| token.text_end == "はい。".len())
+        );
+        let allowed: Vec<Span> = timed.tokens().iter().map(|token| token.span).collect();
+        assert!(
+            aligned
+                .tokens()
+                .iter()
+                .all(|token| allowed.contains(&token.span))
+        );
+        let turns = [
+            Turn {
+                span: span(0, 300),
+                speaker: 1,
+            },
+            Turn {
+                span: span(600, 800),
+                speaker: 2,
+            },
+        ];
+        assert_eq!(
+            Labels::new(&turns).lines(span(0, 800), &aligned),
+            ["[話者1] はい。", "[話者2] Haasです"]
+        );
+    }
+
+    #[test]
+    fn pure_insertion_after_core_sentence_boundaries_joins_next_token() {
+        let cases = [
+            "。",
+            "！",
+            "？",
+            "!",
+            "?",
+            "。」",
+            "』！",
+            "）？",
+            "】!",
+            "。 ",
+            "。」 ",
+            "。\u{3000}",
+            "。 」",
+        ];
+        for suffix in cases {
+            let timed_text = format!("はい{suffix}です");
+            let keyword_text = format!("はい{suffix}Haasです");
+            let pieces = vec![
+                (span(0, 100), "は".to_owned()),
+                (span(100, 200), "い".to_owned()),
+                (span(200, 300), suffix.to_owned()),
+                (span(600, 700), "で".to_owned()),
+                (span(700, 800), "す".to_owned()),
+            ];
+            let timed = Recognition::from_pieces(timed_text, &pieces);
+            assert!(!timed.tokens().is_empty(), "timed tokens for {suffix:?}");
+            let aligned = align_keyword_recognition(&keyword_text, &timed);
+            assert_eq!(aligned.text(), keyword_text);
+            let haas_start = keyword_text.find("Haas").expect("Haas");
+            let boundary_end = keyword_text[..haas_start].trim_end().len();
+            assert!(
+                aligned
+                    .tokens()
+                    .iter()
+                    .any(|token| token.text_end == boundary_end),
+                "missing boundary token for {suffix:?}: {:?}",
+                aligned.tokens()
+            );
+            let allowed: Vec<Span> = timed.tokens().iter().map(|token| token.span).collect();
+            assert!(
+                aligned
+                    .tokens()
+                    .iter()
+                    .all(|token| allowed.contains(&token.span)),
+                "invented span for {suffix:?}: {:?}",
+                aligned.tokens()
+            );
+            let turns = [
+                Turn {
+                    span: span(0, 300),
+                    speaker: 1,
+                },
+                Turn {
+                    span: span(600, 800),
+                    speaker: 2,
+                },
+            ];
+            let lines = Labels::new(&turns).lines(span(0, 800), &aligned);
+            assert_eq!(
+                lines,
+                [
+                    format!("[話者1] はい{}", suffix.trim_end()),
+                    "[話者2] Haasです".to_owned()
+                ],
+                "lines for {suffix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inserted_space_and_quotes_after_boundary_keep_sentence_boundary() {
+        let cases = [
+            (
+                "はい。です",
+                "はい。 Haasです",
+                "[話者1] はい。",
+                "[話者2] Haasです",
+            ),
+            (
+                "はい。です",
+                "はい。「Haasです",
+                "[話者1] はい。",
+                "[話者2] 「Haasです",
+            ),
+            (
+                "「はい。」です",
+                "「はい。」 Haasです",
+                "[話者1] 「はい。」",
+                "[話者2] Haasです",
+            ),
+            (
+                "はい。です",
+                "はい。」 Haasです",
+                "[話者1] はい。」",
+                "[話者2] Haasです",
+            ),
+            (
+                "はい。です",
+                "はい。「Haas」です",
+                "[話者1] はい。",
+                "[話者2] 「Haas」です",
+            ),
+        ];
+        for (timed_text, keyword_text, first, second) in cases {
+            let pieces = if timed_text.starts_with('「') {
+                vec![
+                    (span(0, 100), "「は".to_owned()),
+                    (span(100, 200), "い".to_owned()),
+                    (span(200, 300), "。」".to_owned()),
+                    (span(600, 700), "で".to_owned()),
+                    (span(700, 800), "す".to_owned()),
+                ]
+            } else {
+                vec![
+                    (span(0, 100), "は".to_owned()),
+                    (span(100, 200), "い".to_owned()),
+                    (span(200, 300), "。".to_owned()),
+                    (span(600, 700), "で".to_owned()),
+                    (span(700, 800), "す".to_owned()),
+                ]
+            };
+            let timed = Recognition::from_pieces(timed_text.to_owned(), &pieces);
+            let aligned = align_keyword_recognition(keyword_text, &timed);
+            let allowed: Vec<Span> = timed.tokens().iter().map(|token| token.span).collect();
+            assert!(
+                aligned
+                    .tokens()
+                    .iter()
+                    .all(|token| allowed.contains(&token.span)),
+                "invented span for {keyword_text:?}: {:?}",
+                aligned.tokens()
+            );
+            let turns = [
+                Turn {
+                    span: span(0, 300),
+                    speaker: 1,
+                },
+                Turn {
+                    span: span(600, 800),
+                    speaker: 2,
+                },
+            ];
+            let lines = Labels::new(&turns).lines(span(0, 800), &aligned);
+            assert_eq!(lines, [first, second], "lines for {keyword_text:?}");
+        }
     }
 
     #[test]
