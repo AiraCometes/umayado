@@ -1916,10 +1916,15 @@ fn identity_mixes_only_nonempty_canonical_vocabulary() {
     let with_reordered =
         crate::resume::identity_with_vocabulary(&output, files, 1, Some(&reordered)).unwrap();
     assert_ne!(with_one, plain);
-    assert_eq!(with_one, with_reordered);
+    assert_ne!(with_one, with_reordered);
     let changed = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").unwrap();
     assert_ne!(
         with_one,
         crate::resume::identity_with_vocabulary(&output, files, 1, Some(&changed)).unwrap()
+    );
+    let lower = Vocabulary::decode("wi-fi\n光の玉=ヒカリノタマ,ヒカリ").unwrap();
+    assert_ne!(
+        with_one,
+        crate::resume::identity_with_vocabulary(&output, files, 1, Some(&lower)).unwrap()
     );
 }

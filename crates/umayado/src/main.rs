@@ -351,7 +351,8 @@ fn run(job: Job) -> ExitCode {
 fn load_vocabulary(path: &Path) -> Result<Vocabulary, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("用語ファイルを読めません ({}): {error}", path.display()))?;
-    Vocabulary::decode(&text).map_err(|error| {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    Vocabulary::decode(text).map_err(|error| {
         format!(
             "用語ファイルが正しくありません ({}): {error}",
             path.display()
@@ -428,5 +429,26 @@ fn clock(seconds: f64) -> String {
         format!("{hours}:{minutes:02}:{secs:02}")
     } else {
         format!("{minutes}:{secs:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_vocabulary_strips_bom_only_at_file_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.txt");
+        let bom = dir.path().join("bom.txt");
+        let middle = dir.path().join("middle.txt");
+        std::fs::write(&plain, "Wi-Fi\n光の玉=ヒカリ").unwrap();
+        std::fs::write(&bom, "\u{feff}Wi-Fi\n光の玉=ヒカリ").unwrap();
+        std::fs::write(&middle, "Wi-Fi\n\u{feff}光の玉=ヒカリ").unwrap();
+        let expected = load_vocabulary(&plain).unwrap();
+        assert_eq!(load_vocabulary(&bom).unwrap(), expected);
+        let kept = load_vocabulary(&middle).unwrap();
+        assert_eq!(kept.terms()[1].written(), "\u{feff}光の玉");
+        assert_ne!(kept, expected);
     }
 }

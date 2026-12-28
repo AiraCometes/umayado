@@ -1370,11 +1370,16 @@ mod state_tests {
         let with_reordered =
             compute_key(&input, &pinned, &reordered, &output, &dll, &exe, 4).unwrap();
         assert_ne!(empty, with_one);
-        assert_eq!(with_one, with_reordered);
+        assert_ne!(with_one, with_reordered);
         let changed = Vocabulary::decode("Wi-Fi").unwrap();
         assert_ne!(
             with_one,
             compute_key(&input, &pinned, &changed, &output, &dll, &exe, 4).unwrap()
+        );
+        let lower = Vocabulary::decode("wi-fi\n光の玉=ヒカリノタマ,ヒカリ").unwrap();
+        assert_ne!(
+            with_one,
+            compute_key(&input, &pinned, &lower, &output, &dll, &exe, 4).unwrap()
         );
     }
 

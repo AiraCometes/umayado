@@ -307,30 +307,12 @@ impl Vocabulary {
             .join("\n")
     }
 
-    /// The canonical bytes mixed into a resume identity. Terms and readings
-    /// are sorted so that only the vocabulary's meaning changes the key, not
-    /// the order the user happened to enter them.
+    /// The exact text sent as the engine's `keywords` option. Mixed into a
+    /// resume identity so any change to what the engine receives changes the
+    /// key.
     #[must_use]
     pub fn canonical_key(&self) -> String {
-        let mut lines: Vec<String> = self
-            .terms
-            .iter()
-            .map(|term| {
-                let mut readings: Vec<String> = term
-                    .readings()
-                    .iter()
-                    .map(|reading| ascii_lower(reading))
-                    .collect();
-                readings.sort();
-                if readings.is_empty() {
-                    ascii_lower(term.written())
-                } else {
-                    format!("{}={}", ascii_lower(term.written()), readings.join(","))
-                }
-            })
-            .collect();
-        lines.sort();
-        lines.join("\n")
+        self.encode()
     }
 
     #[must_use]
@@ -813,6 +795,19 @@ mod tests {
         assert_eq!(twice, VocabularyError::DuplicateReading);
         let same = Term::parse("X=x").expect_err("same reading");
         assert_eq!(same, VocabularyError::Ambiguous);
+    }
+
+    #[test]
+    fn canonical_key_keeps_exact_engine_encoding() {
+        let upper = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ,ヒカリ").expect("vocab");
+        let lower = Vocabulary::decode("wi-fi\n光の玉=ヒカリノタマ,ヒカリ").expect("vocab");
+        let reordered = Vocabulary::decode("光の玉=ヒカリ,ヒカリノタマ\nWi-Fi").expect("vocab");
+        let lower_reading = Vocabulary::decode("Wi-Fi\n光の玉=ひかりのたま,ヒカリ").expect("vocab");
+        assert_eq!(upper.canonical_key(), upper.encode());
+        assert_ne!(upper.canonical_key(), lower.canonical_key());
+        assert_ne!(upper.canonical_key(), reordered.canonical_key());
+        assert_ne!(upper.canonical_key(), lower_reading.canonical_key());
+        assert_eq!(Vocabulary::new().canonical_key(), "");
     }
 
     #[test]
