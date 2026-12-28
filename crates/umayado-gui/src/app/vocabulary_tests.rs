@@ -81,6 +81,99 @@ fn click_row_remove(runtime: &mut Runtime<UiState>, index: usize) {
     click(runtime, &key);
 }
 
+pub(super) fn vocabulary_lines(vocabulary: &Vocabulary) -> Vec<String> {
+    vocabulary
+        .terms()
+        .iter()
+        .map(|term| term.encode_line())
+        .collect()
+}
+
+#[test]
+fn vocabulary_save_failure_keeps_add_draft_and_retries_after_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = Library::open(&root).unwrap();
+    library
+        .save_vocabulary(&Vocabulary::decode("既存=キゾン").unwrap())
+        .unwrap();
+    let path = library.vocabulary_path();
+    let before = std::fs::read(&path).unwrap();
+    std::fs::create_dir(root.join("vocabulary.tmp")).unwrap();
+    let mut runtime = open_vocabulary(&root);
+    click(&mut runtime, "vocabulary-add-input");
+    runtime.update(|state, _| {
+        state.vocabulary_add_edit.replace_text("追加=ツイカ");
+    });
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "vocabulary-error").is_some());
+    assert!(
+        runtime
+            .state
+            .vocabulary_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("用語を保存できませんでした"))
+    );
+    assert_eq!(runtime.state.vocabulary_add_edit.text, "追加=ツイカ");
+    assert_eq!(
+        vocabulary_lines(runtime.state.sessions.vocabulary()),
+        ["既存=キゾン"]
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_dir(root.join("vocabulary.tmp")).unwrap();
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "vocabulary-error").is_none());
+    assert_eq!(runtime.state.vocabulary_add_edit.text, "");
+    assert_eq!(
+        vocabulary_lines(runtime.state.sessions.vocabulary()),
+        ["既存=キゾン", "追加=ツイカ"]
+    );
+    let reopened = Library::open(&root).unwrap();
+    assert_eq!(
+        vocabulary_lines(&reopened.load_vocabulary().unwrap().vocabulary),
+        ["既存=キゾン", "追加=ツイカ"]
+    );
+}
+
+#[test]
+fn vocabulary_save_failure_keeps_edited_row_and_retries_after_recovery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = Library::open(&root).unwrap();
+    library
+        .save_vocabulary(&Vocabulary::decode("用語=ヨウゴ").unwrap())
+        .unwrap();
+    let path = library.vocabulary_path();
+    let before = std::fs::read(&path).unwrap();
+    std::fs::create_dir(root.join("vocabulary.tmp")).unwrap();
+    let mut runtime = open_vocabulary(&root);
+    click_row_term(&mut runtime, 0);
+    runtime.update(|state, _| {
+        state.vocabulary_edits[0].replace_text("用語=ヨウゴ2");
+    });
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "vocabulary-error").is_some());
+    assert_eq!(runtime.state.vocabulary_edits[0].text, "用語=ヨウゴ2");
+    assert_eq!(
+        vocabulary_lines(runtime.state.sessions.vocabulary()),
+        ["用語=ヨウゴ"]
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_dir(root.join("vocabulary.tmp")).unwrap();
+    press_plain(&mut runtime, Key::Enter);
+    assert!(element(&runtime, "vocabulary-error").is_none());
+    assert_eq!(runtime.state.vocabulary_edits[0].text, "用語=ヨウゴ2");
+    assert_eq!(
+        vocabulary_lines(runtime.state.sessions.vocabulary()),
+        ["用語=ヨウゴ2"]
+    );
+    let reopened = Library::open(&root).unwrap();
+    assert_eq!(
+        vocabulary_lines(&reopened.load_vocabulary().unwrap().vocabulary),
+        ["用語=ヨウゴ2"]
+    );
+}
+
 #[test]
 fn vocabulary_settings_adds_edits_removes_and_clears_errors() {
     let temp = tempfile::tempdir().unwrap();

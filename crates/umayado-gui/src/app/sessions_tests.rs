@@ -18,6 +18,7 @@ use umayado_ui_model::session::{LabelId, Session, SessionId, SessionStatus};
 use umayado_ui_model::settings::Limit;
 use umayado_ui_model::shelf::{EmptyList, SessionState};
 
+use super::vocabulary_tests::vocabulary_lines;
 use super::*;
 
 struct ScriptedState {
@@ -1451,6 +1452,15 @@ fn texts(state: &UiState) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn edited_texts(state: &UiState) -> Vec<String> {
+    state
+        .edited
+        .rows()
+        .iter()
+        .map(|row| row.text.clone())
+        .collect()
+}
+
 fn finish_worker(state: &mut UiState, event: WorkerEvent) {
     state.worker_event(JobId(1), event);
     state.worker_exited(JobId(1), Some(0));
@@ -1515,6 +1525,110 @@ fn a_replayed_resume_does_not_show_rows_twice() {
     assert_eq!(texts(&state), ["前", "後"]);
     assert_eq!(state.transcript().rows().len(), 2);
     assert_eq!(state.selected, Some(rid(RowKey { region: 0, line: 0 })));
+}
+
+fn edit_first_row(state: &mut UiState) {
+    let first = rid(RowKey { region: 0, line: 0 });
+    state.start_row_edit(first, &mut Tx::default());
+    state
+        .row_edit_text_mut(first)
+        .expect("row edit")
+        .replace_text("手で直した。ワイファイ");
+    state.commit_row_edit_no_tx();
+}
+
+fn resume_and_replay_two_rows(state: &mut UiState, id: &SessionId) -> JobId {
+    state.resume_view();
+    let job = job_of_session(state, id).expect("resume job");
+    state.worker_event(
+        job,
+        WorkerEvent::Progress(Progress {
+            decoded: SamplePos::new(32_000),
+            total: Some(SamplePos::new(64_000)),
+            replayed: true,
+        }),
+    );
+    state.worker_event(job, region_heard(0, 16_000, "前"));
+    state.worker_event(job, region_heard(16_000, 32_000, "後"));
+    job
+}
+
+#[test]
+fn hand_edit_while_paused_survives_resume_replay_and_new_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (id, _, _) = store_interrupted_with_two_rows(temp.path(), &root);
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    assert_eq!(texts(&state), ["前", "後"]);
+    edit_first_row(&mut state);
+    assert_eq!(edited_texts(&state), ["手で直した。ワイファイ", "後"]);
+    let job = resume_and_replay_two_rows(&mut state, &id);
+    assert_eq!(edited_texts(&state), ["手で直した。ワイファイ", "後"]);
+    state.worker_event(job, progress(32_000, Some(64_000)));
+    assert_eq!(edited_texts(&state), ["手で直した。ワイファイ", "後"]);
+    state.worker_event(job, region_heard(32_000, 48_000, "新規"));
+    assert_eq!(
+        edited_texts(&state),
+        ["手で直した。ワイファイ", "後", "新規"]
+    );
+    state.worker_event(job, WorkerEvent::Paused);
+    state.worker_exited(job, Some(0));
+    assert_eq!(
+        edited_texts(&state),
+        ["手で直した。ワイファイ", "後", "新規"]
+    );
+}
+
+#[test]
+fn a_background_job_exports_hand_edited_and_later_rows_to_txt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let (id, _, library) = store_interrupted_with_two_rows(temp.path(), &root);
+    library
+        .update(&id, |session| {
+            session.vocabulary = Vocabulary::decode("Wi-Fi=ワイファイ").unwrap();
+        })
+        .unwrap();
+    let other_audio = write_audio(temp.path(), "別会議.wav");
+    let other_dir = temp.path().join("other");
+    fs::create_dir(&other_dir).unwrap();
+    let other = library
+        .create(stored_session(
+            SessionStatus::Done {
+                lines: 1,
+                length: SamplePos::new(16_000),
+                skipped: None,
+            },
+            &other_audio,
+            &other_dir,
+            1_700_000_001_000,
+        ))
+        .unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "別の行");
+    fixture.write(&library.journal_path(&other));
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    edit_first_row(&mut state);
+    let job = resume_and_replay_two_rows(&mut state, &id);
+    state.open_session(&other);
+    assert_eq!(state.open_session_id(), Some(&other));
+    state.worker_event(job, progress(32_000, Some(64_000)));
+    state.worker_event(job, region_heard(32_000, 48_000, "新規"));
+    state.worker_event(
+        job,
+        WorkerEvent::Finished(Summary {
+            lines: 3,
+            length: SamplePos::new(48_000),
+            skipped: None,
+        }),
+    );
+    state.worker_exited(job, Some(0));
+    assert_eq!(
+        fs::read_to_string(temp.path().join("out.txt")).unwrap(),
+        "手で直した。ワイファイ\n後\n新規\n"
+    );
 }
 
 #[test]
@@ -5951,6 +6065,44 @@ fn fresh_retry_without_a_journal_uses_the_current_vocabulary() {
     assert_eq!(specs[0].vocabulary, new);
     state.flush_sessions();
     assert_eq!(load_session(&root, &id).vocabulary, new);
+}
+
+#[test]
+fn resume_uses_the_sessions_own_vocabulary_even_when_the_current_list_differs() {
+    let cases: [(&str, &str, &[&str]); 2] = [
+        (
+            "Wi-Fi=ワイファイ\n光の玉=ヒカリノタマ,ヒカリ",
+            "",
+            &["Wi-Fi=ワイファイ", "光の玉=ヒカリノタマ,ヒカリ"],
+        ),
+        ("", "API=エーピーアイ", &[]),
+    ];
+    for (session_vocabulary, current_vocabulary, expected) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let (id, _, library) = store_interrupted_with_two_rows(temp.path(), &root);
+        library
+            .update(&id, |session| {
+                session.vocabulary =
+                    Vocabulary::decode(session_vocabulary).expect("session vocabulary");
+            })
+            .unwrap();
+        library
+            .save_vocabulary(&Vocabulary::decode(current_vocabulary).expect("current vocabulary"))
+            .expect("save current vocabulary");
+        let (host, shared) = ScriptedHost::new();
+        let mut state = state_with(host, &root);
+        state.open_session(&id);
+        state.resume_view();
+        let specs = shared.lock().unwrap().specs.clone();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(vocabulary_lines(&specs[0].vocabulary), expected);
+        state.flush_sessions();
+        assert_eq!(
+            vocabulary_lines(&load_session(&root, &id).vocabulary),
+            expected
+        );
+    }
 }
 
 #[test]
