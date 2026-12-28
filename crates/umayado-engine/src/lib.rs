@@ -80,6 +80,7 @@ fn task_code(task: Task) -> i32 {
 
 /// `speech_option` values from speech.h, C API 4.9 (speech.cpp 0.20.3).
 const OPT_TIMESTAMPS: i32 = 8;
+const OPT_KEYWORDS: i32 = 60;
 const OPT_MIN_SILENCE_DURATION_MS: i32 = 41;
 const OPT_SPEECH_PAD_MS: i32 = 42;
 const OPT_MAX_SPEECH_DURATION_S: i32 = 43;
@@ -244,6 +245,7 @@ ffi! {
     FnModelInfoOpen: (*const c_char, *mut *mut c_void) -> i32;
     FnModelInfoTask: (*const c_void) -> c_int;
     FnModelInfoSpeakers: (*const c_void) -> c_int;
+    FnModelInfoTakes: (*const c_void, c_int) -> c_int;
     FnRequestNew: (*mut c_void, *mut *mut c_void) -> i32;
     FnRequestSetInt: (*mut c_void, c_int, i64) -> i32;
     FnRequestSetFloat: (*mut c_void, c_int, f64) -> i32;
@@ -317,6 +319,21 @@ impl TimingFns {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct KeywordFns {
+    model_info_takes: FnModelInfoTakes,
+    request_set_string: FnRequestSetString,
+}
+
+impl KeywordFns {
+    fn load(library: &Library) -> Option<Self> {
+        Some(Self {
+            model_info_takes: symbol(library, "speech_model_info_takes").ok()?,
+            request_set_string: symbol(library, "speech_request_set_string").ok()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct SpeakerFns {
     request_set_string: FnRequestSetString,
     diarization_start: FnDiarizationStart,
@@ -349,6 +366,7 @@ impl SpeakerFns {
 pub struct Engine {
     fns: Fns,
     timing_fns: Option<TimingFns>,
+    keyword_fns: Option<KeywordFns>,
     speaker_fns: Result<SpeakerFns, EngineError>,
     version: LibraryVersion,
     _library: Library,
@@ -499,6 +517,7 @@ impl Engine {
         Ok(Arc::new(Self {
             fns,
             timing_fns: TimingFns::load(&library),
+            keyword_fns: KeywordFns::load(&library),
             speaker_fns: SpeakerFns::load(&library),
             version,
             _library: library,
@@ -513,6 +532,10 @@ impl Engine {
 
     fn timing_fns(&self) -> Option<TimingFns> {
         self.timing_fns
+    }
+
+    fn keyword_fns(&self) -> Option<KeywordFns> {
+        self.keyword_fns
     }
 
     fn speaker_fns(&self) -> Result<&SpeakerFns, EngineError> {
@@ -541,7 +564,7 @@ impl Engine {
         Ok(())
     }
 
-    fn check_task(&self, path: &Path, task: Task) -> Result<i32, EngineError> {
+    fn check_task(&self, path: &Path, task: Task) -> Result<(i32, bool), EngineError> {
         let name = c_path(path)?;
         let mut info: *mut c_void = ptr::null_mut();
         // SAFETY: `name` is NUL-terminated for the whole call and `info`
@@ -558,6 +581,10 @@ impl Engine {
         let actual = unsafe { (self.fns.model_info_task)(info) };
         // SAFETY: `info` is the same live object and the call only reads it.
         let speakers = unsafe { (self.fns.model_info_speakers)(info) };
+        // SAFETY: `info` is the same live object and the call only reads it.
+        let takes_keywords = self
+            .keyword_fns()
+            .is_some_and(|fns| (unsafe { (fns.model_info_takes)(info, OPT_KEYWORDS) }) > 0);
         // SAFETY: `info` is freed exactly once here and is not used after.
         unsafe { (self.fns.model_info_free)(info) };
         if actual != task_code(task) {
@@ -567,7 +594,7 @@ impl Engine {
                 path.display()
             )));
         }
-        Ok(speakers)
+        Ok((speakers, takes_keywords))
     }
 
     /// Threads for a model: half the machine, at least one.
@@ -592,6 +619,7 @@ pub struct Model {
     engine: Arc<Engine>,
     ptr: *mut c_void,
     speakers: i32,
+    takes_keywords: bool,
 }
 
 impl Drop for Model {
@@ -615,7 +643,7 @@ impl Model {
         task: Task,
         threads: i32,
     ) -> Result<Self, EngineError> {
-        let speakers = engine.check_task(path, task)?;
+        let (speakers, takes_keywords) = engine.check_task(path, task)?;
         let name = c_path(path)?;
         let mut params: *mut c_void = ptr::null_mut();
         // SAFETY: the library writes one owned pointer into `params`.
@@ -651,7 +679,15 @@ impl Model {
             engine: Arc::clone(engine),
             ptr: model,
             speakers,
+            takes_keywords,
         })
+    }
+
+    /// Whether the model declares that it takes the `keywords` option, read
+    /// from `speech_model_info_takes(60)` while opening the model file.
+    #[must_use]
+    pub fn takes_keywords(&self) -> bool {
+        self.takes_keywords
     }
 
     /// A request with no input and no option set.
@@ -696,6 +732,27 @@ impl Drop for LoadParamsGuard<'_> {
     fn drop(&mut self) {
         self.free();
     }
+}
+
+/// How one recognition request runs. The two modes set mutually exclusive
+/// options: timed sets `timestamps`, while keywords sets `keywords` without
+/// timestamps, as the C API refuses both together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecognitionMode<'a> {
+    Timed,
+    Keywords(&'a str),
+}
+
+/// What a request in a [`RecognitionMode`] returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModeRecognition {
+    Timed {
+        text: String,
+        pieces: Vec<(Span, String)>,
+    },
+    Keywords {
+        text: String,
+    },
 }
 
 /// One recognition request against an ASR model.
@@ -797,42 +854,115 @@ impl Request<'_> {
         &self,
         cancel: Option<&CancelFlag>,
     ) -> Result<(String, Vec<(Span, String)>), EngineError> {
-        let timing = self.model.engine.timing_fns();
-        let status = timing.map(|fns| {
-            // SAFETY: `ptr` is a live request and the library copies the value.
-            unsafe { (fns.request_set_bool)(self.ptr, OPT_TIMESTAMPS, 1) }
-        });
-        let (text, result) = self.recognise(cancel)?;
-        let Some(fns) = timing.filter(|_| status.is_some_and(|status| status >= 0)) else {
-            return Ok((text, Vec::new()));
-        };
-        // SAFETY: `result` belongs to this live request, which nothing has run
-        // again since it was returned.
-        let count = unsafe { (fns.result_token_count)(result) };
-        let mut pieces = Vec::with_capacity(count);
-        for index in 0..count {
-            let (mut start, mut end) = (0.0_f64, 0.0_f64);
-            let mut piece: *const c_char = ptr::null();
-            // SAFETY: as above for `result`; `index` is below its count and the
-            // three values outlive the call, which only writes them.
-            let status =
-                unsafe { (fns.result_token)(result, index, &mut start, &mut end, &mut piece) };
-            if let Err(error) = self.model.engine.check(status, "単語の時刻の取り出し") {
-                return if error.is_cancelled() {
-                    Err(error)
-                } else {
-                    Ok((text, Vec::new()))
-                };
-            }
-            let Some(span) = Span::from_seconds(start, end).filter(|_| !piece.is_null()) else {
-                return Ok((text, Vec::new()));
-            };
-            // SAFETY: the pointer is non-NULL, NUL-terminated and lives as long
-            // as the result.
-            let piece = unsafe { CStr::from_ptr(piece) };
-            pieces.push((span, piece.to_string_lossy().into_owned()));
+        match self.transcribe_mode(RecognitionMode::Timed, cancel)? {
+            ModeRecognition::Timed { text, pieces } => Ok((text, pieces)),
+            ModeRecognition::Keywords { text } => Ok((text, Vec::new())),
         }
-        Ok((text, pieces))
+    }
+
+    /// Runs the recognition with keywords and no timestamps, stopping
+    /// cooperatively when `cancel` is raised. The request sets either
+    /// `keywords` or `timestamps`, never both.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model does not take keywords, the library
+    /// cannot transcribe, or the request was cancelled.
+    pub fn transcribe_keywords_cancellable(
+        &self,
+        keywords: &str,
+        cancel: &CancelFlag,
+    ) -> Result<String, EngineError> {
+        match self.transcribe_mode(RecognitionMode::Keywords(keywords), Some(cancel))? {
+            ModeRecognition::Keywords { text } | ModeRecognition::Timed { text, .. } => Ok(text),
+        }
+    }
+
+    /// Runs one request in `mode`, setting only the options that mode uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the model refuses the mode's option, the library
+    /// cannot transcribe, or the request was cancelled.
+    pub fn transcribe_mode(
+        &self,
+        mode: RecognitionMode<'_>,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<ModeRecognition, EngineError> {
+        match mode {
+            RecognitionMode::Timed => {
+                let timing = self.model.engine.timing_fns();
+                let status = timing.map(|fns| {
+                    // SAFETY: `ptr` is a live request and the library copies the value.
+                    unsafe { (fns.request_set_bool)(self.ptr, OPT_TIMESTAMPS, 1) }
+                });
+                let (text, result) = self.recognise(cancel)?;
+                let Some(fns) = timing.filter(|_| status.is_some_and(|status| status >= 0)) else {
+                    return Ok(ModeRecognition::Timed {
+                        text,
+                        pieces: Vec::new(),
+                    });
+                };
+                // SAFETY: `result` belongs to this live request, which nothing
+                // has run again since it was returned.
+                let count = unsafe { (fns.result_token_count)(result) };
+                let mut pieces = Vec::with_capacity(count);
+                for index in 0..count {
+                    let (mut start, mut end) = (0.0_f64, 0.0_f64);
+                    let mut piece: *const c_char = ptr::null();
+                    // SAFETY: as above for `result`; `index` is below its count
+                    // and the three values outlive the call, which only writes
+                    // them.
+                    let status = unsafe {
+                        (fns.result_token)(result, index, &mut start, &mut end, &mut piece)
+                    };
+                    if let Err(error) = self.model.engine.check(status, "単語の時刻の取り出し")
+                    {
+                        return if error.is_cancelled() {
+                            Err(error)
+                        } else {
+                            Ok(ModeRecognition::Timed {
+                                text,
+                                pieces: Vec::new(),
+                            })
+                        };
+                    }
+                    let Some(span) = Span::from_seconds(start, end).filter(|_| !piece.is_null())
+                    else {
+                        return Ok(ModeRecognition::Timed {
+                            text,
+                            pieces: Vec::new(),
+                        });
+                    };
+                    // SAFETY: the pointer is non-NULL, NUL-terminated and lives
+                    // as long as the result.
+                    let piece = unsafe { CStr::from_ptr(piece) };
+                    pieces.push((span, piece.to_string_lossy().into_owned()));
+                }
+                Ok(ModeRecognition::Timed { text, pieces })
+            }
+            RecognitionMode::Keywords(keywords) => {
+                self.set_keywords(keywords)?;
+                let (text, _) = self.recognise(cancel)?;
+                Ok(ModeRecognition::Keywords { text })
+            }
+        }
+    }
+
+    fn set_keywords(&self, keywords: &str) -> Result<(), EngineError> {
+        if !self.model.takes_keywords {
+            return Err(EngineError::new("このモデルは用語の指定に対応していません"));
+        }
+        let fns =
+            self.model.engine.keyword_fns().ok_or_else(|| {
+                EngineError::new("speech.dll に用語の指定に必要な関数がありません")
+            })?;
+        let keywords =
+            CString::new(keywords).map_err(|_| EngineError::new("用語に NUL 文字があります"))?;
+        // SAFETY: `ptr` is a live request and the library copies the string,
+        // which is NUL-terminated for the whole call.
+        let status = unsafe { (fns.request_set_string)(self.ptr, OPT_KEYWORDS, keywords.as_ptr()) };
+        self.model.engine.check(status, "用語の設定")
     }
 
     /// The result stays alive until this request runs again or is dropped.
