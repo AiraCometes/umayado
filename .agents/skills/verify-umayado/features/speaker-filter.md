@@ -22,10 +22,10 @@ Preconditions:
 
 - **Open list.** Run `click -Run <id> -Id filter-trigger`. `tree -Id filter-list` shows `#filter-option-all` selected, `#filter-option-speaker-1`, `#filter-option-speaker-2`, and `#filter-edit-speakers` (`話者の名前を編集…`).
 - **Choose one.** Run `click -Run <id> -Id filter-option-speaker-2`. The option turns `selected` and 全員 does not. The list stays open.
-- **Close.** Run `key -Run <id> -Text "{ESC}"`, then `wait -Run <id> -Id filter-list -Gone`. `#filter-trigger` has `value='話者2'`, `#row-count` reads `4 / 9 行`, and only `#row-2-0`, `#row-3-0`, `#row-5-0` and `#row-6-0` remain. Save `tree -Label filtered` and `shot -Label filtered`.
-- **Multi-select.** Open the list with `click -Run <id> -Id filter-trigger`, click `filter-option-speaker-1` while `filter-option-speaker-2` is selected. Both stay `selected` and the list remains open; press `{ESC}`. `#filter-trigger` has `value='話者1, 話者2'` and `#row-count` reads `9 / 9 行`.
-- **Clear.** Open the list, click `filter-option-all`, close it. `#row-count` reads `9 行`.
-- **File untouched.** `<media>/kaigi.txt` still has 9 lines.
+- **Close.** Run `key -Run <id> -Text "{ESC}"`, then `wait -Run <id> -Id filter-list -Gone`. `#filter-trigger` has `value='話者2'`, `#row-count` shows the number of 話者2 rows over the original total. Compare the visible row IDs against the unfiltered tree for that speaker. Save `tree -Label filtered` and `shot -Label filtered`.
+- **Multi-select.** Open the list with `click -Run <id> -Id filter-trigger`, click `filter-option-speaker-1` while `filter-option-speaker-2` is selected. Both stay `selected` and the list remains open; press `{ESC}`. `#filter-trigger` has `value='話者1, 話者2'` and `#row-count` reads `N / N 行` for a two-speaker transcript of N rows.
+- **Clear.** Open the list, click `filter-option-all`, close it. `#row-count` reads `N 行`.
+- **File untouched.** `<media>/kaigi.txt` is byte-identical to the unfiltered export.
 
 ## Gotchas
 

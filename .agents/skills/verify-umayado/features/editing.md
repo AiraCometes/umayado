@@ -18,10 +18,10 @@ The user can rename a session, edit row text (even while transcription is runnin
 - Click the session title in the header, or right-click a session in the list and choose 名前を変更 (`F2`).
 - Double-click a transcript row, right-click it and choose 本文を編集, or select a row and press `F2` or `e`.
 - While editing a row, use the configured in-edit playback keys (defaults `Alt+P`, `Alt+↑`, `Alt+←`, `Alt+→`, customizable in 詳細設定 → 操作) to control playback; press `Enter` to commit or `Escape` to cancel.
-- Open 話者の名前を編集… from the speaker filter menu or row right-click menu to rename a speaker across all rows; click a speaker cell or choose 話者を変更… to reassign one row; choose 行を削除 or press `Delete` to remove a row.
+- Open 話者の名前を編集… from the speaker filter menu or row right-click menu to rename a speaker across all rows; click a visible speaker label on a non-Plain row or choose 話者を変更… to reassign one row; choose 行を削除 or press `Delete` to remove a row. Use `Delete` with a transcript row selected and focus outside the session list. In the list it opens session deletion.
 - Press 行を足す (`Ctrl+I`) in the header, or right-click a row and choose この上に挿入… / この下に挿入… to insert a missed utterance with an estimated timestamp.
 - Click a row's timestamp or right-click and choose 時間を調整… to adjust its timestamp without moving its position in the transcript.
-- Press 元に戻す / やり直す in the header or `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`.
+- Press 元に戻す / やり直す in the header or `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`. Below 480 px wide, use shortcuts or row menus for actions missing from the header.
 - Press TXTに書き出す in the header.
 
 ## Driving it with umayado.ps1
