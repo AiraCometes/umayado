@@ -584,6 +584,8 @@ pub(crate) struct UiState {
     label_edits: Vec<(LabelId, TextEdit)>,
     label_add_edit: TextEdit,
     vocabulary_edits: Vec<TextEdit>,
+    vocabulary_rows: Vec<vocabulary::VocabularyRowState>,
+    vocabulary_next_row_id: u64,
     vocabulary_add_edit: TextEdit,
     vocabulary_error: Option<String>,
     undo_note: Option<UndoNote>,
@@ -794,12 +796,9 @@ impl UiState {
             });
         });
         let sessions = SessionStore::open(sessions_origin);
-        let vocabulary_edits = sessions
-            .vocabulary()
-            .terms()
-            .iter()
-            .map(|term| TextEdit::new(term.encode_line()))
-            .collect();
+        let (vocabulary_edits, vocabulary_rows) =
+            vocabulary::initial_vocabulary_rows(sessions.vocabulary());
+        let vocabulary_next_row_id = vocabulary_rows.len() as u64;
         let waiting = restore(sessions.initial_queue(), |id| sessions.can_wait(id));
         let jobs = Jobs::reopened(settings.job.at_once, waiting);
         let mut state = Self {
@@ -866,6 +865,8 @@ impl UiState {
             label_edits: Vec::new(),
             label_add_edit: TextEdit::new(""),
             vocabulary_edits,
+            vocabulary_rows,
+            vocabulary_next_row_id,
             vocabulary_add_edit: TextEdit::new(""),
             vocabulary_error: None,
             undo_note: None,

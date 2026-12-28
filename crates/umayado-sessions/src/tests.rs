@@ -4324,3 +4324,26 @@ fn vocabulary_save_after_read_failure_preserves_the_good_file() {
         Vocabulary::decode("既存=キゾン\n新規=シンキ").expect("both")
     );
 }
+
+#[test]
+fn vocabulary_rename_keeps_position_and_merges_concurrent_additions() {
+    use umayado_ui_model::vocabulary::Vocabulary;
+
+    let (_temp, library) = open_temp();
+    library
+        .save_vocabulary(&Vocabulary::decode("A\nC\nD").expect("seed"))
+        .expect("seed");
+    let left = Library::open(library.root()).expect("left");
+    let right = Library::open(library.root()).expect("right");
+    left.load_vocabulary().expect("left load");
+    right.load_vocabulary().expect("right load");
+    right
+        .save_vocabulary(&Vocabulary::decode("A\nC\nD\nE").expect("right add"))
+        .expect("right save");
+    left.save_vocabulary(&Vocabulary::decode("B\nC\nD").expect("left rename"))
+        .expect("left save");
+    assert_eq!(
+        library.load_vocabulary().expect("disk").vocabulary,
+        Vocabulary::decode("B\nC\nD\nE").expect("renamed in place")
+    );
+}

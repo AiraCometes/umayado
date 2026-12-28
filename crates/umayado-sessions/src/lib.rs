@@ -1337,10 +1337,49 @@ fn merge_vocabulary(
     current: &Vocabulary,
 ) -> Option<Vocabulary> {
     let mut terms = current.terms().to_vec();
-    for expected_term in expected.terms() {
+    let expected_terms = expected.terms();
+    let desired_terms = desired.terms();
+    let mut renamed_expected = vec![false; expected_terms.len()];
+    let mut paired_desired = vec![false; desired_terms.len()];
+    for index in 0..expected_terms.len().min(desired_terms.len()) {
+        let expected_term = &expected_terms[index];
+        let desired_term = &desired_terms[index];
+        let expected_key = vocabulary_term_key(expected_term);
+        let desired_key = vocabulary_term_key(desired_term);
+        if expected_key == desired_key {
+            continue;
+        }
+        let expected_kept = desired_terms
+            .iter()
+            .any(|term| vocabulary_term_key(term) == expected_key);
+        let desired_known = expected_terms
+            .iter()
+            .any(|term| vocabulary_term_key(term) == desired_key);
+        if expected_kept || desired_known {
+            continue;
+        }
+        let position = terms
+            .iter()
+            .position(|term| vocabulary_term_key(term) == expected_key);
+        let desired_position = terms
+            .iter()
+            .position(|term| vocabulary_term_key(term) == desired_key);
+        match (position, desired_position) {
+            (Some(position), None) if terms[position] == *expected_term => {
+                terms[position] = desired_term.clone();
+            }
+            (None, Some(position)) if terms[position] == *desired_term => {}
+            _ => return None,
+        }
+        renamed_expected[index] = true;
+        paired_desired[index] = true;
+    }
+    for (index, expected_term) in expected_terms.iter().enumerate() {
+        if renamed_expected[index] {
+            continue;
+        }
         let key = vocabulary_term_key(expected_term);
-        let desired_term = desired
-            .terms()
+        let desired_term = desired_terms
             .iter()
             .find(|term| vocabulary_term_key(term) == key);
         if desired_term == Some(expected_term) {
@@ -1360,10 +1399,12 @@ fn merge_vocabulary(
             (None | Some(_), _) => return None,
         }
     }
-    for desired_term in desired.terms() {
+    for (index, desired_term) in desired_terms.iter().enumerate() {
+        if paired_desired[index] {
+            continue;
+        }
         let key = vocabulary_term_key(desired_term);
-        if expected
-            .terms()
+        if expected_terms
             .iter()
             .any(|term| vocabulary_term_key(term) == key)
         {

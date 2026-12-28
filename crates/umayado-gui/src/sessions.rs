@@ -222,6 +222,11 @@ impl RecordingPresence {
     }
 }
 
+pub(crate) enum VocabularySaveOutcome {
+    Written,
+    Conflict,
+}
+
 pub(crate) struct SessionStore {
     library: Option<Library>,
     _temp: Option<tempfile::TempDir>,
@@ -773,7 +778,10 @@ impl SessionStore {
         self.vocabulary_notice = None;
     }
 
-    pub(crate) fn save_vocabulary(&mut self, vocabulary: Vocabulary) -> Result<(), String> {
+    pub(crate) fn save_vocabulary_checked(
+        &mut self,
+        vocabulary: Vocabulary,
+    ) -> Result<VocabularySaveOutcome, String> {
         let _ = self.flush();
         let Some(library) = &self.library else {
             return Err("用語の保存先を開けません。".to_owned());
@@ -783,16 +791,26 @@ impl SessionStore {
                 self.vocabulary_baseline = Some(vocabulary.clone());
                 self.vocabulary = vocabulary;
                 self.vocabulary_notice = None;
-                Ok(())
+                Ok(VocabularySaveOutcome::Written)
             }
             Ok(VocabularySave::Conflict { current }) => {
                 self.vocabulary_baseline = Some(current.clone());
                 self.vocabulary = current;
                 self.vocabulary_notice = None;
-                Err("用語が別の画面で変更されています。最新の内容を読み込んだので、確認してもう一度お試しください。"
-                    .to_owned())
+                Ok(VocabularySaveOutcome::Conflict)
             }
             Err(error) => Err(error.japanese()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_vocabulary(&mut self, vocabulary: Vocabulary) -> Result<(), String> {
+        match self.save_vocabulary_checked(vocabulary)? {
+            VocabularySaveOutcome::Written => Ok(()),
+            VocabularySaveOutcome::Conflict => Err(
+                "用語が別の画面で変更されています。最新の内容を確認してもう一度お試しください。"
+                    .to_owned(),
+            ),
         }
     }
 
