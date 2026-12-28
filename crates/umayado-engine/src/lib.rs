@@ -683,8 +683,6 @@ impl Model {
         })
     }
 
-    /// Whether the model declares that it takes the `keywords` option, read
-    /// from `speech_model_info_takes(60)` while opening the model file.
     #[must_use]
     pub fn takes_keywords(&self) -> bool {
         self.takes_keywords
@@ -743,7 +741,6 @@ pub enum RecognitionMode<'a> {
     Keywords(&'a str),
 }
 
-/// What a request in a [`RecognitionMode`] returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModeRecognition {
     Timed {

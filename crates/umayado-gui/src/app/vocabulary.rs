@@ -17,12 +17,6 @@ pub(super) struct VocabularyRowState {
     conflict: Option<VocabularyConflict>,
 }
 
-enum VocabularySaveAttempt {
-    Saved,
-    Conflict,
-    Failed,
-}
-
 fn vocabulary_term_key(term: &Term) -> String {
     term.written().to_ascii_lowercase()
 }
@@ -170,28 +164,24 @@ impl UiState {
             let mut conflict = row.conflict.clone();
             let mut target_index = None;
             if Some(row.id) == saved_row {
-                if let Some(draft_term) = &draft {
-                    let draft_key = vocabulary_term_key(draft_term);
-                    if let Some(index) = current.terms().iter().position(|term| {
-                        vocabulary_term_key(term) == draft_key && term == draft_term
-                    }) {
-                        target_index = Some(index);
-                        edit.replace_text(current.terms()[index].encode_line());
-                        conflict = None;
-                    }
-                }
-                if target_index.is_none()
-                    && let Some(index) = current_for_key
-                {
-                    target_index = Some(index);
+                target_index = draft
+                    .as_ref()
+                    .and_then(|term| {
+                        current
+                            .terms()
+                            .iter()
+                            .position(|candidate| candidate == term)
+                    })
+                    .or(current_for_key);
+                if let Some(index) = target_index {
                     edit.replace_text(current.terms()[index].encode_line());
                     conflict = None;
                 }
             } else {
+                let clean = old_term.is_some_and(|term| edit.text == term.encode_line());
                 match current_for_key {
                     Some(index) => {
                         let new_term = &current.terms()[index];
-                        let clean = old_term.is_some_and(|term| edit.text == term.encode_line());
                         if clean {
                             edit.replace_text(new_term.encode_line());
                             conflict = None;
@@ -202,29 +192,8 @@ impl UiState {
                         }
                         target_index = Some(index);
                     }
-                    None => {
-                        let clean = old_term.is_some_and(|term| edit.text == term.encode_line());
-                        if !clean {
-                            let current_line = draft.as_ref().and_then(|draft_term| {
-                                let key = vocabulary_term_key(draft_term);
-                                current
-                                    .terms()
-                                    .iter()
-                                    .find(|term| vocabulary_term_key(term) == key)
-                                    .map(Term::encode_line)
-                            });
-                            let conflict = conflict.or(Some(VocabularyConflict {
-                                current: current_line,
-                            }));
-                            next_edits.push(edit);
-                            next_rows.push(VocabularyRowState {
-                                id: row.id,
-                                term_key: None,
-                                conflict,
-                            });
-                        }
-                        continue;
-                    }
+                    None if clean => continue,
+                    None => {}
                 }
             }
             let Some(index) = target_index else {
@@ -399,19 +368,18 @@ impl UiState {
         desired: Vocabulary,
         saved_row: Option<u64>,
         discarded_row: Option<u64>,
-        conflict_row: Option<u64>,
         conflict_key: Option<String>,
-    ) -> VocabularySaveAttempt {
+    ) -> bool {
         let previous = self.sessions.vocabulary().clone();
         match self.sessions.save_vocabulary_checked(desired) {
             Ok(VocabularySaveOutcome::Written) => {
                 self.reconcile_vocabulary_rows(&previous, saved_row, discarded_row);
                 self.refresh_vocabulary_error_after_save();
-                VocabularySaveAttempt::Saved
+                true
             }
             Ok(VocabularySaveOutcome::Conflict) => {
                 self.reconcile_vocabulary_rows(&previous, None, None);
-                if let Some(row_id) = conflict_row.or(saved_row) {
+                if let Some(row_id) = saved_row.or(discarded_row) {
                     self.mark_row_conflict(row_id);
                 }
                 if let Some(key) = conflict_key {
@@ -419,16 +387,16 @@ impl UiState {
                 } else if !self.show_conflict_error() {
                     self.vocabulary_error = Some(conflict_error_message(&[None]));
                 }
-                VocabularySaveAttempt::Conflict
+                false
             }
             Err(error) => {
                 self.vocabulary_error = Some(format!("用語を保存できませんでした: {error}"));
-                VocabularySaveAttempt::Failed
+                false
             }
         }
     }
 
-    fn commit_vocabulary_row(&mut self, row_id: u64, explicit: bool) {
+    fn commit_vocabulary_row(&mut self, row_id: u64) {
         let Some(index) = self.row_index(row_id) else {
             return;
         };
@@ -438,14 +406,6 @@ impl UiState {
             .map(|edit| edit.text.clone())
             .unwrap_or_default();
         let term_key = self.vocabulary_rows[index].term_key.clone();
-        let blocked = self.vocabulary_rows[index].conflict.is_some() || term_key.is_none();
-        if !explicit && blocked {
-            if self.vocabulary_rows[index].conflict.is_none() {
-                self.mark_row_conflict(row_id);
-            }
-            self.show_conflict_error();
-            return;
-        }
         let term = match Term::parse(&text) {
             Ok(term) => term,
             Err(error) => {
@@ -481,7 +441,7 @@ impl UiState {
             self.vocabulary_error = Some(error.japanese().to_owned());
             return;
         }
-        let _ = self.save_vocabulary_attempt(vocabulary, Some(row_id), None, Some(row_id), None);
+        self.save_vocabulary_attempt(vocabulary, Some(row_id), None, None);
     }
 
     pub(crate) fn commit_vocabulary_add(&mut self) {
@@ -499,10 +459,7 @@ impl UiState {
             self.vocabulary_error = Some(error.japanese().to_owned());
             return;
         }
-        if matches!(
-            self.save_vocabulary_attempt(vocabulary, None, None, None, Some(key)),
-            VocabularySaveAttempt::Saved
-        ) {
+        if self.save_vocabulary_attempt(vocabulary, None, None, Some(key)) {
             self.vocabulary_add_edit.replace_text("");
             self.refresh_vocabulary_error_after_save();
         }
@@ -568,7 +525,7 @@ impl UiState {
             self.vocabulary_error = Some(error.japanese().to_owned());
             return;
         }
-        let _ = self.save_vocabulary_attempt(desired, None, Some(row_id), Some(row_id), None);
+        self.save_vocabulary_attempt(desired, None, Some(row_id), None);
     }
 
     fn reset_vocabulary_row(&mut self, row_id: u64) {
@@ -614,7 +571,7 @@ impl UiState {
         }
         match &ev.key {
             Key::Enter => {
-                self.commit_vocabulary_row(row_id, true);
+                self.commit_vocabulary_row(row_id);
                 tx.instant();
                 true
             }
@@ -689,7 +646,7 @@ impl UiState {
             return;
         }
         if !unchanged {
-            self.commit_vocabulary_row(row_id, false);
+            self.commit_vocabulary_row(row_id);
         }
         tx.instant();
     }

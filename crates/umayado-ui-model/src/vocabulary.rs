@@ -1,24 +1,14 @@
-//! Registered recognition terms, their readings, and the text form both the
-//! engine and the session snapshot use.
-
+use crate::session::{escape, parse_fields, push_line, sign, split_signed, unescape};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
 
-/// The most terms one vocabulary may hold.
 pub const MAX_TERMS: usize = 500;
-/// The longest written form, in UTF-8 bytes.
 pub const MAX_WRITTEN_BYTES: usize = 256;
-/// The longest reading, in UTF-8 bytes.
 pub const MAX_READING_BYTES: usize = 128;
-/// The most readings one term may list.
 pub const MAX_READINGS: usize = 16;
-/// The longest entry line, in UTF-8 bytes.
 pub const MAX_LINE_BYTES: usize = 512;
-/// The longest whole keyword text, in UTF-8 bytes.
 pub const MAX_KEYWORD_BYTES: usize = 16 * 1024;
-
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VocabularyError {
@@ -73,19 +63,6 @@ fn has_control(text: &str) -> bool {
         .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
 }
 
-fn ascii_lower(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch.is_ascii_uppercase() {
-                ch.to_ascii_lowercase()
-            } else {
-                ch
-            }
-        })
-        .collect()
-}
-
-/// One registered term: its written form and optional readings that map to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Term {
     written: String,
@@ -115,8 +92,8 @@ impl Term {
         let mut seen = BTreeSet::new();
         for reading in &readings {
             validate_reading(reading)?;
-            let key = ascii_lower(reading);
-            if key == ascii_lower(&written) {
+            let key = reading.to_ascii_lowercase();
+            if key == written.to_ascii_lowercase() {
                 return Err(VocabularyError::Ambiguous);
             }
             if !seen.insert(key) {
@@ -252,15 +229,15 @@ impl Vocabulary {
         let mut readings = BTreeSet::new();
         let mut patterns = BTreeSet::new();
         for term in &terms {
-            let key = ascii_lower(term.written());
+            let key = term.written().to_ascii_lowercase();
             if !written.insert(key.clone()) {
                 return Err(VocabularyError::DuplicateWritten);
             }
         }
         for term in &terms {
-            let key = ascii_lower(term.written());
+            let key = term.written().to_ascii_lowercase();
             for reading in term.readings() {
-                let reading_key = ascii_lower(reading);
+                let reading_key = reading.to_ascii_lowercase();
                 if written.contains(&reading_key) || !patterns.insert(reading_key.clone()) {
                     return Err(VocabularyError::Ambiguous);
                 }
@@ -307,14 +284,6 @@ impl Vocabulary {
             .join("\n")
     }
 
-    /// The exact text sent as the engine's `keywords` option. Mixed into a
-    /// resume identity so any change to what the engine receives changes the
-    /// key.
-    #[must_use]
-    pub fn canonical_key(&self) -> String {
-        self.encode()
-    }
-
     #[must_use]
     pub fn terms(&self) -> &[Term] {
         &self.terms
@@ -356,7 +325,6 @@ impl Vocabulary {
         Ok(self.terms.remove(index))
     }
 
-    /// The signed on-disk form used by the session library.
     #[must_use]
     pub fn encode_stored(&self) -> String {
         let mut body = String::new();
@@ -403,8 +371,6 @@ impl Vocabulary {
         Self::from_terms(terms).map_err(|_| VocabularyError::Damaged)
     }
 
-    /// Compiles the term patterns once so many rows can be matched against
-    /// the same vocabulary without rebuilding them per call.
     #[must_use]
     pub fn compile(&self) -> CompiledVocabulary {
         let mut compiled = CompiledVocabulary::default();
@@ -463,7 +429,6 @@ struct CompiledPattern {
     japanese: bool,
 }
 
-/// A vocabulary compiled once for matching many rows.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledVocabulary {
     written: Vec<String>,
@@ -472,8 +437,6 @@ pub struct CompiledVocabulary {
 }
 
 impl CompiledVocabulary {
-    /// Finds the same matches as [`Vocabulary::matches`] using the compiled
-    /// patterns.
     #[must_use]
     pub fn matches(&self, text: &str) -> Vec<GlossaryMatch> {
         let text_chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -668,112 +631,6 @@ fn boundary_after_ok(ch: Option<char>, last: char, japanese: bool) -> bool {
     true
 }
 
-fn push_line(out: &mut String, key: &str, value: &str) {
-    out.push_str(key);
-    out.push('=');
-    out.push_str(value);
-    out.push('\n');
-}
-
-fn escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if ch == '%' || ch.is_control() {
-            let mut buffer = [0_u8; 4];
-            for byte in ch.encode_utf8(&mut buffer).as_bytes() {
-                out.push('%');
-                out.push(HEX[usize::from(byte >> 4)] as char);
-                out.push(HEX[usize::from(byte & 0x0f)] as char);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn unescape(value: &str) -> Result<String, ()> {
-    let mut bytes = value.as_bytes().iter().copied();
-    let mut out = Vec::with_capacity(value.len());
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let high = bytes.next().and_then(hex_value).ok_or(())?;
-            let low = bytes.next().and_then(hex_value).ok_or(())?;
-            out.push((high << 4) + low);
-        } else {
-            out.push(byte);
-        }
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn checksum_hex(body: &str) -> String {
-    let mut low: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut high: u64 = 0x8422_2325_cbf2_9ce4;
-    for byte in body.bytes() {
-        low ^= u64::from(byte);
-        low = low.wrapping_mul(0x0000_0100_0000_01b3);
-        high ^= u64::from(byte).rotate_left(1);
-        high = high.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let mut out = String::with_capacity(32);
-    for value in [low, high] {
-        for shift in (0..16).rev() {
-            out.push(HEX[((value >> (shift * 4)) & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn sign(body: String) -> String {
-    let checksum = checksum_hex(&body);
-    let mut out = body;
-    out.push_str("checksum=");
-    out.push_str(&checksum);
-    out.push('\n');
-    out
-}
-
-fn split_signed(text: &str) -> Result<(&str, &str), ()> {
-    let end = text.strip_suffix('\n').map_or(text.len(), str::len);
-    let content = &text[..end];
-    let split = content.rfind('\n').ok_or(())?;
-    let checksum_line = &content[split + 1..];
-    let checksum = checksum_line.strip_prefix("checksum=").ok_or(())?;
-    let body = &text[..=split];
-    if checksum_hex(body) != checksum {
-        return Err(());
-    }
-    Ok((body, checksum))
-}
-
-fn parse_fields(body: &str) -> Result<std::collections::BTreeMap<&str, &str>, ()> {
-    let body = body.strip_suffix('\n').ok_or(())?;
-    if body.is_empty() {
-        return Err(());
-    }
-    let mut fields = std::collections::BTreeMap::new();
-    for line in body.split('\n') {
-        if line.is_empty() {
-            return Err(());
-        }
-        let (key, value) = line.split_once('=').ok_or(())?;
-        if key.is_empty() || fields.insert(key, value).is_some() {
-            return Err(());
-        }
-    }
-    Ok(fields)
-}
-
 fn take<'a>(
     fields: &mut std::collections::BTreeMap<&'a str, &'a str>,
     key: &str,
@@ -852,16 +709,16 @@ mod tests {
     }
 
     #[test]
-    fn canonical_key_keeps_exact_engine_encoding() {
+    fn encoding_preserves_case_order_and_readings() {
         let upper = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ,ヒカリ").expect("vocab");
         let lower = Vocabulary::decode("wi-fi\n光の玉=ヒカリノタマ,ヒカリ").expect("vocab");
         let reordered = Vocabulary::decode("光の玉=ヒカリ,ヒカリノタマ\nWi-Fi").expect("vocab");
         let lower_reading = Vocabulary::decode("Wi-Fi\n光の玉=ひかりのたま,ヒカリ").expect("vocab");
-        assert_eq!(upper.canonical_key(), upper.encode());
-        assert_ne!(upper.canonical_key(), lower.canonical_key());
-        assert_ne!(upper.canonical_key(), reordered.canonical_key());
-        assert_ne!(upper.canonical_key(), lower_reading.canonical_key());
-        assert_eq!(Vocabulary::new().canonical_key(), "");
+        assert_eq!(upper.encode(), "Wi-Fi\n光の玉=ヒカリノタマ,ヒカリ");
+        assert_ne!(upper.encode(), lower.encode());
+        assert_ne!(upper.encode(), reordered.encode());
+        assert_ne!(upper.encode(), lower_reading.encode());
+        assert_eq!(Vocabulary::new().encode(), "");
     }
 
     #[test]

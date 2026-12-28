@@ -16,7 +16,7 @@ use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError,
     SessionNameError, SessionStatus, decode_queue, encode_queue, validate_session_name,
 };
-use umayado_ui_model::vocabulary::{Term, Vocabulary, VocabularyError};
+use umayado_ui_model::vocabulary::{Term, Vocabulary};
 
 mod shipped_format {
     pub const RECORDS_DIR: &str = "records";
@@ -59,7 +59,6 @@ pub enum LibraryError {
     Session(SessionError),
     SessionName(SessionNameError),
     Labels(LabelError),
-    Vocabulary(VocabularyError),
     VocabularyConflict,
 }
 
@@ -76,7 +75,6 @@ impl LibraryError {
             Self::Session(error) => error.japanese().to_owned(),
             Self::SessionName(error) => error.japanese().to_owned(),
             Self::Labels(error) => error.japanese().to_owned(),
-            Self::Vocabulary(error) => error.japanese().to_owned(),
             Self::VocabularyConflict => {
                 "用語が別の画面で変更されています。最新の内容を確認してください。".to_owned()
             }
@@ -97,7 +95,6 @@ impl std::error::Error for LibraryError {
             Self::Session(error) => Some(error),
             Self::SessionName(error) => Some(error),
             Self::Labels(error) => Some(error),
-            Self::Vocabulary(error) => Some(error),
             Self::SessionId(error) => Some(error),
             Self::MissingDataRoot
             | Self::NotFound(_)
@@ -129,12 +126,6 @@ impl From<SessionNameError> for LibraryError {
 impl From<LabelError> for LibraryError {
     fn from(error: LabelError) -> Self {
         Self::Labels(error)
-    }
-}
-
-impl From<VocabularyError> for LibraryError {
-    fn from(error: VocabularyError) -> Self {
-        Self::Vocabulary(error)
     }
 }
 

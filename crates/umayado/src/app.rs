@@ -31,7 +31,6 @@ pub struct Models {
     pub vad: ModelSource,
     /// Names the speaker of every line when given.
     pub diarization: Option<ModelSource>,
-    /// Frozen terms for this job; empty keeps the timed recognition path.
     pub vocabulary: Vocabulary,
 }
 
@@ -498,13 +497,15 @@ fn run_job(
     }
 
     let cancel = control.map(JobControl::cancel_flag);
-    let keywords = (asr.takes_keywords() && !vocabulary.is_empty()).then(|| vocabulary.encode());
+    let keywords;
+    let mode = if asr.takes_keywords() && !vocabulary.is_empty() {
+        keywords = vocabulary.encode();
+        RecognitionMode::Keywords(&keywords)
+    } else {
+        RecognitionMode::Timed
+    };
     let split_speakers = diarization.is_some();
     let hear = |region: &Region<'_>| {
-        let mode = match keywords.as_deref() {
-            Some(keywords) => RecognitionMode::Keywords(keywords),
-            None => RecognitionMode::Timed,
-        };
         pipeline::recognise_region(&asr, region, mode, split_speakers, cancel)
     };
     let run = match &diarization {

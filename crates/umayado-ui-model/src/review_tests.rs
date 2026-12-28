@@ -2811,11 +2811,13 @@ fn glossary_candidates_guard_word_interior_readings_but_keep_adjacent_particles_
     let edited = EditedTranscript::build(&projection, &history);
     let extra = super::glossary_diagnostics(&vocabulary, &edited);
     assert_eq!(extra.len(), 1);
+    assert!(matches!(&extra[0].finding, Finding::Candidate { .. }));
     let fixes = match &extra[0].finding {
         Finding::Candidate { fixes, .. } => fixes,
         _ => return,
     };
     assert_eq!(fixes.len(), 1);
+    assert!(matches!(&fixes[0], QuickFix::ReplaceText { .. }));
     match &fixes[0] {
         QuickFix::ReplaceText { range, with, .. } => {
             assert_eq!(with, "Wi-Fi");
@@ -2826,6 +2828,7 @@ fn glossary_candidates_guard_word_interior_readings_but_keep_adjacent_particles_
     let adjacent = plain_projection(&[(0, 8_000, "としはトシの都市です。")]);
     let edited = EditedTranscript::build(&adjacent, &history);
     let extra = super::glossary_diagnostics(&vocabulary, &edited);
+    assert!(matches!(&extra[0].finding, Finding::Candidate { .. }));
     let fixes = match &extra[0].finding {
         Finding::Candidate { fixes, .. } => fixes,
         _ => return,

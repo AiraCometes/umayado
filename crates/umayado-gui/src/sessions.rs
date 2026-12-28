@@ -242,7 +242,6 @@ pub(crate) struct SessionStore {
     open_error: Option<String>,
     open_error_hidden: bool,
     vocabulary: Vocabulary,
-    vocabulary_baseline: Option<Vocabulary>,
     vocabulary_notice: Option<String>,
     save_error: Arc<Mutex<Option<String>>>,
     saver: Option<Saver>,
@@ -290,26 +289,20 @@ impl SessionStore {
             Some(QueueRead::Unreadable) => (Vec::new(), true),
             Some(QueueRead::Missing) | None => (Vec::new(), false),
         };
-        let (vocabulary, vocabulary_baseline, vocabulary_notice) =
-            match library.as_ref().map(Library::load_vocabulary) {
-                Some(Ok(loaded)) => match loaded.status {
-                    VocabularyStatus::Clean => {
-                        let baseline = loaded.vocabulary.clone();
-                        (loaded.vocabulary, Some(baseline), None)
-                    }
-                    VocabularyStatus::Unreadable(reason) => (
-                        Vocabulary::new(),
-                        None,
-                        Some(format!("用語ファイルを読み取れませんでした: {reason}")),
-                    ),
-                },
-                Some(Err(error)) => (
+        let (vocabulary, vocabulary_notice) = match library.as_ref().map(Library::load_vocabulary) {
+            Some(Ok(loaded)) => match loaded.status {
+                VocabularyStatus::Clean => (loaded.vocabulary, None),
+                VocabularyStatus::Unreadable(reason) => (
                     Vocabulary::new(),
-                    None,
-                    Some(format!("用語を読み込めませんでした: {}", error.japanese())),
+                    Some(format!("用語ファイルを読み取れませんでした: {reason}")),
                 ),
-                None => (Vocabulary::new(), None, None),
-            };
+            },
+            Some(Err(error)) => (
+                Vocabulary::new(),
+                Some(format!("用語を読み込めませんでした: {}", error.japanese())),
+            ),
+            None => (Vocabulary::new(), None),
+        };
         let save_error = Arc::new(Mutex::new(None));
         let saver = library
             .as_ref()
@@ -329,7 +322,6 @@ impl SessionStore {
             open_error,
             open_error_hidden: false,
             vocabulary,
-            vocabulary_baseline,
             vocabulary_notice,
             save_error,
             saver,
@@ -786,15 +778,13 @@ impl SessionStore {
         let Some(library) = &self.library else {
             return Err("用語の保存先を開けません。".to_owned());
         };
-        match library.save_vocabulary_checked(self.vocabulary_baseline.as_ref(), &vocabulary) {
+        match library.save_vocabulary_checked(Some(&self.vocabulary), &vocabulary) {
             Ok(VocabularySave::Written { vocabulary }) => {
-                self.vocabulary_baseline = Some(vocabulary.clone());
                 self.vocabulary = vocabulary;
                 self.vocabulary_notice = None;
                 Ok(VocabularySaveOutcome::Written)
             }
             Ok(VocabularySave::Conflict { current }) => {
-                self.vocabulary_baseline = Some(current.clone());
                 self.vocabulary = current;
                 self.vocabulary_notice = None;
                 Ok(VocabularySaveOutcome::Conflict)

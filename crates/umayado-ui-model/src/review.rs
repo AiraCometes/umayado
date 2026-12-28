@@ -539,8 +539,6 @@ pub fn detect(projection: &TranscriptProjection) -> Detected {
     found
 }
 
-/// Builds glossary replacement candidates for every editable recognised row
-/// from the vocabulary frozen on the session.
 #[must_use]
 pub fn glossary_diagnostics(vocabulary: &Vocabulary, edited: &EditedTranscript) -> Vec<Diagnostic> {
     if vocabulary.is_empty() {
@@ -554,7 +552,6 @@ pub fn glossary_diagnostics(vocabulary: &Vocabulary, edited: &EditedTranscript) 
         .collect()
 }
 
-/// Builds one row's glossary replacement candidate using compiled patterns.
 #[must_use]
 pub fn glossary_diagnostic(row: &EditedRow, compiled: &CompiledVocabulary) -> Option<Diagnostic> {
     if row.provisional {
@@ -599,7 +596,6 @@ pub fn glossary_diagnostic(row: &EditedRow, compiled: &CompiledVocabulary) -> Op
     ))
 }
 
-/// The most rows kept in one [`GlossaryCache`].
 pub const MAX_GLOSSARY_CACHE_ROWS: usize = 4096;
 
 #[derive(Clone, Debug)]
@@ -610,8 +606,6 @@ struct CachedGlossaryRow {
     generation: u64,
 }
 
-/// Caches one row's glossary diagnostic by the session vocabulary, row id,
-/// and exact row text so an edit only recomputes the row it changed.
 #[derive(Clone, Debug, Default)]
 pub struct GlossaryCache {
     vocabulary: Vocabulary,
@@ -630,9 +624,6 @@ impl GlossaryCache {
         self.rows.clear();
     }
 
-    /// Returns the glossary candidates for every editable recognised row,
-    /// recomputing only rows whose text or span changed or whose vocabulary
-    /// changed.
     pub fn diagnostics(
         &mut self,
         vocabulary: &Vocabulary,

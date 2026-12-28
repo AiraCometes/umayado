@@ -460,8 +460,6 @@ pub struct Session {
     pub last_viewed_row: Option<RowKey>,
     pub last_top_row: Option<RowKey>,
     pub status: SessionStatus,
-    /// The vocabulary frozen when this session was created; empty for older
-    /// sessions and sessions created without terms.
     pub vocabulary: Vocabulary,
 }
 
@@ -991,14 +989,14 @@ fn decode_choice<'a>(
     }
 }
 
-fn push_line(out: &mut String, key: &str, value: &str) {
+pub(crate) fn push_line(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push('=');
     out.push_str(value);
     out.push('\n');
 }
 
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if ch == '%' || ch.is_control() {
@@ -1015,7 +1013,7 @@ fn escape(value: &str) -> String {
     out
 }
 
-fn unescape(value: &str) -> Result<String, ()> {
+pub(crate) fn unescape(value: &str) -> Result<String, ()> {
     let mut bytes = value.as_bytes().iter().copied();
     let mut out = Vec::with_capacity(value.len());
     while let Some(byte) = bytes.next() {
@@ -1057,7 +1055,7 @@ fn checksum_hex(body: &str) -> String {
     out
 }
 
-fn sign(body: String) -> String {
+pub(crate) fn sign(body: String) -> String {
     let checksum = checksum_hex(&body);
     let mut out = body;
     out.push_str("checksum=");
@@ -1066,7 +1064,7 @@ fn sign(body: String) -> String {
     out
 }
 
-fn split_signed(text: &str) -> Result<(&str, &str), ()> {
+pub(crate) fn split_signed(text: &str) -> Result<(&str, &str), ()> {
     let end = text.strip_suffix('\n').map_or(text.len(), str::len);
     let content = &text[..end];
     let split = content.rfind('\n').ok_or(())?;
@@ -1079,7 +1077,7 @@ fn split_signed(text: &str) -> Result<(&str, &str), ()> {
     Ok((body, checksum))
 }
 
-fn parse_fields(body: &str) -> Result<BTreeMap<&str, &str>, ()> {
+pub(crate) fn parse_fields(body: &str) -> Result<BTreeMap<&str, &str>, ()> {
     let body = body.strip_suffix('\n').ok_or(())?;
     if body.is_empty() {
         return Err(());

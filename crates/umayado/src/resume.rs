@@ -84,7 +84,7 @@ pub(crate) fn identity_with_vocabulary(
     hash.update(threads.to_le_bytes());
     if let Some(vocabulary) = vocabulary.filter(|vocabulary| !vocabulary.is_empty()) {
         hash.update(b"vocabulary\0");
-        hash.update(vocabulary.canonical_key().as_bytes());
+        hash.update(vocabulary.encode().as_bytes());
     }
     Ok(hash.finalize().into())
 }

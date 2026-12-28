@@ -111,8 +111,6 @@ impl Recognition {
     }
 }
 
-/// Whether `text` has a sentence boundary before its end, as the transcript's
-/// sentence splitter sees one.
 #[must_use]
 pub fn has_internal_sentence_boundary(text: &str) -> bool {
     let mut boundaries = text.char_indices().skip(1);
