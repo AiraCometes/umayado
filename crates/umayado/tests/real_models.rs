@@ -234,6 +234,28 @@ fn check_cli_recovery(fixtures: &Fixtures, input: &Path, diarization: Option<&Pa
     check_cli_recovery_with(fixtures, input, diarization, None, enough)
 }
 
+fn stage_cli(fixtures: &Fixtures, dir: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).expect("bin");
+    let built = Path::new(env!("CARGO_BIN_EXE_umayado"));
+    let exe = bin.join(built.file_name().expect("name"));
+    fs::copy(built, &exe).expect("copy");
+    fs::copy(&fixtures.dll, bin.join("speech.dll")).expect("copy");
+    if let Some(folder) = fixtures.dll.parent() {
+        for entry in fs::read_dir(folder).expect("dll folder").flatten() {
+            let name = entry.file_name();
+            if name != "speech.dll"
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            {
+                fs::copy(entry.path(), bin.join(name)).expect("copy dll");
+            }
+        }
+    }
+    exe
+}
+
 fn check_cli_recovery_with(
     fixtures: &Fixtures,
     input: &Path,
@@ -256,24 +278,7 @@ fn check_cli_recovery_with(
         .expect("reference");
     let uninterrupted = started.elapsed().as_secs_f64();
 
-    let bin = dir.path().join("bin");
-    fs::create_dir(&bin).expect("bin");
-    let built = Path::new(env!("CARGO_BIN_EXE_umayado"));
-    let exe = bin.join(built.file_name().expect("name"));
-    fs::copy(built, &exe).expect("copy");
-    fs::copy(&fixtures.dll, bin.join("speech.dll")).expect("copy");
-    if let Some(folder) = fixtures.dll.parent() {
-        for entry in fs::read_dir(folder).expect("dll folder").flatten() {
-            let name = entry.file_name();
-            if name != "speech.dll"
-                && Path::new(&name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
-            {
-                fs::copy(entry.path(), bin.join(name)).expect("copy dll");
-            }
-        }
-    }
+    let exe = stage_cli(fixtures, dir.path());
     let output = dir.path().join("resumed.txt");
     let state = app::state_path(&output);
     let command = || {
@@ -1119,6 +1124,83 @@ fn b9_switch2_keywords_keep_four_speaker_rows_and_timed_spans() {
         attributed[3].span.start().seconds(),
         text.matches("Wi-Fi").count()
     );
+    check_switch2_empty_vocabulary_matches_no_vocabulary_and_keeps_word_tokens(&fixtures, &switch2);
+}
+
+fn check_switch2_empty_vocabulary_matches_no_vocabulary_and_keeps_word_tokens(
+    fixtures: &Fixtures,
+    switch2: &Path,
+) {
+    let cli_dir = temp();
+    let exe = stage_cli(fixtures, cli_dir.path());
+    let run_cli = |cli_output: &Path, vocabulary_path: Option<&Path>| {
+        let mut command = Command::new(&exe);
+        command
+            .arg(switch2)
+            .arg("--model")
+            .arg(&fixtures.asr)
+            .arg("--vad")
+            .arg(&fixtures.vad)
+            .arg("-o")
+            .arg(cli_output);
+        if let Some(path) = vocabulary_path {
+            command.arg("--vocabulary").arg(path);
+        }
+        let result = command.output().expect("command");
+        assert!(
+            result.status.success(),
+            "CLI failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let no_vocabulary = cli_dir.path().join("no-vocabulary.txt");
+    let blank_vocabulary = cli_dir.path().join("blank-vocabulary.txt");
+    let blank_file = cli_dir.path().join("blank.txt");
+    fs::write(&blank_file, "\n\n").expect("blank vocabulary file");
+    run_cli(&no_vocabulary, None);
+    run_cli(&blank_vocabulary, Some(&blank_file));
+    let without_list = fs::read(&no_vocabulary).expect("no vocabulary txt");
+    let with_blank_list = fs::read(&blank_vocabulary).expect("blank vocabulary txt");
+    assert!(!without_list.is_empty(), "empty transcript");
+    assert_eq!(with_blank_list, without_list);
+    let without_list_text = String::from_utf8(without_list).expect("utf-8 transcript");
+    assert!(without_list_text.contains("wi-fi"), "{without_list_text}");
+    assert!(!without_list_text.contains("Wi-Fi"), "{without_list_text}");
+
+    let journal_path = cli_dir.path().join("tokens-empty.rsm");
+    let journal = JournalPlace::Kept(JobPath::try_from(journal_path).expect("journal path"));
+    let models = Models {
+        asr: ModelSource::from(&fixtures.asr),
+        vad: ModelSource::from(&fixtures.vad),
+        diarization: None,
+        vocabulary: Vocabulary::new(),
+    };
+    let mut heard = Vec::new();
+    let outcome = app::transcribe_streaming(
+        switch2,
+        models,
+        &cli_dir.path().join("tokens-empty.txt"),
+        &journal,
+        &fixtures.dll,
+        &app::JobControl::new(),
+        &mut |event| {
+            if let WorkerEvent::RegionHeard(region) = event {
+                heard.push(region.heard);
+            }
+        },
+    )
+    .unwrap_or_else(|refusal| panic!("transcription refused: {refusal}"));
+    assert!(
+        matches!(outcome, app::StreamOutcome::Finished(_)),
+        "{outcome:?}"
+    );
+    assert!(!heard.is_empty(), "no heard regions");
+    for region in &heard {
+        assert!(
+            !region.tokens().is_empty(),
+            "empty vocabulary dropped word timings: {region:?}"
+        );
+    }
 }
 
 #[test]

@@ -3,16 +3,30 @@ use std::path::Path;
 
 use umayado_sessions::ReviewStatus;
 use umayado_ui_model::review::{
-    CUT_SAMPLES, Diagnostic, Finding, QuickFix, ReviewItem, Suppression,
+    CUT_SAMPLES, CandidateSource, Diagnostic, Finding, QuickFix, ReviewItem, Suppression,
 };
 
 use super::sessions_tests::{
-    JournalFixture, open_library, state_at, stored_session, with_speakers, write_audio,
+    JournalFixture, edited_texts, open_library, state_at, stored_session, with_speakers,
+    write_audio,
 };
 use super::*;
 
 fn row(region: usize) -> RowId {
     RowId::Recognised(RowKey { region, line: 0 })
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 fn last_row(state: &UiState) -> Option<RowId> {
@@ -197,6 +211,87 @@ fn glossary_cache_refreshes_review_on_edit_undo_filter_and_session_switch() {
     state.open_session(&a);
     assert!(state.review.item(row(0)).is_some());
     assert!(state.review.item(row(1)).is_some());
+}
+
+#[test]
+fn hand_edits_survive_vocabulary_changes_on_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../umayado-sessions/tests/fixtures/vocabulary-library");
+    copy_tree(&fixture, &root);
+    let id = SessionId::parse("c4ba2f0f35bf0e14613060f1b166fe0b").unwrap();
+    let txt_path = temp.path().join("kaigi.txt");
+    let library = open_library(&root);
+    library
+        .update(&id, |session| {
+            session.output = txt_path.to_string_lossy().into_owned();
+        })
+        .unwrap();
+    let expected_txt = "[話者1] 手で直した行です。ワイファイの確認です。\n[話者1] 今日の会議を始めます。\n[話者2] よろしくお願いします。\n[話者2] まず予算の話をしましょう。\n[話者1] 来月の予算は、300万円を予定しています。\n[話者2] わかりました。\n[話者2] 資料は金曜日までに送ります。\n[話者1] ありがとうございます。\n[話者1] それでは終わります。\n";
+    fs::write(&txt_path, expected_txt).unwrap();
+    let edits_path = root.join("records").join(id.as_str()).join("edits");
+    let edits_before = fs::read(&edits_path).unwrap();
+    let expected_rows = [
+        "手で直した行です。ワイファイの確認です。",
+        "今日の会議を始めます。",
+        "よろしくお願いします。",
+        "まず予算の話をしましょう。",
+        "来月の予算は、300万円を予定しています。",
+        "わかりました。",
+        "資料は金曜日までに送ります。",
+        "ありがとうございます。",
+        "それでは終わります。",
+    ];
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    assert_eq!(edited_texts(&state), expected_rows);
+    assert_eq!(fs::read(&edits_path).unwrap(), edits_before);
+    assert_eq!(fs::read_to_string(&txt_path).unwrap(), expected_txt);
+    drop(state);
+
+    library.load_vocabulary().unwrap();
+    library
+        .save_vocabulary(
+            &Vocabulary::decode("光の玉=ヒカリノタマ,ヒカリ\nAPI=エーピーアイ\n確認中=確認")
+                .unwrap(),
+        )
+        .unwrap();
+    let mut state = state_at(&root);
+    state.open_session(&id);
+    assert_eq!(edited_texts(&state), expected_rows);
+    assert_eq!(fs::read(&edits_path).unwrap(), edits_before);
+    assert_eq!(fs::read_to_string(&txt_path).unwrap(), expected_txt);
+
+    let mut reasons = Vec::new();
+    let mut fixes = Vec::new();
+    for item in state.review.items() {
+        for finding in &item.findings {
+            if let Finding::Candidate {
+                source: CandidateSource::Glossary,
+                reason,
+                fixes: candidate_fixes,
+            } = &finding.diagnostic.finding
+            {
+                reasons.push(reason.clone());
+                fixes.extend(candidate_fixes.iter().cloned());
+            }
+        }
+    }
+    assert_eq!(reasons, ["登録用語 「Wi-Fi」 に置換"]);
+    assert_eq!(
+        fixes,
+        [QuickFix::ReplaceText {
+            row: row(0),
+            before: "手で直した行です。ワイファイの確認です。".to_owned(),
+            range: 27..42,
+            with: "Wi-Fi".to_owned(),
+        }]
+    );
+    state.review_apply(&fixes[0], &mut Tx::default());
+    let mut expected_after = expected_rows;
+    expected_after[0] = "手で直した行です。Wi-Fiの確認です。";
+    assert_eq!(edited_texts(&state), expected_after);
 }
 
 #[test]
