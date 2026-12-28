@@ -28,6 +28,7 @@ fn spec() -> JobSpec {
         models: models(),
         threads: NonZeroU32::MIN,
         journal: crate::protocol::JournalPlace::BesideOutput,
+        vocabulary: crate::vocabulary::Vocabulary::new(),
     }
 }
 
@@ -409,6 +410,7 @@ fn a_job_spec_comes_from_the_saved_session_and_its_journal() {
             models: models(),
             threads: four,
             journal: JournalPlace::KeptUnpublished(journal),
+            vocabulary: crate::vocabulary::Vocabulary::new(),
         }
     );
 }
@@ -648,4 +650,25 @@ fn a_session_keeps_the_thread_count_it_was_saved_with() {
     assert_eq!(job_spec(&session, journal.clone(), four).threads, four);
     session.threads = Some(two);
     assert_eq!(job_spec(&session, journal, four).threads, two);
+}
+
+#[test]
+fn job_spec_carries_the_session_vocabulary_snapshot() {
+    let vocabulary = crate::vocabulary::Vocabulary::decode("Wi-Fi").expect("vocabulary");
+    let session = Session::new_with_vocabulary(
+        "保存.wav",
+        "保存.txt",
+        models(),
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        vocabulary.clone(),
+        LabelId::new(1),
+        1,
+    );
+    let journal = path("records/saved/recognition.rsm");
+    let spec = job_spec(&session, journal, NonZeroU32::new(4).unwrap());
+    assert_eq!(spec.vocabulary, vocabulary);
 }

@@ -13,6 +13,7 @@ use umayado_core::{SamplePos, Span};
 
 use crate::eta::Progress;
 use crate::projection::{Fact, HeardRegion, SettledTurns};
+use crate::vocabulary::Vocabulary;
 
 /// The longest payload. A length outside `1..=MAX_FRAME_BYTES` is refused
 /// before anything is allocated for it.
@@ -92,6 +93,7 @@ pub struct JobSpec {
     pub models: ModelSelection,
     pub threads: NonZeroU32,
     pub journal: JournalPlace,
+    pub vocabulary: Vocabulary,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,7 +288,7 @@ mod wire {
     use super::{
         HeardRegion, HostCommand, Invalid, JobPath, JobSpec, JournalPlace, ModelChoice,
         ModelSelection, Progress, Recognition, SamplePos, SettledTurns, SkippedAudio, Span,
-        Summary, Token, TooLong, Turn, WorkerEvent,
+        Summary, Token, TooLong, Turn, Vocabulary, WorkerEvent,
     };
 
     pub trait Wire: Sized {
@@ -348,12 +350,23 @@ mod wire {
 
     fields! {
         ModelSelection { asr, vad, diarization }
-        JobSpec { input, output, models, threads, journal }
+        JobSpec { input, output, models, threads, journal, vocabulary }
         Progress { decoded, total, replayed }
         HeardRegion { span, heard }
         SettledTurns { turns, watermark }
         SkippedAudio { count, first_at }
         Summary { lines, length, skipped }
+    }
+
+    impl Wire for Vocabulary {
+        fn write(&self, out: &mut Vec<u8>) -> Result<(), TooLong> {
+            self.encode().write(out)
+        }
+
+        fn read(bytes: &mut &[u8]) -> Result<Self, Invalid> {
+            let text = String::read(bytes)?;
+            Self::decode(&text).map_err(|_| Invalid::Value)
+        }
     }
 
     impl Wire for JournalPlace {

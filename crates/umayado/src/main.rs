@@ -8,16 +8,20 @@ use umayado::core::SamplePos;
 use umayado::engine::Task;
 use umayado::models::{Catalog, Entry, ModelSource, SelectError, Selector, Unusable};
 use umayado::refuse::Refusal;
+use umayado_ui_model::vocabulary::Vocabulary;
 
 const USAGE: &str = "\
 使い方: umayado <入力> --model <ASR.gguf> --vad <VAD.gguf> [-o <出力.txt>]
         umayado <入力> --model-id <ID> --vad-id <ID> [-o <出力.txt>]
+        [--vocabulary <用語.txt>] [--diarize <話者分離.gguf>]
         umayado --list-models [--with-sha256]
 
   録音を日本語の TXT に書き出します（1 行 1 発話、UTF-8、LF）。
   --model  音声認識モデル（例: Haas-616M-ja-dialogue-v1.0-Q8_0.gguf）
   --vad    音声区間検出モデル（例: silero-vad-309K-v6.2-F32.gguf）
   -o       出力先。既定は入力の拡張子を .txt に変えたもの
+  --vocabulary <用語.txt>
+           登録する用語を 1 行に 1 つ、用語=読み,読み の形で書いたファイル。
   --diarize <話者分離.gguf>
            各行の頭に、誰の発話かを書きます。番号は書き起こしに出てくる順です。
              [話者1] 本文
@@ -100,6 +104,7 @@ struct Job {
     diarization: Option<Choice>,
     folder: Option<PathBuf>,
     output: PathBuf,
+    vocabulary: Option<PathBuf>,
 }
 
 enum Choice {
@@ -149,6 +154,7 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut listing = false;
     let mut hashes = false;
     let mut output: Option<PathBuf> = None;
+    let mut vocabulary: Option<PathBuf> = None;
 
     while let Some(argument) = args.next() {
         match argument.to_str() {
@@ -163,6 +169,7 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
             Some("--list-models") => listing = true,
             Some("--with-sha256") => hashes = true,
             Some("-o" | "--output") => output = Some(value(args, "-o")?.into()),
+            Some("--vocabulary") => vocabulary = Some(value(args, "--vocabulary")?.into()),
             Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("不明なオプションです: {flag}"));
             }
@@ -208,6 +215,7 @@ fn parse(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
         diarization,
         folder,
         output,
+        vocabulary,
     })))
 }
 
@@ -289,10 +297,21 @@ fn run(job: Job) -> ExitCode {
         Err(refusal) => return fail(&refusal),
     };
     let folder = configured_folder(job.folder).unwrap_or_else(|| program.join("models"));
+    let vocabulary = match job.vocabulary.as_deref() {
+        None => Vocabulary::new(),
+        Some(path) => match load_vocabulary(path) {
+            Ok(vocabulary) => vocabulary,
+            Err(message) => {
+                eprintln!("エラー: {message}");
+                return ExitCode::from(2);
+            }
+        },
+    };
     let models = Models {
         asr: job.model.source(&folder),
         vad: job.vad.source(&folder),
         diarization: job.diarization.map(|choice| choice.source(&folder)),
+        vocabulary,
     };
     let outcome = app::transcribe_with(
         &job.input,
@@ -327,6 +346,18 @@ fn run(job: Job) -> ExitCode {
         }
         Err(refusal) => fail(&refusal),
     }
+}
+
+fn load_vocabulary(path: &Path) -> Result<Vocabulary, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("用語ファイルを読めません ({}): {error}", path.display()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    Vocabulary::decode(text).map_err(|error| {
+        format!(
+            "用語ファイルが正しくありません ({}): {error}",
+            path.display()
+        )
+    })
 }
 
 fn fail(refusal: &Refusal) -> ExitCode {
@@ -398,5 +429,26 @@ fn clock(seconds: f64) -> String {
         format!("{hours}:{minutes:02}:{secs:02}")
     } else {
         format!("{minutes}:{secs:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_vocabulary_strips_bom_only_at_file_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.txt");
+        let bom = dir.path().join("bom.txt");
+        let middle = dir.path().join("middle.txt");
+        std::fs::write(&plain, "Wi-Fi\n光の玉=ヒカリ").unwrap();
+        std::fs::write(&bom, "\u{feff}Wi-Fi\n光の玉=ヒカリ").unwrap();
+        std::fs::write(&middle, "Wi-Fi\n\u{feff}光の玉=ヒカリ").unwrap();
+        let expected = load_vocabulary(&plain).unwrap();
+        assert_eq!(load_vocabulary(&bom).unwrap(), expected);
+        let kept = load_vocabulary(&middle).unwrap();
+        assert_eq!(kept.terms()[1].written(), "\u{feff}光の玉");
+        assert_ne!(kept, expected);
     }
 }

@@ -2738,3 +2738,219 @@ fn cut_samples_matches_the_25_second_vad_limit() {
     assert_eq!(CUT_SAMPLES, 49 * u64::from(RATE) / 2);
     assert_eq!(CUT_SAMPLES, 392_000);
 }
+
+#[test]
+fn glossary_candidates_use_frozen_vocabulary_edited_rows_and_stale_safety() {
+    use crate::vocabulary::Vocabulary;
+
+    let projection = plain_projection(&[(0, 8_000, "彼はwi-fiとヒカリノタマ。")]);
+    let row = RowId::Recognised(RowKey { region: 0, line: 0 });
+    let vocabulary = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").expect("vocabulary");
+    let mut history = EditHistory::new();
+    let edited = EditedTranscript::build(&projection, &history);
+    let extra = super::glossary_diagnostics(&vocabulary, &edited);
+    assert_eq!(extra.len(), 1);
+    let queue = ReviewQueue::build(
+        &[],
+        &extra,
+        &edited,
+        &ReviewStore::default(),
+        &SpeakerFilter::default(),
+    );
+    let item = queue.item(row).expect("glossary item");
+    assert_eq!(
+        item.findings[0].diagnostic.code(),
+        DiagnosticCode::GlossaryCandidate
+    );
+    let fixes = item.fixes(&edited);
+    assert_eq!(fixes.len(), 2);
+    for (fix, expected) in fixes.iter().zip(["Wi-Fi", "光の玉"]) {
+        assert!(matches!(fix, QuickFix::ReplaceText { .. }));
+        let QuickFix::ReplaceText { with, range, .. } = fix else {
+            continue;
+        };
+        assert_eq!(with, expected);
+        let text = "彼はwi-fiとヒカリノタマ。";
+        assert!(text.is_char_boundary(range.start));
+        assert!(text.is_char_boundary(range.end));
+    }
+    let first = fixes[0].to_edit(&edited).expect("first fix");
+    history.push(first);
+    let edited = EditedTranscript::build(&projection, &history);
+    let extra = super::glossary_diagnostics(&vocabulary, &edited);
+    let queue = ReviewQueue::build(
+        &[],
+        &extra,
+        &edited,
+        &ReviewStore::default(),
+        &SpeakerFilter::default(),
+    );
+    let fixes = queue.item(row).expect("remaining item").fixes(&edited);
+    assert_eq!(fixes.len(), 1);
+    let stale = QuickFix::ReplaceText {
+        row,
+        before: "彼はwi-fiとヒカリノタマ。".to_owned(),
+        range: 0..1,
+        with: "x".to_owned(),
+    };
+    assert_eq!(
+        stale.to_edit(&edited),
+        Err(crate::review::FixRejected::Stale)
+    );
+    let mut fixed_history = history.clone();
+    fixed_history.push(fixes[0].to_edit(&edited).expect("second fix"));
+    let edited = EditedTranscript::build(&projection, &fixed_history);
+    assert!(super::glossary_diagnostics(&vocabulary, &edited).is_empty());
+}
+
+#[test]
+fn glossary_candidates_guard_word_interior_readings_but_keep_adjacent_particles_and_wifi() {
+    let projection = plain_projection(&[(0, 8_000, "第一公用語として、ジェイミーはwi-fiを使う。")]);
+    let vocabulary = crate::vocabulary::Vocabulary::decode("都市=トシ\n意味=イミ\nWi-Fi").unwrap();
+    let history = EditHistory::new();
+    let edited = EditedTranscript::build(&projection, &history);
+    let extra = super::glossary_diagnostics(&vocabulary, &edited);
+    assert_eq!(extra.len(), 1);
+    assert!(matches!(&extra[0].finding, Finding::Candidate { .. }));
+    let fixes = match &extra[0].finding {
+        Finding::Candidate { fixes, .. } => fixes,
+        _ => return,
+    };
+    assert_eq!(fixes.len(), 1);
+    assert!(matches!(&fixes[0], QuickFix::ReplaceText { .. }));
+    match &fixes[0] {
+        QuickFix::ReplaceText { range, with, .. } => {
+            assert_eq!(with, "Wi-Fi");
+            assert_eq!(&edited.rows()[0].text[range.clone()], "wi-fi");
+        }
+        _ => return,
+    }
+    let adjacent = plain_projection(&[(0, 8_000, "としはトシの都市です。")]);
+    let edited = EditedTranscript::build(&adjacent, &history);
+    let extra = super::glossary_diagnostics(&vocabulary, &edited);
+    assert!(matches!(&extra[0].finding, Finding::Candidate { .. }));
+    let fixes = match &extra[0].finding {
+        Finding::Candidate { fixes, .. } => fixes,
+        _ => return,
+    };
+    assert_eq!(fixes.len(), 2);
+}
+
+#[test]
+fn glossary_cache_matches_fresh_results_across_edits_undo_spans_and_vocabulary() {
+    use crate::vocabulary::Vocabulary;
+
+    let projection = plain_projection(&[
+        (0, 8_000, "彼はwi-fiとヒカリノタマ。"),
+        (8_000, 16_000, "APIとapi。"),
+    ]);
+    let vocabulary = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ\nAPI").expect("vocab");
+    let row0_key = RowKey { region: 0, line: 0 };
+    let row0 = RowId::Recognised(row0_key);
+    let mut history = EditHistory::new();
+    let edited = EditedTranscript::build(&projection, &history);
+    let mut cache = super::GlossaryCache::new();
+
+    let cold = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(cold, super::glossary_diagnostics(&vocabulary, &edited));
+    assert_eq!(cold.len(), 2);
+    let cached = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(cached, cold);
+    assert_eq!(cached.len(), 2, "a cache hit did not duplicate rows");
+
+    history.push(EditOp::SetRowText {
+        row: row0,
+        text: "直した".to_owned(),
+    });
+    let edited = EditedTranscript::build(&projection, &history);
+    let after_edit = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(
+        after_edit,
+        super::glossary_diagnostics(&vocabulary, &edited)
+    );
+    assert_eq!(after_edit.len(), 1);
+    assert!(
+        after_edit
+            .iter()
+            .all(|diagnostic| diagnostic.row != row0_key)
+    );
+
+    assert!(history.undo());
+    let edited = EditedTranscript::build(&projection, &history);
+    let after_undo = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(after_undo, cold);
+
+    let moved = span(1_000, 7_000);
+    history.push(EditOp::SetRowSpan {
+        row: row0,
+        span: moved,
+    });
+    let edited = EditedTranscript::build(&projection, &history);
+    let after_span = cache.diagnostics(&vocabulary, &edited);
+    assert_eq!(
+        after_span,
+        super::glossary_diagnostics(&vocabulary, &edited)
+    );
+    assert_eq!(
+        after_span
+            .iter()
+            .find(|diagnostic| diagnostic.row == row0_key)
+            .map(|diagnostic| diagnostic.anchor),
+        Some(moved)
+    );
+
+    let changed = Vocabulary::decode("Wi-Fi\nAPI").expect("vocab");
+    let after_vocabulary = cache.diagnostics(&changed, &edited);
+    assert_eq!(
+        after_vocabulary,
+        super::glossary_diagnostics(&changed, &edited)
+    );
+    assert!(!after_vocabulary.is_empty());
+}
+
+#[test]
+fn glossary_cache_prunes_deleted_rows_and_stays_bounded() {
+    use crate::vocabulary::Vocabulary;
+
+    let capacity = if cfg!(miri) {
+        8
+    } else {
+        super::MAX_GLOSSARY_CACHE_ROWS
+    };
+    let texts: Vec<String> = (0..=capacity)
+        .map(|index| format!("行{index}、wi-fi。"))
+        .collect();
+    let regions: Vec<(u64, u64, &str)> = texts
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let start = index as u64 * 10_000;
+            (start, start + 5_000, text.as_str())
+        })
+        .collect();
+    let projection = plain_projection(&regions);
+    let vocabulary = Vocabulary::decode("Wi-Fi").expect("vocab");
+    let history = EditHistory::new();
+    let edited = EditedTranscript::build(&projection, &history);
+    let mut cache = super::GlossaryCache::new();
+    let diagnostics = cache.diagnostics_with_limit(&vocabulary, &edited, capacity);
+    assert_eq!(diagnostics.len(), texts.len());
+    assert_eq!(cache.rows.len(), capacity);
+
+    let mut deleted = EditHistory::new();
+    deleted.push(EditOp::DeleteRow {
+        row: RowId::Recognised(RowKey { region: 0, line: 0 }),
+    });
+    let edited = EditedTranscript::build(&projection, &deleted);
+    let after_delete = cache.diagnostics_with_limit(&vocabulary, &edited, capacity);
+    assert_eq!(after_delete.len(), texts.len() - 1);
+    assert!(
+        !cache
+            .rows
+            .contains_key(&RowId::Recognised(RowKey { region: 0, line: 0 }))
+    );
+    assert_eq!(
+        after_delete,
+        super::glossary_diagnostics(&vocabulary, &edited)
+    );
+}

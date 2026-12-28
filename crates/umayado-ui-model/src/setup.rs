@@ -289,6 +289,7 @@ pub fn job_spec(session: &Session, journal: JobPath, fallback_threads: NonZeroU3
         models: session.models.clone(),
         threads: session.threads.unwrap_or(fallback_threads),
         journal: JournalPlace::KeptUnpublished(journal),
+        vocabulary: session.vocabulary.clone(),
     }
 }
 

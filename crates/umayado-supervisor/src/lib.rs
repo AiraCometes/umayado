@@ -910,6 +910,7 @@ mod win {
                 },
                 threads: std::num::NonZeroU32::MIN,
                 journal: JournalPlace::BesideOutput,
+                vocabulary: umayado_ui_model::vocabulary::Vocabulary::new(),
             };
             let started = Instant::now();
             writer

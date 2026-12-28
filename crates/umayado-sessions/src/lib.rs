@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use umayado_ui_model::edit::{EditHistory, EditedTranscript};
@@ -15,6 +16,7 @@ use umayado_ui_model::session::{
     LabelError, LabelId, Labels, Session, SessionError, SessionId, SessionIdError,
     SessionNameError, SessionStatus, decode_queue, encode_queue, validate_session_name,
 };
+use umayado_ui_model::vocabulary::{Term, Vocabulary};
 
 mod shipped_format {
     pub const RECORDS_DIR: &str = "records";
@@ -28,6 +30,9 @@ mod shipped_format {
     pub const LABELS_FILE: &str = "labels";
     pub const LABELS_LOCK: &str = "labels.lock";
     pub const LABELS_DAMAGED_PREFIX: &str = "labels.damaged-";
+    pub const VOCABULARY_FILE: &str = "vocabulary";
+    pub const VOCABULARY_LOCK: &str = "vocabulary.lock";
+    pub const VOCABULARY_DAMAGED_PREFIX: &str = "vocabulary.damaged-";
     pub const TOMBSTONE_PREFIX: &str = ".deleting-";
     pub const CANCEL_FILE: &str = "cancel";
     pub const RECORDS_ENV: &str = "UMAYADO_RECORDS";
@@ -36,7 +41,8 @@ mod shipped_format {
 use shipped_format::{
     CANCEL_FILE, EDITS_DAMAGED_PREFIX, EDITS_FILE, JOURNAL_FILE, LABELS_DAMAGED_PREFIX,
     LABELS_FILE, LABELS_LOCK, RECORD_FILE, RECORD_LOCK, RECORDS_DIR, RECORDS_ENV,
-    REVIEW_DAMAGED_PREFIX, REVIEW_FILE, TOMBSTONE_PREFIX,
+    REVIEW_DAMAGED_PREFIX, REVIEW_FILE, TOMBSTONE_PREFIX, VOCABULARY_DAMAGED_PREFIX,
+    VOCABULARY_FILE, VOCABULARY_LOCK,
 };
 
 const QUEUE_FILE: &str = "queue";
@@ -53,6 +59,7 @@ pub enum LibraryError {
     Session(SessionError),
     SessionName(SessionNameError),
     Labels(LabelError),
+    VocabularyConflict,
 }
 
 impl LibraryError {
@@ -68,6 +75,9 @@ impl LibraryError {
             Self::Session(error) => error.japanese().to_owned(),
             Self::SessionName(error) => error.japanese().to_owned(),
             Self::Labels(error) => error.japanese().to_owned(),
+            Self::VocabularyConflict => {
+                "用語が別の画面で変更されています。最新の内容を確認してください。".to_owned()
+            }
         }
     }
 }
@@ -86,9 +96,11 @@ impl std::error::Error for LibraryError {
             Self::SessionName(error) => Some(error),
             Self::Labels(error) => Some(error),
             Self::SessionId(error) => Some(error),
-            Self::MissingDataRoot | Self::NotFound(_) | Self::JournalBusy | Self::UnsafePath => {
-                None
-            }
+            Self::MissingDataRoot
+            | Self::NotFound(_)
+            | Self::JournalBusy
+            | Self::UnsafePath
+            | Self::VocabularyConflict => None,
         }
     }
 }
@@ -227,6 +239,24 @@ pub struct LoadedReview {
     pub status: ReviewStatus,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VocabularyStatus {
+    Clean,
+    Unreadable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedVocabulary {
+    pub vocabulary: Vocabulary,
+    pub status: VocabularyStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VocabularySave {
+    Written { vocabulary: Vocabulary },
+    Conflict { current: Vocabulary },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportPolicy {
     ProtectExternal,
@@ -264,6 +294,7 @@ struct LabelsView {
 pub struct Library {
     root: PathBuf,
     sessions: PathBuf,
+    vocabulary_baseline: Arc<Mutex<Option<Vocabulary>>>,
 }
 
 impl Library {
@@ -273,6 +304,7 @@ impl Library {
         let library = Self {
             root: root.to_path_buf(),
             sessions,
+            vocabulary_baseline: Arc::new(Mutex::new(None)),
         };
         library.clean_tombstones();
         library.clean_cancelled();
@@ -477,6 +509,111 @@ impl Library {
         }
         write_atomic(&review_path, store.encode().as_bytes())?;
         Ok(())
+    }
+
+    #[must_use]
+    pub fn vocabulary_path(&self) -> PathBuf {
+        self.root.join(VOCABULARY_FILE)
+    }
+
+    fn set_vocabulary_baseline(&self, vocabulary: Option<Vocabulary>) {
+        if let Ok(mut baseline) = self.vocabulary_baseline.lock() {
+            *baseline = vocabulary;
+        }
+    }
+
+    fn vocabulary_baseline(&self) -> Option<Vocabulary> {
+        self.vocabulary_baseline
+            .lock()
+            .ok()
+            .and_then(|baseline| baseline.clone())
+    }
+
+    pub fn load_vocabulary(&self) -> Result<LoadedVocabulary, LibraryError> {
+        let bytes = match fs::read(self.vocabulary_path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let vocabulary = Vocabulary::new();
+                self.set_vocabulary_baseline(Some(vocabulary.clone()));
+                return Ok(LoadedVocabulary {
+                    vocabulary,
+                    status: VocabularyStatus::Clean,
+                });
+            }
+            Err(error) => {
+                self.set_vocabulary_baseline(None);
+                return Err(error.into());
+            }
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            self.set_vocabulary_baseline(None);
+            return Ok(LoadedVocabulary {
+                vocabulary: Vocabulary::new(),
+                status: VocabularyStatus::Unreadable(String::from("文字コードが不正です。")),
+            });
+        };
+        match Vocabulary::decode_stored(text) {
+            Ok(vocabulary) => {
+                self.set_vocabulary_baseline(Some(vocabulary.clone()));
+                Ok(LoadedVocabulary {
+                    vocabulary,
+                    status: VocabularyStatus::Clean,
+                })
+            }
+            Err(error) => {
+                self.set_vocabulary_baseline(None);
+                Ok(LoadedVocabulary {
+                    vocabulary: Vocabulary::new(),
+                    status: VocabularyStatus::Unreadable(error.japanese().to_owned()),
+                })
+            }
+        }
+    }
+
+    pub fn save_vocabulary(&self, vocabulary: &Vocabulary) -> Result<(), LibraryError> {
+        let expected = self.vocabulary_baseline();
+        match self.save_vocabulary_checked(expected.as_ref(), vocabulary)? {
+            VocabularySave::Written { .. } => Ok(()),
+            VocabularySave::Conflict { .. } => Err(LibraryError::VocabularyConflict),
+        }
+    }
+
+    pub fn save_vocabulary_checked(
+        &self,
+        expected: Option<&Vocabulary>,
+        desired: &Vocabulary,
+    ) -> Result<VocabularySave, LibraryError> {
+        let _lock = ExclusiveLock::acquire(&self.root.join(VOCABULARY_LOCK))?;
+        let path = self.vocabulary_path();
+        let current = match fs::read(&path) {
+            Ok(bytes) => match std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| Vocabulary::decode_stored(text).ok())
+            {
+                Some(vocabulary) => Some(vocabulary),
+                None => {
+                    keep_damaged(&self.root, VOCABULARY_DAMAGED_PREFIX, &bytes)?;
+                    None
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let written = match current {
+            Some(current) => {
+                let baseline = expected.cloned().unwrap_or_default();
+                match merge_vocabulary(&baseline, desired, &current) {
+                    Some(merged) => merged,
+                    None => return Ok(VocabularySave::Conflict { current }),
+                }
+            }
+            None => desired.clone(),
+        };
+        write_atomic(&path, written.encode_stored().as_bytes())?;
+        self.set_vocabulary_baseline(Some(written.clone()));
+        Ok(VocabularySave::Written {
+            vocabulary: written,
+        })
     }
 
     fn labels_path(&self) -> PathBuf {
@@ -1179,6 +1316,101 @@ fn decode_review(bytes: &[u8]) -> LoadedReview {
 
 fn review_is_clean(bytes: &[u8]) -> bool {
     decode_review(bytes).status == ReviewStatus::Clean
+}
+
+fn vocabulary_term_key(term: &Term) -> String {
+    term.written().to_ascii_lowercase()
+}
+
+fn merge_vocabulary(
+    expected: &Vocabulary,
+    desired: &Vocabulary,
+    current: &Vocabulary,
+) -> Option<Vocabulary> {
+    let mut terms = current.terms().to_vec();
+    let expected_terms = expected.terms();
+    let desired_terms = desired.terms();
+    let mut renamed_expected = vec![false; expected_terms.len()];
+    let mut paired_desired = vec![false; desired_terms.len()];
+    for index in 0..expected_terms.len().min(desired_terms.len()) {
+        let expected_term = &expected_terms[index];
+        let desired_term = &desired_terms[index];
+        let expected_key = vocabulary_term_key(expected_term);
+        let desired_key = vocabulary_term_key(desired_term);
+        if expected_key == desired_key {
+            continue;
+        }
+        let expected_kept = desired_terms
+            .iter()
+            .any(|term| vocabulary_term_key(term) == expected_key);
+        let desired_known = expected_terms
+            .iter()
+            .any(|term| vocabulary_term_key(term) == desired_key);
+        if expected_kept || desired_known {
+            continue;
+        }
+        let position = terms
+            .iter()
+            .position(|term| vocabulary_term_key(term) == expected_key);
+        let desired_position = terms
+            .iter()
+            .position(|term| vocabulary_term_key(term) == desired_key);
+        match (position, desired_position) {
+            (Some(position), None) if terms[position] == *expected_term => {
+                terms[position] = desired_term.clone();
+            }
+            (None, Some(position)) if terms[position] == *desired_term => {}
+            _ => return None,
+        }
+        renamed_expected[index] = true;
+        paired_desired[index] = true;
+    }
+    for (index, expected_term) in expected_terms.iter().enumerate() {
+        if renamed_expected[index] {
+            continue;
+        }
+        let key = vocabulary_term_key(expected_term);
+        let desired_term = desired_terms
+            .iter()
+            .find(|term| vocabulary_term_key(term) == key);
+        if desired_term == Some(expected_term) {
+            continue;
+        }
+        let position = terms
+            .iter()
+            .position(|term| vocabulary_term_key(term) == key);
+        match (desired_term, position) {
+            (None, None) => {}
+            (None, Some(index)) if terms[index] == *expected_term => {
+                terms.remove(index);
+            }
+            (Some(replacement), Some(index)) if terms[index] == *expected_term => {
+                terms[index] = replacement.clone();
+            }
+            (None | Some(_), _) => return None,
+        }
+    }
+    for (index, desired_term) in desired_terms.iter().enumerate() {
+        if paired_desired[index] {
+            continue;
+        }
+        let key = vocabulary_term_key(desired_term);
+        if expected_terms
+            .iter()
+            .any(|term| vocabulary_term_key(term) == key)
+        {
+            continue;
+        }
+        match terms
+            .iter()
+            .position(|term| vocabulary_term_key(term) == key)
+        {
+            Some(index) if terms[index] == *desired_term => {}
+            Some(_) => return None,
+            None => terms.push(desired_term.clone()),
+        }
+    }
+    Vocabulary::from_terms(terms).ok()
 }
 
 fn keep_damaged(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, LibraryError> {

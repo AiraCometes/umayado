@@ -10,6 +10,7 @@ use umayado_journal::{
     encode_timed, end_without_zero_padding, header, mismatch_reason, parse_header,
 };
 use umayado_ui_model::protocol::SkippedAudio;
+use umayado_ui_model::vocabulary::Vocabulary;
 
 pub(crate) use umayado_journal::{Ending, mismatch};
 
@@ -58,7 +59,17 @@ pub(crate) fn hash_file(mut file: &File) -> io::Result<Hash> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn identity(output: &Path, files: [Hash; 5], threads: i32) -> io::Result<Hash> {
+    identity_with_vocabulary(output, files, threads, None)
+}
+
+pub(crate) fn identity_with_vocabulary(
+    output: &Path,
+    files: [Hash; 5],
+    threads: i32,
+    vocabulary: Option<&Vocabulary>,
+) -> io::Result<Hash> {
     let mut hash = Sha256::new();
     let parent = directory(output).canonicalize()?;
     hash.update(parent.as_os_str().as_encoded_bytes());
@@ -71,6 +82,10 @@ pub(crate) fn identity(output: &Path, files: [Hash; 5], threads: i32) -> io::Res
         hash.update(file);
     }
     hash.update(threads.to_le_bytes());
+    if let Some(vocabulary) = vocabulary.filter(|vocabulary| !vocabulary.is_empty()) {
+        hash.update(b"vocabulary\0");
+        hash.update(vocabulary.encode().as_bytes());
+    }
     Ok(hash.finalize().into())
 }
 

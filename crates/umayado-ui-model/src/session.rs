@@ -10,6 +10,7 @@ use crate::jobs::Failure;
 use crate::projection::RowKey;
 use crate::protocol::{JobPath, ModelChoice, ModelSelection, SkippedAudio};
 use crate::settings::RunModels;
+use crate::vocabulary::{Term, Vocabulary};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -459,6 +460,7 @@ pub struct Session {
     pub last_viewed_row: Option<RowKey>,
     pub last_top_row: Option<RowKey>,
     pub status: SessionStatus,
+    pub vocabulary: Vocabulary,
 }
 
 impl Session {
@@ -468,6 +470,27 @@ impl Session {
         output: impl Into<String>,
         models: ModelSelection,
         model_ids: RunModels,
+        label: LabelId,
+        now_ms: u64,
+    ) -> Self {
+        Self::new_with_vocabulary(
+            recording,
+            output,
+            models,
+            model_ids,
+            Vocabulary::new(),
+            label,
+            now_ms,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_vocabulary(
+        recording: impl Into<String>,
+        output: impl Into<String>,
+        models: ModelSelection,
+        model_ids: RunModels,
+        vocabulary: Vocabulary,
         label: LabelId,
         now_ms: u64,
     ) -> Self {
@@ -494,6 +517,7 @@ impl Session {
                 reached: SamplePos::ZERO,
                 settled: SamplePos::ZERO,
             },
+            vocabulary,
         }
     }
 
@@ -552,6 +576,18 @@ impl Session {
         push_line(&mut body, "last_top.present", top_present);
         push_line(&mut body, "last_top.region", &top_region);
         push_line(&mut body, "last_top.line", &top_line);
+        push_line(
+            &mut body,
+            "vocabulary.count",
+            &self.vocabulary.len().to_string(),
+        );
+        for (index, term) in self.vocabulary.terms().iter().enumerate() {
+            push_line(
+                &mut body,
+                &format!("vocabulary.{index}"),
+                &escape(&term.encode_line()),
+            );
+        }
         match &self.status {
             SessionStatus::Interrupted { reached, settled } => {
                 push_line(&mut body, "status", "interrupted");
@@ -709,6 +745,24 @@ impl Session {
             }
             None
         };
+        let vocabulary = match fields.remove("vocabulary.count") {
+            None => Vocabulary::new(),
+            Some(text) => {
+                let count = parse_usize(text).ok_or(SessionError::Damaged)?;
+                if count > crate::vocabulary::MAX_TERMS {
+                    return Err(SessionError::Damaged);
+                }
+                let mut terms: Vec<Term> = Vec::with_capacity(count);
+                for index in 0..count {
+                    let line = take_string(&mut fields, &format!("vocabulary.{index}"))?;
+                    terms.push(Term::parse(&line).map_err(|_| SessionError::Damaged)?);
+                }
+                Vocabulary::from_terms(terms).map_err(|_| SessionError::Damaged)?
+            }
+        };
+        if fields.keys().any(|key| key.starts_with("vocabulary.")) {
+            return Err(SessionError::Damaged);
+        }
         let status = match take(&mut fields, "status")? {
             "interrupted" => SessionStatus::Interrupted {
                 reached: SamplePos::new(take_number(&mut fields, "interrupted.reached")?),
@@ -789,6 +843,7 @@ impl Session {
             last_viewed_row,
             last_top_row,
             status,
+            vocabulary,
         })
     }
 }
@@ -934,14 +989,14 @@ fn decode_choice<'a>(
     }
 }
 
-fn push_line(out: &mut String, key: &str, value: &str) {
+pub(crate) fn push_line(out: &mut String, key: &str, value: &str) {
     out.push_str(key);
     out.push('=');
     out.push_str(value);
     out.push('\n');
 }
 
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if ch == '%' || ch.is_control() {
@@ -958,7 +1013,7 @@ fn escape(value: &str) -> String {
     out
 }
 
-fn unescape(value: &str) -> Result<String, ()> {
+pub(crate) fn unescape(value: &str) -> Result<String, ()> {
     let mut bytes = value.as_bytes().iter().copied();
     let mut out = Vec::with_capacity(value.len());
     while let Some(byte) = bytes.next() {
@@ -1000,7 +1055,7 @@ fn checksum_hex(body: &str) -> String {
     out
 }
 
-fn sign(body: String) -> String {
+pub(crate) fn sign(body: String) -> String {
     let checksum = checksum_hex(&body);
     let mut out = body;
     out.push_str("checksum=");
@@ -1009,7 +1064,7 @@ fn sign(body: String) -> String {
     out
 }
 
-fn split_signed(text: &str) -> Result<(&str, &str), ()> {
+pub(crate) fn split_signed(text: &str) -> Result<(&str, &str), ()> {
     let end = text.strip_suffix('\n').map_or(text.len(), str::len);
     let content = &text[..end];
     let split = content.rfind('\n').ok_or(())?;
@@ -1022,7 +1077,7 @@ fn split_signed(text: &str) -> Result<(&str, &str), ()> {
     Ok((body, checksum))
 }
 
-fn parse_fields(body: &str) -> Result<BTreeMap<&str, &str>, ()> {
+pub(crate) fn parse_fields(body: &str) -> Result<BTreeMap<&str, &str>, ()> {
     let body = body.strip_suffix('\n').ok_or(())?;
     if body.is_empty() {
         return Err(());

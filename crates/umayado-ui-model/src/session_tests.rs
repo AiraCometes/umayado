@@ -162,6 +162,7 @@ fn session() -> impl Strategy<Value = Session> {
                 last_viewed_row: row.map(|(region, line)| RowKey { region, line }),
                 last_top_row: top.map(|(region, line)| RowKey { region, line }),
                 status,
+                vocabulary: crate::vocabulary::Vocabulary::new(),
             },
         )
 }
@@ -263,6 +264,7 @@ fn session_round_trips_through_text() {
                 first_at: SamplePos::new(1_000),
             }),
         },
+        vocabulary: crate::vocabulary::Vocabulary::new(),
     };
     assert_eq!(Session::decode(&session.encode()), Ok(session));
 }
@@ -1151,6 +1153,7 @@ fn cut_or_altered_session_bytes_never_give_a_wrong_session() {
                 first_at: SamplePos::new(1_000),
             }),
         },
+        vocabulary: crate::vocabulary::Vocabulary::new(),
     };
     let text = session.encode();
     let bytes = text.as_bytes();
@@ -1210,6 +1213,7 @@ fn cut_or_altered_session_text_never_gives_a_wrong_session() {
             reached: SamplePos::new(9),
             settled: SamplePos::new(5),
         },
+        vocabulary: crate::vocabulary::Vocabulary::new(),
     };
     let text = session.encode();
     let bytes = text.as_bytes();
@@ -1260,4 +1264,49 @@ fn session_id_accepts_exactly_thirty_two_lowercase_hex_bytes() {
         }
     }
     assert!(SessionId::parse(&format!("{}あ", "a".repeat(29))).is_err());
+}
+
+#[test]
+fn vocabulary_round_trips_and_old_sessions_open_empty() {
+    let mut session = session_for_interrupted();
+    session.vocabulary =
+        crate::vocabulary::Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").expect("vocabulary");
+    let encoded = session.encode();
+    assert_eq!(Session::decode(&encoded), Ok(session.clone()));
+    let (body, _) = super::split_signed(&encoded).expect("signed");
+    let old_body: String = body
+        .lines()
+        .filter(|line| !line.starts_with("vocabulary."))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let mut expected = session;
+    expected.vocabulary = crate::vocabulary::Vocabulary::new();
+    assert_eq!(Session::decode(&super::sign(old_body)), Ok(expected));
+}
+
+#[test]
+fn a_frozen_vocabulary_snapshot_is_not_changed_by_later_edits() {
+    let vocabulary = crate::vocabulary::Vocabulary::decode("Wi-Fi").expect("vocabulary");
+    let session = Session::new_with_vocabulary(
+        "a.wav",
+        "a.txt",
+        selection_fixture(),
+        RunModels {
+            asr: "asr".to_owned(),
+            vad: "vad".to_owned(),
+            diarization: None,
+        },
+        vocabulary.clone(),
+        LabelId::new(1),
+        1,
+    );
+    assert_eq!(session.vocabulary, vocabulary);
+}
+
+fn selection_fixture() -> ModelSelection {
+    ModelSelection {
+        asr: ModelChoice::File(path("asr.gguf")),
+        vad: ModelChoice::File(path("vad.gguf")),
+        diarization: None,
+    }
 }

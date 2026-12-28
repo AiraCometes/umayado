@@ -45,6 +45,7 @@ fn command() -> impl Strategy<Value = HostCommand> {
                     models,
                     threads: NonZeroU32::new(threads.max(1)).unwrap(),
                     journal,
+                    vocabulary: Vocabulary::new(),
                 }))
             }
         ),
@@ -246,7 +247,8 @@ fn a_corrupt_payload_says_what_is_wrong() {
     progress.extend_from_slice(&[0, 2]);
     assert_eq!(refused(&framed(&progress)), Invalid::Tag(2));
 
-    let mut start = encode_frame(&HostCommand::Start(Box::new(JobSpec {
+    use super::wire::Wire;
+    let spec = JobSpec {
         input: JobPath::from(String::new()),
         output: JobPath::from(String::new()),
         models: ModelSelection {
@@ -256,13 +258,22 @@ fn a_corrupt_payload_says_what_is_wrong() {
         },
         threads: NonZeroU32::MIN,
         journal: JournalPlace::BesideOutput,
-    })))
-    .unwrap();
+        vocabulary: Vocabulary::new(),
+    };
+    let mut before_journal = vec![1];
+    spec.input.write(&mut before_journal).unwrap();
+    spec.output.write(&mut before_journal).unwrap();
+    spec.models.write(&mut before_journal).unwrap();
+    spec.threads.write(&mut before_journal).unwrap();
+    let mut vocabulary = Vec::new();
+    spec.vocabulary.write(&mut vocabulary).unwrap();
     for tag in [3, 255] {
-        *start.last_mut().unwrap() = tag;
+        let mut payload = before_journal.clone();
+        payload.push(tag);
+        payload.extend_from_slice(&vocabulary);
         assert!(
             matches!(
-                decode_frame::<HostCommand>(&start),
+                decode_frame::<HostCommand>(&framed(&payload)),
                 Err(DecodeError::Invalid(Invalid::Tag(found))) if found == tag
             ),
             "tag {tag}"
@@ -284,6 +295,7 @@ fn a_start_with_zero_threads_is_refused() {
         },
         threads: NonZeroU32::MIN,
         journal: JournalPlace::BesideOutput,
+        vocabulary: Vocabulary::new(),
     };
     let mut payload = vec![1];
     spec.input.write(&mut payload).unwrap();
@@ -291,6 +303,7 @@ fn a_start_with_zero_threads_is_refused() {
     spec.models.write(&mut payload).unwrap();
     0_u32.write(&mut payload).unwrap();
     spec.journal.write(&mut payload).unwrap();
+    spec.vocabulary.write(&mut payload).unwrap();
     assert_eq!(
         decode_frame::<HostCommand>(&framed(&payload)),
         Err(DecodeError::Invalid(Invalid::Value))
@@ -301,6 +314,7 @@ fn a_start_with_zero_threads_is_refused() {
     spec.models.write(&mut payload).unwrap();
     spec.threads.write(&mut payload).unwrap();
     spec.journal.write(&mut payload).unwrap();
+    spec.vocabulary.write(&mut payload).unwrap();
     let frame = framed(&payload);
     assert_eq!(
         decode_frame::<HostCommand>(&frame),
@@ -374,4 +388,42 @@ fn the_transcript_goes_beside_the_recording() {
     let output = |input: &str| JobPath::from(input.to_owned()).default_output();
     assert_eq!(output("会議.2.wav"), JobPath::from("会議.2.txt".to_owned()));
     assert_eq!(output("会議"), JobPath::from("会議.txt".to_owned()));
+}
+
+#[test]
+fn a_job_spec_carries_a_validated_vocabulary() {
+    let vocabulary =
+        crate::vocabulary::Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").expect("vocabulary");
+    let spec = JobSpec {
+        input: JobPath::from("input.wav".to_owned()),
+        output: JobPath::from("output.txt".to_owned()),
+        models: ModelSelection {
+            asr: ModelChoice::File(JobPath::from("asr.gguf".to_owned())),
+            vad: ModelChoice::File(JobPath::from("vad.gguf".to_owned())),
+            diarization: None,
+        },
+        threads: NonZeroU32::MIN,
+        journal: JournalPlace::BesideOutput,
+        vocabulary: vocabulary.clone(),
+    };
+    let frame = encode_frame(&HostCommand::Start(Box::new(spec))).expect("frame");
+    let (decoded, used) = decode_frame::<HostCommand>(&frame).expect("decode");
+    assert_eq!(used, frame.len());
+    assert!(matches!(decoded, HostCommand::Start(_)));
+    let HostCommand::Start(decoded) = decoded else {
+        return;
+    };
+    assert_eq!(decoded.vocabulary, vocabulary);
+    let mut payload = vec![1];
+    use super::wire::Wire;
+    decoded.input.write(&mut payload).unwrap();
+    decoded.output.write(&mut payload).unwrap();
+    decoded.models.write(&mut payload).unwrap();
+    decoded.threads.write(&mut payload).unwrap();
+    decoded.journal.write(&mut payload).unwrap();
+    String::from("A\u{0}B").write(&mut payload).unwrap();
+    assert_eq!(
+        decode_frame::<HostCommand>(&framed(&payload)),
+        Err(DecodeError::Invalid(Invalid::Value))
+    );
 }

@@ -20,6 +20,9 @@ use umayado::engine::{Diarization, Engine, Model, Task};
 use umayado::models::{ModelSource, Selector};
 use umayado::pipeline;
 use umayado::refuse::Refusal;
+use umayado_core::speakers::{Labels, Recognition, SpeakerLabel, Turn};
+use umayado_ui_model::protocol::{JobPath, JournalPlace, WorkerEvent};
+use umayado_ui_model::vocabulary::Vocabulary;
 
 struct Fixtures {
     dll: PathBuf,
@@ -227,6 +230,17 @@ fn the_command_resumes_after_58_minutes_of_silence() {
 }
 
 fn check_cli_recovery(fixtures: &Fixtures, input: &Path, diarization: Option<&Path>) -> String {
+    let enough = if diarization.is_some() { 3_000 } else { 500 };
+    check_cli_recovery_with(fixtures, input, diarization, None, enough)
+}
+
+fn check_cli_recovery_with(
+    fixtures: &Fixtures,
+    input: &Path,
+    diarization: Option<&Path>,
+    vocabulary: Option<(&Vocabulary, &Path)>,
+    enough: u64,
+) -> String {
     let dir = temp();
     let reference = dir.path().join("reference.txt");
     let started = Instant::now();
@@ -234,6 +248,9 @@ fn check_cli_recovery(fixtures: &Fixtures, input: &Path, diarization: Option<&Pa
         asr: ModelSource::from(&fixtures.asr),
         vad: ModelSource::from(&fixtures.vad),
         diarization: diarization.map(ModelSource::from),
+        vocabulary: vocabulary
+            .map(|(vocabulary, _)| vocabulary.clone())
+            .unwrap_or_default(),
     };
     app::transcribe_with(input, models, &reference, &fixtures.dll, &mut |_, _| {})
         .expect("reference");
@@ -245,6 +262,18 @@ fn check_cli_recovery(fixtures: &Fixtures, input: &Path, diarization: Option<&Pa
     let exe = bin.join(built.file_name().expect("name"));
     fs::copy(built, &exe).expect("copy");
     fs::copy(&fixtures.dll, bin.join("speech.dll")).expect("copy");
+    if let Some(folder) = fixtures.dll.parent() {
+        for entry in fs::read_dir(folder).expect("dll folder").flatten() {
+            let name = entry.file_name();
+            if name != "speech.dll"
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            {
+                fs::copy(entry.path(), bin.join(name)).expect("copy dll");
+            }
+        }
+    }
     let output = dir.path().join("resumed.txt");
     let state = app::state_path(&output);
     let command = || {
@@ -261,12 +290,14 @@ fn check_cli_recovery(fixtures: &Fixtures, input: &Path, diarization: Option<&Pa
         if let Some(model) = diarization {
             command.arg("--diarize").arg(model);
         }
+        if let Some((_, path)) = vocabulary {
+            command.arg("--vocabulary").arg(path);
+        }
         command
     };
 
     let mut child = command().stderr(Stdio::null()).spawn().expect("command");
     let started = Instant::now();
-    let enough = if diarization.is_some() { 3_000 } else { 500 };
     while fs::metadata(&state).map_or(0, |metadata| metadata.len()) < enough {
         assert!(
             child.try_wait().expect("wait").is_none(),
@@ -276,7 +307,7 @@ fn check_cli_recovery(fixtures: &Fixtures, input: &Path, diarization: Option<&Pa
             started.elapsed() < Duration::from_secs(600),
             "記録が溜まりません"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(2));
     }
     child.kill().expect("kill");
     child.wait().expect("wait");
@@ -548,8 +579,9 @@ fn one_hour_of_audio_stays_inside_the_window() {
     );
     assert!(summary.count > 0);
     assert!(
-        elapsed < summary.length.seconds() * 4.0,
-        "{elapsed:.0} 秒は実時間の 4 倍を超えています"
+        elapsed <= summary.length.seconds() / 4.0,
+        "{elapsed:.0} 秒は実時間の 4 倍速を下回っています（音声 {:.0} 秒）",
+        summary.length.seconds()
     );
     eprintln!(
         "1 時間: {} 発話, 窓の最大 {} サンプル, {elapsed:.0} 秒",
@@ -978,4 +1010,184 @@ fn a_media_foundation_file_cut_short_reports_damage() {
     let (seconds, damage) = read_all(&cut);
     assert!(seconds < 100.0, "切れた WMA が全部読めました: {seconds}");
     assert!(damage.is_some(), "末尾が切れた WMA が報告されません");
+}
+
+fn required_asset(name: &str) -> PathBuf {
+    let value = std::env::var_os(name)
+        .unwrap_or_else(|| panic!("B9 の実機検査には環境変数 {name} が必要です"));
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "{name} のファイルがありません: {}",
+        path.display()
+    );
+    path
+}
+
+#[test]
+#[ignore = "loads real models and runs the verified B9 switch2 regression fixture"]
+fn b9_switch2_keywords_keep_four_speaker_rows_and_timed_spans() {
+    let fixtures = Fixtures::from_env();
+    let switch2 = required_asset("UMAYADO_SWITCH2");
+    let diarization = required_asset("UMAYADO_DIARIZATION");
+    let vocabulary = Vocabulary::decode("Wi-Fi").expect("Wi-Fi vocabulary");
+
+    let engine = Engine::load_from(&fixtures.dll).expect("speech.dll");
+    let threads = Engine::worker_threads();
+    let asr = Model::load(&engine, &fixtures.asr, Task::Recognition, threads).expect("ASR");
+    assert!(asr.takes_keywords(), "Haas-ja-v1.5 must take keywords");
+    let vad = Model::load(&engine, &fixtures.vad, Task::Detection, threads).expect("VAD");
+    assert!(!vad.takes_keywords(), "VAD must not take keywords");
+    drop(vad);
+    drop(asr);
+
+    let dir = temp();
+    let output = dir.path().join("switch2.txt");
+    let journal_path = dir.path().join("switch2.rsm");
+    let journal = JournalPlace::Kept(JobPath::try_from(journal_path).expect("journal path"));
+    let models = Models {
+        asr: ModelSource::from(&fixtures.asr),
+        vad: ModelSource::from(&fixtures.vad),
+        diarization: Some(ModelSource::from(&diarization)),
+        vocabulary,
+    };
+    let control = app::JobControl::new();
+    let mut heard_regions: Vec<(umayado::core::Span, Recognition)> = Vec::new();
+    let mut turns: Vec<Turn> = Vec::new();
+    let outcome = app::transcribe_streaming(
+        &switch2,
+        models,
+        &output,
+        &journal,
+        &fixtures.dll,
+        &control,
+        &mut |event| match event {
+            WorkerEvent::RegionHeard(region) => {
+                heard_regions.push((region.span, region.heard));
+            }
+            WorkerEvent::TurnsSettled(settled) => turns.extend(settled.turns),
+            _ => {}
+        },
+    )
+    .unwrap_or_else(|refusal| panic!("switch2 transcription refused: {refusal}"));
+    assert!(
+        matches!(outcome, app::StreamOutcome::Finished(_)),
+        "{outcome:?}"
+    );
+
+    let text = fs::read_to_string(&output).expect("switch2 transcript");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "switch2 must make four speaker rows: {text}"
+    );
+    assert!(lines[0].starts_with("[話者1] "), "{}", lines[0]);
+    assert!(lines[1].starts_with("[話者2] "), "{}", lines[1]);
+    assert!(lines[2].starts_with("[話者1] "), "{}", lines[2]);
+    assert!(lines[3].starts_with("[話者2] "), "{}", lines[3]);
+    assert_eq!(text.matches("Wi-Fi").count(), 2, "{text}");
+    assert!(!text.contains("wi-fi"), "{text}");
+
+    assert_eq!(heard_regions.len(), 1, "switch2 must be one VAD region");
+    let (region_span, heard) = heard_regions.remove(0);
+    let mut labels = Labels::new(&turns);
+    let attributed = labels.attribute(region_span, &heard);
+    assert_eq!(attributed.len(), 4, "{attributed:?}");
+    let expected = [
+        (0.0, SpeakerLabel::Single(1)),
+        (6.16, SpeakerLabel::Single(2)),
+        (10.80, SpeakerLabel::Single(1)),
+        (16.72, SpeakerLabel::Single(2)),
+    ];
+    for (line, (start, speaker)) in attributed.iter().zip(expected) {
+        let actual = line.span.start().seconds();
+        assert!(
+            (actual - start).abs() <= 0.05,
+            "sentence start {actual:.3}s, expected {start:.2}s ({line:?})"
+        );
+        assert_eq!(line.speaker, speaker, "{line:?}");
+        assert!(!line.text.trim().is_empty(), "{line:?}");
+    }
+    assert!(attributed[1].text.contains("Wi-Fi"), "{attributed:?}");
+    assert!(attributed[3].text.contains("Wi-Fi"), "{attributed:?}");
+    eprintln!(
+        "B9 switch2: 4 rows, starts {:.2}/{:.2}/{:.2}/{:.2}s, Wi-Fi x{}",
+        attributed[0].span.start().seconds(),
+        attributed[1].span.start().seconds(),
+        attributed[2].span.start().seconds(),
+        attributed[3].span.start().seconds(),
+        text.matches("Wi-Fi").count()
+    );
+}
+
+#[test]
+#[ignore = "opt-in B9 release run: needs UMAYADO_LONG, UMAYADO_DIARIZATION, UMAYADO_B9_VOCAB and real models"]
+fn b9_release_full_pipeline_with_speakers_and_vocabulary_meets_four_times_speed() {
+    let fixtures = Fixtures::from_env();
+    let long = required_asset("UMAYADO_LONG");
+    let diarization = required_asset("UMAYADO_DIARIZATION");
+    let vocab_path = required_asset("UMAYADO_B9_VOCAB");
+    let vocab_text = fs::read_to_string(&vocab_path)
+        .unwrap_or_else(|error| panic!("read vocabulary {}: {error}", vocab_path.display()));
+    let vocabulary = Vocabulary::decode(&vocab_text)
+        .unwrap_or_else(|error| panic!("parse vocabulary {}: {error}", vocab_path.display()));
+    assert!(
+        !vocabulary.is_empty(),
+        "B9 release vocabulary must not be empty"
+    );
+
+    let dir = temp();
+    let output = dir.path().join("b9-release.txt");
+    let models = Models {
+        asr: ModelSource::from(&fixtures.asr),
+        vad: ModelSource::from(&fixtures.vad),
+        diarization: Some(ModelSource::from(&diarization)),
+        vocabulary,
+    };
+    let started = Instant::now();
+    let summary = app::transcribe_with(&long, models, &output, &fixtures.dll, &mut |_, _| {})
+        .unwrap_or_else(|refusal| panic!("B9 release transcription refused: {refusal}"));
+    let elapsed = started.elapsed().as_secs_f64();
+    let seconds = summary.length.seconds();
+    assert!(summary.count > 0, "B9 release produced no lines");
+    assert!(seconds > 0.0, "B9 release audio has no duration");
+    let text = fs::read_to_string(&output).expect("B9 release transcript");
+    assert!(
+        text.lines().all(|line| line.starts_with("[話者")
+            || line.starts_with("[重複: ")
+            || line.starts_with("[不明] ")),
+        "B9 release must label every line with a speaker"
+    );
+    let rtf = elapsed / seconds;
+    eprintln!(
+        "B9 release: {} lines, audio {seconds:.1}s, elapsed {elapsed:.1}s, RTF {rtf:.4}",
+        summary.count
+    );
+    assert!(
+        rtf <= 0.25,
+        "B9 release RTF {rtf:.4} exceeds 0.25 ({elapsed:.1}s for {seconds:.1}s audio)"
+    );
+}
+
+#[test]
+#[ignore = "loads real models and runs the CLI twice on the B9 switch2 fixture"]
+fn b9_switch2_cli_resume_keeps_vocabulary_and_speakers() {
+    let fixtures = Fixtures::from_env();
+    let switch2 = required_asset("UMAYADO_SWITCH2");
+    let diarization = required_asset("UMAYADO_DIARIZATION");
+    let dir = temp();
+    let vocab_path = dir.path().join("vocab.txt");
+    fs::write(&vocab_path, "Wi-Fi\n").expect("write vocabulary");
+    let vocabulary = Vocabulary::decode("Wi-Fi").expect("vocabulary");
+    let transcript = check_cli_recovery_with(
+        &fixtures,
+        &switch2,
+        Some(&diarization),
+        Some((&vocabulary, &vocab_path)),
+        1_000,
+    );
+    assert_eq!(transcript.lines().count(), 4, "{transcript}");
+    assert_eq!(transcript.matches("Wi-Fi").count(), 2, "{transcript}");
+    assert!(transcript.lines().all(|line| line.starts_with("[話者")));
 }

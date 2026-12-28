@@ -5885,3 +5885,109 @@ fn opening_a_session_ignores_a_saved_scroll_row_that_is_gone() {
     assert_eq!(state.selected, None);
     assert_eq!(state.pending_scroll, None);
 }
+
+#[test]
+fn new_session_freezes_vocabulary_and_later_changes_do_not_alter_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "freeze.wav");
+    let (host, scripted) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    let vocabulary = Vocabulary::decode("Wi-Fi\n光の玉=ヒカリノタマ").unwrap();
+    state
+        .sessions
+        .save_vocabulary(vocabulary.clone())
+        .expect("save vocabulary");
+    start_demo_job(&mut state, &audio);
+    let id = state.open_session_id().cloned().unwrap();
+    let specs = scripted.lock().unwrap().specs.clone();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].vocabulary, vocabulary);
+    assert_eq!(load_session(&root, &id).vocabulary, vocabulary);
+
+    let changed = Vocabulary::decode("API").unwrap();
+    state
+        .sessions
+        .save_vocabulary(changed.clone())
+        .expect("change vocabulary");
+    assert_eq!(state.sessions.vocabulary(), &changed);
+    assert_eq!(load_session(&root, &id).vocabulary, vocabulary);
+}
+
+#[test]
+fn fresh_retry_without_a_journal_uses_the_current_vocabulary() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "retry.wav");
+    let old = Vocabulary::decode("古い=フルイ").unwrap();
+    let new = Vocabulary::decode("新しい=アタラシイ").unwrap();
+    let library = open_library(&root);
+    let mut failed = stored_session(
+        SessionStatus::Failed {
+            failure: Failure::Refused("理由".to_owned()),
+            reached: SamplePos::ZERO,
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    failed.vocabulary = old;
+    let id = library.create(failed).unwrap();
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state
+        .sessions
+        .save_vocabulary(new.clone())
+        .expect("save vocabulary");
+    state.open_session(&id);
+    assert!(state.shows_workbench());
+    state.pick_file(audio);
+    state.start_job();
+    assert_eq!(state.open_session_id(), Some(&id));
+    let specs = shared.lock().unwrap().specs.clone();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].vocabulary, new);
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &id).vocabulary, new);
+}
+
+#[test]
+fn genuine_resume_keeps_the_frozen_vocabulary_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let audio = write_audio(temp.path(), "resume.wav");
+    let old = Vocabulary::decode("古い=フルイ").unwrap();
+    let new = Vocabulary::decode("新しい=アタラシイ").unwrap();
+    let library = open_library(&root);
+    let mut failed = stored_session(
+        SessionStatus::Failed {
+            failure: Failure::Refused("理由".to_owned()),
+            reached: SamplePos::new(16_000),
+            settled: SamplePos::ZERO,
+        },
+        &audio,
+        temp.path(),
+        10,
+    );
+    failed.vocabulary = old.clone();
+    let id = library.create(failed).unwrap();
+    let mut fixture = JournalFixture::new();
+    fixture.region(0, 0, 16_000, "途中");
+    fixture.write(&library.journal_path(&id));
+    let (host, shared) = ScriptedHost::new();
+    let mut state = state_with(host, &root);
+    state.install_demo_models(demo_data::demo_catalog());
+    state
+        .sessions
+        .save_vocabulary(new)
+        .expect("save vocabulary");
+    state.open_session(&id);
+    state.resume_view();
+    let specs = shared.lock().unwrap().specs.clone();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].vocabulary, old);
+    state.flush_sessions();
+    assert_eq!(load_session(&root, &id).vocabulary, old);
+}
