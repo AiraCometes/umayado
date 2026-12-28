@@ -508,11 +508,40 @@ impl UiState {
         }
     }
 
+    fn vocabulary_conflict_confirms_latest(&self, index: usize) -> bool {
+        let Some(row) = self.vocabulary_rows.get(index) else {
+            return false;
+        };
+        let Some(conflict) = row.conflict.as_ref() else {
+            return false;
+        };
+        let Some(term_key) = row.term_key.as_deref() else {
+            return false;
+        };
+        let Some(latest) = self
+            .sessions
+            .vocabulary()
+            .terms()
+            .iter()
+            .find(|term| vocabulary_term_key(term) == term_key)
+            .map(Term::encode_line)
+        else {
+            return false;
+        };
+        conflict.current.as_deref() == Some(latest.as_str())
+            && self
+                .vocabulary_edits
+                .get(index)
+                .is_some_and(|edit| edit.text == latest)
+    }
+
     pub(super) fn remove_vocabulary_row(&mut self, row_id: u64) {
         let Some(index) = self.row_index(row_id) else {
             return;
         };
-        if self.vocabulary_rows[index].conflict.is_some() {
+        if self.vocabulary_rows[index].conflict.is_some()
+            && !self.vocabulary_conflict_confirms_latest(index)
+        {
             self.show_conflict_error();
             return;
         }
@@ -755,8 +784,17 @@ pub(crate) fn vocabulary_settings_el(s: &UiState, resolved: &ResolvedTheme) -> E
             );
         if let Some(conflict) = &row_state.conflict {
             let note = match (&conflict.current, &row_state.term_key) {
-                (Some(line), Some(_)) => {
-                    format!("現在の内容: {line}。Enter で上書き、Esc で現在の内容に戻します。")
+                (Some(line), Some(term_key)) => {
+                    let rename_target = Term::parse(line)
+                        .ok()
+                        .is_some_and(|term| vocabulary_term_key(&term) != *term_key);
+                    if rename_target {
+                        format!(
+                            "登録済み: {line}。別の名前で Enter を押すと登録、Esc で元の内容に戻します。"
+                        )
+                    } else {
+                        format!("現在の内容: {line}。Enter で上書き、Esc で現在の内容に戻します。")
+                    }
                 }
                 (Some(line), None) => {
                     format!(

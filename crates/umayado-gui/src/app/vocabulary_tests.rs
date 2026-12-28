@@ -928,3 +928,87 @@ fn vocabulary_orphan_escape_does_not_reuse_id_for_following_blur() {
         "B=ビー"
     );
 }
+
+#[test]
+fn vocabulary_rename_target_conflict_guides_registered_key_and_original_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = Library::open(&root).unwrap();
+    library
+        .save_vocabulary(&Vocabulary::decode("A").unwrap())
+        .unwrap();
+    let mut local = open_vocabulary(&root);
+    let mut remote = open_vocabulary(&root);
+    click_row_term(&mut local, 0);
+    local.update(|state, _| {
+        state.vocabulary_edits[0].replace_text("B=ビイ");
+    });
+    click(&mut remote, "vocabulary-add-input");
+    remote.update(|state, _| {
+        state.vocabulary_add_edit.replace_text("B=ビー");
+    });
+    click(&mut remote, "vocabulary-add-button");
+    press_plain(&mut local, Key::Enter);
+    let both = Vocabulary::decode("A\nB=ビー").unwrap();
+    assert_eq!(local.state.sessions.vocabulary(), &both);
+    let id = row_id(&local, 0);
+    let note = element(&local, &format!("vocabulary-current-{id}"))
+        .and_then(|element| element.text)
+        .expect("conflict note");
+    assert!(note.contains("登録済み: B=ビー"), "{note}");
+    assert!(note.contains("Esc で元の内容に戻します"), "{note}");
+    assert!(!note.contains("上書き"), "{note}");
+    press_plain(&mut local, Key::Enter);
+    assert_eq!(local.state.sessions.vocabulary(), &both);
+    assert_eq!(local.state.vocabulary_edits[0].text, "B=ビイ");
+    press_plain(&mut local, Key::Escape);
+    assert_eq!(local.state.vocabulary_edits[0].text, "A");
+    assert_eq!(local.state.sessions.vocabulary(), &both);
+}
+
+#[test]
+fn vocabulary_confirmed_latest_conflict_allows_delete_on_second_press() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let library = Library::open(&root).unwrap();
+    library
+        .save_vocabulary(&Vocabulary::decode("A").unwrap())
+        .unwrap();
+    let mut local = open_vocabulary(&root);
+    let remote = Library::open(&root).unwrap();
+    remote.load_vocabulary().unwrap();
+    let latest = Vocabulary::decode("A=最新").unwrap();
+    remote.save_vocabulary(&latest).unwrap();
+
+    click_row_remove(&mut local, 0);
+    assert_eq!(local.state.sessions.vocabulary(), &latest);
+    assert_eq!(local.state.vocabulary_edits[0].text, "A=最新");
+    let error = local
+        .state
+        .vocabulary_error
+        .clone()
+        .expect("conflict error");
+    assert!(error.contains("A=最新"), "{error}");
+    assert_eq!(
+        Library::open(&root)
+            .unwrap()
+            .load_vocabulary()
+            .unwrap()
+            .vocabulary,
+        latest
+    );
+    assert!(element(&local, &format!("vocabulary-current-{}", row_id(&local, 0))).is_some());
+
+    click_row_remove(&mut local, 0);
+    assert!(local.state.sessions.vocabulary().is_empty());
+    assert!(local.state.vocabulary_rows.is_empty());
+    assert_eq!(local.state.vocabulary_error, None);
+    assert!(
+        Library::open(&root)
+            .unwrap()
+            .load_vocabulary()
+            .unwrap()
+            .vocabulary
+            .is_empty()
+    );
+}
