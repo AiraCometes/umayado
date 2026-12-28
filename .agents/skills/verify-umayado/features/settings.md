@@ -1,10 +1,11 @@
 # Settings
 
-詳細設定 changes how many transcriptions run at once, how transcripts look, which way `j` and `k` move, which keys control playback while editing, and where models are read from. Changes apply at once and are remembered the next time the app starts.
+詳細設定 changes how many transcriptions run at once, which terms to recognize, how transcripts look, which way `j` and `k` move, which keys control playback while editing, and where models are read from. Changes apply at once and are remembered the next time the app starts.
 
 ## Sub-features
 
 - `settings-transcript` sets 同時に進める数 (1 to 8) with `-` and `+`; it applies at once and is saved.
+- `settings-vocabulary` stores terms and optional readings for future jobs. See [Vocabulary](./vocabulary.md).
 - `settings-look` changes layout (卓, 標準, 対談), theme mode (システム, ライト, ダーク), color theme, font, size and line spacing, with a preview.
 - `settings-keys` swaps the `j`/`k` direction.
 - `settings-edit-keys` binds the four in-edit playback keys (`再生と停止`, `行の頭から再生`, `数秒戻る`, `数秒進む`), accepts chords including `Shift + Enter`, rejects conflicting keys with an inline error while keeping the previous binding, and resets all four back to defaults.
@@ -24,7 +25,7 @@ Preconditions:
 
 - The baseline in [README](./README.md).
 
-- **Open.** Run `click -Run <id> -Id settings-trigger`, then `wait -Run <id> -Id settings-back`. `#settings-nav-appearance` is selected by default; `#settings-nav-transcript` is first in the section list.
+- **Open.** Run `click -Run <id> -Id settings-trigger`, then `wait -Run <id> -Id settings-back`. `#settings-nav-appearance` is selected by default; `#settings-nav-transcript` is first in the section list. `#settings-nav-vocabulary` (用語) follows 文字起こし.
 - **Look.** While still on `#settings-nav-appearance` (click `settings-nav-appearance` first if coming from another tab), save `shot -Label look-before`. Run `click -Run <id> -Id mode-light` and `click -Run <id> -Id preset-taidan`. Both turn `selected` in `tree -Id preset-row` and `tree -Id theme-row`. `shot -Label look-after` shows the light theme.
 - **Transcript count.** Run `click -Run <id> -Id settings-nav-transcript`. `#transcript-settings` shows 「同時に進める数」 with `#at-once-value` between `#at-once-dec` (`-`) and `#at-once-inc` (`+`); `-` is disabled at 1 and `+` at 8. Run `click -Run <id> -Id at-once-inc`, wait for `#at-once-value` to read `2 件`, and check `at_once=2` in `work\settings.txt` (`UMAYADO_SETTINGS` sets the exact settings file path; when unset it falls back to `%LOCALAPPDATA%\umayado\settings.txt`). With a waiting session and a non-held queue, raising the number starts it at once; lowering it stops nothing.
 - **Keys.** Run `click -Run <id> -Id settings-nav-controls`, then `click -Run <id> -Id jk-down-up`. `tree -Id jk-row` shows `j で下、k で上` selected.
@@ -39,5 +40,5 @@ Preconditions:
 - `tree` without `-Id` prints every installed font here. Use `-Id preset-row`, `-Id theme-row`, `-Id palette-row` or `-Id size-row`.
 - Dark is not a fixed default. `mode=system` follows Windows, so choose `mode-light` or `mode-dark` before comparing screenshots.
 - フォルダーを変更… (`models-change-folder`) opens a native folder dialog, which `open` does not drive. `models-rescan` (再読み込み) and `models-reset-folder` (既定に戻す, shown only when custom) are clickable buttons.
-- `settings.txt` is written on the next frame after a change, so wait for the updated control text or run another UI action before reading the file.
+- For a settings change, inspect `work\settings.txt` after the control updates. The save runs synchronously. Check for a save error if the file still contains the previous value.
 - If a notice banner is open, the first `Esc` dismisses the notice and a second `Esc` leaves settings.

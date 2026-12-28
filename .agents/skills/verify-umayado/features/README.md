@@ -7,7 +7,7 @@ The maintained source for verifying what a umayado user sees. Read this index, t
 - `umayado.ps1 prepare` has printed a run id, written `<id>` below.
 - `umayado.ps1 launch -Run <id>` has printed `ready`, and `doctor` has no `BAD` line. A fresh library opens the setup screen; a library with sessions opens the list beside the empty transcript.
 - `<media>` is `V:/tmp/umayado-verify/<id>/work/media`.
-- The models folder holds two ASR models, one VAD model and one diarization model. With two ASR models none is chosen at first, so a fresh run must pick one.
+- Use one ASR model, one VAD and one diarization model for speaker checks. A single compatible model is selected automatically. To exercise the model picker, use two ASR models with fresh settings. Record the model filenames and registered terms with the evidence.
 - Never drive a window this run did not start.
 
 ## Driving conventions
@@ -35,6 +35,7 @@ Each file has an H1, one paragraph on the visible behavior, then four H2s in thi
 - [Filter by speaker](./speaker-filter.md): show only the chosen people's rows.
 - [Play the recording from a row](./playback.md): listen from a transcript row and stop.
 - [Settings](./settings.md): concurrency (`同時に進める数`), layout, theme, `j`/`k` direction, in-edit playback keys, models folder, and that they are remembered.
+- [Vocabulary](./vocabulary.md): register terms and readings, check the terms used by a session, and apply a suggested text correction.
 - [Keep and reopen sessions](./sessions.md): the list beside the transcript, switching sessions while transcribing, the queue group below the list, waiting-session rows and playback, numbered session names, reopening after quit, resuming a kept session, search, the filter menu, flowing long names, drag-to-resize width, folding and the new recording screen.
 - [Edit transcript, speakers, session name and export TXT](./editing.md): renaming a session, editing row text while completed or transcribing, customizable in-edit playback keys, renaming speakers across all rows, reassigning a single row's speaker, inserting rows, adjusting row timestamps without reordering, deleting rows, undo/redo, persisting edits across restart, and exporting TXT without overwriting externally modified files.
 - [Review suspicious rows](./review.md): the 要確認 ruler and bar, `[`/`]` navigation, one-click speaker QuickFixes with undo, speaker-filter hidden review items and reveal, confirm/dismiss/reopen-last/clear decisions with restart persistence, and damaged `review` file notice plus quarantine.

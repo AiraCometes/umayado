@@ -1,6 +1,6 @@
 ---
 name: verify-umayado
-description: Drive the real umayado app on Windows (the desktop GUI, and the `umayado.exe` CLI) with real models and a two-speaker Japanese recording, and keep the evidence. Use when a change touches transcription, pause/resume, the speaker filter, playback, sessions, transcript editing (inline edits, row insertion, timestamp adjustment, TXT export, in-edit playback keys), suspicious-row review (ruler, navigation, quick fixes, confirm/dismiss decisions, review sidecar quarantine), settings, the worker process or CLI output, or when asked to run, screenshot or prove umayado beyond its unit tests.
+description: Drive the real umayado app on Windows (the desktop GUI, and the `umayado.exe` CLI) with real models and a two-speaker Japanese recording, and keep the evidence. Use when a change touches transcription, pause/resume, the speaker filter, playback, sessions, transcript editing (inline edits, row insertion, timestamp adjustment, TXT export, in-edit playback keys), suspicious-row review (ruler, navigation, quick fixes, confirm/dismiss decisions, review sidecar quarantine), registered terms and readings (用語), settings, the worker process or CLI output, or when asked to run, screenshot or prove umayado beyond its unit tests.
 ---
 
 # Verify umayado

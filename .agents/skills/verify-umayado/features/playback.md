@@ -1,19 +1,19 @@
 # Play the recording from a row
 
-The user listens to the recording from any transcript row. The row being heard is emphasized, the others dim, and the list follows until the user moves selection or scrolls. Switching to another session stops playback, and a waiting session that already has saved rows can also be played.
+The user listens to the recording from any transcript row. The playing row’s text is emphasized, other transcript text dims, and the list follows until the user moves selection or scrolls. Switching to another session stops playback, and a waiting session that already has saved rows can also be played.
 
 ## Sub-features
 
 - `play-row` starts at the pressed row's time with a 300 ms pre-roll lead-in (including inserted `#row-ins-<id>` rows, time-adjusted rows, and waiting sessions that already have saved recognized rows).
 - `play-toggle` stops and continues with `p` or `#play-button`; switching to another session stops playback. While editing a row or inside `#insert-row-dialog` / `#adjust-time-dialog`, use the customizable in-edit playback keys (see [editing.md](./editing.md) and [settings.md](./settings.md)).
-- `play-highlight` emphasizes the row being heard (token-by-token on recognized rows with word timestamps — including single-model plain rows via `Kind::Timed` and speaker-only edits — and whole-row on text-edited, inserted, time-adjusted, or untimed rows) and dims the rest.
-- `play-select` moves the row selection with the keyboard (`j`/`k`/arrows) and stops automatic following (`PageUp`/`PageDown`/`Home`/`End`, scrolling, starting inline row edit, and suspicious-row review jumps also stop following).
+- `play-highlight` highlights the text up to the current token boundary on rows with word timestamps, including speaker-only edits. Look for whole-row text emphasis on untimed, text-edited, inserted or time-adjusted rows. Speaker labels, timestamps and the selection background are separate cues.
+- `play-select` moves the row selection with the keyboard (`j`/`k`/Up/Down) and stops automatic following (`PageUp`/`PageDown`/`Home`/`End`, scrolling, starting inline row edit, and suspicious-row review jumps also stop following).
 
 ## How to get to it (user POV)
 
 - Press a transcript row (single-clicking a row plays it, except clicking the row currently open in `#row-body-edit` is a no-op and clicking another row commits the edit first; double-clicking opens inline edit; clicking `#row-time-*` opens time adjustment and clicking `#row-speaker-*` opens the speaker menu).
 - Press ▶ 再生 or ⏸ 止める in the header over the transcript, or `p`.
-- Choose a row with `j`, `k` or the arrows and press Enter.
+- Choose a row with `j`, `k` or Up/Down and press Enter.
 
 ## Driving it with umayado.ps1
 
@@ -36,4 +36,4 @@ Preconditions:
 - Space is not a playback toggle. Space acts on the open session's transcription job only (`Running` pauses, `Paused` or `Failed` with an existing recording asks to resume, `Waiting` and `Done` do nothing). If `#filter-trigger` holds keyboard focus after closing the speaker list with Esc, pressing Space on a `Done` session reopens `#filter-list` and blocks `p` until Esc closes it.
 - Enter goes to the control that has keyboard focus, and after a job that is often a toolbar control: it opened the speaker list instead of playing. Report the Enter path as not verified unless the screenshot shows no focus ring.
 - `click` proves the row responds and the state changes. It does not prove sound came out or matched the text.
-- Ogg and Opus cannot be played, by design. The `#playback-notice` text is `この形式（Ogg/Opus）は再生できません。文字起こしはできます`. If the recording file is missing, `#playback-notice` reads `録音が見つかりません（移動か削除）` and `#play-button` is disabled.
+- Playback rejects `.ogg`, `.oga` and `.opus` extensions regardless of case. The `#playback-notice` text is `この形式（Ogg/Opus）は再生できません。文字起こしはできます`. If the recording file is missing, `#playback-notice` reads `録音が見つかりません（移動か削除）` and `#play-button` is disabled.

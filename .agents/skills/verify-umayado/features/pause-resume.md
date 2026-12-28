@@ -7,7 +7,7 @@ The user can pause a running job, close the app, and keep its session on disk. P
 - `pause-stop` pauses, keeps the rows and the session folder with its `recognition.rsm`, and releases the worker slot to the next waiting session.
 - `pause-resume` continues in the same window while keeping all saved rows and the reading place visible through replay, even when leaving and returning or starting in the background.
 - `pause-keep` keeps the session folder and journal on disk after the app is closed.
-- `pause-cancel` throws the job away, releases the slot to the next waiting session, and shows `#no-session-open` when other sessions remain (or `#workbench-screen` when it was the only session).
+- `pause-cancel` applies to running jobs. Once the worker stops, check that its folder disappears and the next waiting session gets the slot. Cancelling the viewed job shows `#no-session-open` if other sessions remain or `#workbench-screen` otherwise. Cancelling a background job keeps the current view.
 
 ## How to get to it (user POV)
 
