@@ -430,164 +430,225 @@ fn timed_recognition(
     for (said, _) in &mut pieces {
         *said = said.within(region.span);
     }
-    // The engine can give an empty leading token whose span starts where the
-    // speech was first detected (for example 0.0..0.32 s). Keep that real
-    // span on the first piece instead of dropping it with the empty text.
-    if let Some(first) = pieces
-        .iter()
-        .position(|(_, piece)| !piece.trim().is_empty())
-    {
-        let leading = pieces[..first]
-            .iter()
-            .map(|(span, _)| *span)
-            .reduce(Span::hull);
-        if let Some(leading) = leading {
-            pieces[first].0 = pieces[first].0.hull(leading);
-        }
-        if let Some(last) = pieces
-            .iter()
-            .rposition(|(_, piece)| !piece.trim().is_empty())
-            && last >= first
-        {
-            let trailing = pieces[last + 1..]
-                .iter()
-                .map(|(span, _)| *span)
-                .reduce(Span::hull);
-            if let Some(trailing) = trailing {
-                pieces[last].0 = pieces[last].0.hull(trailing);
-            }
-        }
-    }
+    absorb_empty_edges(&mut pieces);
     Ok(Recognition::from_pieces(text, &pieces))
 }
 
-/// Keeps real timed token spans from `timed` while using `keyword_text`, the
-/// text written with keywords. Only characters matched through a case-insensitive
-/// alignment transfer a span, and inserted characters ride on the adjacent real
-/// token. When alignment cannot map anything, no timestamp is invented.
+fn absorb_empty_edges(pieces: &mut [(Span, String)]) {
+    let Some(first) = pieces
+        .iter()
+        .position(|(_, piece)| !piece.trim().is_empty())
+    else {
+        return;
+    };
+    let mut reach = pieces[first].0;
+    let mut leading = None;
+    for (span, _) in pieces[..first].iter().rev() {
+        if span.end() < reach.start() {
+            break;
+        }
+        let hull = leading.map_or(*span, |hull: Span| hull.hull(*span));
+        leading = Some(hull);
+        reach = pieces[first].0.hull(hull);
+    }
+    if let Some(leading) = leading {
+        pieces[first].0 = pieces[first].0.hull(leading);
+    }
+    let Some(last) = pieces
+        .iter()
+        .rposition(|(_, piece)| !piece.trim().is_empty())
+    else {
+        return;
+    };
+    let mut reach = pieces[last].0;
+    let mut trailing = None;
+    for (span, _) in pieces[last + 1..].iter() {
+        if span.start() > reach.end() {
+            break;
+        }
+        let hull = trailing.map_or(*span, |hull: Span| hull.hull(*span));
+        trailing = Some(hull);
+        reach = pieces[last].0.hull(hull);
+    }
+    if let Some(trailing) = trailing {
+        pieces[last].0 = pieces[last].0.hull(trailing);
+    }
+}
+
 fn align_keyword_recognition(keyword_text: &str, timed: &Recognition) -> Recognition {
+    let untimed = || Recognition::from(keyword_text.to_owned());
     if timed.tokens().is_empty() || timed.text().is_empty() {
-        return Recognition::from(keyword_text.to_owned());
+        return untimed();
     }
     if keyword_text.len() == timed.text().len() && keyword_text.eq_ignore_ascii_case(timed.text()) {
         return Recognition::new(keyword_text.to_owned(), timed.tokens().to_vec())
-            .unwrap_or_else(|| Recognition::from(keyword_text.to_owned()));
+            .unwrap_or_else(untimed);
     }
     let timed_spans = timed_tokens(timed);
-    if timed_spans.is_empty() {
-        return Recognition::from(keyword_text.to_owned());
-    }
     let timed_chars: Vec<char> = timed.text().chars().collect();
     let keyword_chars: Vec<char> = keyword_text.chars().collect();
-    if timed_chars.is_empty() || keyword_chars.is_empty() {
-        return Recognition::from(keyword_text.to_owned());
+    if timed_spans.is_empty() || timed_chars.is_empty() || keyword_chars.is_empty() {
+        return untimed();
     }
+    if timed_chars.len().saturating_mul(keyword_chars.len()) > 4_000_000 {
+        return untimed();
+    }
+    let mapping = ascii_lcs_mapping(&timed_chars, &keyword_chars);
     let timed_owner = timed_char_owners(timed.text(), &timed_spans, timed_chars.len());
-    let keyword_bytes = keyword_char_bytes(keyword_text);
-    let mapping = if timed_chars.len().saturating_mul(keyword_chars.len()) <= 4_000_000 {
-        ascii_lcs_mapping(&timed_chars, &keyword_chars)
-    } else {
-        vec![None; keyword_chars.len()]
+    let Some(placed) = place_keyword_chars(
+        &keyword_chars,
+        &mapping,
+        &timed_owner,
+        timed_chars.len(),
+        &timed_spans,
+    ) else {
+        return untimed();
     };
-    let mut owners: Vec<Option<usize>> = vec![None; keyword_chars.len()];
+    let keyword_bytes = keyword_char_bytes(keyword_text);
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < placed.len() {
+        let mut end = index;
+        while end + 1 < placed.len() && placed[end + 1].group == placed[index].group {
+            end += 1;
+        }
+        tokens.push(Token {
+            span: placed[index].span,
+            text_end: keyword_bytes[end + 1],
+        });
+        index = end + 1;
+    }
+    Recognition::new(keyword_text.to_owned(), tokens).unwrap_or_else(untimed)
+}
+
+#[derive(Clone, Copy)]
+struct KeywordPlacement {
+    group: usize,
+    span: Span,
+}
+
+fn place_keyword_chars(
+    keyword_chars: &[char],
+    mapping: &[Option<usize>],
+    timed_owner: &[Option<usize>],
+    timed_len: usize,
+    timed_spans: &[(std::ops::Range<usize>, Span)],
+) -> Option<Vec<KeywordPlacement>> {
+    let keyword_len = keyword_chars.len();
+    let mut placed: Vec<Option<KeywordPlacement>> = vec![None; keyword_len];
     let mut any = false;
     for (keyword_index, mapped) in mapping.iter().enumerate() {
         if let Some(timed_index) = mapped
             && let Some(owner) = timed_owner[*timed_index]
         {
-            owners[keyword_index] = Some(owner);
+            placed[keyword_index] = Some(KeywordPlacement {
+                group: owner,
+                span: timed_spans[owner].1,
+            });
             any = true;
         }
     }
-    // Keyword characters inserted in a changed hunk inherit the timed token(s)
-    // deleted in that same hunk, so a changed reading keeps its real span.
+    if !any {
+        return None;
+    }
+    let mut next_group = timed_spans.len();
     let mut index = 0;
-    while index < keyword_chars.len() {
-        if owners[index].is_some() {
+    while index < keyword_len {
+        if placed[index].is_some() {
+            index += 1;
+            continue;
+        }
+        if is_inserted_punctuation(keyword_chars[index]) {
+            if index > 0 {
+                placed[index] = placed[index - 1];
+            }
             index += 1;
             continue;
         }
         let start = index;
-        while index < keyword_chars.len() && owners[index].is_none() {
+        while index < keyword_len
+            && placed[index].is_none()
+            && !is_inserted_punctuation(keyword_chars[index])
+        {
             index += 1;
         }
         let end = index;
         let previous_timed = mapping[..start].iter().rev().find_map(|mapped| *mapped);
         let next_timed = mapping[end..].iter().find_map(|mapped| *mapped);
         let from = previous_timed.map_or(0, |position| position + 1);
-        let to = next_timed.unwrap_or(timed_chars.len());
-        let mut counts: std::collections::BTreeMap<usize, usize> =
-            std::collections::BTreeMap::new();
-        for owner in timed_owner.iter().take(to).skip(from).flatten() {
-            *counts.entry(*owner).or_default() += 1;
-        }
-        if let Some((&owner, _)) = counts
+        let to = next_timed.unwrap_or(timed_len);
+        let span = timed_owner
             .iter()
-            .max_by_key(|&(&owner, &count)| (count, std::cmp::Reverse(owner)))
-        {
-            for slot in &mut owners[start..end] {
-                *slot = Some(owner);
+            .take(to)
+            .skip(from)
+            .flatten()
+            .map(|owner| timed_spans[*owner].1)
+            .reduce(Span::hull);
+        if let Some(span) = span {
+            let group = next_group;
+            next_group += 1;
+            for slot in &mut placed[start..end] {
+                *slot = Some(KeywordPlacement { group, span });
             }
         }
     }
-    if !any {
-        let span = timed_spans
-            .iter()
-            .map(|(_, span)| *span)
-            .reduce(Span::hull)
-            .unwrap_or_else(|| timed_spans[0].1);
-        let end = keyword_text.len();
-        if end == 0 {
-            return Recognition::from(keyword_text.to_owned());
-        }
-        return Recognition::new(
-            keyword_text.to_owned(),
-            vec![Token {
-                span,
-                text_end: end,
-            }],
+    fill_unplaced(&mut placed);
+    placed.into_iter().collect()
+}
+
+fn is_inserted_punctuation(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '。' | '、'
+                | '，'
+                | '．'
+                | '！'
+                | '？'
+                | '：'
+                | '；'
+                | '…'
+                | '‥'
+                | '・'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '〈'
+                | '〉'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '—'
+                | '～'
+                | '〜'
         )
-        .unwrap_or_else(|| Recognition::from(keyword_text.to_owned()));
-    }
-    let mut previous: Option<usize> = None;
-    for owner in &mut owners {
-        if owner.is_some() {
-            previous = *owner;
+}
+
+fn fill_unplaced(placed: &mut [Option<KeywordPlacement>]) {
+    let mut previous = None;
+    for slot in placed.iter_mut() {
+        if slot.is_some() {
+            previous = *slot;
         } else {
-            *owner = previous;
+            *slot = previous;
         }
     }
-    let mut next: Option<usize> = None;
-    for owner in owners.iter_mut().rev() {
-        if owner.is_some() {
-            next = *owner;
+    let mut next = None;
+    for slot in placed.iter_mut().rev() {
+        if slot.is_some() {
+            next = *slot;
         } else if next.is_some() {
-            *owner = next;
+            *slot = next;
         }
     }
-    let fallback = owners.iter().flatten().copied().next().unwrap_or(0);
-    let mut tokens = Vec::new();
-    let mut index = 0;
-    while index < keyword_chars.len() {
-        let owner = owners[index].unwrap_or(fallback).min(timed_spans.len() - 1);
-        let mut end = index;
-        while end + 1 < keyword_chars.len()
-            && owners[end + 1]
-                .unwrap_or(fallback)
-                .min(timed_spans.len() - 1)
-                == owner
-        {
-            end += 1;
-        }
-        let text_end = keyword_bytes[end + 1];
-        tokens.push(Token {
-            span: timed_spans[owner].1,
-            text_end,
-        });
-        index = end + 1;
-    }
-    Recognition::new(keyword_text.to_owned(), tokens)
-        .unwrap_or_else(|| Recognition::from(keyword_text.to_owned()))
 }
 
 fn timed_tokens(timed: &Recognition) -> Vec<(std::ops::Range<usize>, Span)> {
@@ -747,6 +808,109 @@ mod b9_tests {
         let timed = Recognition::from("彼はwi-fi。".to_owned());
         let aligned = align_keyword_recognition("彼はWi-Fi。", &timed);
         assert_eq!(aligned.text(), "彼はWi-Fi。");
+        assert!(aligned.tokens().is_empty());
+    }
+
+    #[test]
+    fn changed_multi_token_reading_keeps_full_replacement_span() {
+        let pieces = vec![
+            (span(100, 120), "彼".to_owned()),
+            (span(120, 140), "は".to_owned()),
+            (span(140, 150), "は".to_owned()),
+            (span(150, 160), "ー".to_owned()),
+            (span(160, 180), "す".to_owned()),
+            (span(180, 200), "。".to_owned()),
+        ];
+        let timed = Recognition::from_pieces("彼ははーす。".to_owned(), &pieces);
+        let aligned = align_keyword_recognition("彼はHaas。", &timed);
+        assert_eq!(aligned.text(), "彼はHaas。");
+        let changed = aligned
+            .tokens()
+            .iter()
+            .find(|token| aligned.text()[..token.text_end].ends_with("Haas"))
+            .expect("changed token");
+        assert_eq!(changed.span, span(140, 180));
+        assert!(
+            aligned
+                .tokens()
+                .iter()
+                .all(|token| token.span.start() >= SamplePos::new(100)
+                    && token.span.end() <= SamplePos::new(200))
+        );
+    }
+
+    #[test]
+    fn inserted_punctuation_stays_on_previous_token_before_changed_reading() {
+        let pieces = vec![
+            (span(0, 50), "は".to_owned()),
+            (span(50, 100), "い".to_owned()),
+            (span(100, 150), "ハ".to_owned()),
+            (span(150, 200), "ー".to_owned()),
+            (span(200, 260), "ス".to_owned()),
+            (span(260, 320), "で".to_owned()),
+            (span(320, 380), "す".to_owned()),
+        ];
+        let timed = Recognition::from_pieces("はいハースです".to_owned(), &pieces);
+        let aligned = align_keyword_recognition("はい。Haasです", &timed);
+        assert_eq!(aligned.text(), "はい。Haasです");
+        let punctuation_end = aligned.text().find('。').expect("period") + '。'.len_utf8();
+        assert!(
+            aligned
+                .tokens()
+                .iter()
+                .any(|token| token.text_end == punctuation_end)
+        );
+        let changed = aligned
+            .tokens()
+            .iter()
+            .find(|token| aligned.text()[..token.text_end].ends_with("Haas"))
+            .expect("changed token");
+        assert_eq!(changed.span, span(100, 260));
+    }
+
+    #[test]
+    fn distant_empty_edge_tokens_do_not_expand_speech_span() {
+        let mut pieces = vec![
+            (span(0, 10), String::new()),
+            (span(100, 200), "は".to_owned()),
+            (span(300, 400), "い".to_owned()),
+            (span(1000, 1010), String::new()),
+        ];
+        absorb_empty_edges(&mut pieces);
+        assert_eq!(pieces[1].0, span(100, 200));
+        assert_eq!(pieces[2].0, span(300, 400));
+    }
+
+    #[test]
+    fn adjacent_empty_edge_tokens_extend_speech_span() {
+        let mut pieces = vec![
+            (span(80, 100), String::new()),
+            (span(100, 200), "は".to_owned()),
+            (span(200, 250), String::new()),
+        ];
+        absorb_empty_edges(&mut pieces);
+        assert_eq!(pieces[1].0, span(80, 250));
+    }
+
+    #[test]
+    fn no_usable_alignment_stays_untimed() {
+        let pieces = vec![
+            (span(10, 20), "あ".to_owned()),
+            (span(20, 30), "い".to_owned()),
+        ];
+        let timed = Recognition::from_pieces("あい".to_owned(), &pieces);
+        let aligned = align_keyword_recognition("XYZ", &timed);
+        assert_eq!(aligned.text(), "XYZ");
+        assert!(aligned.tokens().is_empty());
+    }
+
+    #[test]
+    fn oversized_alignment_matrix_stays_untimed() {
+        let timed_text = "あ".repeat(2001);
+        let keyword_text = "い".repeat(2001);
+        let timed = Recognition::from_pieces(timed_text.clone(), &[(span(0, 10), timed_text)]);
+        let aligned = align_keyword_recognition(&keyword_text, &timed);
+        assert_eq!(aligned.text(), keyword_text);
         assert!(aligned.tokens().is_empty());
     }
 }

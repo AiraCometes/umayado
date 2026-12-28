@@ -247,7 +247,8 @@ fn a_corrupt_payload_says_what_is_wrong() {
     progress.extend_from_slice(&[0, 2]);
     assert_eq!(refused(&framed(&progress)), Invalid::Tag(2));
 
-    let mut start = encode_frame(&HostCommand::Start(Box::new(JobSpec {
+    use super::wire::Wire;
+    let spec = JobSpec {
         input: JobPath::from(String::new()),
         output: JobPath::from(String::new()),
         models: ModelSelection {
@@ -258,15 +259,21 @@ fn a_corrupt_payload_says_what_is_wrong() {
         threads: NonZeroU32::MIN,
         journal: JournalPlace::BesideOutput,
         vocabulary: Vocabulary::new(),
-    })))
-    .unwrap();
-    // The journal tag is the byte before the vocabulary string's empty length.
-    let journal_tag = start.len() - 5;
+    };
+    let mut before_journal = vec![1];
+    spec.input.write(&mut before_journal).unwrap();
+    spec.output.write(&mut before_journal).unwrap();
+    spec.models.write(&mut before_journal).unwrap();
+    spec.threads.write(&mut before_journal).unwrap();
+    let mut vocabulary = Vec::new();
+    spec.vocabulary.write(&mut vocabulary).unwrap();
     for tag in [3, 255] {
-        start[journal_tag] = tag;
+        let mut payload = before_journal.clone();
+        payload.push(tag);
+        payload.extend_from_slice(&vocabulary);
         assert!(
             matches!(
-                decode_frame::<HostCommand>(&start),
+                decode_frame::<HostCommand>(&framed(&payload)),
                 Err(DecodeError::Invalid(Invalid::Tag(found))) if found == tag
             ),
             "tag {tag}"
@@ -414,7 +421,6 @@ fn a_job_spec_carries_a_validated_vocabulary() {
     decoded.models.write(&mut payload).unwrap();
     decoded.threads.write(&mut payload).unwrap();
     decoded.journal.write(&mut payload).unwrap();
-    // A vocabulary with a control character must be refused on the wire.
     String::from("A\u{0}B").write(&mut payload).unwrap();
     assert_eq!(
         decode_frame::<HostCommand>(&framed(&payload)),

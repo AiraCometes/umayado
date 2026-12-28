@@ -880,10 +880,14 @@ impl Request<'_> {
 
     /// Runs one request in `mode`, setting only the options that mode uses.
     ///
+    /// In [`RecognitionMode::Timed`], a model or library that refuses or lacks
+    /// timestamps still returns its text, with no pieces. In
+    /// [`RecognitionMode::Keywords`], a refused keyword option is an error.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the model refuses the mode's option, the library
-    /// cannot transcribe, or the request was cancelled.
+    /// Returns an error when a keyword option is refused, the library cannot
+    /// transcribe, or the request was cancelled.
     pub fn transcribe_mode(
         &self,
         mode: RecognitionMode<'_>,
