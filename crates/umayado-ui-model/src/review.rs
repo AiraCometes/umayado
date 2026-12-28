@@ -629,6 +629,15 @@ impl GlossaryCache {
         vocabulary: &Vocabulary,
         edited: &EditedTranscript,
     ) -> Vec<Diagnostic> {
+        self.diagnostics_with_limit(vocabulary, edited, MAX_GLOSSARY_CACHE_ROWS)
+    }
+
+    fn diagnostics_with_limit(
+        &mut self,
+        vocabulary: &Vocabulary,
+        edited: &EditedTranscript,
+        capacity: usize,
+    ) -> Vec<Diagnostic> {
         if self.vocabulary != *vocabulary {
             self.vocabulary = vocabulary.clone();
             self.compiled = vocabulary.compile();
@@ -645,7 +654,7 @@ impl GlossaryCache {
             if row.provisional || !matches!(row.id, RowId::Recognised(_)) {
                 continue;
             }
-            let has_room = self.rows.len() < MAX_GLOSSARY_CACHE_ROWS;
+            let has_room = self.rows.len() < capacity;
             match self.rows.entry(row.id) {
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
                     let cached = slot.get_mut();

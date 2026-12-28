@@ -2912,7 +2912,12 @@ fn glossary_cache_matches_fresh_results_across_edits_undo_spans_and_vocabulary()
 fn glossary_cache_prunes_deleted_rows_and_stays_bounded() {
     use crate::vocabulary::Vocabulary;
 
-    let texts: Vec<String> = (0..=super::MAX_GLOSSARY_CACHE_ROWS)
+    let capacity = if cfg!(miri) {
+        8
+    } else {
+        super::MAX_GLOSSARY_CACHE_ROWS
+    };
+    let texts: Vec<String> = (0..=capacity)
         .map(|index| format!("行{index}、wi-fi。"))
         .collect();
     let regions: Vec<(u64, u64, &str)> = texts
@@ -2928,16 +2933,16 @@ fn glossary_cache_prunes_deleted_rows_and_stays_bounded() {
     let history = EditHistory::new();
     let edited = EditedTranscript::build(&projection, &history);
     let mut cache = super::GlossaryCache::new();
-    let diagnostics = cache.diagnostics(&vocabulary, &edited);
+    let diagnostics = cache.diagnostics_with_limit(&vocabulary, &edited, capacity);
     assert_eq!(diagnostics.len(), texts.len());
-    assert!(cache.rows.len() <= super::MAX_GLOSSARY_CACHE_ROWS);
+    assert_eq!(cache.rows.len(), capacity);
 
     let mut deleted = EditHistory::new();
     deleted.push(EditOp::DeleteRow {
         row: RowId::Recognised(RowKey { region: 0, line: 0 }),
     });
     let edited = EditedTranscript::build(&projection, &deleted);
-    let after_delete = cache.diagnostics(&vocabulary, &edited);
+    let after_delete = cache.diagnostics_with_limit(&vocabulary, &edited, capacity);
     assert_eq!(after_delete.len(), texts.len() - 1);
     assert!(
         !cache

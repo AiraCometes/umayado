@@ -740,16 +740,17 @@ mod tests {
         ] {
             assert!(Vocabulary::decode_stored(&altered).is_err(), "{altered}");
         }
-        let mut too_many = Vocabulary::new();
-        for index in 0..MAX_TERMS {
-            too_many
-                .add(Term::parse(&format!("語{index}")).expect("term"))
-                .expect("add");
-        }
+        let mut too_many = Vocabulary::from_terms(
+            (0..MAX_TERMS)
+                .map(|index| Term::parse(&format!("語{index}")).expect("term"))
+                .collect(),
+        )
+        .expect("max terms");
         assert_eq!(
             too_many.add(Term::parse("あふれ").expect("term")),
             Err(VocabularyError::TooManyTerms)
         );
+        assert_eq!(too_many.len(), MAX_TERMS);
     }
 
     #[test]
