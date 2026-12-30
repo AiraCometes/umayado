@@ -52,9 +52,9 @@ url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9
 url_api = "https://api.github.com/repos/nextest-rs/nextest/releases/assets/745407479"
 
 [[tools."cargo:kani-verifier"]]
-version = "0.68.0"
+version = "0.69.0"
 backend = "cargo:kani-verifier"
-specifiers = ["0.68.0"]
+specifiers = ["0.69.0"]
 
 [[tools."github:Boshen/cargo-shear"]]
 version = "1.14.1"
