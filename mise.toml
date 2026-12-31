@@ -23,6 +23,9 @@ mr-boxington = { version = "2.6.0", lazy = true }
   "cargo-kani",
   "kani",
 ] }
+"github:EmbarkStudios/cargo-about" = { version = "0.9.3", lazy = true, lazy_bins = [
+  "cargo-about",
+] }
 
 [tasks.fmt]
 description = "Format Rust and TOML files"
@@ -72,3 +75,7 @@ run = "cargo mutants --workspace"
 [tasks.cov]
 description = "Collect workspace coverage"
 run = "cargo llvm-cov --all-features --workspace"
+
+[tasks.licenses]
+description = "Generate third-party attribution bundle (THIRD_PARTY_LICENSES.md and licenses.json)"
+run = "pwsh -NoProfile -File scripts/licenses.ps1"

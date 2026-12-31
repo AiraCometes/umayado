@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use proptest::prelude::*;
 use tempfile::TempDir;
 
 use super::*;
@@ -12,6 +13,9 @@ struct Gguf {
     version: &'static str,
     file_type: u32,
     task: &'static str,
+    license: &'static str,
+    source_url: &'static str,
+    repo_url: &'static str,
     weights: [u8; 64],
 }
 
@@ -21,6 +25,9 @@ const A: Gguf = Gguf {
     version: "v1",
     file_type: 7,
     task: "recognition",
+    license: "MIT",
+    source_url: "https://example.test/asr",
+    repo_url: "https://example.test/asr-repo",
     weights: [1; 64],
 };
 const VAD: Gguf = Gguf {
@@ -57,6 +64,9 @@ impl Gguf {
             ("general.name", self.name),
             ("general.version", self.version),
             ("speech.task", self.task),
+            ("general.license", self.license),
+            ("general.source.url", self.source_url),
+            ("general.source.repo_url", self.repo_url),
         ];
         let texts = texts.iter().filter(|(_, value)| !value.is_empty());
         let mut bytes = b"GGUF\x03\0\0\0".to_vec();
@@ -108,6 +118,184 @@ fn folder() -> TempDir {
 
 fn pin(folder: &TempDir, selector: &str, task: Task) -> Result<PinnedModel, SelectError> {
     Catalog::scan(folder.path())?.pin(&Selector::parse(selector).unwrap(), task)
+}
+
+#[test]
+fn attribution_comes_from_the_gguf_header_and_defaults_to_gguf() {
+    let folder = folder();
+    A.put(&folder, "a.gguf");
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(attribution.license.as_deref(), Some("MIT"));
+    assert_eq!(
+        attribution.source_url.as_deref(),
+        Some("https://example.test/asr")
+    );
+    assert_eq!(
+        attribution.repo_url.as_deref(),
+        Some("https://example.test/asr-repo")
+    );
+    assert_eq!(attribution.runtime, "speech-cpp");
+    assert_eq!(attribution.format, "gguf");
+}
+
+#[test]
+fn missing_metadata_stays_empty_for_the_ui_to_show_unknown() {
+    let folder = folder();
+    Gguf {
+        license: "",
+        source_url: "",
+        repo_url: "",
+        ..A
+    }
+    .put(&folder, "a.gguf");
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(attribution.license, None);
+    assert_eq!(attribution.source_url, None);
+    assert_eq!(attribution.repo_url, None);
+    assert_eq!(attribution.runtime, "speech-cpp");
+    assert_eq!(attribution.format, "gguf");
+}
+
+#[test]
+fn a_sidecar_beside_the_model_overrides_the_gguf_header() {
+    let folder = folder();
+    A.put(&folder, "a.gguf");
+    fs::write(
+        folder.path().join("a.gguf.meta.json"),
+        r#"{"schema":1,"id":"org/asr@v1:Q8_0","runtime":"speech-cpp-next","format":"onnx","source":"https://example.test/sidecar","license":"Apache-2.0","provenance":{"note":"kept"}}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(attribution.license.as_deref(), Some("Apache-2.0"));
+    assert_eq!(
+        attribution.source_url.as_deref(),
+        Some("https://example.test/sidecar")
+    );
+    assert_eq!(
+        attribution.repo_url.as_deref(),
+        Some("https://example.test/asr-repo")
+    );
+    assert_eq!(attribution.runtime, "speech-cpp-next");
+    assert_eq!(attribution.format, "onnx");
+}
+
+#[test]
+fn a_sha256_sidecar_beside_the_model_is_found_without_hashing_the_weights() {
+    let folder = folder();
+    let hash = "0123456789abcdef".repeat(4);
+    let dir = folder.path().join(&hash);
+    fs::create_dir_all(&dir).unwrap();
+    A.put(&folder, &format!("{hash}/a.gguf"));
+    fs::write(
+        dir.join(format!("{hash}.json")),
+        r#"{"schema":1,"runtime":"speech-cpp","format":"gguf","source":"https://example.test/hashed","license":"MIT"}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(
+        attribution.source_url.as_deref(),
+        Some("https://example.test/hashed")
+    );
+
+    let flat = tempfile::tempdir().unwrap();
+    A.put(&flat, &format!("{hash}.gguf"));
+    fs::write(
+        flat.path().join(format!("{hash}.json")),
+        r#"{"schema":1,"license":"ISC"}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(flat.path()).unwrap();
+    assert_eq!(
+        catalog.models[0].attribution().license.as_deref(),
+        Some("ISC")
+    );
+}
+
+#[test]
+fn a_malformed_sidecar_falls_back_to_the_gguf_header() {
+    let folder = folder();
+    A.put(&folder, "a.gguf");
+    let sidecar = folder.path().join("a.gguf.meta.json");
+    for text in [
+        "not json",
+        r#"{"schema":2,"license":"MIT"}"#,
+        r#"{"schema":1,"license":42}"#,
+        r#"{"schema":1,"license":"bad\nlicense"}"#,
+        r#"{"schema":1,"license":"MIT""#,
+    ] {
+        fs::write(&sidecar, text).unwrap();
+        let catalog = Catalog::scan(folder.path()).unwrap();
+        assert_eq!(catalog.models.len(), 1, "{text}");
+        let attribution = catalog.models[0].attribution();
+        assert_eq!(attribution.license.as_deref(), Some("MIT"), "{text}");
+        assert_eq!(
+            attribution.source_url.as_deref(),
+            Some("https://example.test/asr"),
+            "{text}"
+        );
+        assert_eq!(attribution.runtime, "speech-cpp", "{text}");
+        assert_eq!(attribution.format, "gguf", "{text}");
+    }
+}
+
+#[test]
+fn a_sidecar_with_missing_fields_keeps_the_rest_from_the_header() {
+    let folder = folder();
+    A.put(&folder, "a.gguf");
+    fs::write(
+        folder.path().join("a.gguf.meta.json"),
+        r#"{"schema":1,"runtime":"speech-cpp-next"}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(attribution.license.as_deref(), Some("MIT"));
+    assert_eq!(attribution.runtime, "speech-cpp-next");
+    assert_eq!(attribution.format, "gguf");
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_sidecar_text_never_panics(
+        chars in proptest::collection::vec(any::<char>(), 0..256),
+    ) {
+        let text: String = chars.into_iter().collect();
+        if let Some(sidecar) = crate::gguf::parse_sidecar_str(&text) {
+            for value in [
+                sidecar.license,
+                sidecar.source_url,
+                sidecar.runtime,
+                sidecar.format,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                prop_assert!(!value.trim().is_empty());
+                prop_assert!(value.len() <= 1024);
+                prop_assert!(!value.chars().any(char::is_control));
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_sidecar_round_trips_strings(
+        license in "[A-Za-z0-9.+-]{1,40}",
+        source in "https://[a-z]{1,20}[.][a-z]{2,5}/[A-Za-z0-9._/-]{1,40}",
+        runtime in "[a-z0-9-]{1,20}",
+    ) {
+        let text = format!(
+            r#"{{"schema":1,"license":"{license}","source":"{source}","runtime":"{runtime}"}}"#
+        );
+        let sidecar = crate::gguf::parse_sidecar_str(&text).unwrap();
+        prop_assert_eq!(sidecar.license.as_deref(), Some(license.as_str()));
+        prop_assert_eq!(sidecar.source_url.as_deref(), Some(source.as_str()));
+        prop_assert_eq!(sidecar.runtime.as_deref(), Some(runtime.as_str()));
+        prop_assert_eq!(sidecar.format, None);
+    }
 }
 
 #[test]

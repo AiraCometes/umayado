@@ -1,5 +1,8 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
+use std::path::{Path, PathBuf};
+
+use crate::json;
 
 const UINT32: u32 = 4;
 const STRING: u32 = 8;
@@ -7,6 +10,8 @@ const ARRAY: u32 = 9;
 const DEFAULT_ALIGNMENT: u32 = 32;
 const MAX_DIMENSIONS: u32 = 8;
 const MAX_KEPT_TEXT: u64 = 1024;
+const SIDECAR_MAX_BYTES: u64 = 256 * 1024;
+const SHA256_NAME_LEN: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Header {
@@ -15,6 +20,99 @@ pub(crate) struct Header {
     pub version: Option<String>,
     pub file_type: Option<u32>,
     pub task: Option<String>,
+    pub license: Option<String>,
+    pub source_url: Option<String>,
+    pub repo_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sidecar {
+    pub license: Option<String>,
+    pub source_url: Option<String>,
+    pub runtime: Option<String>,
+    pub format: Option<String>,
+}
+
+pub(crate) fn read_sidecar(model: &Path) -> Option<Sidecar> {
+    let path = find_sidecar(model)?;
+    if fs::metadata(&path).ok()?.len() > SIDECAR_MAX_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_sidecar_str(text)
+}
+
+pub(crate) fn parse_sidecar_str(text: &str) -> Option<Sidecar> {
+    let value = json::parse(text)?;
+    if value.get("schema")?.as_f64()? != 1.0 {
+        return None;
+    }
+    Some(Sidecar {
+        license: sidecar_text(&value, "license")?,
+        source_url: sidecar_text(&value, "source")?,
+        runtime: sidecar_text(&value, "runtime")?,
+        format: sidecar_text(&value, "format")?,
+    })
+}
+
+fn sidecar_text(value: &json::Value, key: &str) -> Option<Option<String>> {
+    match value.get(key) {
+        None | Some(json::Value::Null) => Some(None),
+        Some(json::Value::String(text)) => {
+            if text.len() as u64 > MAX_KEPT_TEXT || text.chars().any(char::is_control) {
+                return None;
+            }
+            Some((!text.trim().is_empty()).then(|| text.clone()))
+        }
+        Some(_) => None,
+    }
+}
+
+fn find_sidecar(model: &Path) -> Option<PathBuf> {
+    let parent = model.parent()?;
+    let file_name = model.file_name()?.to_str()?;
+    let beside = parent.join(format!("{file_name}.meta.json"));
+    if beside.is_file() {
+        return Some(beside);
+    }
+    if let Some(stem) = model
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| is_sha256_name(stem))
+    {
+        let hashed = parent.join(format!("{stem}.json"));
+        if hashed.is_file() {
+            return Some(hashed);
+        }
+    }
+    if let Some(folder) = parent
+        .file_name()
+        .and_then(|folder| folder.to_str())
+        .filter(|folder| is_sha256_name(folder))
+    {
+        let hashed = parent.join(format!("{folder}.json"));
+        if hashed.is_file() {
+            return Some(hashed);
+        }
+    }
+    let mut hashed = Vec::new();
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        let is_hashed = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".json"))
+            .is_some_and(is_sha256_name);
+        if is_hashed && path.is_file() {
+            hashed.push(path);
+        }
+    }
+    (hashed.len() == 1).then(|| hashed.remove(0))
+}
+
+fn is_sha256_name(text: &str) -> bool {
+    text.len() == SHA256_NAME_LEN && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(crate) fn read_header(file: &File) -> io::Result<Header> {
@@ -67,6 +165,9 @@ impl<R: Read + Seek> Reader<R> {
                 ("general.organization", STRING) => header.organization = self.label()?,
                 ("general.version", STRING) => header.version = self.label()?,
                 ("speech.task", STRING) => header.task = self.label()?,
+                ("general.license", STRING) => header.license = self.label()?,
+                ("general.source.url", STRING) => header.source_url = self.label()?,
+                ("general.source.repo_url", STRING) => header.repo_url = self.label()?,
                 ("general.file_type", UINT32) => header.file_type = Some(self.u32()?),
                 ("general.alignment", UINT32) => alignment = self.u32()?,
                 _ => self.skip_value(kind)?,
@@ -236,6 +337,9 @@ mod tests {
             version: Some(String::from("v1")),
             file_type: Some(7),
             task: Some(String::from("recognition")),
+            license: Some(String::from("MIT")),
+            source_url: Some(String::from("https://example.test/model")),
+            repo_url: Some(String::from("https://example.test/repo")),
         }
     }
 
@@ -247,12 +351,15 @@ mod tests {
     fn valid_header_bytes() -> ValidHeader {
         let mut bytes = b"GGUF\x03\0\0\0".to_vec();
         bytes.extend(1_u64.to_le_bytes());
-        bytes.extend(8_u64.to_le_bytes());
+        bytes.extend(11_u64.to_le_bytes());
         for (key, value) in [
             ("general.organization", "org"),
             ("general.name", "asr"),
             ("general.version", "v1"),
             ("speech.task", "recognition"),
+            ("general.license", "MIT"),
+            ("general.source.url", "https://example.test/model"),
+            ("general.source.repo_url", "https://example.test/repo"),
         ] {
             push_kv_string(&mut bytes, key, value);
         }
@@ -341,6 +448,9 @@ mod tests {
             header.organization.as_deref(),
             header.version.as_deref(),
             header.task.as_deref(),
+            header.license.as_deref(),
+            header.source_url.as_deref(),
+            header.repo_url.as_deref(),
         ]
         .into_iter()
         .flatten()
