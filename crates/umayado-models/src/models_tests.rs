@@ -284,6 +284,169 @@ fn an_unrelated_sha256_sidecar_does_not_leak_into_sibling_models() {
 }
 
 #[test]
+fn an_id_only_sha256_sidecar_does_not_overwrite_matching_model_ids_in_a_shared_folder() {
+    let folder = folder();
+    let hash = "0123456789abcdef".repeat(4);
+    let first = A.put(&folder, "first.gguf");
+    let second = A.put(&folder, "second.gguf");
+    fs::write(
+        folder.path().join(format!("{hash}.json")),
+        r#"{"schema":1,"id":"org/asr@v1:Q8_0","license":"BSD-3-Clause","source":"https://example.test/leak"}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    assert_eq!(catalog.models.len(), 2);
+    for path in [&first, &second] {
+        let entry = catalog
+            .models
+            .iter()
+            .find(|entry| entry.path() == path)
+            .unwrap();
+        assert_eq!(entry.id(), "org/asr@v1:Q8_0");
+        assert_eq!(entry.attribution().license.as_deref(), Some("MIT"));
+        assert_eq!(
+            entry.attribution().source_url.as_deref(),
+            Some("https://example.test/asr")
+        );
+    }
+}
+
+#[test]
+fn a_sha256_folder_sidecar_without_a_filename_does_not_apply_to_two_ggufs() {
+    let folder = folder();
+    let hash = "0123456789abcdef".repeat(4);
+    let dir = folder.path().join(&hash);
+    fs::create_dir_all(&dir).unwrap();
+    let first = A.put(&folder, &format!("{hash}/first.gguf"));
+    let second = A.put(&folder, &format!("{hash}/second.gguf"));
+    fs::write(
+        dir.join(format!("{hash}.json")),
+        r#"{"schema":1,"license":"BSD-3-Clause","source":"https://example.test/leak"}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    assert_eq!(catalog.models.len(), 2);
+    for path in [&first, &second] {
+        let entry = catalog
+            .models
+            .iter()
+            .find(|entry| entry.path() == path)
+            .unwrap();
+        assert_eq!(entry.attribution().license.as_deref(), Some("MIT"));
+        assert_eq!(
+            entry.attribution().source_url.as_deref(),
+            Some("https://example.test/asr")
+        );
+    }
+}
+
+#[test]
+fn a_sha256_folder_sidecar_binds_by_provenance_file_to_one_of_two_ggufs() {
+    let folder = folder();
+    let hash = "0123456789abcdef".repeat(4);
+    let dir = folder.path().join(&hash);
+    fs::create_dir_all(&dir).unwrap();
+    let first = A.put(&folder, &format!("{hash}/first.gguf"));
+    let second = CC_BY.put(&folder, &format!("{hash}/second.gguf"));
+    fs::write(
+        dir.join(format!("{hash}.json")),
+        r#"{"schema":1,"license":"BSD-3-Clause","provenance":{"file":"first.gguf"}}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let first_entry = catalog
+        .models
+        .iter()
+        .find(|entry| entry.path() == first)
+        .unwrap();
+    let second_entry = catalog
+        .models
+        .iter()
+        .find(|entry| entry.path() == second)
+        .unwrap();
+    assert_eq!(
+        first_entry.attribution().license.as_deref(),
+        Some("BSD-3-Clause")
+    );
+    assert_eq!(
+        second_entry.attribution().license.as_deref(),
+        Some("CC-BY-4.0")
+    );
+}
+
+#[test]
+fn a_sha256_folder_sidecar_binds_by_file_name_to_one_of_two_ggufs() {
+    let folder = folder();
+    let hash = "0123456789abcdef".repeat(4);
+    let dir = folder.path().join(&hash);
+    fs::create_dir_all(&dir).unwrap();
+    let first = A.put(&folder, &format!("{hash}/first.gguf"));
+    let second = CC_BY.put(&folder, &format!("{hash}/second.gguf"));
+    fs::write(
+        dir.join(format!("{hash}.json")),
+        r#"{"schema":1,"license":"BSD-3-Clause","file":{"name":"second.gguf"}}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let first_entry = catalog
+        .models
+        .iter()
+        .find(|entry| entry.path() == first)
+        .unwrap();
+    let second_entry = catalog
+        .models
+        .iter()
+        .find(|entry| entry.path() == second)
+        .unwrap();
+    assert_eq!(first_entry.attribution().license.as_deref(), Some("MIT"));
+    assert_eq!(
+        second_entry.attribution().license.as_deref(),
+        Some("BSD-3-Clause")
+    );
+}
+
+#[test]
+fn a_sha256_folder_sidecar_without_a_filename_applies_to_a_sole_gguf() {
+    let folder = folder();
+    let hash = "0123456789abcdef".repeat(4);
+    let dir = folder.path().join(&hash);
+    fs::create_dir_all(&dir).unwrap();
+    A.put(&folder, &format!("{hash}/a.gguf"));
+    fs::write(
+        dir.join(format!("{hash}.json")),
+        r#"{"schema":1,"license":"ISC","source":"https://example.test/hashed"}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(attribution.license.as_deref(), Some("ISC"));
+    assert_eq!(
+        attribution.source_url.as_deref(),
+        Some("https://example.test/hashed")
+    );
+}
+
+#[test]
+fn a_sidecar_whose_file_name_and_provenance_file_disagree_is_rejected() {
+    let folder = folder();
+    A.put(&folder, "a.gguf");
+    fs::write(
+        folder.path().join("a.gguf.meta.json"),
+        r#"{"schema":1,"license":"ISC","file":{"name":"a.gguf"},"provenance":{"file":"b.gguf"}}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(attribution.license.as_deref(), Some("MIT"));
+    assert_eq!(
+        attribution.source_url.as_deref(),
+        Some("https://example.test/asr")
+    );
+    assert_eq!(attribution.runtime, "speech-cpp");
+    assert_eq!(attribution.format, "gguf");
+}
+
+#[test]
 fn a_sidecar_over_the_read_limit_is_ignored() {
     let folder = folder();
     A.put(&folder, "a.gguf");

@@ -36,10 +36,9 @@ pub(crate) struct Sidecar {
 struct SidecarDocument {
     sidecar: Sidecar,
     file_name: Option<String>,
-    id: Option<String>,
 }
 
-pub(crate) fn read_sidecar(model: &Path, model_id: &str) -> Option<Sidecar> {
+pub(crate) fn read_sidecar(model: &Path) -> Option<Sidecar> {
     let parent = model.parent()?;
     let file_name = model.file_name()?.to_str()?;
     let beside = parent.join(format!("{file_name}.meta.json"));
@@ -62,14 +61,12 @@ pub(crate) fn read_sidecar(model: &Path, model_id: &str) -> Option<Sidecar> {
         let hashed = parent.join(format!("{folder}.json"));
         if hashed.is_file() {
             let document = read_sidecar_document(&hashed)?;
-            if document
-                .file_name
-                .as_deref()
-                .is_some_and(|claimed| claimed != file_name)
-            {
-                return None;
+            match document.file_name.as_deref() {
+                Some(claimed) if claimed == file_name => return Some(document.sidecar),
+                Some(_) => return None,
+                None if sole_gguf(parent) => return Some(document.sidecar),
+                None => return None,
             }
-            return Some(document.sidecar);
         }
     }
     let mut matched = None;
@@ -87,18 +84,7 @@ pub(crate) fn read_sidecar(model: &Path, model_id: &str) -> Option<Sidecar> {
         let Some(document) = read_sidecar_document(&path) else {
             continue;
         };
-        if document.file_name.is_none() && document.id.is_none() {
-            continue;
-        }
-        if document
-            .file_name
-            .as_deref()
-            .is_some_and(|claimed| claimed != file_name)
-            || document
-                .id
-                .as_deref()
-                .is_some_and(|claimed| claimed != model_id)
-        {
+        if document.file_name.as_deref() != Some(file_name) {
             continue;
         }
         if matched.is_some() {
@@ -107,6 +93,27 @@ pub(crate) fn read_sidecar(model: &Path, model_id: &str) -> Option<Sidecar> {
         matched = Some(document.sidecar);
     }
     matched
+}
+
+fn sole_gguf(parent: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+            && path.is_file()
+        {
+            if found {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 fn read_sidecar_document(path: &Path) -> Option<SidecarDocument> {
@@ -143,12 +150,18 @@ fn parse_sidecar_document(text: &str) -> Option<SidecarDocument> {
         Some(file @ json::Value::Object(_)) => sidecar_text(file, "name")?,
         Some(_) => return None,
     };
-    let id = sidecar_text(&value, "id")?;
-    Some(SidecarDocument {
-        sidecar,
-        file_name,
-        id,
-    })
+    let provenance_file = match value.get("provenance") {
+        None | Some(json::Value::Null) => None,
+        Some(provenance @ json::Value::Object(_)) => sidecar_text(provenance, "file")?,
+        Some(_) => return None,
+    };
+    let file_name = match (file_name, provenance_file) {
+        (Some(file), Some(provenance)) if file != provenance => return None,
+        (Some(file), _) => Some(file),
+        (None, Some(provenance)) => Some(provenance),
+        (None, None) => None,
+    };
+    Some(SidecarDocument { sidecar, file_name })
 }
 
 fn sidecar_text(value: &json::Value, key: &str) -> Option<Option<String>> {

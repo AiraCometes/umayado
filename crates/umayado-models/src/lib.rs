@@ -148,9 +148,7 @@ impl Entry {
             name,
             path: path.to_path_buf(),
         };
-        let id = entry.id();
-        entry.attribution =
-            ModelAttribution::from_parts(&entry.header, gguf::read_sidecar(path, &id));
+        entry.attribution = ModelAttribution::from_parts(&entry.header, gguf::read_sidecar(path));
         Ok(entry)
     }
 
