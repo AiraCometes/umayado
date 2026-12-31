@@ -39,13 +39,13 @@ impl TransportConfig {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     fn with_stall_timeout(mut self, timeout: Duration) -> Self {
         self.stall_timeout = timeout;
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
@@ -263,13 +263,8 @@ pub fn download_to_part(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::Arc;
+    use std::path::Path;
     use std::sync::atomic::AtomicBool;
-    use std::thread;
-
-    use tempfile::TempDir;
 
     use super::*;
 
@@ -294,6 +289,29 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn test_http_config_only_allows_local_loopback() {
+        assert!(validate_url("https://example.test/model.gguf", false).is_ok());
+        assert!(validate_url("http://example.test/model.gguf", false).is_err());
+        assert!(validate_url("http://127.0.0.1:8080/model.gguf", true).is_ok());
+        assert!(validate_url("http://localhost:8080/model.gguf", true).is_ok());
+        assert!(validate_url("http://example.test/model.gguf", true).is_err());
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(miri))]
+mod io_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use tempfile::TempDir;
+
+    use super::*;
 
     struct MockServer {
         port: u16,

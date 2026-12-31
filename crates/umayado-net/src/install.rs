@@ -319,6 +319,42 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn json_escape_quotes_special_characters() {
+        assert_eq!(json_escape("plain"), "\"plain\"");
+        assert_eq!(json_escape("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(json_escape("line\nbreak\ttab"), "\"line\\nbreak\\ttab\"");
+        assert_eq!(json_escape("\u{0001}"), "\"\\u0001\"");
+    }
+
+    #[test]
+    fn sidecar_json_carries_the_schema_and_provenance() {
+        let model = CatalogModel {
+            slug: "test",
+            label: "Test",
+            file: "test.gguf",
+            repository: "owner/repo",
+            revision: "0123456789abcdef0123456789abcdef01234567",
+            size: 42,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            license: "MIT",
+            upstream: "https://example.test/upstream",
+            task: crate::catalog::ModelTask::Recognition,
+            required: false,
+        };
+        let json = sidecar_json(&model);
+        assert!(json.contains("\"schema\": 1"));
+        assert!(json.contains("\"id\": \"owner/repo/test.gguf\""));
+        assert!(json.contains("\"size\": 42"));
+        assert!(json.contains("https://huggingface.co/owner/repo/resolve/0123456789abcdef0123456789abcdef01234567/test.gguf"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(miri))]
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
