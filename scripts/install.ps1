@@ -305,6 +305,9 @@ function Remove-TreeIfPresent([string]$Path) {
 
 function Save-SelfInto([string]$DestinationDir) {
     $destination = Join-Path $DestinationDir 'install.ps1'
+    if (Test-Path -LiteralPath $destination) {
+        return
+    }
     if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
         Copy-Item -LiteralPath $PSCommandPath -Destination $destination -Force
         return
@@ -350,18 +353,14 @@ function Install-Umayado {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceDir 'umayado.exe'))) {
             throw "umayado.exe was not found in $AssetName"
         }
-        Save-SelfInto $sourceDir
 
+        $shouldPurgeData = $false
         if ($Clean) {
             if (Confirm-PurgeData 'Clean reinstall can also remove user data.') {
-                Stop-InstalledProcesses $DataDir
-                Remove-TreeIfPresent $DataDir
+                $shouldPurgeData = $true
             }
-            Stop-InstalledProcesses $InstallDir
-            Remove-TreeIfPresent $InstallDir
-            Remove-TreeIfPresent $PrevDir
         }
-        if ($Update -or (Test-Path -LiteralPath $InstallDir) -or (Test-ProcessRunning $WaitPid)) {
+        if ($Update -or $Clean -or (Test-Path -LiteralPath $InstallDir) -or (Test-ProcessRunning $WaitPid)) {
             Wait-ForProcessExit $WaitPid 20
             Stop-InstalledProcesses $InstallDir
         }
@@ -381,15 +380,24 @@ function Install-Umayado {
                 New-Item -ItemType Directory -Force -Path $parent | Out-Null
             }
             Copy-Item -LiteralPath $sourceDir -Destination $InstallDir -Recurse -Force
+            Save-SelfInto $InstallDir
+            if ($env:UMAYADO_INSTALL_TEST_FAIL_SHORTCUT -eq '1') {
+                throw 'injected shortcut failure for tests'
+            }
+            New-Shortcut
         } catch {
             Remove-TreeIfPresent $InstallDir
             if ($hadExisting -and (Test-Path -LiteralPath $PrevDir)) {
                 Move-Item -LiteralPath $PrevDir -Destination $InstallDir
             }
-            throw "Install swap failed; restored the previous installation: $($_.Exception.Message)"
+            throw "Install failed; restored the previous installation: $($_.Exception.Message)"
         }
 
-        New-Shortcut
+        Remove-TreeIfPresent $PrevDir
+        if ($shouldPurgeData) {
+            Stop-InstalledProcesses $DataDir
+            Remove-TreeIfPresent $DataDir
+        }
         Write-Host "Installed Umayado to $InstallDir"
 
         if ($Relaunch) {

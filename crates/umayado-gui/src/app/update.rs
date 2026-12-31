@@ -164,43 +164,71 @@ impl UiState {
         let Some(update) = self.available_update() else {
             return;
         };
+        let installer = update_installer_path();
+        let outcome = self.launch_update(&update, installer, open_release_url);
+        if matches!(outcome, UpdateLaunch::Launched) {
+            self.dialog = None;
+            self.on_window_close();
+            self.handle.quit();
+        }
+        tx.instant();
+    }
+
+    pub(crate) fn launch_update<F>(
+        &mut self,
+        update: &AvailableUpdate,
+        installer: Result<PathBuf, String>,
+        open_url: F,
+    ) -> UpdateLaunch
+    where
+        F: FnOnce(&str) -> std::io::Result<()>,
+    {
+        let installer = match installer {
+            Ok(path) => path,
+            Err(reason) => {
+                self.transient_error = Some(reason);
+                return UpdateLaunch::Stayed;
+            }
+        };
+        if !installer.is_file() {
+            if let Err(error) = open_url(&update.manifest.release_url) {
+                self.transient_error = Some(format!("リリースページを開けませんでした: {error}"));
+            } else {
+                self.transient_error = Some(String::from(
+                    "GitHub のリリースページを開きました。ZIP を展開して更新してください。",
+                ));
+            }
+            return UpdateLaunch::Stayed;
+        }
         let running: Vec<JobId> = self.jobs.running().iter().map(|job| job.id).collect();
         for job in running {
             self.host.kill(job);
             self.host.forget(job);
         }
-        let Ok(exe) = std::env::current_exe() else {
-            self.transient_error = Some(String::from("実行ファイルの場所を確認できませんでした。"));
-            tx.instant();
-            return;
-        };
-        let Some(folder) = exe.parent() else {
-            self.transient_error = Some(String::from("実行ファイルの場所を確認できませんでした。"));
-            tx.instant();
-            return;
-        };
-        let installer = folder.join("install.ps1");
-        if installer.is_file() {
-            match spawn_installer(&installer, &update.zip_sha256) {
-                Ok(()) => {
-                    self.dialog = None;
-                    self.on_window_close();
-                    self.handle.quit();
-                }
-                Err(error) => {
-                    self.transient_error =
-                        Some(format!("更新プログラムを起動できませんでした: {error}"));
-                }
+        match spawn_installer(&installer, &update.zip_sha256) {
+            Ok(()) => UpdateLaunch::Launched,
+            Err(error) => {
+                self.transient_error =
+                    Some(format!("更新プログラムを起動できませんでした: {error}"));
+                UpdateLaunch::Stayed
             }
-        } else if let Err(error) = open_release_url(&update.manifest.release_url) {
-            self.transient_error = Some(format!("リリースページを開けませんでした: {error}"));
-        } else {
-            self.transient_error = Some(String::from(
-                "GitHub のリリースページを開きました。ZIP を展開して更新してください。",
-            ));
         }
-        tx.instant();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateLaunch {
+    Stayed,
+    Launched,
+}
+
+fn update_installer_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|_| String::from("実行ファイルの場所を確認できませんでした。"))?;
+    let folder = exe
+        .parent()
+        .ok_or_else(|| String::from("実行ファイルの場所を確認できませんでした。"))?;
+    Ok(folder.join("install.ps1"))
 }
 
 #[cfg(not(umayado_release_build))]

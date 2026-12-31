@@ -176,6 +176,73 @@ fn available_update_badge_opens_dialog_with_release_notes() {
 }
 
 #[test]
+fn manual_zip_update_does_not_stop_worker_or_exit_when_installer_is_missing() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CountingHost {
+        kills: Rc<Cell<usize>>,
+        forgets: Rc<Cell<usize>>,
+    }
+
+    impl WorkerHost for CountingHost {
+        fn spawn(&mut self, _job_id: JobId, _spec: JobSpec, _sink: WorkerSink) {}
+
+        fn send(&mut self, _job: JobId, _stop: Stop) {}
+
+        fn kill(&mut self, _job: JobId) {
+            self.kills.set(self.kills.get() + 1);
+        }
+
+        fn forget(&mut self, _job: JobId) {
+            self.forgets.set(self.forgets.get() + 1);
+        }
+    }
+
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.load_completed_fixture();
+    start_fixture_running(&mut state);
+    state.set_update_phase_for_test(update::UpdatePhase::Available(sample_available_update()));
+
+    let kills = Rc::new(Cell::new(0));
+    let forgets = Rc::new(Cell::new(0));
+    state.host = Box::new(CountingHost {
+        kills: Rc::clone(&kills),
+        forgets: Rc::clone(&forgets),
+    });
+    let running_before = state.jobs.running().len();
+    assert!(running_before > 0);
+
+    let update = state.available_update().expect("available update");
+    let temp = tempfile::tempdir().unwrap();
+    let installer = temp.path().join("install.ps1");
+    assert!(!installer.is_file());
+    let mut opened = None;
+    let outcome = state.launch_update(&update, Ok(installer), |url| {
+        opened = Some(url.to_owned());
+        Ok(())
+    });
+
+    assert_eq!(outcome, update::UpdateLaunch::Stayed);
+    assert_eq!(kills.get(), 0);
+    assert_eq!(forgets.get(), 0);
+    assert_eq!(state.jobs.running().len(), running_before);
+    assert!(!state.closed);
+    assert_eq!(
+        opened.as_deref(),
+        Some(update.manifest.release_url.as_str())
+    );
+    assert!(
+        state
+            .transient_error
+            .as_deref()
+            .is_some_and(|message| message.contains("GitHub のリリースページ"))
+    );
+}
+
+#[test]
 fn escape_leaves_settings_only_after_the_notice_on_screen() {
     let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
     let handle = rune::App::new(spec).handle();
