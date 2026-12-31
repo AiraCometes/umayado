@@ -303,16 +303,26 @@ function Remove-TreeIfPresent([string]$Path) {
     }
 }
 
-function Save-SelfInto([string]$DestinationDir) {
+function Save-SelfInto([string]$DestinationDir, [hashtable]$Sums, [string]$SelfCopy) {
     $destination = Join-Path $DestinationDir 'install.ps1'
     if (Test-Path -LiteralPath $destination) {
         return
     }
-    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-        Copy-Item -LiteralPath $PSCommandPath -Destination $destination -Force
+    if ($SelfCopy -and (Test-Path -LiteralPath $SelfCopy)) {
+        Copy-Item -LiteralPath $SelfCopy -Destination $destination -Force
         return
     }
-    Invoke-ReleaseDownload 'install.ps1' $destination
+    if (-not $Sums.ContainsKey('install.ps1')) {
+        throw "$SumsName does not list install.ps1 and no running install.ps1 is available"
+    }
+    $download = Join-Path $script:StageRoot 'downloaded-install.ps1'
+    Invoke-ReleaseDownload 'install.ps1' $download
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $download).Hash.ToLowerInvariant()
+    $expected = [string]$Sums['install.ps1']
+    if ($actual -ne $expected) {
+        throw "SHA-256 mismatch for install.ps1 : expected $expected, got $actual"
+    }
+    Copy-Item -LiteralPath $download -Destination $destination -Force
 }
 
 function Install-Umayado {
@@ -321,6 +331,10 @@ function Install-Umayado {
     $stageRoot = Join-Path ([IO.Path]::GetTempPath()) ('umayado-install-' + [guid]::NewGuid().ToString('N'))
     $script:StageRoot = $stageRoot
     New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+    $selfCopy = Join-Path $stageRoot 'running-install.ps1'
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $selfCopy -Force
+    }
 
     try {
         $sumsPath = Join-Path $stageRoot $SumsName
@@ -380,7 +394,7 @@ function Install-Umayado {
                 New-Item -ItemType Directory -Force -Path $parent | Out-Null
             }
             Copy-Item -LiteralPath $sourceDir -Destination $InstallDir -Recurse -Force
-            Save-SelfInto $InstallDir
+            Save-SelfInto $InstallDir $sums $selfCopy
             if ($env:UMAYADO_INSTALL_TEST_FAIL_SHORTCUT -eq '1') {
                 throw 'injected shortcut failure for tests'
             }
