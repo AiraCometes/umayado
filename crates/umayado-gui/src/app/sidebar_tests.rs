@@ -297,7 +297,7 @@ fn fold_hides_the_list_keeps_a_button_in_the_header_and_sizes_by_window() {
     assert!(runtime.state.folded);
     assert!(element(&runtime, "sidebar").is_none());
     let fold = element(&runtime, "fold-sidebar").expect("fold button in header");
-    assert_eq!(fold.label.as_deref(), Some("一覧を出す"));
+    assert_eq!(fold.label.as_deref(), Some("サイドバーを開く"));
     runtime.click("fold-sidebar");
     settle(&mut runtime, 4);
     assert!(!runtime.state.folded);
@@ -617,10 +617,10 @@ fn strip_names_loading_pausing_cancelling_and_discarding_and_keeps_primary_actio
     settle(&mut runtime, 3);
     assert_eq!(
         element(&runtime, "strip-state").and_then(|e| e.text),
-        Some("中止しています…".to_owned())
+        Some("中止中…".to_owned())
     );
     let primary = element(&runtime, "primary-action").expect("primary action stays");
-    assert_eq!(primary.label.as_deref(), Some("中止しています…"));
+    assert_eq!(primary.label.as_deref(), Some("中止中…"));
     assert!(primary.disabled);
     assert_eq!(focused_key(&runtime).as_deref(), Some("primary-action"));
     runtime_press(&mut runtime, Key::Text(" ".into()), Mods::default());
@@ -1223,7 +1223,7 @@ fn nothing_matches_names_the_filter_with_its_way_out() {
         runtime
             .elements()
             .into_iter()
-            .any(|element| element.text.as_deref() == Some("当てはまるセッションはありません"))
+            .any(|element| element.text.as_deref() == Some("一致するセッションはありません"))
     );
     runtime.click("session-filter-clear");
     settle(&mut runtime, 4);
@@ -1588,9 +1588,9 @@ fn narrow_width_hides_the_length_so_the_label_and_recording_missing_remain_whole
     let missing = runtime
         .elements()
         .into_iter()
-        .find(|element| !element.exiting && element.text.as_deref() == Some("録音なし"))
+        .find(|element| !element.exiting && element.text.as_deref() == Some("音声なし"))
         .expect("recording missing sign");
-    assert!(!missing.text_cut, "録音なし was cut: {missing:?}");
+    assert!(!missing.text_cut, "音声なし was cut: {missing:?}");
 }
 
 fn start_flow(runtime: &mut Runtime<UiState>, key: &str) {
@@ -2267,7 +2267,7 @@ fn delete_dialog_focuses_safe_button_deletes_a_paused_open_session_and_leaves_fi
     assert_eq!(focused_key(&runtime).as_deref(), Some("delete-cancel"));
     assert!(runtime.elements().into_iter().any(|element| {
         element.text.as_deref()
-            == Some("録音と TXT は残ります。文字起こしはこのアプリから消えます。")
+            == Some("元の音声ファイルと出力済み TXT は残ります。このアプリ上のセッションデータのみ削除されます。")
     }));
     assert!(
         runtime
@@ -2464,7 +2464,7 @@ fn label_dialog_renames_adds_moves_deletes_and_keeps_errors() {
         runtime
             .elements()
             .into_iter()
-            .any(|element| element.text.as_deref() == Some("この 3 件を移すラベル"))
+            .any(|element| element.text.as_deref() == Some("この 3 件の移動先ラベル"))
     );
     assert_eq!(focused_key(&runtime).as_deref(), Some("label-move-target"));
     runtime.click("label-move-target");
@@ -2609,7 +2609,7 @@ fn rebuilt_labels_show_in_the_notice_strip_until_dismissed() {
     settle(&mut runtime, 4);
     assert!(matches!(
         runtime.state.notice(),
-        Some((Notice::LabelsRebuilt, ref message)) if message.contains("作り直しました")
+        Some((Notice::LabelsRebuilt, ref message)) if message.contains("再作成")
     ));
     assert!(element(&runtime, "strip-notice").is_some());
     runtime.click("notice-dismiss");

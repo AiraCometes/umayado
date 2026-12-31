@@ -215,8 +215,8 @@ impl DiagnosticCode {
     #[must_use]
     pub const fn short_japanese(self) -> &'static str {
         match self {
-            Self::SuspectWords => "話速と単語時刻の指標が確認対象の範囲",
-            Self::RegionCut => "VAD上限(25秒)で分割",
+            Self::SuspectWords => "発話速度や単語時刻が不自然",
+            Self::RegionCut => "VAD の上限（25秒）で分割",
             Self::SpeakerUnknown => "話者不明",
             Self::SpeakerOverlap => "話者が重複",
             Self::GlossaryCandidate => "登録用語の候補",
@@ -254,7 +254,7 @@ impl Finding {
     pub fn reasons(&self, speaker_name: impl Fn(SpeakerId) -> String) -> Vec<String> {
         match self {
             Self::SuspectWords(timing) => timing_reasons(*timing),
-            Self::RegionCut => vec!["VAD上限(25秒)で分割".to_owned()],
+            Self::RegionCut => vec!["VAD の上限（25秒）で分割".to_owned()],
             Self::SpeakerUnknown => vec!["話者不明".to_owned()],
             Self::SpeakerOverlap(speakers) => {
                 if speakers.is_empty() {
@@ -291,7 +291,7 @@ fn timing_reasons(timing: Timing) -> Vec<String> {
                     u128::from(timing.chars) * u128::from(RATE) * 10 / u128::from(timing.said)
                 };
                 Some(format!(
-                    "話速が高い（1秒に {}.{} 文字）",
+                    "話速が速い（{}.{} 文字/秒）",
                     tenths / 10,
                     tenths % 10
                 ))
@@ -300,7 +300,7 @@ fn timing_reasons(timing: Timing) -> Vec<String> {
             Sign::TimeGap => {
                 let percent =
                     u128::from(timing.gap.min(timing.said)) * 100 / u128::from(timing.said);
-                Some(format!("単語時刻の空白が大きい（{percent}%）"))
+                Some(format!("無音・未認識の区間が大きい（{percent}%）"))
             }
             Sign::ZeroLengthWords => {
                 let percent = if timing.tokens == 0 {
@@ -309,12 +309,12 @@ fn timing_reasons(timing: Timing) -> Vec<String> {
                     u128::from(timing.zero_length.min(timing.tokens)) * 100
                         / u128::from(timing.tokens)
                 };
-                Some(format!("長さのない単語が多い（{percent}%）"))
+                Some(format!("時刻幅が 0 秒の単語が多い（{percent}%）"))
             }
         })
         .collect();
     if reasons.is_empty() {
-        reasons.push("単語時刻の長さが 0 です".to_owned());
+        reasons.push("単語の再生時間が 0 秒です".to_owned());
     }
     reasons
 }

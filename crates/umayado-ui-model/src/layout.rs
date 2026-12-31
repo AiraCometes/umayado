@@ -17,7 +17,7 @@ impl ViewPreset {
     #[must_use]
     pub const fn japanese(self) -> &'static str {
         match self {
-            Self::Taku => "卓",
+            Self::Taku => "表形式",
             Self::Standard => "標準",
             Self::Taidan => "対談",
         }

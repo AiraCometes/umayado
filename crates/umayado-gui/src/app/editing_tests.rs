@@ -3072,13 +3072,13 @@ fn edit_key_capture_rejects_conflicts_and_duplicates() {
             "ctrl+i",
             Key::Command('i'),
             Mods::CMD | Mods::CTRL,
-            "行を足す",
+            "行を挿入",
         ),
         (
             "ctrl+o",
             Key::Command('o'),
             Mods::CMD | Mods::CTRL,
-            "録音を開く",
+            "音声ファイルを開く",
         ),
         ("alt+f4", Key::Function(4), Mods::ALT, "Windows の操作"),
         (
@@ -3098,13 +3098,13 @@ fn edit_key_capture_rejects_conflicts_and_duplicates() {
             "win+p",
             Key::Text("p".to_owned()),
             Mods::LOGO,
-            "Windows キーを使う組み合わせは選べません。",
+            "Windows キーを含む組み合わせは設定できません。",
         ),
         (
             "f13",
             Key::Function(13),
             Mods::default(),
-            "このキーは選べません。",
+            "このキーは設定できません。",
         ),
     ];
     for (name, key, mods, expected) in cases {
@@ -3155,7 +3155,7 @@ fn edit_key_capture_rejects_conflicts_and_duplicates() {
     let error = element(&runtime, "edit-key-error")
         .and_then(|element| element.text)
         .unwrap_or_default();
-    assert!(error.contains("行の頭から再生"), "{error}");
+    assert!(error.contains("行の先頭から再生"), "{error}");
     assert_eq!(runtime.state.settings.edit_keys, baseline);
     assert_eq!(
         button_text(&runtime, "edit-key-skip-back").as_deref(),

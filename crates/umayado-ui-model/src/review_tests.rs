@@ -567,9 +567,7 @@ fn edited_suspect_row_reasons_use_current_text_rate() {
     assert_eq!(diagnostic.state(Some(&row)), BaselineState::Updated);
     let reasons = diagnostic.reasons_for(Some(&row), |_| String::new());
     assert!(
-        reasons
-            .iter()
-            .any(|reason| reason.contains("1秒に 20.0 文字")),
+        reasons.iter().any(|reason| reason.contains("20.0 文字/秒")),
         "{reasons:?}"
     );
     assert!(
@@ -588,7 +586,7 @@ fn edited_suspect_row_reasons_use_current_text_rate() {
     assert!(
         merged_reasons
             .iter()
-            .any(|reason| reason.contains("1秒に 40.0 文字")),
+            .any(|reason| reason.contains("40.0 文字/秒")),
         "{merged_reasons:?}"
     );
     assert!(
@@ -623,9 +621,7 @@ fn edited_suspect_row_reasons_use_current_text_rate() {
     assert_eq!(finding.state, BaselineState::Updated);
     let reasons = finding.reasons(edited.row(item.row), |id| id.default_name());
     assert!(
-        reasons
-            .iter()
-            .any(|reason| reason.contains("1秒に 20.0 文字")),
+        reasons.iter().any(|reason| reason.contains("20.0 文字/秒")),
         "{reasons:?}"
     );
     assert!(
@@ -645,7 +641,7 @@ fn reasons_are_non_empty_and_show_figures() {
     });
     assert_eq!(
         fast.reasons(|_| String::new()),
-        vec!["話速が高い（1秒に 10.0 文字）"]
+        vec!["話速が速い（10.0 文字/秒）"]
     );
 
     let gap = Finding::SuspectWords(Timing {
@@ -657,7 +653,7 @@ fn reasons_are_non_empty_and_show_figures() {
     });
     assert_eq!(
         gap.reasons(|_| String::new()),
-        vec!["単語時刻の空白が大きい（25%）"]
+        vec!["無音・未認識の区間が大きい（25%）"]
     );
 
     let zero = Finding::SuspectWords(Timing {
@@ -669,7 +665,7 @@ fn reasons_are_non_empty_and_show_figures() {
     });
     assert_eq!(
         zero.reasons(|_| String::new()),
-        vec!["長さのない単語が多い（25%）"]
+        vec!["時刻幅が 0 秒の単語が多い（25%）"]
     );
 
     let zero_said = Finding::SuspectWords(Timing {
@@ -680,7 +676,7 @@ fn reasons_are_non_empty_and_show_figures() {
         zero_length: 0,
     });
     let reasons = zero_said.reasons(|_| String::new());
-    assert_eq!(reasons, vec!["単語時刻の長さが 0 です"]);
+    assert_eq!(reasons, vec!["単語の再生時間が 0 秒です"]);
 
     let zero_hull = Finding::SuspectWords(Timing {
         chars: 2,
@@ -690,11 +686,11 @@ fn reasons_are_non_empty_and_show_figures() {
         zero_length: 1,
     });
     let reasons = zero_hull.reasons(|_| String::new());
-    assert_eq!(reasons, vec!["長さのない単語が多い（100%）"]);
+    assert_eq!(reasons, vec!["時刻幅が 0 秒の単語が多い（100%）"]);
     assert!(
         reasons
             .iter()
-            .all(|reason| !reason.contains("空白が大きい（0%）"))
+            .all(|reason| !reason.contains("区間が大きい（0%）"))
     );
 
     let combined = Finding::SuspectWords(fast_timing());
@@ -704,7 +700,7 @@ fn reasons_are_non_empty_and_show_figures() {
 
     assert_eq!(
         Finding::RegionCut.reasons(|_| String::new()),
-        vec!["VAD上限(25秒)で分割"]
+        vec!["VAD の上限（25秒）で分割"]
     );
     assert_eq!(
         Finding::SpeakerUnknown.reasons(|_| String::new()),

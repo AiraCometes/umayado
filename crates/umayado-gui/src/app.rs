@@ -2235,7 +2235,7 @@ impl UiState {
         if self.queue_stopped_notice {
             return Some((
                 Notice::QueueStopped,
-                "保存できないため、キューを止めました。".to_owned(),
+                "保存に失敗したため、キューの処理を停止しました。".to_owned(),
             ));
         }
         if let Some(failure) = self.view_failure()
@@ -2253,14 +2253,16 @@ impl UiState {
                 message.push_str(extra);
             }
             if self.recording_missing {
-                message.push_str("\n録音が見つかりません（移動か削除）。");
+                message.push_str(
+                    "\n音声ファイルが見つかりません（移動または削除された可能性があります）。",
+                );
             }
             return Some((Notice::Failure, message));
         }
         if self.sessions.queue_damaged() {
             return Some((
                 Notice::QueueDamaged,
-                "キューを読み込めませんでした。待っていたセッションは一時停止になっています。"
+                "キューを読み込めませんでした。待機中だったセッションは一時停止になっています。"
                     .to_owned(),
             ));
         }
@@ -2271,7 +2273,7 @@ impl UiState {
             return Some((
                 Notice::Unreadable,
                 format!(
-                    "読めないセッションフォルダーが {} 件あります。",
+                    "読み込めないセッションフォルダーが {} 件あります。",
                     self.sessions.unreadable_count()
                 ),
             ));
@@ -2279,7 +2281,7 @@ impl UiState {
         if self.sessions.labels_rebuilt() {
             return Some((
                 Notice::LabelsRebuilt,
-                "ラベルファイルが壊れていたため、ラベルを作り直しました。以前の内容は保存しています。"
+                "ラベルファイルが破損していたため、ラベルを再作成しました。以前のファイルはバックアップされています。"
                     .to_owned(),
             ));
         }
@@ -2537,7 +2539,7 @@ impl UiState {
                         damaged.read.facts,
                         damaged.read.ending,
                         Some(format!(
-                            "文字起こしの一部が壊れています: {}",
+                            "文字起こしデータの一部が破損しています: {}",
                             damaged.reason
                         )),
                     ),
@@ -2584,7 +2586,8 @@ impl UiState {
 
     pub(crate) fn relink_session(&mut self, id: &SessionId, path: PathBuf) {
         if self.session_running(id) {
-            self.transient_error = Some("処理中のセッションの録音は変更できません。".to_owned());
+            self.transient_error =
+                Some("処理中のセッションの音声ファイルは変更できません。".to_owned());
             return;
         }
         let path = match JobPath::try_from(path) {
@@ -3492,7 +3495,7 @@ fn open_dialog(state: &mut UiState, tx: &mut Tx) {
 
 fn open_relink_dialog(state: &mut UiState, tx: &mut Tx) {
     let options = FileDialogOptions {
-        title: "録音を選び直す".to_owned(),
+        title: "音声ファイルを選び直す".to_owned(),
         ..Default::default()
     }
     .filter(
@@ -3523,14 +3526,16 @@ fn display_file_name(path: &Path) -> String {
 
 fn playback_notice(s: &UiState) -> Option<&'static str> {
     if s.recording_missing {
-        return Some("録音が見つかりません（移動か削除）");
+        return Some("音声ファイルが見つかりません（移動または削除された可能性があります）");
     }
     match s.listening.transport() {
-        Transport::Unplayable(Unplayable::Missing) => Some("録音が見つかりません（移動か削除）"),
+        Transport::Unplayable(Unplayable::Missing) => {
+            Some("音声ファイルが見つかりません（移動または削除された可能性があります）")
+        }
         Transport::Unplayable(Unplayable::Format) => {
             Some("この形式（Ogg/Opus）は再生できません。文字起こしはできます")
         }
-        Transport::Unplayable(Unplayable::Failed(_)) => Some("録音を再生できませんでした"),
+        Transport::Unplayable(Unplayable::Failed(_)) => Some("音声を再生できませんでした"),
         _ => None,
     }
 }
@@ -4972,7 +4977,7 @@ fn appearance_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .color(color(t.ink_primary)),
                 )
                 .child(
-                    text("文字起こしの見え方を調整します。")
+                    text("文字起こしの表示形式やフォントを調整します。")
                         .font(TextStyle::new(11.5, 400.0))
                         .color(color(t.ink_secondary)),
                 ),
@@ -5012,27 +5017,27 @@ fn transcript_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let at_once = s.settings.job.at_once;
     let count = at_once.get();
     let dec = if count > usize::from(umayado_ui_model::settings::Limit::MIN) {
-        step_button("at-once-dec", "同時に進める数を減らす", "-", &t, resolved).on_press(
+        step_button("at-once-dec", "同時実行数を減らす", "-", &t, resolved).on_press(
             |state: &mut UiState| {
                 let next = state.settings.job.at_once.step(-1);
                 state.set_at_once(next);
             },
         )
     } else {
-        step_button("at-once-dec", "同時に進める数を減らす", "-", &t, resolved)
+        step_button("at-once-dec", "同時実行数を減らす", "-", &t, resolved)
             .cursor(Cursor::Default)
             .aria_disabled(true)
             .opacity(0.45)
     };
     let inc = if count < usize::from(umayado_ui_model::settings::Limit::MAX) {
-        step_button("at-once-inc", "同時に進める数を増やす", "+", &t, resolved).on_press(
+        step_button("at-once-inc", "同時実行数を増やす", "+", &t, resolved).on_press(
             |state: &mut UiState| {
                 let next = state.settings.job.at_once.step(1);
                 state.set_at_once(next);
             },
         )
     } else {
-        step_button("at-once-inc", "同時に進める数を増やす", "+", &t, resolved)
+        step_button("at-once-inc", "同時実行数を増やす", "+", &t, resolved)
             .cursor(Cursor::Default)
             .aria_disabled(true)
             .opacity(0.45)
@@ -5067,9 +5072,9 @@ fn transcript_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .color(color(t.ink_primary)),
                 ),
         )
-        .child(settings_row("同時に進める数", "at-once-row", control, &t))
+        .child(settings_row("同時実行数", "at-once-row", control, &t))
         .child(
-            text("増やすと 1 件ごとの処理は遅くなり、メモリは件数の分だけ使います。減らしても、動いている文字起こしは止まりません。")
+            text("増やすと 1 件あたりの処理が遅くなり、メモリ使用量も増えます。減らしても実行中の文字起こしは中断されません。")
                 .key("at-once-note")
                 .font(TextStyle::new(11.5, 400.0))
                 .color(color(t.ink_secondary))
@@ -5114,7 +5119,7 @@ fn controls_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .color(color(t.ink_primary)),
                 )
                 .child(
-                    text("キーボードで行を移動する向きを選びます。")
+                    text("キーボード操作を設定します。")
                         .font(TextStyle::new(11.5, 400.0))
                         .color(color(t.ink_secondary)),
                 ),
@@ -5133,7 +5138,7 @@ fn controls_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .color(color(t.ink_primary)),
                 )
                 .child(
-                    text("欄をクリックして使いたいキーを押すと決まります。Shift + Enter も選べます。")
+                    text("ボタンをクリックして割り当てたいキーを押してください。Shift + Enter も設定できます。")
                         .font(TextStyle::new(11.5, 400.0))
                         .color(color(t.ink_secondary))
                         .w_full()
@@ -5388,7 +5393,7 @@ fn models_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 )
                 .child(
                     text(
-                        "音声認識・音声区間検出・話者分離に使うモデルファイル（.gguf）を選べます。",
+                        "音声認識・音声区間検出・話者分離に使うモデルファイル（.gguf）のフォルダーと一覧を管理します。",
                     )
                     .font(TextStyle::new(11.5, 400.0))
                     .color(color(t.ink_secondary))
@@ -5765,7 +5770,7 @@ fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     row().w_full().child(
                         secondary_button(
                             "workbench-open",
-                            "別の録音を参照…",
+                            "別のファイルを参照…",
                             &t,
                             resolved,
                             text_style(CONTROL_FONT),
@@ -5774,7 +5779,7 @@ fn recording_section_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     ),
                 )
                 .child(
-                    text("別の録音をドロップして差し替えられます")
+                    text("別の音声ファイルをドロップして変更できます")
                         .font(TextStyle::new(11.5, 400.0))
                         .color(color(t.ink_secondary))
                         .w_full()
@@ -5964,12 +5969,12 @@ fn workbench_right_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .w_full()
                 .gap(3.0)
                 .child(
-                    text("書き起こし設定")
+                    text("文字起こし設定")
                         .font(TextStyle::new(16.0, 600.0))
                         .color(color(t.ink_primary)),
                 )
                 .child(
-                    text("録音を選ぶ前でも変更できます")
+                    text("音声ファイルを選ぶ前でも変更できます")
                         .font(TextStyle::new(11.5, 400.0))
                         .color(color(t.ink_secondary)),
                 ),
@@ -6150,7 +6155,10 @@ fn workbench_action_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     } else if let Some(error) = s.output_name_error {
         (error.to_owned(), t.danger)
     } else if !has_input {
-        ("録音を入れると開始できます".to_owned(), t.ink_secondary)
+        (
+            "音声ファイルを選択すると開始できます".to_owned(),
+            t.ink_secondary,
+        )
     } else if let ModelPlan::Missing(slot) = plan {
         (missing_model_message(slot).to_owned(), t.ink_secondary)
     } else {
@@ -6225,12 +6233,12 @@ fn drag_overlay_el(resolved: &ResolvedTheme) -> El {
         .fill(color(t.accent_surface))
         .border(2.0, color(t.accent_primary))
         .child(
-            text("離すとこの録音を読み込みます")
+            text("ここにドロップして音声ファイルを読み込みます")
                 .font(TextStyle::new(18.0, 600.0))
                 .color(color(t.ink_primary)),
         )
         .child(
-            text("すぐには始まりません。設定を確認してから開始します")
+            text("ドロップしてもすぐには開始されません。設定を確認してから開始できます。")
                 .font(TextStyle::new(12.5, 400.0))
                 .color(color(t.ink_primary)),
         )

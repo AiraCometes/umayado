@@ -34,7 +34,7 @@ Each file has an H1, one paragraph on the visible behavior, then four H2s in thi
 - [Pause, resume and cancel](./pause-resume.md): stop a long job, keep its session on disk, or throw it away.
 - [Filter by speaker](./speaker-filter.md): show only the chosen people's rows.
 - [Play the recording from a row](./playback.md): listen from a transcript row and stop.
-- [Settings](./settings.md): concurrency (`同時に進める数`), layout, theme, `j`/`k` direction, in-edit playback keys, models folder, and that they are remembered.
+- [Settings](./settings.md): concurrency (`同時実行数`), layout, theme, `j`/`k` direction, in-edit playback keys, models folder, and that they are remembered.
 - [Vocabulary](./vocabulary.md): register terms and readings, check the terms used by a session, and apply a suggested text correction.
 - [Keep and reopen sessions](./sessions.md): the list beside the transcript, switching sessions while transcribing, the queue group below the list, waiting-session rows and playback, numbered session names, reopening after quit, resuming a kept session, search, the filter menu, flowing long names, drag-to-resize width, folding and the new recording screen.
 - [Edit transcript, speakers, session name and export TXT](./editing.md): renaming a session, editing row text while completed or transcribing, customizable in-edit playback keys, renaming speakers across all rows, reassigning a single row's speaker, inserting rows, adjusting row timestamps without reordering, deleting rows, undo/redo, persisting edits across restart, and exporting TXT without overwriting externally modified files.

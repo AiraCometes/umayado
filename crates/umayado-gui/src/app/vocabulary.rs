@@ -759,7 +759,7 @@ pub(crate) fn vocabulary_settings_el(s: &UiState, resolved: &ResolvedTheme) -> E
                     )
                 }
                 (None, _) => {
-                    "削除または改名されています。Enter で新規登録、Esc で下書きを破棄します。"
+                    "削除または変更されています。Enter で新規登録、Esc で下書きを破棄します。"
                         .to_owned()
                 }
             };
@@ -835,7 +835,7 @@ pub(crate) fn vocabulary_settings_el(s: &UiState, resolved: &ResolvedTheme) -> E
                         .color(color(t.ink_primary)),
                 )
                 .child(
-                    text("登録した用語は次の認識に反映されます。用語の指定に対応しないモデルでは、要確認の候補として示します。進行中のセッションは作成時の用語のままです。用語を認識に使うと、行ごとの再生はできますが、単語の追従と話速のチェックが一部または全体で使えなくなります。")
+                    text("登録した用語は次回以降の文字起こしに反映されます（進行中のセッションには適用されません）。用語指定に非対応のモデルでは、要確認の候補として表示されます。用語を使用すると、再生時の単語ハイライトと話速チェックの一部または全部が無効になります。")
                         .key("vocabulary-help")
                         .font(TextStyle::new(11.5, 400.0))
                         .color(color(t.ink_secondary))
@@ -883,7 +883,7 @@ pub(crate) fn vocabulary_settings_el(s: &UiState, resolved: &ResolvedTheme) -> E
         page = page.child(
             flat_button(
                 "vocabulary-clear-error",
-                "エラーを消す",
+                "エラーを閉じる",
                 t.bg_chrome,
                 t.ink_primary,
                 &t,

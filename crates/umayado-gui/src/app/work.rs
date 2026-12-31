@@ -425,7 +425,7 @@ impl UiState {
                 }
                 if open_matches {
                     self.transient_error = Some(
-                        "出力先の TXT はアプリの外で変更されているため、上書きしませんでした。「TXTに書き出す」から確認してください。"
+                        "出力先の TXT ファイルが外部で変更されているため、上書きを中止しました。「TXTに書き出す」から確認してください。"
                             .to_owned(),
                     );
                 }
@@ -685,7 +685,10 @@ impl UiState {
         };
         if missing {
             if self.open_session_id() == Some(id) {
-                self.transient_error = Some("録音が見つかりません（移動か削除）。".to_owned());
+                self.transient_error = Some(
+                    "音声ファイルが見つかりません（移動または削除された可能性があります）。"
+                        .to_owned(),
+                );
             }
             return;
         }

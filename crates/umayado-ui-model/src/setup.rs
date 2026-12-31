@@ -20,10 +20,10 @@ impl OutputNameError {
             Self::Empty => "出力ファイル名を入力してください。",
             Self::TooLong => "出力ファイル名が長すぎます。",
             Self::ReservedName => {
-                "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
+                "出力ファイル名に \".\" や \"..\"、Windows の予約名は使用できません。"
             }
-            Self::ForbiddenChar => "ファイル名に扱えない文字が含まれています。",
-            Self::TrailingDot => "ファイル名の末尾に . や空白は置けません。",
+            Self::ForbiddenChar => "ファイル名に使用できない文字が含まれています。",
+            Self::TrailingDot => "ファイル名の末尾にピリオド（.）や空白は使用できません。",
         }
     }
 }
@@ -172,7 +172,7 @@ impl Problem {
         match self {
             Self::ManyFiles => "ファイルは 1 つずつ指定してください。",
             Self::PathNotUnicode => {
-                "ファイル名が扱えない文字を含んでいます。名前を変えてからもう一度指定してください。"
+                "ファイル名に使用できない文字が含まれています。名前を変更してからもう一度指定してください。"
             }
             Self::NoInput => "音声ファイルを指定してください。",
             Self::NoModels => "モデルを選んでください。",

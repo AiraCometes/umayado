@@ -767,7 +767,7 @@ pub(crate) fn popup_panel_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             let adjust_time = menu_item_el(
                 MenuItemSpec {
                     key: "transcript-menu-adjust-time".to_owned(),
-                    label: "時間を調整…".to_owned(),
+                    label: "時刻を調整…".to_owned(),
                     hint: None,
                     checked: None,
                     destructive: false,

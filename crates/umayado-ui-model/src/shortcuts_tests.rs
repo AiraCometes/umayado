@@ -66,7 +66,7 @@ fn keys_have_the_japanese_action_names() {
     assert_eq!(EditPlaybackAction::Toggle.japanese(), "再生と停止");
     assert_eq!(
         EditPlaybackAction::PlayRowStart.japanese(),
-        "行の頭から再生"
+        "行の先頭から再生"
     );
     assert_eq!(EditPlaybackAction::SkipBack.japanese(), "数秒戻る");
     assert_eq!(EditPlaybackAction::SkipForward.japanese(), "数秒進む");
@@ -393,7 +393,7 @@ fn app_system_and_editing_shortcuts_are_rejected_with_their_category() {
     );
     assert_eq!(
         validate_edit_shortcut(EditShortcut::ctrl(ShortcutKey::Letter('O'))),
-        Err(ShortcutConflict::ReservedByApp("録音を開く"))
+        Err(ShortcutConflict::ReservedByApp("音声ファイルを開く"))
     );
     assert_eq!(
         validate_edit_shortcut(EditShortcut::alt(ShortcutKey::Function(4))),
@@ -435,27 +435,27 @@ fn conflicts_explain_what_the_key_collides_with() {
     let typing = EditShortcut::new(false, false, false, ShortcutKey::Letter('P'));
     assert_eq!(
         ShortcutConflict::TypingOrNavigation.japanese(typing),
-        "P は文字入力やカーソル移動に使うため選べません。"
+        "P は文字入力やカーソル移動に使用するため設定できません。"
     );
     let select_all = EditShortcut::ctrl(ShortcutKey::Letter('A'));
     assert_eq!(
         ShortcutConflict::ReservedForEditing("全選択").japanese(select_all),
-        "Ctrl + A は全選択とぶつかるため選べません。"
+        "Ctrl + A は「全選択」と競合するため設定できません。"
     );
     let open = EditShortcut::ctrl(ShortcutKey::Letter('O'));
     assert_eq!(
-        ShortcutConflict::ReservedByApp("録音を開く").japanese(open),
-        "Ctrl + O は録音を開くとぶつかるため選べません。"
+        ShortcutConflict::ReservedByApp("音声ファイルを開く").japanese(open),
+        "Ctrl + O は「音声ファイルを開く」と競合するため設定できません。"
     );
     let close = EditShortcut::alt(ShortcutKey::Function(4));
     assert_eq!(
         ShortcutConflict::ReservedBySystem("Windows の操作").japanese(close),
-        "Alt + F4 はWindows の操作とぶつかるため選べません。"
+        "Alt + F4 は「Windows の操作」と競合するため設定できません。"
     );
     let attempted = EditShortcut::alt(ShortcutKey::Up);
     assert_eq!(
         ShortcutConflict::DuplicateEditAction(EditPlaybackAction::Toggle).japanese(attempted),
-        "Alt + ↑ は「再生と停止」で使われているため選べません。"
+        "Alt + ↑ は「再生と停止」に割り当てられているため設定できません。"
     );
 }
 

@@ -17,13 +17,13 @@ pub(crate) fn review_damage_notice(status: &ReviewStatus) -> Option<String> {
     match status {
         ReviewStatus::Clean => None,
         ReviewStatus::PartialDamage { damaged_lines } if *damaged_lines == 0 => {
-            Some("要確認の印の件数が合いませんでした。読めた分だけ戻しています。".to_owned())
+            Some("確認状態の件数が一致しませんでした。読み込めた分のみ復元しました。".to_owned())
         }
         ReviewStatus::PartialDamage { damaged_lines } => Some(format!(
-            "壊れて読めない要確認の印がありました（{damaged_lines} 件）。読めた分だけ戻しています。"
+            "確認状態の一部が破損していました（{damaged_lines} 件）。読み込めた分のみ復元しました。"
         )),
         ReviewStatus::Unreadable(reason) => Some(format!(
-            "壊れて読めない要確認の印ファイルがありました: {reason}"
+            "確認状態のファイルが破損しているため読み込めませんでした: {reason}"
         )),
     }
 }
@@ -52,8 +52,7 @@ impl UiState {
                     true
                 }
                 Err(error) => {
-                    self.transient_error =
-                        Some(format!("要確認の印を保存できませんでした: {error}"));
+                    self.transient_error = Some(format!("確認状態を保存できませんでした: {error}"));
                     false
                 }
             }
@@ -206,7 +205,8 @@ impl UiState {
                 let _ = self.push_edit_op(op);
             }
             Err(_) => {
-                self.transient_error = Some("行が変わったため、この候補は使えません。".to_owned());
+                self.transient_error =
+                    Some("行の内容が変更されたため、この候補は適用できません。".to_owned());
             }
         }
         tx.instant();
@@ -241,7 +241,7 @@ fn item_reasons(s: &UiState, item: &ReviewItem, open_only: bool) -> Vec<String> 
         let mut reasons = finding.reasons(row, |speaker| speaker_display(s, speaker.value()));
         if finding.state == BaselineState::Updated {
             for reason in &mut reasons {
-                reason.push_str("（直した後）");
+                reason.push_str("（編集後）");
             }
         }
         out.extend(reasons);
@@ -261,8 +261,8 @@ fn decided_label(item: &ReviewItem) -> &'static str {
     }
     match (confirmed, dismissed) {
         (true, false) => "確認済み",
-        (false, true) => "印を消しました",
-        (true, true) => "確認済み・印を消しました",
+        (false, true) => "除外済み",
+        (true, true) => "確認済み・除外済み",
         (false, false) => "",
     }
 }
@@ -292,21 +292,21 @@ fn review_coverage_text(s: &UiState) -> String {
     let mut parts = Vec::new();
     let finished = s.transcript().is_finished();
     if !finished {
-        parts.push("最後まで処理すると、話速と単語時刻からも調べます。".to_owned());
+        parts.push("文字起こし完了後、発話速度や単語時刻の異常も検出します。".to_owned());
     } else if s.detected.untimed_rows > 0 {
         parts.push(format!(
-            "単語時刻のない {} 行は話速と時刻の空白を調べられませんでした。",
+            "単語時刻のない {} 行は、発話速度や無音区間の検出対象外です。",
             s.detected.untimed_rows
         ));
     }
     if finished && s.review.open() == 0 {
         if s.review.items().is_empty() {
-            parts.push("印の付く行はありませんでした。".to_owned());
+            parts.push("要確認の行はありませんでした。".to_owned());
         } else {
-            parts.push("印の付いた行はすべて確認しました。".to_owned());
+            parts.push("要確認の行はすべて確認済みです。".to_owned());
         }
     }
-    parts.push("印のない行にも誤りが残ることがあります".to_owned());
+    parts.push("要確認以外の行にも誤りが残る場合があります。".to_owned());
     parts.join("")
 }
 
@@ -432,7 +432,7 @@ pub(crate) fn review_bar_el(s: &UiState, resolved: &ResolvedTheme, main_width: f
                 .key("review-count")
                 .font(TextStyle::new(12.0, 600.0).mono())
                 .color(color(t.ink_primary))
-                .help("印のない行にも誤りが残ることがあります"),
+                .help("要確認以外の行にも誤りが残る場合があります。"),
         );
     if let Some(item) = selected_item {
         let reasons = item_reasons(s, item, false);
@@ -481,8 +481,8 @@ pub(crate) fn review_bar_el(s: &UiState, resolved: &ResolvedTheme, main_width: f
         controls = controls.child(
             review_button(
                 "review-reopen-last",
-                "1つ前を取り消す",
-                "1つ前を取り消す",
+                "直前の判定を取り消す",
+                "直前の判定を取り消す",
                 &t,
                 resolved,
             )
@@ -531,15 +531,20 @@ pub(crate) fn review_bar_el(s: &UiState, resolved: &ResolvedTheme, main_width: f
         if offers_speaker_menu {
             let row = item.row;
             actions = actions.child(
-                review_button("review-speaker-more", "ほか…", "ほか…", &t, resolved).on_press(
-                    move |state: &mut UiState, tx: &mut Tx| {
-                        state.open_row_speaker_menu(
-                            row,
-                            MenuAnchor::Key("review-speaker-more".to_owned()),
-                            tx,
-                        );
-                    },
-                ),
+                review_button(
+                    "review-speaker-more",
+                    "その他の話者…",
+                    "その他の話者…",
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.open_row_speaker_menu(
+                        row,
+                        MenuAnchor::Key("review-speaker-more".to_owned()),
+                        tx,
+                    );
+                }),
             );
         }
     }
@@ -557,7 +562,7 @@ pub(crate) fn review_bar_el(s: &UiState, resolved: &ResolvedTheme, main_width: f
         }
         if item.is_open() {
             actions = actions.child(
-                review_button("review-dismiss", "印を消す", "印を消す", &t, resolved).on_press(
+                review_button("review-dismiss", "除外", "除外", &t, resolved).on_press(
                     |state: &mut UiState, tx: &mut Tx| {
                         state.review_decide(Decision::Dismissed, tx);
                     },

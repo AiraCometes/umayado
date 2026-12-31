@@ -384,7 +384,7 @@ fn stale_review_fix_is_rejected_without_changing_the_row() {
     assert_eq!(state.review.open(), 1);
     assert_eq!(
         state.transient_error.as_deref(),
-        Some("行が変わったため、この候補は使えません。")
+        Some("行の内容が変更されたため、この候補は適用できません。")
     );
 }
 
@@ -538,7 +538,7 @@ fn damaged_review_file_shows_notice_without_blocking_edits_or_export() {
     state.open_session(&id);
     assert!(matches!(
         state.notice(),
-        Some((Notice::ReviewDamaged, ref message)) if message.contains("壊れ")
+        Some((Notice::ReviewDamaged, ref message)) if message.contains("破損")
     ));
     assert_eq!(state.transcript().rows().len(), 3);
 

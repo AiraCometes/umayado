@@ -397,14 +397,15 @@ impl UiState {
                 true
             }
             CapturedEditKey::SystemReserved => {
-                self.edit_key_error = Some("Windows キーを使う組み合わせは選べません。".to_owned());
+                self.edit_key_error =
+                    Some("Windows キーを含む組み合わせは設定できません。".to_owned());
                 self.capturing_edit_key = None;
                 tx.instant();
                 true
             }
             CapturedEditKey::Unsupported => {
                 self.edit_key_error = Some(
-                    "このキーは選べません。Ctrl・Alt と英数字・矢印、Shift + Enter、ファンクションキーなどが使えます。"
+                    "このキーは設定できません。Ctrl・Alt と英数字・矢印キー、Shift + Enter、ファンクションキーなどが使用できます。"
                         .to_owned(),
                 );
                 self.capturing_edit_key = None;
