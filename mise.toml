@@ -79,3 +79,11 @@ run = "cargo llvm-cov --all-features --workspace"
 [tasks.licenses]
 description = "Generate third-party attribution bundle (THIRD_PARTY_LICENSES.md and licenses.json)"
 run = "pwsh -NoProfile -File scripts/licenses.ps1"
+
+[tasks.dll-gate]
+description = "Verify staged Windows binaries import only OS and bundled DLLs"
+run = "pwsh -NoProfile -File scripts/dll-gate.ps1"
+
+[tasks.leak-gate]
+description = "Verify staged release files match the allowlist and leak no secrets or debug paths"
+run = "pwsh -NoProfile -File scripts/leak-gate.ps1"

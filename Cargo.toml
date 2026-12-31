@@ -33,6 +33,11 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 
+[profile.release]
+debug = false
+strip = "symbols"
+trim-paths = "object"
+
 [workspace.dependencies]
 fs2 = "0.4"
 getrandom = { version = "0.4", features = ["std"] }
