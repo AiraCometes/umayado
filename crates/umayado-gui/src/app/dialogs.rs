@@ -24,6 +24,7 @@ pub(crate) enum DialogKind {
     AdjustTime,
     RenameSession { id: SessionId },
     ExportConflict { id: SessionId, path: PathBuf },
+    Update,
     Licenses(Box<LicenseDialogState>),
 }
 
@@ -1704,6 +1705,166 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .label("セッションの名前を変更")
                 .child(card)
         }
+        DialogKind::Update => {
+            let close = dialog_button("update-close", "閉じる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let card = if let Some(update) = s.available_update() {
+                let release = dialog_button(
+                    "update-release-link",
+                    "GitHub でリリースを見る",
+                    false,
+                    &t,
+                    resolved,
+                )
+                .on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.open_update_release_page(tx);
+                });
+                let update_now = dialog_button("update-now", "今すぐ更新", false, &t, resolved)
+                    .autofocus()
+                    .on_press(|state: &mut UiState, tx: &mut Tx| state.begin_update(tx));
+                let notes = if update.manifest.notes.trim().is_empty() {
+                    String::from("リリースノートはありません。")
+                } else {
+                    update.manifest.notes.clone()
+                };
+                col()
+                    .key("update-dialog")
+                    .w(620.0)
+                    .h(520.0)
+                    .shrink()
+                    .fill(color(t.bg_base))
+                    .border(1.0, color(t.border_strong))
+                    .radius(6.0)
+                    .child(
+                        row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                            text("アップデート")
+                                .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                                .color(color(t.ink_primary)),
+                        ),
+                    )
+                    .child(
+                        col()
+                            .key("update-dialog-body")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .px(20.0)
+                            .gap(8.0)
+                            .child(
+                                row()
+                                    .key("update-version-row")
+                                    .w_full()
+                                    .gap(24.0)
+                                    .child(
+                                        text(format!(
+                                            "現在のバージョン v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .key("update-dialog-current-version")
+                                        .font(TextStyle::new(12.0, 500.0))
+                                        .color(color(t.ink_secondary)),
+                                    )
+                                    .child(
+                                        text(format!(
+                                            "新しいバージョン v{}",
+                                            update.manifest.version
+                                        ))
+                                        .key("update-dialog-new-version")
+                                        .font(TextStyle::new(12.5, 600.0))
+                                        .color(color(t.accent_primary)),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(10.0)
+                                    .items_center()
+                                    .child(
+                                        text(format!("タグ {}", update.manifest.tag))
+                                            .key("update-dialog-tag")
+                                            .font(text_style(SMALL_FONT))
+                                            .color(color(t.ink_secondary)),
+                                    )
+                                    .child(
+                                        text(update.manifest.published_at.clone())
+                                            .key("update-dialog-published")
+                                            .font(text_style(SMALL_FONT))
+                                            .color(color(t.ink_secondary)),
+                                    ),
+                            )
+                            .child(section_label("リリースノート", &t))
+                            .child(
+                                col()
+                                    .key("update-notes")
+                                    .w_full()
+                                    .grow(1.0)
+                                    .min_h(0.0)
+                                    .padding(10.0)
+                                    .gap(4.0)
+                                    .radius(4.0)
+                                    .fill(color(t.bg_surface))
+                                    .border(1.0, color(t.border_subtle))
+                                    .scroll(ScrollSpec {
+                                        stick_bottom: false,
+                                    })
+                                    .child(
+                                        text(notes)
+                                            .key("update-notes-text")
+                                            .font(TextStyle::new(12.5, 400.0).lh(18.0))
+                                            .color(color(t.ink_primary))
+                                            .w_full()
+                                            .wrap(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .px(20.0)
+                            .pt(14.0)
+                            .pb(16.0)
+                            .gap(8.0)
+                            .items_center()
+                            .child(release)
+                            .child(spacer())
+                            .child(close)
+                            .child(update_now),
+                    )
+            } else {
+                col()
+                    .key("update-dialog")
+                    .w(480.0)
+                    .shrink()
+                    .fill(color(t.bg_base))
+                    .border(1.0, color(t.border_strong))
+                    .radius(6.0)
+                    .child(
+                        row().w_full().px(20.0).pt(15.0).pb(10.0).child(
+                            text("アップデート")
+                                .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                                .color(color(t.ink_primary)),
+                        ),
+                    )
+                    .child(
+                        col().w_full().px(20.0).pb(10.0).child(
+                            text("利用できる更新はありません。")
+                                .font(TextStyle::new(12.5, 400.0))
+                                .color(color(t.ink_secondary)),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .px(20.0)
+                            .pt(8.0)
+                            .pb(16.0)
+                            .items_center()
+                            .child(spacer())
+                            .child(close),
+                    )
+            };
+            outer.role("dialog").label("アップデート").child(card)
+        }
         DialogKind::Licenses(state) => {
             let tabs = row()
                 .key("licenses-tabs")
@@ -2647,6 +2808,8 @@ impl UiState {
                 || opener == "strip-label-button"
                 || opener == "settings-licenses-trigger"
                 || opener == "licenses-trigger"
+                || opener == "update-badge"
+                || opener == "update-open-details"
             {
                 tx.focus_when_shown(opener, true);
                 return;

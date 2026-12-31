@@ -2196,6 +2196,9 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             bar = bar.child(relink);
         }
     }
+    if let Some(badge) = super::update::update_badge_el(s, resolved) {
+        bar = bar.child(badge);
+    }
     bar
 }
 

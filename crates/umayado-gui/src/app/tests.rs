@@ -96,6 +96,85 @@ fn missing_models_offer_a_download_button_on_the_start_screen() {
     assert_eq!(download.role, "button");
 }
 
+fn sample_available_update() -> umayado_net::AvailableUpdate {
+    umayado_net::AvailableUpdate {
+        manifest: umayado_net::ReleaseManifest {
+            version: String::from("0.2.0"),
+            tag: String::from("v0.2.0"),
+            published_at: String::from("2026-01-01T00:00:00Z"),
+            release_url: String::from("https://github.com/AiraCometes/umayado/releases/tag/v0.2.0"),
+            asset_name: String::from("umayado-windows-x64.zip"),
+            notes: String::from("変更点\n- 更新確認を追加"),
+        },
+        zip_sha256: "a".repeat(64),
+    }
+}
+
+#[test]
+fn update_settings_show_toggle_manual_check_and_status() {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.set_screen(ActiveScreen::Settings(SettingsSection::Update));
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle_frames(&mut runtime, 4);
+    assert!(element(&runtime, "update-settings").is_some());
+    assert!(element(&runtime, "update-auto-toggle").is_some());
+    assert!(element(&runtime, "update-check-now").is_some());
+    let status = element(&runtime, "update-check-status")
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert_eq!(status, "未確認");
+
+    runtime.update(|state, _| state.set_check_updates_on_startup(false));
+    assert!(!runtime.state.settings.check_updates_on_startup);
+    runtime.update(|state, _| state.start_update_check(true));
+    settle_frames(&mut runtime, 4);
+    let status = element(&runtime, "update-check-status")
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert_eq!(status, "確認できませんでした");
+
+    runtime.update(|state, _| {
+        state.set_update_phase_for_test(update::UpdatePhase::Available(sample_available_update()));
+    });
+    settle_frames(&mut runtime, 4);
+    let status = element(&runtime, "update-check-status")
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert_eq!(status, "更新あり v0.2.0");
+    assert!(element(&runtime, "update-open-details").is_some());
+}
+
+#[test]
+fn available_update_badge_opens_dialog_with_release_notes() {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.load_setup_fixture();
+    state.set_update_phase_for_test(update::UpdatePhase::Available(sample_available_update()));
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle_frames(&mut runtime, 4);
+    let badge = element(&runtime, "update-badge").expect("update badge");
+    assert_eq!(badge.role, "button");
+    let label = badge.label.unwrap_or_default();
+    assert!(label.contains("更新あり v0.2.0"), "{label}");
+
+    runtime.update(|state, tx| {
+        state.open_update_dialog(Some("update-badge".to_owned()), tx);
+    });
+    settle_frames(&mut runtime, 4);
+    assert!(element(&runtime, "update-dialog").is_some());
+    let notes = element(&runtime, "update-notes-text")
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert!(notes.contains("変更点"), "{notes}");
+    assert!(notes.contains("更新確認を追加"), "{notes}");
+    assert!(element(&runtime, "update-release-link").is_some());
+    assert!(element(&runtime, "update-now").is_some());
+    assert!(element(&runtime, "update-close").is_some());
+}
+
 #[test]
 fn escape_leaves_settings_only_after_the_notice_on_screen() {
     let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);

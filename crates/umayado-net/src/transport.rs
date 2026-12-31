@@ -58,6 +58,7 @@ pub enum TransportError {
     InvalidUrl(String),
     Cancelled,
     Timeout,
+    ResponseTooLarge { limit: u64 },
     Io(io::Error),
     Curl { code: Option<i32>, detail: String },
 }
@@ -68,6 +69,9 @@ impl std::fmt::Display for TransportError {
             Self::InvalidUrl(url) => write!(formatter, "HTTPS の URL ではありません: {url}"),
             Self::Cancelled => write!(formatter, "ダウンロードを中断しました"),
             Self::Timeout => write!(formatter, "ダウンロードが進まないため停止しました"),
+            Self::ResponseTooLarge { limit } => {
+                write!(formatter, "応答が大きすぎます（上限 {limit} バイト）")
+            }
             Self::Io(error) => write!(formatter, "ファイルを読めません: {error}"),
             Self::Curl { code, detail } => match code {
                 Some(code) => write!(
@@ -118,7 +122,7 @@ fn curl_program() -> PathBuf {
     PathBuf::from("curl")
 }
 
-fn spawn_curl(config: &TransportConfig, url: &str, part: &Path, resume: bool) -> io::Result<Child> {
+fn curl_command(config: &TransportConfig, url: &str) -> Command {
     let proto = if config.allow_http {
         "=http,https"
     } else {
@@ -142,12 +146,7 @@ fn spawn_curl(config: &TransportConfig, url: &str, part: &Path, resume: bool) ->
     if config.allow_http {
         command.arg("--noproxy").arg("*");
     }
-    if resume {
-        command.arg("-C").arg("-");
-    }
     command
-        .arg("--output")
-        .arg(part)
         .arg("--url")
         .arg(url)
         .stdin(Stdio::null())
@@ -158,6 +157,15 @@ fn spawn_curl(config: &TransportConfig, url: &str, part: &Path, resume: bool) ->
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
+    command
+}
+
+fn spawn_curl(config: &TransportConfig, url: &str, part: &Path, resume: bool) -> io::Result<Child> {
+    let mut command = curl_command(config, url);
+    if resume {
+        command.arg("-C").arg("-");
+    }
+    command.arg("--output").arg(part);
     command.spawn()
 }
 
@@ -222,6 +230,70 @@ fn finish_failed_child(child: &mut Child) -> TransportError {
         detail = String::from_utf8_lossy(&bytes).trim().to_owned();
     }
     TransportError::Curl { code, detail }
+}
+
+/// Fetches a small response (such as release metadata) into memory with a
+/// bounded byte limit and wall-clock timeout. Only `https://` is accepted in
+/// production configuration.
+///
+/// # Errors
+///
+/// Returns URL, timeout, size, file or curl errors.
+pub fn fetch_small(
+    config: &TransportConfig,
+    url: &str,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, TransportError> {
+    validate_url(url, config.allow_http)?;
+    let temp = tempfile::Builder::new()
+        .prefix("umayado-fetch-")
+        .tempfile()?;
+    let temp_path = temp.into_temp_path();
+    let path = temp_path.to_path_buf();
+    let mut command = curl_command(config, url);
+    command
+        .arg("--connect-timeout")
+        .arg("5")
+        .arg("--max-time")
+        .arg(timeout.as_secs().max(1).to_string())
+        .arg("--max-filesize")
+        .arg(max_bytes.to_string())
+        .arg("--output")
+        .arg(&path);
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout + Duration::from_secs(1);
+    let poll = config.poll_interval.max(Duration::from_millis(5));
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                let metadata = fs::metadata(&path)?;
+                if metadata.len() > max_bytes {
+                    return Err(TransportError::ResponseTooLarge { limit: max_bytes });
+                }
+                return Ok(fs::read(&path)?);
+            }
+            if status.code() == Some(63) {
+                return Err(TransportError::ResponseTooLarge { limit: max_bytes });
+            }
+            let mut detail = String::new();
+            if let Some(stderr) = child.stderr.take() {
+                let mut bytes = Vec::new();
+                let _ = stderr.take(4096).read_to_end(&mut bytes);
+                detail = String::from_utf8_lossy(&bytes).trim().to_owned();
+            }
+            return Err(TransportError::Curl {
+                code: status.code(),
+                detail,
+            });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TransportError::Timeout);
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 /// Downloads `url` into `part`, resuming with `curl -C -` when `part` already
