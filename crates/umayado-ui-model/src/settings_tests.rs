@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use proptest::prelude::*;
 
 use super::*;
@@ -36,6 +38,24 @@ fn clean_text() -> impl Strategy<Value = String> {
             }
         },
     )
+}
+
+fn clean_key() -> impl Strategy<Value = String> {
+    proptest::collection::vec(any::<char>(), 1..12).prop_filter_map(
+        "an unknown key without control characters or =",
+        |chars| {
+            let key: String = chars.into_iter().collect();
+            if valid_key(&key) && !is_known_key(&key) {
+                Some(key)
+            } else {
+                None
+            }
+        },
+    )
+}
+
+fn extra_entries() -> impl Strategy<Value = BTreeMap<String, String>> {
+    proptest::collection::btree_map(clean_key(), clean_text(), 0..8)
 }
 
 const EDIT_KEY_TOKENS: &[&str] = &[
@@ -83,7 +103,7 @@ fn settings() -> impl Strategy<Value = Settings> {
         proptest::sample::select([JkDirection::JUpKDown, JkDirection::JDownKUp].to_vec()),
         font,
         proptest::option::of(clean_text()),
-        (sidebar, edit_keys()),
+        (sidebar, edit_keys(), any::<bool>(), extra_entries()),
     )
         .prop_map(
             |(
@@ -98,7 +118,7 @@ fn settings() -> impl Strategy<Value = Settings> {
                 jk_direction,
                 font,
                 models_folder,
-                (sidebar, edit_keys),
+                (sidebar, edit_keys, check_updates_on_startup, extra),
             )| {
                 Settings {
                     job: JobSettings {
@@ -117,6 +137,8 @@ fn settings() -> impl Strategy<Value = Settings> {
                     models_folder,
                     sidebar,
                     edit_keys,
+                    check_updates_on_startup,
+                    extra,
                 }
             },
         )
@@ -139,7 +161,75 @@ fn defaults_are_taku_system_standard_and_diarize_on() {
     assert_eq!(settings.view.font.line_height_percent(), 160);
     assert_eq!(settings.models_folder, None);
     assert_eq!(settings.sidebar, SidebarSettings::default());
+    assert!(settings.check_updates_on_startup);
+    assert!(settings.extra.is_empty());
     assert_eq!(Settings::decode(""), settings);
+}
+
+#[test]
+fn check_updates_on_startup_round_trips_and_defaults_to_true() {
+    assert!(Settings::decode("").check_updates_on_startup);
+    assert!(!Settings::decode("check_updates_on_startup=false\n").check_updates_on_startup);
+    assert!(Settings::decode("check_updates_on_startup=no\n").check_updates_on_startup);
+    let off = Settings {
+        check_updates_on_startup: false,
+        ..Settings::default()
+    };
+    assert!(off.encode().contains("check_updates_on_startup=false\n"));
+    assert_eq!(Settings::decode(&off.encode()), off);
+    assert!(
+        Settings::default()
+            .encode()
+            .contains("check_updates_on_startup=true\n")
+    );
+}
+
+#[test]
+fn unknown_keys_round_trip_and_known_or_malformed_entries_stay_out() {
+    let decoded = Settings::decode(
+        "future_key=first\nfuture_key=second\nwith=equals=inside\n\
+         asr=model\n=empty key\nno equals\nbad\rkey=value\nempty_value=\n\
+         control\x01key=value\nbad\rvalue\n",
+    );
+    assert_eq!(decoded.extra.len(), 2, "{:?}", decoded.extra);
+    assert_eq!(
+        decoded.extra.get("future_key").map(String::as_str),
+        Some("second")
+    );
+    assert_eq!(
+        decoded.extra.get("with").map(String::as_str),
+        Some("equals=inside")
+    );
+    assert!(!decoded.extra.contains_key("asr"));
+    let encoded = decoded.encode();
+    assert!(encoded.contains("future_key=second\n"));
+    assert!(encoded.contains("with=equals=inside\n"));
+    assert_eq!(encoded.matches("future_key=").count(), 1);
+    assert_eq!(Settings::decode(&encoded), decoded);
+
+    let mut extra = BTreeMap::new();
+    extra.insert("zeta".to_owned(), "last".to_owned());
+    extra.insert("alpha".to_owned(), "first".to_owned());
+    extra.insert("asr".to_owned(), "known".to_owned());
+    extra.insert("bad=key".to_owned(), "value".to_owned());
+    extra.insert("bad_value".to_owned(), "line\nbreak".to_owned());
+    let settings = Settings {
+        job: JobSettings {
+            asr: Some("real".to_owned()),
+            ..JobSettings::default()
+        },
+        check_updates_on_startup: true,
+        extra,
+        ..Settings::default()
+    };
+    let encoded = settings.encode();
+    let alpha = encoded.find("alpha=first\n").expect("alpha key");
+    let zeta = encoded.find("zeta=last\n").expect("zeta key");
+    assert!(alpha < zeta, "unknown keys are not sorted: {encoded}");
+    assert!(encoded.contains("asr=real\n"));
+    assert_eq!(encoded.matches("asr=").count(), 1);
+    assert!(!encoded.contains("bad=key="));
+    assert!(!encoded.contains("line\nbreak"));
 }
 
 #[test]
@@ -330,6 +420,8 @@ fn empty_values_are_not_written_and_read_as_missing() {
         models_folder: Some(String::new()),
         sidebar: SidebarSettings::default(),
         edit_keys: EditPlaybackKeys::default(),
+        check_updates_on_startup: true,
+        extra: BTreeMap::new(),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("asr="));
@@ -398,6 +490,8 @@ fn values_with_a_line_break_are_not_written() {
         models_folder: Some("folder\nbreak".to_owned()),
         sidebar: SidebarSettings::default(),
         edit_keys: EditPlaybackKeys::default(),
+        check_updates_on_startup: true,
+        extra: BTreeMap::new(),
     };
     let encoded = settings.encode();
     assert!(!encoded.contains("break"));
@@ -433,6 +527,8 @@ fn a_diarizer_survives_an_off_and_on_round_trip() {
         models_folder: None,
         sidebar: SidebarSettings::default(),
         edit_keys: EditPlaybackKeys::default(),
+        check_updates_on_startup: true,
+        extra: BTreeMap::new(),
     };
     let encoded = settings.encode();
     assert!(encoded.contains("diarize=false\n"));

@@ -2238,6 +2238,25 @@ fn wheel_over_settings_does_not_scroll_transcript() {
 }
 
 #[test]
+fn default_models_folder_prefers_local_app_data_under_umayado_models() {
+    let base = std::ffi::OsStr::new(r"C:\Users\検証太郎\AppData\Local");
+    assert_eq!(
+        default_models_folder_from(Some(base)),
+        std::path::PathBuf::from(base)
+            .join("umayado")
+            .join("models")
+    );
+    assert_eq!(
+        default_models_folder_from(None),
+        std::path::PathBuf::from("models")
+    );
+    assert_eq!(
+        default_models_folder_from(Some(std::ffi::OsStr::new(""))),
+        std::path::PathBuf::from("models")
+    );
+}
+
+#[test]
 fn models_folder_precedence_is_shared_by_startup_change_restart_and_reset() {
     let dir = std::env::temp_dir().join(format!(
         "umayado-gui-models-precedence-{}",

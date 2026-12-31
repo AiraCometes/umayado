@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::layout::{FontConfig, ViewPreset};
 use crate::shortcuts::EditPlaybackKeys;
 use crate::theme::{PaletteId, ThemeMode, ThemeSelection};
@@ -63,7 +65,7 @@ impl Default for Limit {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub job: JobSettings,
     pub view: ViewSettings,
@@ -71,6 +73,25 @@ pub struct Settings {
     pub models_folder: Option<String>,
     pub sidebar: SidebarSettings,
     pub edit_keys: EditPlaybackKeys,
+    pub check_updates_on_startup: bool,
+    /// Unknown persisted `key=value` entries, kept so future keys survive a
+    /// round trip through this version.
+    pub extra: BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            job: JobSettings::default(),
+            view: ViewSettings::default(),
+            jk_direction: JkDirection::default(),
+            models_folder: None,
+            sidebar: SidebarSettings::default(),
+            edit_keys: EditPlaybackKeys::default(),
+            check_updates_on_startup: true,
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -268,11 +289,26 @@ impl Settings {
             "edit_key_skip_forward",
             &self.edit_keys.skip_forward().encode(),
         );
+        push_line(
+            &mut out,
+            "check_updates_on_startup",
+            if self.check_updates_on_startup {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        for (key, value) in &self.extra {
+            if !is_known_key(key) && valid_key(key) {
+                push_line(&mut out, key, value);
+            }
+        }
         out
     }
 
-    /// Reads text written by [`Self::encode`]. Never fails: unknown keys are
-    /// ignored, and a missing or invalid value gives that field's default.
+    /// Reads text written by [`Self::encode`]. Never fails: a missing or
+    /// invalid value gives that field's default, and valid unknown keys are
+    /// kept in [`Self::extra`].
     #[must_use]
     pub fn decode(text: &str) -> Self {
         let defaults = FontConfig::default();
@@ -315,7 +351,14 @@ impl Settings {
                 "edit_key_play_row_start" => play_row_start = parse_value(value),
                 "edit_key_skip_back" => skip_back = parse_value(value),
                 "edit_key_skip_forward" => skip_forward = parse_value(value),
-                _ => {}
+                "check_updates_on_startup" => {
+                    settings.check_updates_on_startup = value != "false";
+                }
+                _ => {
+                    if valid_key(key) && valid_value(value) {
+                        settings.extra.insert(key.to_owned(), value.to_owned());
+                    }
+                }
             }
         }
         settings.view.font = FontConfig::new(family, size, line_height);
@@ -329,8 +372,42 @@ impl Settings {
     }
 }
 
+fn is_known_key(key: &str) -> bool {
+    matches!(
+        key,
+        "asr"
+            | "vad"
+            | "diarize"
+            | "diarizer"
+            | "at_once"
+            | "preset"
+            | "mode"
+            | "jk_direction"
+            | "palette"
+            | "font_family"
+            | "font_size"
+            | "line_height"
+            | "models_folder"
+            | "sidebar_width"
+            | "sidebar_folded"
+            | "edit_key_toggle"
+            | "edit_key_play_row_start"
+            | "edit_key_skip_back"
+            | "edit_key_skip_forward"
+            | "check_updates_on_startup"
+    )
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && !key.chars().any(|ch| ch.is_control() || ch == '=')
+}
+
+fn valid_value(value: &str) -> bool {
+    !value.is_empty() && !value.contains('\r') && !value.contains('\n')
+}
+
 fn push_line(out: &mut String, key: &str, value: &str) {
-    if value.is_empty() || value.contains('\n') || value.contains('\r') {
+    if !valid_key(key) || !valid_value(value) {
         return;
     }
     out.push_str(key);
