@@ -759,6 +759,58 @@ mod tests {
     }
 
     #[test]
+    fn catalog_scan_keeps_the_downloaded_sidecar_bound_when_a_sibling_gguf_exists() {
+        let body = fixture_gguf();
+        let (model, _) = test_model(&body);
+        let served: Arc<Vec<u8>> = Arc::new(body);
+        let served_thread = Arc::clone(&served);
+        let server = Server::start(move |line, headers, stream| {
+            serve_range(line, headers, stream, &served_thread, None);
+        });
+        let dir = temp();
+        let server_url = server.url();
+        fetch_from(
+            &model,
+            dir.path(),
+            &server_url,
+            &TransportConfig::allow_http_for_test(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let target = model.target_path(dir.path());
+        let sibling = target.with_file_name("other.gguf");
+        fs::write(&sibling, fixture_gguf()).unwrap();
+        let catalog = Catalog::scan(dir.path()).unwrap();
+        assert_eq!(catalog.models.len(), 2);
+        let downloaded = catalog
+            .models
+            .iter()
+            .find(|entry| entry.path() == target)
+            .unwrap();
+        let attribution = downloaded.attribution();
+        assert_eq!(attribution.license.as_deref(), Some("MIT"));
+        assert_eq!(
+            attribution.source_url.as_deref(),
+            Some("https://example.test/upstream")
+        );
+        assert_eq!(attribution.runtime, "speech-cpp");
+        assert_eq!(attribution.format, "gguf");
+        let other = catalog
+            .models
+            .iter()
+            .find(|entry| entry.path() == sibling)
+            .unwrap();
+        let other_attribution = other.attribution();
+        assert_eq!(
+            other_attribution.source_url.as_deref(),
+            Some("https://example.test/header")
+        );
+        assert_eq!(other_attribution.runtime, "speech-cpp");
+        assert_eq!(other_attribution.format, "gguf");
+    }
+
+    #[test]
     fn catalog_entries_target_the_content_addressed_layout() {
         let dir = temp();
         for model in PINNED_MODELS {
