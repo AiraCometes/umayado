@@ -62,6 +62,7 @@ use crate::sessions::{RecordingPresence, SessionEdit, SessionStore, SessionsOrig
 use crate::settings_file;
 
 mod dialogs;
+mod downloads;
 mod editing;
 #[cfg(test)]
 mod editing_tests;
@@ -568,6 +569,7 @@ pub(crate) struct UiState {
     models_folder_is_custom: bool,
     models_scan: Result<ModelOptions, String>,
     unusable_models: Vec<(String, String)>,
+    downloads: Arc<Mutex<downloads::DownloadRegistry>>,
     demo_models: bool,
     output_name_edit: TextEdit,
     output_name_synced: String,
@@ -856,6 +858,7 @@ impl UiState {
             models_folder_is_custom,
             models_scan,
             unusable_models,
+            downloads: Arc::new(Mutex::new(downloads::DownloadRegistry::default())),
             demo_models: false,
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
@@ -1609,6 +1612,7 @@ impl UiState {
     }
 
     fn set_models_folder(&mut self, folder: PathBuf) {
+        self.cancel_all_downloads();
         self.settings.models_folder = Some(folder.to_string_lossy().into_owned());
         self.apply_models_folder();
         self.persist_settings();
@@ -1616,6 +1620,7 @@ impl UiState {
     }
 
     fn reset_models_folder(&mut self) {
+        self.cancel_all_downloads();
         self.settings.models_folder = None;
         self.apply_models_folder();
         self.persist_settings();
@@ -2190,6 +2195,7 @@ impl UiState {
         let (scan, unusable) = scan_models(&self.models_folder);
         self.models_scan = scan;
         self.unusable_models = unusable;
+        self.refresh_license_models();
     }
 
     fn installed_models(&self) -> InstalledModels {
@@ -2689,6 +2695,7 @@ impl UiState {
             return;
         }
         self.closed = true;
+        self.cancel_all_downloads();
         self.commit_pending_edits_before_switch();
         let mut running: Vec<(SessionId, Option<Outcome>)> = self
             .drain_worker_messages_for_close()
@@ -5408,6 +5415,7 @@ fn models_settings_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     .wrap(),
                 ),
         )
+        .child(downloads::downloader_el(s, resolved))
         .child(models_folder_el(s, resolved));
     match &s.models_scan {
         Ok(options) => {
@@ -6052,16 +6060,35 @@ fn empty_models_el(s: &UiState, key_prefix: &str, resolved: &ResolvedTheme) -> E
         )
         .child(
             row().w_full().child(
-                secondary_button(
-                    &format!("{key_prefix}-open-models"),
-                    "モデル管理を開く",
-                    &t,
-                    resolved,
-                    text_style(CONTROL_FONT),
-                )
-                .on_press(|state: &mut UiState| {
-                    state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
-                }),
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        secondary_button(
+                            &format!("{key_prefix}-open-models"),
+                            "モデル管理を開く",
+                            &t,
+                            resolved,
+                            text_style(CONTROL_FONT),
+                        )
+                        .on_press(|state: &mut UiState| {
+                            state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
+                        }),
+                    )
+                    .child(
+                        accent_button_with_padding(
+                            &format!("{key_prefix}-download-models"),
+                            "モデルをダウンロード",
+                            12.0,
+                            6.0,
+                            &t,
+                            resolved,
+                            text_style(CONTROL_FONT),
+                        )
+                        .on_press(|state: &mut UiState| {
+                            state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
+                        }),
+                    ),
             ),
         )
 }

@@ -2493,6 +2493,17 @@ impl UiState {
         tx.instant();
     }
 
+    pub(crate) fn refresh_license_models(&mut self) {
+        let models = scan_license_models(&self.models_folder);
+        if let Some(DialogState {
+            kind: DialogKind::Licenses(state),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            state.models = models;
+        }
+    }
+
     pub(crate) fn set_license_page(&mut self, page: LicensePage, tx: &mut Tx) {
         if let Some(DialogState {
             kind: DialogKind::Licenses(state),

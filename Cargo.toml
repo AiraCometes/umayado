@@ -6,6 +6,7 @@ members = [
   "crates/umayado-engine",
   "crates/umayado-journal",
   "crates/umayado-models",
+  "crates/umayado-net",
   "crates/umayado-sessions",
   "crates/umayado-supervisor",
   "crates/umayado-ui-model",
