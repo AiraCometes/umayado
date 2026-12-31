@@ -1773,7 +1773,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text("3 層の出典とライセンスをまとめています。")
+                    text("アプリ本体・推論ランタイム・導入済みモデルの出典とライセンスを確認できます。")
                         .font(TextStyle::new(11.5, 400.0).lh(16.0))
                         .color(color(t.ink_secondary))
                         .grow(1.0)

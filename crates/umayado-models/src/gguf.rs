@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::json;
 
@@ -33,26 +33,121 @@ pub(crate) struct Sidecar {
     pub format: Option<String>,
 }
 
-pub(crate) fn read_sidecar(model: &Path) -> Option<Sidecar> {
-    let path = find_sidecar(model)?;
-    if fs::metadata(&path).ok()?.len() > SIDECAR_MAX_BYTES {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    parse_sidecar_str(text)
+struct SidecarDocument {
+    sidecar: Sidecar,
+    file_name: Option<String>,
+    id: Option<String>,
 }
 
+pub(crate) fn read_sidecar(model: &Path, model_id: &str) -> Option<Sidecar> {
+    let parent = model.parent()?;
+    let file_name = model.file_name()?.to_str()?;
+    let beside = parent.join(format!("{file_name}.meta.json"));
+    if beside.is_file() {
+        let document = read_sidecar_document(&beside)?;
+        if document
+            .file_name
+            .as_deref()
+            .is_some_and(|claimed| claimed != file_name)
+        {
+            return None;
+        }
+        return Some(document.sidecar);
+    }
+    if let Some(folder) = parent
+        .file_name()
+        .and_then(|folder| folder.to_str())
+        .filter(|folder| is_sha256_name(folder))
+    {
+        let hashed = parent.join(format!("{folder}.json"));
+        if hashed.is_file() {
+            let document = read_sidecar_document(&hashed)?;
+            if document
+                .file_name
+                .as_deref()
+                .is_some_and(|claimed| claimed != file_name)
+            {
+                return None;
+            }
+            return Some(document.sidecar);
+        }
+    }
+    let mut matched = None;
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_sha256_name(stem) || !path.is_file() {
+            continue;
+        }
+        let Some(document) = read_sidecar_document(&path) else {
+            continue;
+        };
+        if document.file_name.is_none() && document.id.is_none() {
+            continue;
+        }
+        if document
+            .file_name
+            .as_deref()
+            .is_some_and(|claimed| claimed != file_name)
+            || document
+                .id
+                .as_deref()
+                .is_some_and(|claimed| claimed != model_id)
+        {
+            continue;
+        }
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some(document.sidecar);
+    }
+    matched
+}
+
+fn read_sidecar_document(path: &Path) -> Option<SidecarDocument> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(SIDECAR_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > SIDECAR_MAX_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_sidecar_document(text)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_sidecar_str(text: &str) -> Option<Sidecar> {
+    parse_sidecar_document(text).map(|document| document.sidecar)
+}
+
+fn parse_sidecar_document(text: &str) -> Option<SidecarDocument> {
     let value = json::parse(text)?;
     if value.get("schema")?.as_f64()? != 1.0 {
         return None;
     }
-    Some(Sidecar {
+    let sidecar = Sidecar {
         license: sidecar_text(&value, "license")?,
         source_url: sidecar_text(&value, "source")?,
         runtime: sidecar_text(&value, "runtime")?,
         format: sidecar_text(&value, "format")?,
+    };
+    let file_name = match value.get("file") {
+        None | Some(json::Value::Null) => None,
+        Some(file @ json::Value::Object(_)) => sidecar_text(file, "name")?,
+        Some(_) => return None,
+    };
+    let id = sidecar_text(&value, "id")?;
+    Some(SidecarDocument {
+        sidecar,
+        file_name,
+        id,
     })
 }
 
@@ -67,48 +162,6 @@ fn sidecar_text(value: &json::Value, key: &str) -> Option<Option<String>> {
         }
         Some(_) => None,
     }
-}
-
-fn find_sidecar(model: &Path) -> Option<PathBuf> {
-    let parent = model.parent()?;
-    let file_name = model.file_name()?.to_str()?;
-    let beside = parent.join(format!("{file_name}.meta.json"));
-    if beside.is_file() {
-        return Some(beside);
-    }
-    if let Some(stem) = model
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| is_sha256_name(stem))
-    {
-        let hashed = parent.join(format!("{stem}.json"));
-        if hashed.is_file() {
-            return Some(hashed);
-        }
-    }
-    if let Some(folder) = parent
-        .file_name()
-        .and_then(|folder| folder.to_str())
-        .filter(|folder| is_sha256_name(folder))
-    {
-        let hashed = parent.join(format!("{folder}.json"));
-        if hashed.is_file() {
-            return Some(hashed);
-        }
-    }
-    let mut hashed = Vec::new();
-    for entry in fs::read_dir(parent).ok()?.flatten() {
-        let path = entry.path();
-        let is_hashed = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-            .is_some_and(is_sha256_name);
-        if is_hashed && path.is_file() {
-            hashed.push(path);
-        }
-    }
-    (hashed.len() == 1).then(|| hashed.remove(0))
 }
 
 fn is_sha256_name(text: &str) -> bool {

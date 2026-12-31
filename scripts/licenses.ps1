@@ -80,6 +80,24 @@ function Find-NoticeFile([string]$ManifestPath) {
     return $null
 }
 
+function Find-LicenseFile([string]$ManifestPath) {
+    $dir = Split-Path -Parent $ManifestPath
+    $local = @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^(?i)license(?:[-_]mit)?(?:\.(?:md|txt))?$' } |
+        Sort-Object Name)
+    if ($local.Count -gt 0) { return $local[0].FullName }
+    for ($i = 0; $i -lt 6 -and $dir; $i++) {
+        foreach ($name in @('LICENSE', 'LICENSE.md', 'LICENSE.txt')) {
+            $candidate = Join-Path $dir $name
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+        $parent = Split-Path -Parent $dir
+        if ($parent -eq $dir) { break }
+        $dir = $parent
+    }
+    return $null
+}
+
 function Sort-Ordinal([string[]]$Items) {
     $list = [System.Collections.Generic.List[string]]::new()
     foreach ($item in $Items) { [void]$list.Add($item) }
@@ -140,12 +158,51 @@ try {
                 }
             }
         }
+    }
+    foreach ($doc in $docs) {
         foreach ($license in $doc['licenses']) {
             $id = [string]$license['id']
             $name = [string]$license['name']
             $text = ([string]$license['text']) -replace "`r`n?", "`n"
             $text = $text.Trim()
             if (-not $id -or -not $text) { continue }
+            if ($text.Contains('<copyright holders>')) {
+                foreach ($used in $license['used_by']) {
+                    $pkg = $used['crate']
+                    $crateName = [string]$pkg['name']
+                    $crateVersion = [string]$pkg['version']
+                    $manifest = $manifestPaths[$crateName]
+                    if (-not $manifest) {
+                        throw "no manifest path for placeholder license crate $crateName $crateVersion"
+                    }
+                    $licenseFile = Find-LicenseFile $manifest
+                    if (-not $licenseFile) {
+                        throw "no license file for placeholder license crate $crateName $crateVersion"
+                    }
+                    $candidate = Read-Normalized $licenseFile
+                    if (-not $candidate -or $candidate.Contains('<copyright holders>')) {
+                        throw "unusable license file $licenseFile for $crateName $crateVersion"
+                    }
+                    $candidateHash = Get-Sha256 $candidate
+                    $candidateKey = "$id|$candidateHash"
+                    if (-not $licenseEntries.ContainsKey($candidateKey)) {
+                        $licenseEntries[$candidateKey] = @{
+                            id      = $id
+                            name    = $name
+                            text    = $candidate
+                            hash    = $candidateHash
+                            origins = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                        }
+                    }
+                    $candidateEntry = $licenseEntries[$candidateKey]
+                    $crateKey = "$crateName|$crateVersion"
+                    [void]$candidateEntry['origins'].Add("$crateName $crateVersion")
+                    if ($crateMap.ContainsKey($crateKey)) {
+                        [void]$crateMap[$crateKey]['resolved'].Add($id)
+                    }
+                }
+                continue
+            }
             $hash = Get-Sha256 $text
             $textKey = "$id|$hash"
             if (-not $licenseEntries.ContainsKey($textKey)) {

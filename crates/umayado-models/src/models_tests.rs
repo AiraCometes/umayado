@@ -36,6 +36,11 @@ const VAD: Gguf = Gguf {
     task: "detection",
     ..A
 };
+const CC_BY: Gguf = Gguf {
+    name: "cc-by",
+    license: "CC-BY-4.0",
+    ..A
+};
 
 const SCALARS: [(u32, usize); 11] = [
     (0, 1),
@@ -211,7 +216,87 @@ fn a_sha256_sidecar_beside_the_model_is_found_without_hashing_the_weights() {
     let catalog = Catalog::scan(flat.path()).unwrap();
     assert_eq!(
         catalog.models[0].attribution().license.as_deref(),
+        Some("MIT")
+    );
+
+    fs::write(
+        flat.path().join(format!("{hash}.json")),
+        format!(r#"{{"schema":1,"license":"ISC","file":{{"name":"{hash}.gguf"}}}}"#),
+    )
+    .unwrap();
+    let catalog = Catalog::scan(flat.path()).unwrap();
+    assert_eq!(
+        catalog.models[0].attribution().license.as_deref(),
         Some("ISC")
+    );
+}
+
+#[test]
+fn an_unrelated_sha256_sidecar_does_not_leak_into_sibling_models() {
+    let folder = folder();
+    let hash = "0123456789abcdef".repeat(4);
+    let mit = A.put(&folder, "mit.gguf");
+    let cc_by = CC_BY.put(&folder, "cc-by.gguf");
+    fs::write(
+        folder.path().join(format!("{hash}.json")),
+        r#"{"schema":1,"license":"BSD-3-Clause","source":"https://example.test/unrelated"}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    assert_eq!(catalog.models.len(), 2);
+    for (path, license) in [(&mit, "MIT"), (&cc_by, "CC-BY-4.0")] {
+        let entry = catalog
+            .models
+            .iter()
+            .find(|entry| entry.path() == path)
+            .unwrap();
+        assert_eq!(entry.attribution().license.as_deref(), Some(license));
+        assert_eq!(
+            entry.attribution().source_url.as_deref(),
+            Some("https://example.test/asr")
+        );
+    }
+
+    fs::write(
+        folder.path().join(format!("{hash}.json")),
+        r#"{"schema":1,"license":"BSD-3-Clause","file":{"name":"mit.gguf"}}"#,
+    )
+    .unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let mit_entry = catalog
+        .models
+        .iter()
+        .find(|entry| entry.path() == mit)
+        .unwrap();
+    let cc_by_entry = catalog
+        .models
+        .iter()
+        .find(|entry| entry.path() == cc_by)
+        .unwrap();
+    assert_eq!(
+        mit_entry.attribution().license.as_deref(),
+        Some("BSD-3-Clause")
+    );
+    assert_eq!(
+        cc_by_entry.attribution().license.as_deref(),
+        Some("CC-BY-4.0")
+    );
+}
+
+#[test]
+fn a_sidecar_over_the_read_limit_is_ignored() {
+    let folder = folder();
+    A.put(&folder, "a.gguf");
+    let mut text = String::from(r#"{"schema":1,"license":"ISC","source":""#);
+    text.push_str(&"a".repeat(256 * 1024));
+    text.push_str(r#""}"#);
+    fs::write(folder.path().join("a.gguf.meta.json"), text).unwrap();
+    let catalog = Catalog::scan(folder.path()).unwrap();
+    let attribution = catalog.models[0].attribution();
+    assert_eq!(attribution.license.as_deref(), Some("MIT"));
+    assert_eq!(
+        attribution.source_url.as_deref(),
+        Some("https://example.test/asr")
     );
 }
 

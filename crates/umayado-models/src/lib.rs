@@ -142,13 +142,16 @@ impl Entry {
                 "モデルの名前（general.name）がありません",
             )
         })?;
-        let attribution = ModelAttribution::from_parts(&header, gguf::read_sidecar(path));
-        Ok(Self {
+        let mut entry = Self {
+            attribution: ModelAttribution::from_parts(&header, None),
             header,
-            attribution,
             name,
             path: path.to_path_buf(),
-        })
+        };
+        let id = entry.id();
+        entry.attribution =
+            ModelAttribution::from_parts(&entry.header, gguf::read_sidecar(path, &id));
+        Ok(entry)
     }
 
     /// The license, source and runtime recorded for this model.
