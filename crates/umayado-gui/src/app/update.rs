@@ -265,6 +265,7 @@ fn spawn_installer(installer: &Path, zip_sha256: &str) -> std::io::Result<()> {
             .arg(key_path);
     }
     command
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -303,6 +303,42 @@ function Remove-TreeIfPresent([string]$Path) {
     }
 }
 
+function Test-PathWithin([string]$Path, [string]$Directory) {
+    if (-not $Path -or -not $Directory) {
+        return $false
+    }
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $fullDirectory = [IO.Path]::GetFullPath($Directory).TrimEnd('\')
+    } catch {
+        return $false
+    }
+    if ($fullPath.Equals($fullDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    return $fullPath.StartsWith($fullDirectory + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Clear-InstallDirWorkingDirectory([string]$Directory) {
+    $locationPath = ''
+    try {
+        $locationPath = (Get-Location).Path
+    } catch {
+    }
+    $processCwd = ''
+    try {
+        $processCwd = [Environment]::CurrentDirectory
+    } catch {
+    }
+    if (-not (Test-PathWithin $locationPath $Directory) -and -not (Test-PathWithin $processCwd $Directory)) {
+        return
+    }
+    $safeDir = [IO.Path]::GetTempPath()
+    # PowerShell 5.1's Set-Location does not update the Win32 process CWD, so set both.
+    [Environment]::CurrentDirectory = $safeDir
+    Set-Location -LiteralPath $safeDir
+}
+
 function Save-SelfInto([string]$DestinationDir, [hashtable]$Sums, [string]$SelfCopy) {
     $destination = Join-Path $DestinationDir 'install.ps1'
     if (Test-Path -LiteralPath $destination) {
@@ -379,6 +415,7 @@ function Install-Umayado {
             Stop-InstalledProcesses $InstallDir
         }
 
+        Clear-InstallDirWorkingDirectory $InstallDir
         $hadExisting = Test-Path -LiteralPath $InstallDir
         if ($hadExisting) {
             Remove-TreeIfPresent $PrevDir
@@ -428,6 +465,7 @@ function Uninstall-Umayado {
         Wait-ForProcessExit $WaitPid 10
     }
     Stop-InstalledProcesses $InstallDir
+    Clear-InstallDirWorkingDirectory $InstallDir
     Remove-TreeIfPresent $InstallDir
     Remove-TreeIfPresent $PrevDir
     Remove-ShortcutIfPresent

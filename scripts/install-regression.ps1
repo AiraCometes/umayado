@@ -83,19 +83,30 @@ function Quote-WinArgument([string]$Value) {
 }
 
 function Invoke-Process {
-    param([string]$FilePath, [string[]]$Arguments)
+    param([string]$FilePath, [string[]]$Arguments, [string]$WorkingDirectory = '')
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $FilePath
     $info.Arguments = (@($Arguments | ForEach-Object { Quote-WinArgument $_ }) -join ' ')
+    if ($WorkingDirectory) {
+        $info.WorkingDirectory = $WorkingDirectory
+    }
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $process = [System.Diagnostics.Process]::Start($info)
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
     $process.WaitForExit()
-    return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = ($stdout + $stderr) }
+    return [pscustomobject]@{ ExitCode = $process.ExitCode; Output = ($stdout.Result + $stderr.Result) }
+}
+
+function Resolve-HostExe([string]$Name) {
+    $command = Get-Command $Name -ErrorAction SilentlyContinue
+    if (-not $command) {
+        throw "Required PowerShell host was not found: $Name"
+    }
+    return $command.Source
 }
 
 function Invoke-Installer {
@@ -349,6 +360,42 @@ try {
     Assert-True ((Read-Text (Join-Path $script:InstallDir 'umayado-gui.exe')) -eq 'v7-gui') 'update installed v7 files'
     Assert-True ((Read-Text (Join-Path $script:InstallDir 'install.ps1')) -eq $zipScript) 'verified ZIP install.ps1 replaced the running snapshot for key rotation'
     Assert-True (-not (Test-Path -LiteralPath "$($script:InstallDir).prev")) 'key-rotation update cleaned up .prev'
+
+    # Case 8: in-app update and uninstall launched with WorkingDirectory = $InstallDir
+    # (as the Start Menu shortcut does) must release the OS CWD handle on InstallDir
+    # before Move-Item or Remove-Item touches it. Cover Windows PowerShell 5.1 and pwsh.
+    $cwdHosts = @(
+        @{ Name = 'Windows PowerShell 5.1'; Exe = (Resolve-HostExe 'powershell.exe') },
+        @{ Name = 'PowerShell 7'; Exe = (Resolve-HostExe 'pwsh') }
+    )
+    foreach ($hostEntry in $cwdHosts) {
+        $slug = $hostEntry.Name -replace '[^A-Za-z0-9]', ''
+        $cwdInstallDir = Join-Path $script:Work "install-cwd-$slug"
+        $cwdDataDir = Join-Path $script:Work "data-cwd-$slug"
+        New-Item -ItemType Directory -Force -Path $cwdDataDir | Out-Null
+        Remove-RogueInstallScript
+        [void](New-ReleaseZip -Version 'v1')
+        Publish-Sums
+        $cwdArgs = Base-Args -InstallDir $cwdInstallDir -DataDir $cwdDataDir
+        $r = Invoke-Installer -Arguments $cwdArgs
+        Assert-Ok $r "cwd regression $($hostEntry.Name) setup fresh install exits 0"
+        $cwdScript = Join-Path $cwdInstallDir 'install.ps1'
+        Assert-True (Test-Path -LiteralPath $cwdScript) "cwd regression $($hostEntry.Name) installed install.ps1"
+
+        [void](New-ReleaseZip -Version 'v2')
+        Publish-Sums
+        $updateArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cwdScript) + $cwdArgs + @('-Update')
+        $r = Invoke-Process -FilePath $hostEntry.Exe -Arguments $updateArgs -WorkingDirectory $cwdInstallDir
+        Assert-Ok $r "cwd regression $($hostEntry.Name) -Update with WorkingDirectory=InstallDir exits 0"
+        Assert-True ((Read-Text (Join-Path $cwdInstallDir 'umayado-gui.exe')) -eq 'v2-gui') "cwd regression $($hostEntry.Name) updated to v2"
+        Assert-True (-not (Test-Path -LiteralPath "$cwdInstallDir.prev")) "cwd regression $($hostEntry.Name) cleaned up .prev"
+
+        $uninstallArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cwdScript) + $cwdArgs + @('-Uninstall')
+        $r = Invoke-Process -FilePath $hostEntry.Exe -Arguments $uninstallArgs -WorkingDirectory $cwdInstallDir
+        Assert-Ok $r "cwd regression $($hostEntry.Name) -Uninstall with WorkingDirectory=InstallDir exits 0"
+        Assert-True (-not (Test-Path -LiteralPath $cwdInstallDir)) "cwd regression $($hostEntry.Name) removed InstallDir"
+        Assert-True (-not (Test-Path -LiteralPath "$cwdInstallDir.prev")) "cwd regression $($hostEntry.Name) removed .prev"
+    }
 
     Write-Log "ALL INSTALLER REGRESSION TESTS PASSED ($($PSVersionTable.PSVersion) $($PSVersionTable.PSEdition))"
 } finally {
