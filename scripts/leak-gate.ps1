@@ -9,8 +9,9 @@ has no secrets, and has no PDB or local-path leaks in shipped PE files.
    allowlist and fails on missing or unexpected files.
 2. Runs gitleaks over the staged directory (default rules, no path allowlist)
    and fails on any secret finding.
-3. Scans every staged .exe and .dll for CodeView RSDS signatures, .pdb
-   references, and local or CI workspace path fragments.
+3. Scans every staged .exe for CodeView RSDS signatures, .pdb references,
+   and local or CI workspace path fragments in UTF-8/ASCII, plus UTF-16LE
+   variants of the local workspace path prefixes.
 #>
 [CmdletBinding()]
 param(
@@ -103,9 +104,9 @@ if ($gitleaksCode -ne 0) {
 $BinaryLeakPatterns = @(
     @{ Label = 'CodeView PDB signature'; Needle = 'RSDS' },
     @{ Label = 'PDB reference'; Needle = '.pdb' },
-    @{ Label = 'local user path'; Needle = 'C:\Users\' },
-    @{ Label = 'development tree path'; Needle = 'V:\dev\' },
-    @{ Label = 'worktree path'; Needle = 't3\worktrees' },
+    @{ Label = 'local user path'; Needle = 'C:\Users\'; Utf16 = $true },
+    @{ Label = 'development tree path'; Needle = 'V:\dev\'; Utf16 = $true },
+    @{ Label = 'worktree path'; Needle = 't3\worktrees'; Utf16 = $true },
     @{ Label = 'GitHub Actions workspace path'; Needle = 'D:\a\' }
 )
 
@@ -117,6 +118,13 @@ foreach ($file in $peFiles) {
     foreach ($pattern in $BinaryLeakPatterns) {
         if ($text.IndexOf($pattern.Needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
             $errors.Add("${relative}: contains $($pattern.Label) ($($pattern.Needle))")
+            continue
+        }
+        if ($pattern.Utf16) {
+            $wideNeedle = [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($pattern.Needle))
+            if ($text.IndexOf($wideNeedle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $errors.Add("${relative}: contains UTF-16LE $($pattern.Label) ($($pattern.Needle))")
+            }
         }
     }
 }

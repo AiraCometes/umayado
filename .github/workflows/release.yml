@@ -48,6 +48,41 @@ jobs:
             throw "Release tag must look like vX.Y.Z (got '$tag')."
           }
           $version = "$($match.Groups['major'].Value).$($match.Groups['minor'].Value).$($match.Groups['patch'].Value)"
+
+          function Get-PackageVersion([string]$ManifestPath) {
+            $resolved = (Resolve-Path -LiteralPath $ManifestPath).Path
+            $content = Get-Content -Raw -Encoding UTF8 -LiteralPath $resolved
+            $packageMatch = [regex]::Match($content, '(?ms)^\[package\]\r?\n(?<body>.*?)(?=^\[|\z)')
+            if (-not $packageMatch.Success) {
+              throw "Missing [package] section in $ManifestPath"
+            }
+            $body = $packageMatch.Groups['body'].Value
+            $literal = [regex]::Match($body, '(?m)^version\s*=\s*"(?<version>[^"]+)"')
+            if ($literal.Success) {
+              return $literal.Groups['version'].Value
+            }
+            if (-not [regex]::IsMatch($body, '(?m)^version\.workspace\s*=\s*true\s*$')) {
+              throw "Could not find package version in $ManifestPath"
+            }
+            $rootContent = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path (Get-Location) 'Cargo.toml')
+            $workspaceMatch = [regex]::Match($rootContent, '(?ms)^\[workspace\.package\]\r?\n(?<body>.*?)(?=^\[|\z)')
+            if (-not $workspaceMatch.Success) {
+              throw 'Missing [workspace.package] section in Cargo.toml'
+            }
+            $workspaceLiteral = [regex]::Match($workspaceMatch.Groups['body'].Value, '(?m)^version\s*=\s*"(?<version>[^"]+)"')
+            if (-not $workspaceLiteral.Success) {
+              throw 'Could not find workspace package version in Cargo.toml'
+            }
+            return $workspaceLiteral.Groups['version'].Value
+          }
+
+          foreach ($manifest in @('crates/umayado-gui/Cargo.toml', 'crates/umayado/Cargo.toml')) {
+            $manifestVersion = Get-PackageVersion $manifest
+            if ($manifestVersion -ne $version) {
+              throw "Release tag $tag ($version) does not match $manifest package version $manifestVersion. Bump the package versions before tagging."
+            }
+          }
+
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version" -Encoding utf8
           Write-Host "Release tag: $tag ($version)"
@@ -61,11 +96,19 @@ jobs:
           install_args: "gitleaks github:EmbarkStudios/cargo-about"
       - name: Generate license bundle
         shell: pwsh
-        run: mise run licenses
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fetch --locked --manifest-path crates/umayado-gui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mise run licenses
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build release binaries
         shell: pwsh
         env:
           UMAYADO_RELEASE_BUILD: '1'
+          CARGO_PROFILE_RELEASE_TRIM_PATHS: 'object'
           RUSTFLAGS: '-C target-feature=+crt-static -C link-arg=/DEBUG:NONE'
         run: |
           $ErrorActionPreference = 'Stop'
@@ -262,5 +305,5 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release create $env:RELEASE_TAG --draft --title $env:RELEASE_TAG --notes-file target/release-assets/release-body.md target/release-assets/umayado-windows-x64.zip target/release-assets/install.ps1 target/release-assets/latest.json target/release-assets/SHA256SUMS target/release-assets/THIRD_PARTY_LICENSES.md target/release-assets/licenses.json
+          gh release create $env:RELEASE_TAG --draft --target $env:GITHUB_SHA --title $env:RELEASE_TAG --notes-file target/release-assets/release-body.md target/release-assets/umayado-windows-x64.zip target/release-assets/install.ps1 target/release-assets/latest.json target/release-assets/SHA256SUMS target/release-assets/THIRD_PARTY_LICENSES.md target/release-assets/licenses.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

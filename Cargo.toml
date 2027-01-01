@@ -36,7 +36,6 @@ dbg_macro = "deny"
 [profile.release]
 debug = false
 strip = "symbols"
-trim-paths = "object"
 
 [workspace.dependencies]
 fs2 = "0.4"

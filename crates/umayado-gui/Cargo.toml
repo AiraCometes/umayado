@@ -24,7 +24,6 @@ tempfile = "3"
 [profile.release]
 debug = false
 strip = "symbols"
-trim-paths = "object"
 
 [dev-dependencies]
 proptest = "1"
