@@ -228,8 +228,18 @@ mod tests {
     }
 
     #[test]
-    fn commented_template_has_no_keys_and_fails_closed() {
+    fn embedded_signing_keys_parse_and_reject_forged_signature() {
         let keys = embedded_trusted_keys().unwrap();
+        assert!(!keys.is_empty());
+        let error = keys.verify(b"sums", &[0_u8; 64]).unwrap_err();
+        assert!(matches!(error, UpdateError::InvalidSignature));
+    }
+
+    #[test]
+    fn commented_template_has_no_keys_and_fails_closed() {
+        let keys =
+            parse_trusted_keys("# Active keys:\n# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...\n")
+                .unwrap();
         assert_eq!(keys.len(), 0);
         assert!(keys.is_empty());
         let error = keys.verify(b"sums", &[0_u8; 64]).unwrap_err();
