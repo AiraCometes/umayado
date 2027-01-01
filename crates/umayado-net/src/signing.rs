@@ -178,42 +178,52 @@ fn decode_sshsig_armor(armor: &[u8]) -> Result<Vec<u8>, UpdateError> {
         return Err(invalid_format("SSHSIG armor is too large"));
     }
     let text = std::str::from_utf8(armor).map_err(|_| invalid_format("armor is not UTF-8"))?;
-    let mut body = String::new();
-    let mut state = 0_u8;
-    for line in text.lines() {
-        match state {
-            0 => {
-                if line == ARMOR_BEGIN {
-                    state = 1;
-                } else if !line.trim().is_empty() {
-                    return Err(invalid_format("unexpected text before SSHSIG armor"));
-                }
-            }
-            1 => {
-                if line == ARMOR_END {
-                    state = 2;
-                } else {
-                    for ch in line.chars() {
-                        if ch != '\r' && ch != '\n' {
-                            body.push(ch);
-                        }
-                    }
-                }
-            }
-            _ => {
-                if !line.trim().is_empty() {
-                    return Err(invalid_format("unexpected text after SSHSIG armor"));
-                }
-            }
+    // PROTOCOL.sshsig allows a single optional LF or CRLF after the footer.
+    let body = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if body.ends_with('\r') {
+        return Err(invalid_format("unexpected SSHSIG armor line ending"));
+    }
+
+    let mut lines = body
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    if lines.next() != Some(ARMOR_BEGIN) {
+        return Err(invalid_format(
+            "SSHSIG armor must start with the BEGIN marker",
+        ));
+    }
+
+    let mut encoded = String::new();
+    let mut saw_end = false;
+    for line in lines {
+        if saw_end {
+            return Err(invalid_format("unexpected text after SSHSIG armor"));
         }
+        if line == ARMOR_END {
+            saw_end = true;
+            continue;
+        }
+        if line.is_empty() {
+            return Err(invalid_format("empty line inside SSHSIG armor"));
+        }
+        if !line
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            return Err(invalid_format("non-base64 line inside SSHSIG armor"));
+        }
+        encoded.push_str(line);
     }
-    if state != 2 {
-        return Err(invalid_format("missing SSHSIG armor markers"));
+    if !saw_end {
+        return Err(invalid_format("missing SSHSIG armor END marker"));
     }
-    if body.is_empty() {
+    if encoded.is_empty() {
         return Err(invalid_format("empty SSHSIG armor body"));
     }
-    decode_base64(&body).ok_or_else(|| invalid_format("invalid SSHSIG base64"))
+    decode_base64(&encoded).ok_or_else(|| invalid_format("invalid SSHSIG base64"))
 }
 
 fn push_ssh_string(out: &mut Vec<u8>, value: &[u8]) -> Result<(), UpdateError> {
@@ -643,6 +653,62 @@ mod tests {
             keys.verify(message, &armor_base64(&inner_trailing_blob)),
             Err(UpdateError::InvalidSignatureFormat(_))
         ));
+    }
+
+    #[test]
+    fn enforces_strict_sshsig_armor_framing() {
+        let (signing, line) = key_line(13);
+        let keys = parse_trusted_keys(&line).unwrap();
+        let message = b"sums";
+        let valid = sign_sshsig(&signing, RELEASE_SIGNATURE_NAMESPACE, "sha512", message);
+        let valid_text = String::from_utf8(valid).unwrap();
+        assert!(valid_text.starts_with("-----BEGIN SSH SIGNATURE-----\n"));
+        assert!(valid_text.ends_with("-----END SSH SIGNATURE-----\n"));
+
+        let without_newline = valid_text
+            .strip_suffix('\n')
+            .expect("armor should end with a newline");
+        let crlf = valid_text.replace('\n', "\r\n");
+        let crlf_without_newline = crlf
+            .strip_suffix("\r\n")
+            .expect("CRLF armor should end with CRLF");
+        for accepted in [
+            valid_text.as_str(),
+            without_newline,
+            crlf.as_str(),
+            crlf_without_newline,
+        ] {
+            assert!(keys.verify(message, accepted.as_bytes()).is_ok());
+        }
+
+        let empty_body = "-----BEGIN SSH SIGNATURE-----\n-----END SSH SIGNATURE-----\n";
+        let non_base64_body =
+            valid_text.replacen(ARMOR_END, "!!!!\n-----END SSH SIGNATURE-----", 1);
+        let blank_line_in_body = valid_text.replacen(
+            "-----BEGIN SSH SIGNATURE-----\n",
+            "-----BEGIN SSH SIGNATURE-----\n\n",
+            1,
+        );
+        let rejected = [
+            format!("\n{valid_text}"),
+            format!("  \n{valid_text}"),
+            format!(" {valid_text}"),
+            blank_line_in_body,
+            format!("{valid_text}\n"),
+            format!("{valid_text}  \n"),
+            format!("{valid_text}  "),
+            empty_body.to_owned(),
+            non_base64_body,
+        ];
+        for bad in rejected {
+            assert!(
+                matches!(
+                    keys.verify(message, bad.as_bytes()),
+                    Err(UpdateError::InvalidSignatureFormat(_))
+                ),
+                "armor should be rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]
