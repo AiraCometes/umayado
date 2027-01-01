@@ -30,7 +30,8 @@ pub(crate) fn lock_registry(registry: &Mutex<UpdateRegistry>) -> MutexGuard<'_, 
 }
 
 struct CheckConfig {
-    base_url: String,
+    api_url: String,
+    download_base_url: String,
     keys: TrustedKeys,
     transport: TransportConfig,
 }
@@ -39,7 +40,8 @@ struct CheckConfig {
 fn manual_update_config() -> Result<CheckConfig, String> {
     let keys = umayado_net::embedded_trusted_keys().map_err(|error| error.to_string())?;
     Ok(CheckConfig {
-        base_url: umayado_net::RELEASE_BASE_URL.to_owned(),
+        api_url: umayado_net::RELEASE_API_URL.to_owned(),
+        download_base_url: umayado_net::RELEASE_DOWNLOAD_BASE_URL.to_owned(),
         keys,
         transport: TransportConfig::default(),
     })
@@ -66,8 +68,10 @@ fn manual_update_config() -> Result<CheckConfig, String> {
         } else {
             TransportConfig::default()
         };
+    let api_url = format!("{}/releases/latest", base_url.trim_end_matches('/'));
     Ok(CheckConfig {
-        base_url,
+        api_url,
+        download_base_url: base_url,
         keys,
         transport,
     })
@@ -111,7 +115,8 @@ impl UiState {
             .name(String::from("umayado-update-check"))
             .spawn(move || {
                 let result = umayado_net::check_for_update(
-                    &config.base_url,
+                    &config.api_url,
+                    &config.download_base_url,
                     &current,
                     &config.keys,
                     &config.transport,

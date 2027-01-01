@@ -103,7 +103,6 @@ fn sample_available_update() -> umayado_net::AvailableUpdate {
             tag: String::from("v0.2.0"),
             published_at: String::from("2026-01-01T00:00:00Z"),
             release_url: String::from("https://github.com/AiraCometes/umayado/releases/tag/v0.2.0"),
-            asset_name: String::from("umayado-windows-x64.zip"),
             notes: String::from("変更点\n- 更新確認を追加"),
         },
         zip_sha256: "a".repeat(64),

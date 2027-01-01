@@ -218,7 +218,7 @@ function Publish-Sums {
     if (-not (Test-Path -LiteralPath $signed)) {
         throw "ssh-keygen did not create $signed"
     }
-    Move-Item -LiteralPath $signed -Destination (Join-Path $script:Serve 'SHA256SUMS.sshsig') -Force
+    Move-Item -LiteralPath $signed -Destination (Join-Path $script:Serve 'SHA256SUMS.sig') -Force
 }
 
 function Remove-RogueInstallScript {
@@ -316,40 +316,42 @@ try {
     Assert-True ($afterRogueHash -eq $v1ScriptHash) 'running snapshot was preserved instead of rogue HTTP install.ps1'
     Assert-True ((Read-Text (Join-Path $script:InstallDir 'install.ps1')) -notlike '*ROGUE-UNVERIFIED*') 'installed install.ps1 does not contain rogue content'
 
-    # Case 4: simulated irm | iex (no PSCommandPath) with no install.ps1 in SHA256SUMS must reject.
-    [void](New-ReleaseZip -Version 'v4')
-    Publish-Sums
-    $r = Invoke-InstallerFromMemory -Arguments ((Base-Args) + @('-Update'))
-    Assert-Rejected $r 'memory invocation rejects unverified HTTP install.ps1 absent from SHA256SUMS'
-    Assert-True ($r.Output -like '*does not list install.ps1*') 'rejection explains install.ps1 is not in SHA256SUMS'
-    Assert-True ((Read-Text (Join-Path $script:InstallDir 'umayado-gui.exe')) -eq 'v3-gui') 'rejected memory update restored v3 install'
-    Assert-True ((Get-Hash (Join-Path $script:InstallDir 'install.ps1')) -eq $v1ScriptHash) 'rejected memory update did not save unverified HTTP install.ps1'
-    Assert-True (-not (Test-Path -LiteralPath "$($script:InstallDir).prev")) 'rejected memory update restored .prev'
+    Remove-RogueInstallScript
 
-    # Case 5: SHA256SUMS lists install.ps1, but served HTTP bytes do not match the signed hash.
-    [void](New-ReleaseZip -Version 'v5')
+    # Case 4: simulated irm | iex (no PSCommandPath) with no install.ps1 in the ZIP must reject.
+    [void](New-ReleaseZip -Version 'v4')
     Publish-Sums -ExtraLines @(('0' * 64) + '  install.ps1')
     $r = Invoke-InstallerFromMemory -Arguments ((Base-Args) + @('-Update'))
-    Assert-Rejected $r 'memory invocation rejects HTTP install.ps1 whose digest mismatches SHA256SUMS'
-    Assert-True ($r.Output -like '*SHA-256 mismatch for install.ps1*') 'rejection reports install.ps1 hash mismatch'
-    Assert-True ((Read-Text (Join-Path $script:InstallDir 'umayado-gui.exe')) -eq 'v3-gui') 'hash-mismatch memory update restored v3 install'
-    Assert-True ((Get-Hash (Join-Path $script:InstallDir 'install.ps1')) -eq $v1ScriptHash) 'hash-mismatch memory update did not save HTTP install.ps1'
-    Assert-True (-not (Test-Path -LiteralPath "$($script:InstallDir).prev")) 'hash-mismatch memory update restored .prev'
+    Assert-Rejected $r 'memory invocation rejects a missing install.ps1 with no ZIP copy and no running snapshot'
+    Assert-True ($r.Output -like '*install.ps1 is missing from umayado-windows-x64.zip*') 'rejection explains install.ps1 is missing from the ZIP and snapshot'
+    Assert-True ((Read-Text (Join-Path $script:InstallDir 'umayado-gui.exe')) -eq 'v3-gui') 'rejected memory update restored v3 install'
+    Assert-True ((Get-Hash (Join-Path $script:InstallDir 'install.ps1')) -eq $v1ScriptHash) 'rejected memory update did not save a fallback script'
+    Assert-True (-not (Test-Path -LiteralPath "$($script:InstallDir).prev")) 'rejected memory update restored .prev'
 
-    # Case 6: positive verified HTTP fallback for irm | iex when SHA256SUMS lists install.ps1.
+    # Case 5: tampered SHA256SUMS after signing must fail signature verification and roll back.
+    [void](New-ReleaseZip -Version 'v5')
+    Publish-Sums
+    $sumsPath = Join-Path $script:Serve 'SHA256SUMS'
+    $originalSums = Read-Text $sumsPath
+    Set-Content -LiteralPath $sumsPath -Value ($originalSums + "# tampered`n") -Encoding ASCII -NoNewline
+    $r = Invoke-InstalledInstaller -Arguments ((Base-Args) + @('-Update'))
+    Assert-Rejected $r 'tampered SHA256SUMS is rejected by ssh-keygen -Y verify'
+    Assert-True ($r.Output -like '*Signature verification failed*') 'rejection reports signature verification failure'
+    Assert-True ((Read-Text (Join-Path $script:InstallDir 'umayado-gui.exe')) -eq 'v3-gui') 'tampered update restored v3 install'
+    Assert-True ((Get-Hash (Join-Path $script:InstallDir 'install.ps1')) -eq $v1ScriptHash) 'tampered update preserved install.ps1'
+    Assert-True (-not (Test-Path -LiteralPath "$($script:InstallDir).prev")) 'tampered update restored .prev'
+
+    # Case 6: simulated irm | iex fresh install gets install.ps1 from the verified ZIP.
     $installDir2 = Join-Path $script:Work 'install2'
     $dataDir2 = Join-Path $script:Work 'data2'
     New-Item -ItemType Directory -Force -Path $dataDir2 | Out-Null
-    $verifiedScript = "# VERIFIED-HTTP-INSTALL-SCRIPT`nWrite-Output 'verified'`n"
-    Set-Content -LiteralPath $roguePath -Value $verifiedScript -NoNewline
-    [void](New-ReleaseZip -Version 'v6')
-    $verifiedHash = Get-Hash $roguePath
-    Publish-Sums -ExtraLines @("$verifiedHash  install.ps1")
+    $memoryZipScript = "# ZIP-INSTALL-SCRIPT-FOR-MEMORY`nWrite-Output 'zip'`n"
+    [void](New-ReleaseZip -Version 'v6' -InstallScriptContent $memoryZipScript)
+    Publish-Sums
     $r = Invoke-InstallerFromMemory -Arguments (Base-Args -InstallDir $installDir2 -DataDir $dataDir2)
-    Assert-Ok $r 'memory invocation accepts HTTP install.ps1 matching signed SHA256SUMS'
-    Assert-True ((Read-Text (Join-Path $installDir2 'umayado-gui.exe')) -eq 'v6-gui') 'verified HTTP fallback installed v6 files'
-    Assert-True ((Get-Hash (Join-Path $installDir2 'install.ps1')) -eq $verifiedHash) 'verified HTTP install.ps1 matches signed hash'
-    Remove-RogueInstallScript
+    Assert-Ok $r 'memory invocation installs with install.ps1 from the verified ZIP'
+    Assert-True ((Read-Text (Join-Path $installDir2 'umayado-gui.exe')) -eq 'v6-gui') 'memory invocation installed v6 files'
+    Assert-True ((Read-Text (Join-Path $installDir2 'install.ps1')) -eq $memoryZipScript) 'memory invocation saved the ZIP install.ps1'
 
     # Case 7: key rotation path, ZIP contains a newer install.ps1 and it wins over the running snapshot.
     $zipScript = "# ZIP-INSTALL-SCRIPT-v7`nWrite-Output 'rotated'`n"

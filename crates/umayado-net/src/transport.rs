@@ -245,6 +245,16 @@ pub fn fetch_small(
     max_bytes: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>, TransportError> {
+    fetch_small_with_headers(config, url, &[], max_bytes, timeout)
+}
+
+pub(crate) fn fetch_small_with_headers(
+    config: &TransportConfig,
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, TransportError> {
     validate_url(url, config.allow_http)?;
     let temp = tempfile::Builder::new()
         .prefix("umayado-fetch-")
@@ -252,6 +262,9 @@ pub fn fetch_small(
     let temp_path = temp.into_temp_path();
     let path = temp_path.to_path_buf();
     let mut command = curl_command(config, url);
+    for (name, value) in headers {
+        command.arg("--header").arg(format!("{name}: {value}"));
+    }
     command
         .arg("--connect-timeout")
         .arg("5")
@@ -665,5 +678,40 @@ mod io_tests {
         );
         assert!(matches!(result, Err(TransportError::Timeout)));
         assert!(!part.with_extension("").with_extension("gguf").exists());
+    }
+
+    #[test]
+    fn fetch_small_with_headers_sends_custom_headers() {
+        let server = MockServer::start(|line, headers, stream| {
+            if !line.starts_with("GET /releases/latest ") {
+                return;
+            }
+            let accept = header(&headers, "accept").unwrap_or_default();
+            let api_version = header(&headers, "x-github-api-version").unwrap_or_default();
+            let ok = accept == "application/vnd.github+json" && api_version == "2022-11-28";
+            let (status, body): (&str, &[u8]) = if ok {
+                ("200 OK", b"{}")
+            } else {
+                ("400 Bad Request", b"")
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        });
+        let body = fetch_small_with_headers(
+            &TransportConfig::allow_http_for_test(),
+            &server.url("/releases/latest"),
+            &[
+                ("Accept", "application/vnd.github+json"),
+                ("X-GitHub-Api-Version", "2022-11-28"),
+            ],
+            1024,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(body, b"{}");
     }
 }

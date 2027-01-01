@@ -5,7 +5,7 @@ Installs, updates or removes Umayado on Windows.
 
 .DESCRIPTION
 One-line install:
-  irm https://github.com/AiraCometes/umayado/releases/latest/download/install.ps1 | iex
+  irm https://raw.githubusercontent.com/AiraCometes/umayado/main/scripts/install.ps1 | iex
 
 Local usage:
   pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1 [-Update]
@@ -50,7 +50,6 @@ if ($ModuleParts.Count -eq 0 -or $ModuleParts[0].TrimEnd('\') -ine $SystemModule
 # closed with NoTrustedKeys before anything is downloaded into an install dir.
 $EmbeddedPublicKeys = @(
     'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJg3UoSFJuE3wbrkC+wqcLJ8wwLJ8jUgmOLQV9CQSmcF umayado-release-ssh'
-    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK77HjnkWTDiQjFaDK0jqh6/tuWcfzsZA4U4g5VeQGQS umayado-release-app'
 )
 
 try {
@@ -62,7 +61,7 @@ try {
 $Namespace = 'umayado-release'
 $AssetName = 'umayado-windows-x64.zip'
 $SumsName = 'SHA256SUMS'
-$SshSigName = 'SHA256SUMS.sshsig'
+$SshSigName = 'SHA256SUMS.sig'
 
 $LocalAppData = if ($env:LOCALAPPDATA) {
     $env:LOCALAPPDATA
@@ -340,7 +339,7 @@ function Clear-InstallDirWorkingDirectory([string]$Directory) {
     Set-Location -LiteralPath $safeDir
 }
 
-function Save-SelfInto([string]$DestinationDir, [hashtable]$Sums, [string]$SelfCopy) {
+function Save-SelfInto([string]$DestinationDir, [string]$SelfCopy) {
     $destination = Join-Path $DestinationDir 'install.ps1'
     if (Test-Path -LiteralPath $destination) {
         return
@@ -349,17 +348,7 @@ function Save-SelfInto([string]$DestinationDir, [hashtable]$Sums, [string]$SelfC
         Copy-Item -LiteralPath $SelfCopy -Destination $destination -Force
         return
     }
-    if (-not $Sums.ContainsKey('install.ps1')) {
-        throw "$SumsName does not list install.ps1 and no running install.ps1 is available"
-    }
-    $download = Join-Path $script:StageRoot 'downloaded-install.ps1'
-    Invoke-ReleaseDownload 'install.ps1' $download
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $download).Hash.ToLowerInvariant()
-    $expected = [string]$Sums['install.ps1']
-    if ($actual -ne $expected) {
-        throw "SHA-256 mismatch for install.ps1 : expected $expected, got $actual"
-    }
-    Copy-Item -LiteralPath $download -Destination $destination -Force
+    throw "install.ps1 is missing from $AssetName and no running install.ps1 snapshot is available"
 }
 
 function Install-Umayado {
@@ -432,7 +421,7 @@ function Install-Umayado {
                 New-Item -ItemType Directory -Force -Path $parent | Out-Null
             }
             Copy-Item -LiteralPath $sourceDir -Destination $InstallDir -Recurse -Force
-            Save-SelfInto $InstallDir $sums $selfCopy
+            Save-SelfInto $InstallDir $selfCopy
             if ($env:UMAYADO_INSTALL_TEST_FAIL_SHORTCUT -eq '1') {
                 throw 'injected shortcut failure for tests'
             }

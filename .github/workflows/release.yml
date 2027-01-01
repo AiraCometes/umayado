@@ -181,7 +181,6 @@ jobs:
       - name: Package release assets
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -191,9 +190,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $assets | Out-Null
           $zip = Join-Path $assets 'umayado-windows-x64.zip'
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
-          Copy-Item -LiteralPath (Join-Path $stage 'install.ps1') -Destination $assets
-          Copy-Item -LiteralPath (Join-Path $stage 'THIRD_PARTY_LICENSES.md') -Destination $assets
-          Copy-Item -LiteralPath (Join-Path $stage 'licenses.json') -Destination $assets
           $zipSize = (Get-Item -LiteralPath $zip).Length
           $zipSizeMiB = [math]::Round($zipSize / 1MB, 2)
           Write-Host "Archive size: $zipSize bytes ($zipSizeMiB MiB)"
@@ -201,30 +197,7 @@ jobs:
             throw "umayado-windows-x64.zip exceeds the 40 MiB target: $zipSizeMiB MiB"
           }
 
-          $tag = $env:RELEASE_TAG
           $version = $env:RELEASE_VERSION
-          $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-          $releaseUrl = "https://github.com/AiraCometes/umayado/releases/tag/$tag"
-
-          $notesTemplate = @'
-          Umayado __VERSION__ の Windows 版リリースです。
-          - speech.cpp 0.20.3 の CPU 版 DLL 12 本を同梱し、Vulkan は使いません。
-          - 署名検証つきの更新確認と PowerShell 1 行の install.ps1 による導入・更新・アンインストールに対応します。
-          - THIRD_PARTY_LICENSES.md と licenses.json に 3 層のライセンス情報を同梱します。
-          - モデル（GGUF）はアプリ内から取得し、ZIP には同梱しません。
-          '@
-          $notes = $notesTemplate.Replace('__VERSION__', $version).Trim()
-
-          $latest = [ordered]@{
-            version      = $version
-            tag          = $tag
-            published_at = $now
-            release_url  = $releaseUrl
-            asset_name   = 'umayado-windows-x64.zip'
-            notes        = $notes
-          }
-          $latestJson = ($latest | ConvertTo-Json -Depth 4) + "`n"
-          [IO.File]::WriteAllText((Join-Path $assets 'latest.json'), $latestJson, [Text.UTF8Encoding]::new($false))
 
           $bodyTemplate = @'
           Umayado __VERSION__ の Windows 版リリースです。モデル（GGUF）は同梱していません。
@@ -234,12 +207,12 @@ jobs:
           Windows の PowerShell で次の 1 行を実行します。
 
           ```powershell
-          irm https://github.com/AiraCometes/umayado/releases/latest/download/install.ps1 | iex
+          irm https://raw.githubusercontent.com/AiraCometes/umayado/main/scripts/install.ps1 | iex
           ```
 
           ## 手動でインストールする場合
 
-          1. `umayado-windows-x64.zip`（__ZIP_SIZE__）と `SHA256SUMS` をダウンロードします。
+          1. `umayado-windows-x64.zip`（__ZIP_SIZE__）、`SHA256SUMS`、`SHA256SUMS.sig` をダウンロードします。
           2. `SHA256SUMS` に記載された `umayado-windows-x64.zip` の値と、Windows 標準の `Get-FileHash` で計算したハッシュを照合します。
 
           ```powershell
@@ -255,33 +228,24 @@ jobs:
           ## 同梱物
 
           - `umayado-windows-x64.zip`（`umayado-gui.exe`、`umayado.exe`、`runtimes/speech-cpp/` の CPU 版 DLL 12 本とライセンス、`install.ps1`、`THIRD_PARTY_LICENSES.md`、`licenses.json`）
-          - `latest.json`（アプリ内更新確認用）
-          - `install.ps1`
-          - `THIRD_PARTY_LICENSES.md`
-          - `licenses.json`
           - `SHA256SUMS`
+          - `SHA256SUMS.sig`
 
           ## オーナー向け：公開前の署名手順
 
-          このリリースは下書き（Draft）です。公開前に、リポジトリ外のオフライン鍵で `SHA256SUMS` に署名し、`SHA256SUMS.sig` と `SHA256SUMS.sshsig` をこの下書きへ添付してから公開してください。CI に秘密鍵は置いていません。
+          このリリースは下書き（Draft）です。公開前に、リポジトリ外のオフライン鍵で `SHA256SUMS` に署名し、`SHA256SUMS.sig` をこの下書きへ添付してから公開してください。CI に秘密鍵は置いていません。
 
           ```powershell
           ssh-keygen -Y sign -f umayado-release -n umayado-release SHA256SUMS
-          Move-Item -Force SHA256SUMS.sig SHA256SUMS.sshsig
-          openssl pkeyutl -sign -inkey umayado-release.pem -rawin -in SHA256SUMS -out SHA256SUMS.sig
           ```
 
-          `ssh-keygen` はカレントディレクトリに `SHA256SUMS.sig` を書き出すため、先に `SHA256SUMS.sshsig` へ名前を変更してから `openssl` で `SHA256SUMS.sig` を作成します。2 ファイルを下書きリリースの Assets に追加し、内容を確認してから公開してください。
+          `ssh-keygen` はカレントディレクトリに `SHA256SUMS.sig` を書き出します。このファイルを下書きリリースの Assets に追加し、内容を確認してから公開してください。
           '@
           $body = $bodyTemplate.Replace('__VERSION__', $version).Replace('__ZIP_SIZE__', "$zipSizeMiB MiB")
           [IO.File]::WriteAllText((Join-Path $assets 'release-body.md'), ($body -replace "`r`n?", "`n") + "`n", [Text.UTF8Encoding]::new($false))
 
           $sumsFiles = @(
-            'umayado-windows-x64.zip',
-            'latest.json',
-            'install.ps1',
-            'THIRD_PARTY_LICENSES.md',
-            'licenses.json'
+            'umayado-windows-x64.zip'
           )
           $sumsLines = foreach ($name in $sumsFiles) {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $assets $name)).Hash.ToLowerInvariant()
@@ -294,8 +258,6 @@ jobs:
         with:
           subject-path: |
             target/release-assets/umayado-windows-x64.zip
-            target/release-assets/install.ps1
-            target/release-assets/latest.json
             target/release-assets/SHA256SUMS
       - name: Create draft GitHub release
         shell: pwsh
@@ -305,5 +267,5 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          gh release create $env:RELEASE_TAG --draft --target $env:GITHUB_SHA --title $env:RELEASE_TAG --notes-file target/release-assets/release-body.md target/release-assets/umayado-windows-x64.zip target/release-assets/install.ps1 target/release-assets/latest.json target/release-assets/SHA256SUMS target/release-assets/THIRD_PARTY_LICENSES.md target/release-assets/licenses.json
+          gh release create $env:RELEASE_TAG --draft --target $env:GITHUB_SHA --title $env:RELEASE_TAG --notes-file target/release-assets/release-body.md target/release-assets/umayado-windows-x64.zip target/release-assets/SHA256SUMS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
