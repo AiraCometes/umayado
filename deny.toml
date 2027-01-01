@@ -46,6 +46,11 @@ crate = "umayado-engine"
 wrappers = ["umayado"]
 reason = "umayado-engine is only depended on by the umayado composition root"
 
+[[bans.deny]]
+crate = "umayado-net"
+wrappers = ["umayado-gui"]
+reason = "umayado-net is the only network boundary and is only depended on by the umayado-gui composition root"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "warn"

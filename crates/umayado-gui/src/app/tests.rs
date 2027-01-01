@@ -44,6 +44,59 @@ fn escape_closes_only_the_notice_on_screen() {
 }
 
 #[test]
+fn models_download_screen_lists_required_and_optional_models() {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let empty = tempfile::tempdir().unwrap();
+    let mut state = UiState::new(
+        handle,
+        host_for(true),
+        Some(empty.path().to_path_buf()),
+        false,
+        None,
+    );
+    state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle_frames(&mut runtime, 4);
+    assert!(element(&runtime, "models-downloader").is_some());
+    assert!(element(&runtime, "models-download-required-all").is_some());
+    for model in umayado_net::PINNED_MODELS {
+        assert!(
+            element(&runtime, &format!("models-download-row-{}", model.slug)).is_some(),
+            "missing row for {}",
+            model.slug
+        );
+        let status = element(&runtime, &format!("models-download-status-{}", model.slug))
+            .and_then(|element| element.text)
+            .unwrap_or_default();
+        assert_eq!(status, "未取得");
+        let meta = element(&runtime, &format!("models-download-meta-{}", model.slug))
+            .and_then(|element| element.text)
+            .unwrap_or_default();
+        assert!(meta.contains(model.license), "missing license in {meta}");
+    }
+    let meta = element(&runtime, "models-download-meta-silero-vad-v6.2")
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert!(meta.contains("1.2 MB"));
+    assert!(meta.contains("MIT"));
+    let optional = element(&runtime, "models-download-optional");
+    assert!(optional.is_some());
+}
+
+#[test]
+fn missing_models_offer_a_download_button_on_the_start_screen() {
+    let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
+    let handle = rune::App::new(spec).handle();
+    let mut state = UiState::new(handle, host_for(true), None, false, None);
+    state.load_missing_model_fixture();
+    let mut runtime = rune::Runtime::new(state, view, (1000.0, 700.0), rune::Env::new(true, 1.0));
+    settle_frames(&mut runtime, 4);
+    let download = element(&runtime, "asr-download-models").expect("download button");
+    assert_eq!(download.role, "button");
+}
+
+#[test]
 fn escape_leaves_settings_only_after_the_notice_on_screen() {
     let spec = rune::AppSpec::without_init("test", (1000.0, 700.0), view);
     let handle = rune::App::new(spec).handle();

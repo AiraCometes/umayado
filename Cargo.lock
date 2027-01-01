@@ -930,6 +930,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "umayado-net"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "tempfile",
+ "umayado-models",
+]
+
+[[package]]
 name = "umayado-sessions"
 version = "0.1.0"
 dependencies = [

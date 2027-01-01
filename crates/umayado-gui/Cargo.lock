@@ -1716,6 +1716,7 @@ dependencies = [
  "umayado-decode",
  "umayado-journal",
  "umayado-models",
+ "umayado-net",
  "umayado-sessions",
  "umayado-supervisor",
  "umayado-ui-model",
@@ -1738,6 +1739,13 @@ dependencies = [
  "sha2",
  "umayado-core",
  "windows",
+]
+
+[[package]]
+name = "umayado-net"
+version = "0.1.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]
