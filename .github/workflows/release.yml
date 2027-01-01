@@ -1,0 +1,309 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (vX.Y.Z) for a dry-run draft build; defaults to the dispatched ref'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_TASK_RUN_AUTO_INSTALL: 'false'
+
+jobs:
+  windows_release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { $env:REF_NAME }
+          $match = [regex]::Match($tag, '^v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$')
+          if (-not $match.Success) {
+            throw "Release tag must look like vX.Y.Z (got '$tag')."
+          }
+          $version = "$($match.Groups['major'].Value).$($match.Groups['minor'].Value).$($match.Groups['patch'].Value)"
+
+          function Get-PackageVersion([string]$ManifestPath) {
+            $resolved = (Resolve-Path -LiteralPath $ManifestPath).Path
+            $content = Get-Content -Raw -Encoding UTF8 -LiteralPath $resolved
+            $packageMatch = [regex]::Match($content, '(?ms)^\[package\]\r?\n(?<body>.*?)(?=^\[|\z)')
+            if (-not $packageMatch.Success) {
+              throw "Missing [package] section in $ManifestPath"
+            }
+            $body = $packageMatch.Groups['body'].Value
+            $literal = [regex]::Match($body, '(?m)^version\s*=\s*"(?<version>[^"]+)"')
+            if ($literal.Success) {
+              return $literal.Groups['version'].Value
+            }
+            if (-not [regex]::IsMatch($body, '(?m)^version\.workspace\s*=\s*true\s*$')) {
+              throw "Could not find package version in $ManifestPath"
+            }
+            $rootContent = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path (Get-Location) 'Cargo.toml')
+            $workspaceMatch = [regex]::Match($rootContent, '(?ms)^\[workspace\.package\]\r?\n(?<body>.*?)(?=^\[|\z)')
+            if (-not $workspaceMatch.Success) {
+              throw 'Missing [workspace.package] section in Cargo.toml'
+            }
+            $workspaceLiteral = [regex]::Match($workspaceMatch.Groups['body'].Value, '(?m)^version\s*=\s*"(?<version>[^"]+)"')
+            if (-not $workspaceLiteral.Success) {
+              throw 'Could not find workspace package version in Cargo.toml'
+            }
+            return $workspaceLiteral.Groups['version'].Value
+          }
+
+          foreach ($manifest in @('crates/umayado-gui/Cargo.toml', 'crates/umayado/Cargo.toml')) {
+            $manifestVersion = Get-PackageVersion $manifest
+            if ($manifestVersion -ne $version) {
+              throw "Release tag $tag ($version) does not match $manifest package version $manifestVersion. Bump the package versions before tagging."
+            }
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version" -Encoding utf8
+          Write-Host "Release tag: $tag ($version)"
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          cache: false
+          install_args: "gitleaks github:EmbarkStudios/cargo-about"
+      - name: Generate license bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fetch --locked --manifest-path crates/umayado-gui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mise run licenses
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build release binaries
+        shell: pwsh
+        env:
+          UMAYADO_RELEASE_BUILD: '1'
+          CARGO_PROFILE_RELEASE_TRIM_PATHS: 'object'
+          RUSTFLAGS: '-C target-feature=+crt-static -C link-arg=/DEBUG:NONE'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p umayado
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc --manifest-path crates/umayado-gui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage Windows release
+        shell: pwsh
+        env:
+          SPEECH_CPP_VERSION: '0.20.3'
+          SPEECH_CPP_WINDOWS_SHA256: 'e4e7c6d9d8e4d136f0dd5227088a5bcbe2f360810c33c42697c047a409d72089'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'target/release-stage'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/umayado.exe' -Destination $stage
+          Copy-Item -LiteralPath 'crates/umayado-gui/target/x86_64-pc-windows-msvc/release/umayado-gui.exe' -Destination $stage
+          Copy-Item -LiteralPath 'scripts/install.ps1' -Destination $stage
+          Copy-Item -LiteralPath 'target/licenses/THIRD_PARTY_LICENSES.md' -Destination $stage
+          Copy-Item -LiteralPath 'target/licenses/licenses.json' -Destination $stage
+
+          $runtimeDir = Join-Path $stage 'runtimes/speech-cpp'
+          New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'speech.cpp-windows-x64.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'speech.cpp-windows-x64'
+          if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
+          $url = "https://github.com/nyosegawa/speech.cpp/releases/download/v$env:SPEECH_CPP_VERSION/speech-$env:SPEECH_CPP_VERSION-windows-x64-vulkan.zip"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          if ($actualHash -ne $env:SPEECH_CPP_WINDOWS_SHA256.ToLowerInvariant()) {
+            throw "speech.cpp archive SHA-256 mismatch: expected $env:SPEECH_CPP_WINDOWS_SHA256, got $actualHash"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+          $requiredDlls = @(
+            'speech.dll',
+            'ggml.dll',
+            'ggml-base.dll',
+            'ggml-cpu-x64.dll',
+            'ggml-cpu-sse42.dll',
+            'ggml-cpu-sandybridge.dll',
+            'ggml-cpu-haswell.dll',
+            'ggml-cpu-skylakex.dll',
+            'ggml-cpu-cannonlake.dll',
+            'ggml-cpu-cascadelake.dll',
+            'ggml-cpu-icelake.dll',
+            'ggml-cpu-alderlake.dll'
+          )
+          foreach ($dll in $requiredDlls) {
+            $source = Join-Path $extract $dll
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+              throw "speech.cpp archive is missing $dll"
+            }
+            Copy-Item -LiteralPath $source -Destination $runtimeDir
+          }
+          if (Test-Path -LiteralPath (Join-Path $runtimeDir 'ggml-vulkan.dll')) {
+            throw 'ggml-vulkan.dll must not be staged'
+          }
+          Copy-Item -LiteralPath 'licenses/speech-cpp/LICENSE' -Destination (Join-Path $runtimeDir 'LICENSE')
+          Copy-Item -LiteralPath 'licenses/speech-cpp/ggml-LICENSE' -Destination (Join-Path $runtimeDir 'ggml-LICENSE')
+      - name: Run DLL and leak gates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mise run dll-gate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mise run leak-gate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package release assets
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'target/release-stage'
+          $assets = 'target/release-assets'
+          if (Test-Path -LiteralPath $assets) { Remove-Item -LiteralPath $assets -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $assets | Out-Null
+          $zip = Join-Path $assets 'umayado-windows-x64.zip'
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
+          Copy-Item -LiteralPath (Join-Path $stage 'install.ps1') -Destination $assets
+          Copy-Item -LiteralPath (Join-Path $stage 'THIRD_PARTY_LICENSES.md') -Destination $assets
+          Copy-Item -LiteralPath (Join-Path $stage 'licenses.json') -Destination $assets
+          $zipSize = (Get-Item -LiteralPath $zip).Length
+          $zipSizeMiB = [math]::Round($zipSize / 1MB, 2)
+          Write-Host "Archive size: $zipSize bytes ($zipSizeMiB MiB)"
+          if ($zipSize -gt 40 * 1024 * 1024) {
+            throw "umayado-windows-x64.zip exceeds the 40 MiB target: $zipSizeMiB MiB"
+          }
+
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $releaseUrl = "https://github.com/AiraCometes/umayado/releases/tag/$tag"
+
+          $notesTemplate = @'
+          Umayado __VERSION__ の Windows 版リリースです。
+          - speech.cpp 0.20.3 の CPU 版 DLL 12 本を同梱し、Vulkan は使いません。
+          - 署名検証つきの更新確認と PowerShell 1 行の install.ps1 による導入・更新・アンインストールに対応します。
+          - THIRD_PARTY_LICENSES.md と licenses.json に 3 層のライセンス情報を同梱します。
+          - モデル（GGUF）はアプリ内から取得し、ZIP には同梱しません。
+          '@
+          $notes = $notesTemplate.Replace('__VERSION__', $version).Trim()
+
+          $latest = [ordered]@{
+            version      = $version
+            tag          = $tag
+            published_at = $now
+            release_url  = $releaseUrl
+            asset_name   = 'umayado-windows-x64.zip'
+            notes        = $notes
+          }
+          $latestJson = ($latest | ConvertTo-Json -Depth 4) + "`n"
+          [IO.File]::WriteAllText((Join-Path $assets 'latest.json'), $latestJson, [Text.UTF8Encoding]::new($false))
+
+          $bodyTemplate = @'
+          Umayado __VERSION__ の Windows 版リリースです。モデル（GGUF）は同梱していません。
+
+          ## インストール（PowerShell 1 行）
+
+          Windows の PowerShell で次の 1 行を実行します。
+
+          ```powershell
+          irm https://github.com/AiraCometes/umayado/releases/latest/download/install.ps1 | iex
+          ```
+
+          ## 手動でインストールする場合
+
+          1. `umayado-windows-x64.zip`（__ZIP_SIZE__）と `SHA256SUMS` をダウンロードします。
+          2. `SHA256SUMS` に記載された `umayado-windows-x64.zip` の値と、Windows 標準の `Get-FileHash` で計算したハッシュを照合します。
+
+          ```powershell
+          Get-FileHash -Algorithm SHA256 .\umayado-windows-x64.zip
+          ```
+
+          3. ZIP を展開し、`umayado-gui.exe` を起動します。`runtimes/speech-cpp/` などのファイルは同じフォルダ構成のまま置いてください。
+
+          ## Windows SmartScreen について
+
+          このリリースは有料のコード署名証明書を使っていません。初回起動時に「Windows によって PC が保護されました」と表示された場合は、「詳細情報」から「実行」を選んでください。配布物はこのリリースの SHA-256 と GitHub Actions の Build Provenance Attestation で確認できます。
+
+          ## 同梱物
+
+          - `umayado-windows-x64.zip`（`umayado-gui.exe`、`umayado.exe`、`runtimes/speech-cpp/` の CPU 版 DLL 12 本とライセンス、`install.ps1`、`THIRD_PARTY_LICENSES.md`、`licenses.json`）
+          - `latest.json`（アプリ内更新確認用）
+          - `install.ps1`
+          - `THIRD_PARTY_LICENSES.md`
+          - `licenses.json`
+          - `SHA256SUMS`
+
+          ## オーナー向け：公開前の署名手順
+
+          このリリースは下書き（Draft）です。公開前に、リポジトリ外のオフライン鍵で `SHA256SUMS` に署名し、`SHA256SUMS.sig` と `SHA256SUMS.sshsig` をこの下書きへ添付してから公開してください。CI に秘密鍵は置いていません。
+
+          ```powershell
+          ssh-keygen -Y sign -f umayado-release -n umayado-release SHA256SUMS
+          Move-Item -Force SHA256SUMS.sig SHA256SUMS.sshsig
+          openssl pkeyutl -sign -inkey umayado-release.pem -rawin -in SHA256SUMS -out SHA256SUMS.sig
+          ```
+
+          `ssh-keygen` はカレントディレクトリに `SHA256SUMS.sig` を書き出すため、先に `SHA256SUMS.sshsig` へ名前を変更してから `openssl` で `SHA256SUMS.sig` を作成します。2 ファイルを下書きリリースの Assets に追加し、内容を確認してから公開してください。
+          '@
+          $body = $bodyTemplate.Replace('__VERSION__', $version).Replace('__ZIP_SIZE__', "$zipSizeMiB MiB")
+          [IO.File]::WriteAllText((Join-Path $assets 'release-body.md'), ($body -replace "`r`n?", "`n") + "`n", [Text.UTF8Encoding]::new($false))
+
+          $sumsFiles = @(
+            'umayado-windows-x64.zip',
+            'latest.json',
+            'install.ps1',
+            'THIRD_PARTY_LICENSES.md',
+            'licenses.json'
+          )
+          $sumsLines = foreach ($name in $sumsFiles) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $assets $name)).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          [IO.File]::WriteAllText((Join-Path $assets 'SHA256SUMS'), (($sumsLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          Write-Host "Packaged release assets in $assets"
+      - name: Attest release artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            target/release-assets/umayado-windows-x64.zip
+            target/release-assets/install.ps1
+            target/release-assets/latest.json
+            target/release-assets/SHA256SUMS
+      - name: Create draft GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release create $env:RELEASE_TAG --draft --target $env:GITHUB_SHA --title $env:RELEASE_TAG --notes-file target/release-assets/release-body.md target/release-assets/umayado-windows-x64.zip target/release-assets/install.ps1 target/release-assets/latest.json target/release-assets/SHA256SUMS target/release-assets/THIRD_PARTY_LICENSES.md target/release-assets/licenses.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
