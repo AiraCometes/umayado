@@ -20,7 +20,7 @@ impl EditPlaybackAction {
     pub const fn japanese(self) -> &'static str {
         match self {
             Self::Toggle => "再生と停止",
-            Self::PlayRowStart => "行の頭から再生",
+            Self::PlayRowStart => "行の先頭から再生",
             Self::SkipBack => "数秒戻る",
             Self::SkipForward => "数秒進む",
         }
@@ -301,16 +301,16 @@ impl ShortcutConflict {
         let label = attempted.display_label();
         match self {
             Self::TypingOrNavigation => {
-                format!("{label} は文字入力やカーソル移動に使うため選べません。")
+                format!("{label} は文字入力やカーソル移動に使用するため設定できません。")
             }
             Self::ReservedForEditing(name)
             | Self::ReservedByApp(name)
             | Self::ReservedBySystem(name) => {
-                format!("{label} は{name}とぶつかるため選べません。")
+                format!("{label} は「{name}」と競合するため設定できません。")
             }
             Self::DuplicateEditAction(other) => {
                 format!(
-                    "{label} は「{}」で使われているため選べません。",
+                    "{label} は「{}」に割り当てられているため設定できません。",
                     other.japanese()
                 )
             }
@@ -362,10 +362,14 @@ pub fn validate_edit_shortcut(shortcut: EditShortcut) -> Result<(), ShortcutConf
     }
     if ctrl && !alt && !shift {
         match key {
-            ShortcutKey::Letter('O') => return Err(ShortcutConflict::ReservedByApp("録音を開く")),
-            ShortcutKey::Letter('I') => return Err(ShortcutConflict::ReservedByApp("行を足す")),
+            ShortcutKey::Letter('O') => {
+                return Err(ShortcutConflict::ReservedByApp("音声ファイルを開く"));
+            }
+            ShortcutKey::Letter('I') => return Err(ShortcutConflict::ReservedByApp("行を挿入")),
             ShortcutKey::Letter('K') => return Err(ShortcutConflict::ReservedByApp("検索")),
-            ShortcutKey::Letter('B') => return Err(ShortcutConflict::ReservedByApp("一覧の開閉")),
+            ShortcutKey::Letter('B') => {
+                return Err(ShortcutConflict::ReservedByApp("サイドバーの開閉"));
+            }
             ShortcutKey::Letter('N') => {
                 return Err(ShortcutConflict::ReservedByApp("新しい文字起こし"));
             }

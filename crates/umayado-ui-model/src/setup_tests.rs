@@ -211,15 +211,15 @@ fn output_name_errors_explain_themselves_in_japanese() {
     );
     assert_eq!(
         OutputNameError::ReservedName.japanese(),
-        "出力ファイル名に \".\"や \"..\" 、予約された名前は使用できません。"
+        "出力ファイル名に \".\" や \"..\"、Windows の予約名は使用できません。"
     );
     assert_eq!(
         OutputNameError::ForbiddenChar.japanese(),
-        "ファイル名に扱えない文字が含まれています。"
+        "ファイル名に使用できない文字が含まれています。"
     );
     assert_eq!(
         OutputNameError::TrailingDot.japanese(),
-        "ファイル名の末尾に . や空白は置けません。"
+        "ファイル名の末尾にピリオド（.）や空白は使用できません。"
     );
 }
 
@@ -355,7 +355,7 @@ fn problems_explain_themselves_in_japanese() {
         (Problem::ManyFiles, "ファイルは 1 つずつ指定してください。"),
         (
             Problem::PathNotUnicode,
-            "ファイル名が扱えない文字を含んでいます。名前を変えてからもう一度指定してください。",
+            "ファイル名に使用できない文字が含まれています。名前を変更してからもう一度指定してください。",
         ),
         (Problem::NoInput, "音声ファイルを指定してください。"),
         (Problem::NoModels, "モデルを選んでください。"),

@@ -154,7 +154,7 @@ impl LabelError {
         match self {
             Self::EmptyName => "ラベル名を入力してください。",
             Self::DuplicateName => "同じ名前のラベルがあります。",
-            Self::SameLabel => "引き継ぎ先に同じラベルは選べません。",
+            Self::SameLabel => "移動先に同じラベルは選べません。",
             Self::UnknownLabel => "ラベルが見つかりません。",
             Self::LastLabel => "最後のラベルは削除できません。",
             Self::OutOfRange => "ラベルの位置が正しくありません。",

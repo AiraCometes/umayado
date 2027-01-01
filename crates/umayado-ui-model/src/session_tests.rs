@@ -568,10 +568,7 @@ fn label_errors_explain_themselves_in_japanese() {
     for (error, expected) in [
         (LabelError::EmptyName, "ラベル名を入力してください。"),
         (LabelError::DuplicateName, "同じ名前のラベルがあります。"),
-        (
-            LabelError::SameLabel,
-            "引き継ぎ先に同じラベルは選べません。",
-        ),
+        (LabelError::SameLabel, "移動先に同じラベルは選べません。"),
         (LabelError::UnknownLabel, "ラベルが見つかりません。"),
         (LabelError::LastLabel, "最後のラベルは削除できません。"),
         (LabelError::OutOfRange, "ラベルの位置が正しくありません。"),

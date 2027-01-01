@@ -770,7 +770,7 @@ fn damaged_journal_shows_what_was_read_and_says_so() {
     assert_eq!(rows, ["前"]);
     assert!(matches!(
         state.notice(),
-        Some((Notice::Session, ref message)) if message.contains("壊れ")
+        Some((Notice::Session, ref message)) if message.contains("破損")
     ));
 }
 
@@ -804,7 +804,7 @@ fn missing_recording_keeps_rows_blocks_playback_and_resume_and_relinks_the_path(
     assert!(state.recording_missing);
     assert_eq!(
         playback_notice(&state),
-        Some("録音が見つかりません（移動か削除）")
+        Some("音声ファイルが見つかりません（移動または削除された可能性があります）")
     );
     state.request_playback(Intent::Toggle);
     assert!(!state.listening.is_playing());
@@ -1096,7 +1096,7 @@ fn missing_recording_disables_playback_and_resume_in_the_view() {
         element(&runtime, "playback-notice")
             .and_then(|element| element.text)
             .as_deref(),
-        Some("録音が見つかりません（移動か削除）")
+        Some("音声ファイルが見つかりません（移動または削除された可能性があります）")
     );
     assert!(element(&runtime, "relink-recording").is_some());
     let tree = runtime.accessibility_json();
@@ -2778,7 +2778,7 @@ fn a_damaged_queue_is_reported_kept_aside_and_starts_nothing() {
     assert!(matches!(
         state.notice(),
         Some((Notice::QueueDamaged, ref message))
-            if message == "キューを読み込めませんでした。待っていたセッションは一時停止になっています。"
+            if message == "キューを読み込めませんでした。待機中だったセッションは一時停止になっています。"
     ));
     assert!(root.join("queue.damaged-1").exists());
     assert!(!root.join("queue").exists());
@@ -2830,7 +2830,7 @@ fn a_failed_save_stops_the_queue_keeps_the_ended_rows_and_a_retry_starts_it() {
     assert!(matches!(
         state.notice(),
         Some((Notice::QueueStopped, ref message))
-            if message == "保存できないため、キューを止めました。"
+            if message == "保存に失敗したため、キューの処理を停止しました。"
     ));
     assert!(state.jobs.running().is_empty());
     assert_eq!(state.open_session_id(), Some(&id_a));
@@ -3874,7 +3874,7 @@ fn at_once_control_raises_spawns_lowers_without_stopping_and_saves() {
     assert!(runtime.elements().iter().any(|element| {
         element.text.as_deref()
             == Some(
-                "増やすと 1 件ごとの処理は遅くなり、メモリは件数の分だけ使います。減らしても、動いている文字起こしは止まりません。",
+                "増やすと 1 件あたりの処理が遅くなり、メモリ使用量も増えます。減らしても実行中の文字起こしは中断されません。",
             )
     }));
 

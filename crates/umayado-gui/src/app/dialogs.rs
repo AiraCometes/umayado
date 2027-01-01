@@ -205,7 +205,7 @@ fn dialog_chip(
 fn label_move_target(name: &str, t: &SemanticTokens) -> El {
     el().key("label-move-target")
         .role("button")
-        .label("移すラベル")
+        .label("移動先のラベル")
         .focusable(true)
         .focus_on_press()
         .cursor(Cursor::Pointer)
@@ -279,7 +279,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .find(|stored| &stored.id == id)
                 .map(|stored| stored.session.name.clone())
                 .unwrap_or_default();
-            let cancel = dialog_button("delete-cancel", "やめる", false, &t, resolved)
+            let cancel = dialog_button("delete-cancel", "キャンセル", false, &t, resolved)
                 .autofocus()
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
             let delete_id = id.clone();
@@ -314,7 +314,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                                 .wrap(),
                         )
                         .child(
-                            text("録音と TXT は残ります。文字起こしはこのアプリから消えます。")
+                            text("元の音声ファイルと出力済み TXT は残ります。このアプリ上のセッションデータのみ削除されます。")
                                 .font(TextStyle::new(13.0, 400.0).lh(18.0))
                                 .color(color(t.ink_primary))
                                 .wrap(),
@@ -461,13 +461,12 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         },
                     );
                     let move_cancel =
-                        dialog_button("label-move-cancel", "やめる", false, &t, resolved).on_press(
-                            |state: &mut UiState, tx: &mut Tx| {
+                        dialog_button("label-move-cancel", "キャンセル", false, &t, resolved)
+                            .on_press(|state: &mut UiState, tx: &mut Tx| {
                                 state.label_delete_cancelled(tx);
-                            },
-                        );
+                            });
                     let move_confirm =
-                        dialog_button("label-move-confirm", "移して削除", true, &t, resolved)
+                        dialog_button("label-move-confirm", "移動して削除", true, &t, resolved)
                             .on_press(|state: &mut UiState, tx: &mut Tx| {
                                 state.label_delete_confirmed(tx);
                             });
@@ -478,7 +477,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                             .pb(6.0)
                             .gap(6.0)
                             .child(
-                                text(format!("この {count} 件を移すラベル"))
+                                text(format!("この {count} 件の移動先ラベル"))
                                     .font(TextStyle::new(12.0, 400.0).lh(16.0))
                                     .color(color(t.ink_secondary)),
                             )
@@ -497,7 +496,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         let mut choices = col()
                             .key("label-move-menu")
                             .role("menu")
-                            .label("移すラベル")
+                            .label("移動先のラベル")
                             .focus_group()
                             .focus_group_wrap(true)
                             .w(180.0)
@@ -694,7 +693,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             }
             if speakers.is_empty() {
                 rows = rows.child(
-                    text("名前を変えられる話者はまだありません。")
+                    text("編集できる話者はまだありません。")
                         .font(TextStyle::new(12.0, 400.0).lh(18.0))
                         .color(color(t.ink_secondary))
                         .wrap(),
@@ -759,7 +758,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     &t,
                 ));
             }
-            let cancel = dialog_button("new-speaker-cancel", "やめる", false, &t, resolved)
+            let cancel = dialog_button("new-speaker-cancel", "キャンセル", false, &t, resolved)
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
             let confirm = dialog_button("new-speaker-confirm", "追加して設定", false, &t, resolved)
                 .on_press(move |state: &mut UiState, tx: &mut Tx| {
@@ -973,7 +972,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .key("insert-body-input")
                 .single_line()
                 .label("本文")
-                .placeholder("聞こえた発言", color(t.ink_muted))
+                .placeholder("発言内容を入力", color(t.ink_muted))
                 .color(color(t.ink_primary))
                 .w_full()
                 .h(30.0)
@@ -997,7 +996,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             let time_input = text_input(&draft.time_edit, TextStyle::new(13.0, 500.0).mono())
                 .key("insert-time-input")
                 .single_line()
-                .label("時間")
+                .label("時刻")
                 .color(color(t.ink_primary))
                 .w(96.0)
                 .h(30.0)
@@ -1027,8 +1026,8 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             let playback_disabled = s.current_playback_pos().is_none();
             let use_playback = dialog_small_button(
                 "insert-time-use-playback",
-                "今の再生位置",
-                "今の再生位置",
+                "現在の再生位置",
+                "現在の再生位置",
                 playback_disabled,
                 false,
                 &t,
@@ -1080,7 +1079,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .items_center()
                         .child(preview)
                         .child(
-                            text("反応の遅れを見込んでおおよその時間を付けています。後からでも合わせ直せます。")
+                            text("再生位置より少し前の時刻を自動で設定しています。後から変更できます。")
                                 .font(TextStyle::new(12.0, 400.0).lh(17.0))
                                 .color(color(t.ink_secondary))
                                 .wrap()
@@ -1095,7 +1094,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     &t,
                 ));
             }
-            let cancel = dialog_button("insert-row-cancel", "やめる", false, &t, resolved)
+            let cancel = dialog_button("insert-row-cancel", "キャンセル", false, &t, resolved)
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
             let confirm = dialog_button("insert-row-confirm", "挿入する", false, &t, resolved)
                 .on_press(|state: &mut UiState, tx: &mut Tx| {
@@ -1162,7 +1161,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             let time_input = text_input(&draft.time_edit, TextStyle::new(13.0, 500.0).mono())
                 .key("adjust-time-input")
                 .single_line()
-                .label("時間")
+                .label("時刻")
                 .color(color(t.ink_primary))
                 .w(96.0)
                 .h(30.0)
@@ -1193,8 +1192,8 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
             let playback_disabled = s.current_playback_pos().is_none();
             let use_playback = dialog_small_button(
                 "adjust-time-use-playback",
-                "今の再生位置",
-                "今の再生位置",
+                "現在の再生位置",
+                "現在の再生位置",
                 playback_disabled,
                 false,
                 &t,
@@ -1250,7 +1249,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .items_center()
                         .child(preview)
                         .child(
-                            text("時間を変えても、行の並び順は変わりません。")
+                            text("時刻を変更しても、行の並び順は変わりません。")
                                 .font(TextStyle::new(12.0, 400.0).lh(17.0))
                                 .color(color(t.ink_secondary))
                                 .wrap()
@@ -1265,7 +1264,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     &t,
                 ));
             }
-            let cancel = dialog_button("adjust-time-cancel", "やめる", false, &t, resolved)
+            let cancel = dialog_button("adjust-time-cancel", "キャンセル", false, &t, resolved)
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
             let confirm = dialog_button("adjust-time-confirm", "保存する", false, &t, resolved)
                 .on_press(|state: &mut UiState, tx: &mut Tx| {
@@ -1280,7 +1279,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .radius(4.0)
                 .child(
                     row().w_full().px(20.0).pt(15.0).pb(10.0).child(
-                        text("時間を調整")
+                        text("時刻を調整")
                             .font(TextStyle::new(15.0, 600.0).lh(22.0))
                             .color(color(t.ink_primary)),
                     ),
@@ -1298,7 +1297,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .child(cancel)
                         .child(confirm),
                 );
-            outer.role("dialog").label("時間を調整").child(card)
+            outer.role("dialog").label("時刻を調整").child(card)
         }
         DialogKind::RenameSession { id } => {
             let id = id.clone();
@@ -1326,7 +1325,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                     &t,
                 ));
             }
-            let cancel = dialog_button("rename-session-cancel", "やめる", false, &t, resolved)
+            let cancel = dialog_button("rename-session-cancel", "キャンセル", false, &t, resolved)
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
             let confirm_id = id.clone();
             let confirm = dialog_button("rename-session-confirm", "変更する", false, &t, resolved)
@@ -1368,7 +1367,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         DialogKind::ExportConflict { id, path } => {
             let id = id.clone();
             let path = path.clone();
-            let cancel = dialog_button("export-conflict-cancel", "やめる", false, &t, resolved)
+            let cancel = dialog_button("export-conflict-cancel", "キャンセル", false, &t, resolved)
                 .autofocus()
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
             let save_id = id.clone();
@@ -1414,7 +1413,7 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                         .px(20.0)
                         .gap(8.0)
                         .child(
-                            text("この TXT はアプリの外で変更されています。そのまま上書きすると、外で直した内容が消えます。")
+                            text("この TXT ファイルは外部で変更されています。上書きすると外部での変更内容が失われます。")
                                 .font(TextStyle::new(13.0, 400.0).lh(18.0))
                                 .color(color(t.ink_primary))
                                 .wrap(),

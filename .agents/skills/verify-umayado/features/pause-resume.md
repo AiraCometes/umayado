@@ -35,6 +35,6 @@ Preconditions:
 - `primary-action` is 一時停止 while running and 再開 while paused. Wait for the label before pressing again.
 - Session ids are the 32-character folder names under `work\library\records`; read each `record` to see which recording it belongs to.
 - `一時停止中…` with an ellipsis means the pause is still in progress. `一時停止` in `#strip-state` and `再開` on `#primary-action` are the settled state.
-- As soon as `#cancel-button` is pressed once, `#primary-action` and `#strip-state` read `中止しています…` and `#cancel-button` immediately changes to `強制終了`; pressing `#cancel-button` a second time kills the worker immediately (and the host kills it automatically after 5 seconds if it has not exited). `#work-stop-<id>` keeps the label `中止` while cancelling, and pressing it again also triggers force-kill.
+- As soon as `#cancel-button` is pressed once, `#primary-action` and `#strip-state` read `中止中…` and `#cancel-button` immediately changes to `強制終了`; pressing `#cancel-button` a second time kills the worker immediately (and the host kills it automatically after 5 seconds if it has not exited). `#work-stop-<id>` keeps the label `中止` while cancelling, and pressing it again also triggers force-kill.
 - Do not wait on `#new-recording` after cancel: `#new-recording` is always present in the sidebar. Wait on `#no-session-open` when other sessions exist, or `#workbench-screen` when the library becomes empty.
 - `launch` sets `UMAYADO_RECORDS` to `work\library`; never point a run at the user's real library.

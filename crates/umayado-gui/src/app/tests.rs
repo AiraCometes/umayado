@@ -2895,7 +2895,7 @@ fn p_and_the_toolbar_button_play_and_pause() {
     assert!(runtime.state.listening.is_playing());
     assert_eq!(
         element(&runtime, "play-button").unwrap().label.as_deref(),
-        Some("⏸ 止める")
+        Some("⏸ 停止")
     );
     let commands = take_commands(&fake);
     assert_eq!(commands.first(), Some(&AudioCommand::Open));
@@ -3326,7 +3326,7 @@ fn unplayable_recordings_show_a_japanese_reason_beside_the_button() {
             .unwrap()
             .text
             .as_deref(),
-        Some("録音が見つかりません（移動か削除）")
+        Some("音声ファイルが見つかりません（移動または削除された可能性があります）")
     );
     runtime.update(|state, _| {
         state.transient_error = Some("消えるエラー".to_owned());
@@ -3383,7 +3383,7 @@ fn unplayable_recordings_show_a_japanese_reason_beside_the_button() {
             .unwrap()
             .text
             .as_deref(),
-        Some("録音を再生できませんでした")
+        Some("音声を再生できませんでした")
     );
     assert!(!runtime.state.listening.is_playing());
     take_commands(&fake);
@@ -3465,11 +3465,11 @@ fn playback_button_has_its_own_names_and_fits_at_640_while_transcribing() {
     let play = element(&runtime, "play-button").expect("play button");
     let primary = element(&runtime, "primary-action").expect("primary action");
     assert_eq!(play.rect[2], sidebar::PLAY_BUTTON_WIDTH_SMALL);
-    assert_eq!(play.label.as_deref(), Some("⏸ 止める"));
+    assert_eq!(play.label.as_deref(), Some("⏸ 停止"));
     assert_eq!(primary.label.as_deref(), Some("一時停止"));
     assert_ne!(play.label, primary.label);
     let label = element(&runtime, "play-button-label").expect("play label");
-    assert_eq!(label.text.as_deref(), Some("⏸ 止める"));
+    assert_eq!(label.text.as_deref(), Some("⏸ 停止"));
     assert!(!label.text_cut, "playback button label was cut off");
     assert!(
         label.rect[0] >= play.rect[0]

@@ -48,7 +48,7 @@ pub(crate) fn grip_el(s: &UiState, resolved: &ResolvedTheme, window_width: f32) 
     };
     el().key("sidebar-grip")
         .role("separator")
-        .label("一覧の幅")
+        .label("サイドバーの幅")
         .orientation(Orientation::Vertical)
         .range_value(
             if s.folded { 0.0 } else { f64::from(current) },
@@ -181,7 +181,7 @@ fn chevron(open: bool, t: &SemanticTokens) -> El {
 
 fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let t = resolved.tokens;
-    let fold = icon_button("fold-sidebar", "一覧をたたむ", fold_icon(&t), &t)
+    let fold = icon_button("fold-sidebar", "サイドバーを閉じる", fold_icon(&t), &t)
         .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx));
     let search_box = row()
         .key("search-box")
@@ -216,7 +216,7 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         text_input(&s.search_edit, TextStyle::new(13.0, 400.0))
             .key("search-input")
             .single_line()
-            .label("名前で探す")
+            .label("名前で検索")
             .placeholder("検索", color(t.ink_secondary))
             .color(color(t.ink_primary))
             .grow(1.0)
@@ -236,7 +236,7 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     let search_box = search_box.child(
         el().key("search-clear")
             .role("button")
-            .label("検索を消す")
+            .label("検索をクリア")
             .focusable(true)
             .hidden(s.search_edit.text.is_empty())
             .cursor(Cursor::Pointer)
@@ -272,7 +272,7 @@ fn top_bar_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .help("絞り込み（F）")
         .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_session_filter_menu(tx))
         .child(filter_icon(filter_on, &t));
-    let new_button = icon_button("new-recording", "新しい録音", plus_icon(&t), &t).on_press(
+    let new_button = icon_button("new-recording", "新しい文字起こし", plus_icon(&t), &t).on_press(
         |state: &mut UiState, tx: &mut Tx| {
             state.new_recording(tx);
         },
@@ -433,7 +433,7 @@ fn row_label(row: &Row) -> String {
         parts.push(length.clone());
     }
     if row.recording_missing {
-        parts.push("録音なし".to_owned());
+        parts.push("音声なし".to_owned());
     }
     if row.txt_stale {
         parts.push("TXT未更新".to_owned());
@@ -740,7 +740,7 @@ fn list_row_el(
     }
     if item.recording_missing {
         second = second.child(
-            text("録音なし")
+            text("音声なし")
                 .key("recording-missing")
                 .font(TextStyle::new(12.0, 400.0).lh(18.0))
                 .color(color(t.warning))
@@ -1221,7 +1221,7 @@ fn main_list_el(s: &UiState, resolved: &ResolvedTheme, narrow: bool) -> El {
     drop(view);
     if count == 0 && !archive_in_main {
         let message = match empty {
-            EmptyList::NoMatches => "当てはまるセッションはありません",
+            EmptyList::NoMatches => "一致するセッションはありません",
             EmptyList::NoSessions | EmptyList::None => "セッションはありません",
         };
         let mut empty_el = col()
@@ -1674,7 +1674,7 @@ pub(crate) fn sidebar_el(s: &UiState, resolved: &ResolvedTheme, window_width: f3
     let mut sidebar = col()
         .key("sidebar")
         .role("region")
-        .label("セッションの一覧")
+        .label("セッション一覧")
         .w(width)
         .h_full()
         .min_h(0.0)
@@ -1804,7 +1804,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         .fill(color(t.bg_base));
     if s.folded {
         bar = bar.child(
-            icon_button("fold-sidebar", "一覧を出す", fold_icon(&t), &t)
+            icon_button("fold-sidebar", "サイドバーを開く", fold_icon(&t), &t)
                 .on_press(|state: &mut UiState, tx: &mut Tx| state.toggle_fold(tx)),
         );
     }
@@ -1916,7 +1916,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         && s.view_job().is_none()
         && let Some(line) = s.work_line()
     {
-        let label = format!("{line} 一覧で見る");
+        let label = format!("{line}（サイドバーで表示）");
         let mut button = el()
             .key("work-show")
             .role("button")
@@ -1951,7 +1951,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         bar = bar.child(button);
     }
     if !small && open_id.is_some() {
-        let add = header_edit_button("insert-row", "行を足す", true, false, small, &t, resolved);
+        let add = header_edit_button("insert-row", "行を挿入", true, false, small, &t, resolved);
         bar = bar.child(add.on_press(|state: &mut UiState, tx: &mut Tx| {
             state.open_insert_row_from_header(tx);
         }));
@@ -2015,11 +2015,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
     if controls {
         if !waiting || !s.transcript().rows().is_empty() {
             let playing = s.listening.is_playing();
-            let play_label = if playing {
-                "⏸ 止める"
-            } else {
-                "▶ 再生"
-            };
+            let play_label = if playing { "⏸ 停止" } else { "▶ 再生" };
             let play_width = if small {
                 PLAY_BUTTON_WIDTH_SMALL
             } else {
@@ -2086,7 +2082,7 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
             match job.phase {
                 Phase::Running => Some(("一時停止".to_owned(), Some("pause"))),
                 Phase::Pausing => Some(("一時停止中…".to_owned(), None)),
-                Phase::Cancelling { .. } => Some(("中止しています…".to_owned(), None)),
+                Phase::Cancelling { .. } => Some(("中止中…".to_owned(), None)),
             }
         } else if waiting {
             Some(("キューから外す".to_owned(), Some("take_out")))
@@ -2191,8 +2187,8 @@ pub(crate) fn header_el(s: &UiState, resolved: &ResolvedTheme, main_width: f32) 
         if s.recording_missing {
             let relink = header_button(
                 "relink-recording",
-                "録音を選び直す",
-                "録音を選び直す",
+                "音声ファイルを選び直す",
+                "音声ファイルを選び直す",
                 text_style(CONTROL_FONT),
                 &t,
             )
@@ -2286,7 +2282,7 @@ pub(crate) fn strip_row_el(
                 t.accent_primary,
             ),
             Phase::Pausing => ("一時停止中…", t.warning),
-            Phase::Cancelling { .. } => ("中止しています…", t.warning),
+            Phase::Cancelling { .. } => ("中止中…", t.warning),
         }
     } else if let Some(place) = waiting_place {
         (&format!("キュー {place}")[..], t.ink_secondary)
@@ -2401,7 +2397,7 @@ pub(crate) fn strip_row_el(
         let missing = s.missing_for(id, &session.recording);
         if missing {
             strip = strip.child(
-                text("録音なし")
+                text("音声なし")
                     .font(TextStyle::new(12.0, 400.0))
                     .color(color(t.warning)),
             );
