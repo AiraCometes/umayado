@@ -71,6 +71,7 @@ mod menus;
 mod review;
 mod sidebar;
 mod undo;
+mod update;
 mod vocabulary;
 #[cfg(test)]
 mod vocabulary_tests;
@@ -171,6 +172,7 @@ pub(crate) enum SettingsSection {
     Appearance,
     Controls,
     Models,
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -570,6 +572,7 @@ pub(crate) struct UiState {
     models_scan: Result<ModelOptions, String>,
     unusable_models: Vec<(String, String)>,
     downloads: Arc<Mutex<downloads::DownloadRegistry>>,
+    update: Arc<Mutex<update::UpdateRegistry>>,
     demo_models: bool,
     output_name_edit: TextEdit,
     output_name_synced: String,
@@ -805,6 +808,7 @@ impl UiState {
             });
         });
         let sessions = SessionStore::open(sessions_origin);
+        let run_startup_update = settings_path.is_some() && settings.check_updates_on_startup;
         let (vocabulary_edits, vocabulary_rows) =
             vocabulary::initial_vocabulary_rows(sessions.vocabulary());
         let vocabulary_next_row_id = vocabulary_rows.len() as u64;
@@ -859,6 +863,7 @@ impl UiState {
             models_scan,
             unusable_models,
             downloads: Arc::new(Mutex::new(downloads::DownloadRegistry::default())),
+            update: Arc::new(Mutex::new(update::UpdateRegistry::default())),
             demo_models: false,
             output_name_edit: TextEdit::new(""),
             output_name_synced: String::new(),
@@ -932,6 +937,9 @@ impl UiState {
             state.prepare_demo_inputs();
         }
         state.request_presence_all();
+        if run_startup_update {
+            state.start_update_check(false);
+        }
         state
     }
 
@@ -5712,7 +5720,7 @@ fn workbench_header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
         .on_press(|state: &mut UiState, _tx: &mut Tx| state.leave_setup());
         header = header.child(back).child(vertical_separator(&t));
     }
-    header
+    header = header
         .child(
             text("umayado")
                 .font(TextStyle::new(14.0, 600.0))
@@ -5723,9 +5731,11 @@ fn workbench_header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .font(text_style(SMALL_FONT))
                 .color(color(t.ink_secondary)),
         )
-        .child(spacer())
-        .child(licenses)
-        .child(settings)
+        .child(spacer());
+    if let Some(badge) = update::update_badge_el(s, resolved) {
+        header = header.child(badge);
+    }
+    header.child(licenses).child(settings)
 }
 
 fn workbench_body_el(s: &UiState, resolved: &ResolvedTheme) -> El {
@@ -6475,6 +6485,18 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
             }),
         )
         .child(
+            nav_option(
+                "settings-nav-update",
+                "更新",
+                section == SettingsSection::Update,
+                &t,
+                resolved,
+            )
+            .on_press(|state: &mut UiState| {
+                state.set_screen(ActiveScreen::Settings(SettingsSection::Update));
+            }),
+        )
+        .child(
             col().w_full().pt(14.0).child(
                 secondary_button(
                     "settings-licenses-trigger",
@@ -6498,6 +6520,7 @@ fn settings_content_el(s: &UiState, resolved: &ResolvedTheme, section: SettingsS
         SettingsSection::Appearance => appearance_settings_el(s, resolved),
         SettingsSection::Controls => controls_settings_el(s, resolved),
         SettingsSection::Models => models_settings_el(s, resolved),
+        SettingsSection::Update => update::update_settings_el(s, resolved),
     };
     col()
         .key("settings-content")

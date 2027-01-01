@@ -1,0 +1,22 @@
+# Umayado release signing public keys.
+#
+# Fail-closed: when this file contains no active `ssh-ed25519` line, signature
+# verification stops with `NoTrustedKeys` instead of accepting a release.
+#
+# Offline key ceremony (no CI secrets):
+#   1. Generate the SSH signing key for SHA256SUMS.sshsig:
+#        ssh-keygen -t ed25519 -C "umayado-release" -f umayado-release
+#   2. Generate the raw Ed25519 key for SHA256SUMS.sig and keep it offline:
+#        openssl genpkey -algorithm ED25519 -out umayado-release.pem
+#   3. Add the matching active public key line below; keep private keys off CI.
+#   4. Before publishing a draft release, sign SHA256SUMS on the owner's machine:
+#        openssl pkeyutl -sign -inkey umayado-release.pem -rawin -in SHA256SUMS -out SHA256SUMS.sig
+#        ssh-keygen -Y sign -f umayado-release -n umayado-release SHA256SUMS
+#        (ssh-keygen writes SHA256SUMS.sig; rename it to SHA256SUMS.sshsig)
+#   5. Upload SHA256SUMS.sig and SHA256SUMS.sshsig to the draft release.
+#
+# Rotation: add the new active public key line, keep the old line while older
+# releases remain trusted, and update scripts/install.ps1 to the same list.
+#
+# Active keys (one OpenSSH public key per line):
+# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... umayado-release

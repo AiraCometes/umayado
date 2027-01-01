@@ -19,6 +19,7 @@ allow = [
   "MPL-2.0",
   "BSD-3-Clause",
   "OFL-1.1",
+  "NCSA",
 ]
 confidence-threshold = 0.8
 
@@ -48,8 +49,8 @@ reason = "umayado-engine is only depended on by the umayado composition root"
 
 [[bans.deny]]
 crate = "umayado-net"
-wrappers = ["umayado-gui"]
-reason = "umayado-net is the only network boundary and is only depended on by the umayado-gui composition root"
+wrappers = ["umayado-gui", "umayado-fuzz"]
+reason = "umayado-net is the only network boundary and is only depended on by the umayado-gui composition root and the non-shipped umayado-fuzz harness"
 
 [sources]
 unknown-registry = "deny"
