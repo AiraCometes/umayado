@@ -76,7 +76,7 @@ fn main() -> ExitCode {
 
 fn worker_pipes(commands: std::fs::File, events: std::fs::File) -> ExitCode {
     let dll = match program_folder() {
-        Ok(folder) => folder.join("speech.dll"),
+        Ok(folder) => resolve_speech_dll(&folder),
         Err(refusal) => return fail(&refusal),
     };
     match umayado::worker::serve(commands, events, &dll) {
@@ -317,7 +317,7 @@ fn run(job: Job) -> ExitCode {
         &job.input,
         models,
         &job.output,
-        &program.join("speech.dll"),
+        &resolve_speech_dll(&program),
         &mut |at, duration| progress.update(at.seconds(), duration.map(SamplePos::seconds)),
     );
     progress.finish();
@@ -411,6 +411,21 @@ fn configured_folder(given: Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
+fn resolve_speech_dll(program_folder: &Path) -> PathBuf {
+    let bundled = program_folder
+        .join("runtimes")
+        .join("speech-cpp")
+        .join("speech.dll");
+    if bundled.is_file() {
+        return bundled;
+    }
+    let adjacent = program_folder.join("speech.dll");
+    if adjacent.is_file() {
+        return adjacent;
+    }
+    bundled
+}
+
 fn program_folder() -> Result<PathBuf, Refusal> {
     let exe = std::env::current_exe().map_err(|error| Refusal::Engine {
         detail: format!("実行ファイルの場所を調べられません: {error}"),
@@ -435,6 +450,42 @@ fn clock(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_dll_prefers_the_bundled_runtime_when_both_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundled = dir.path().join("runtimes").join("speech-cpp");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::write(bundled.join("speech.dll"), b"bundled").unwrap();
+        std::fs::write(dir.path().join("speech.dll"), b"adjacent").unwrap();
+        assert_eq!(
+            resolve_speech_dll(dir.path()),
+            dir.path()
+                .join("runtimes")
+                .join("speech-cpp")
+                .join("speech.dll")
+        );
+    }
+
+    #[test]
+    fn speech_dll_falls_back_to_the_adjacent_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let adjacent = dir.path().join("speech.dll");
+        std::fs::write(&adjacent, b"adjacent").unwrap();
+        assert_eq!(resolve_speech_dll(dir.path()), adjacent);
+    }
+
+    #[test]
+    fn speech_dll_prefers_the_bundled_path_when_neither_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_speech_dll(dir.path()),
+            dir.path()
+                .join("runtimes")
+                .join("speech-cpp")
+                .join("speech.dll")
+        );
+    }
 
     #[test]
     fn load_vocabulary_strips_bom_only_at_file_start() {

@@ -654,7 +654,14 @@ pub(crate) fn env_models_folder() -> Option<PathBuf> {
 }
 
 fn default_models_folder() -> PathBuf {
-    PathBuf::from("models")
+    default_models_folder_from(std::env::var_os("LOCALAPPDATA").as_deref())
+}
+
+fn default_models_folder_from(local_app_data: Option<&std::ffi::OsStr>) -> PathBuf {
+    match local_app_data.filter(|base| !base.is_empty()) {
+        Some(base) => PathBuf::from(base).join("umayado").join("models"),
+        None => PathBuf::from("models"),
+    }
 }
 
 fn resolve_models_folder(

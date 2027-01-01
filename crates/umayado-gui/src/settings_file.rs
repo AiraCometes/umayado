@@ -45,6 +45,8 @@ pub(crate) fn save(path: &Path, settings: &Settings) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use umayado_ui_model::layout::{FontConfig, ViewPreset};
     use umayado_ui_model::settings::{JkDirection, JobSettings, Limit, Settings, ViewSettings};
     use umayado_ui_model::theme::{PaletteId, ThemeMode, ThemeSelection};
@@ -105,6 +107,11 @@ mod tests {
                 Some("alt+left"),
                 Some("alt+right"),
             ]),
+            check_updates_on_startup: false,
+            extra: BTreeMap::from([
+                ("future_key".to_owned(), "kept".to_owned()),
+                ("with".to_owned(), "equals=inside".to_owned()),
+            ]),
         }
     }
 
@@ -159,6 +166,30 @@ mod tests {
         let second = sample("second");
         save(&path, &second).unwrap();
         assert_eq!(load(&path), Ok(second));
+    }
+
+    #[test]
+    fn unknown_keys_and_update_preference_survive_save_and_load() {
+        let dir = TempDir::new();
+        let path = dir.join("settings.txt");
+        let mut settings = sample("demo/model@v1:Q8_0");
+        settings.check_updates_on_startup = false;
+        save(&path, &settings).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("check_updates_on_startup=false\n"), "{text}");
+        assert!(text.contains("future_key=kept\n"), "{text}");
+        assert!(text.contains("with=equals=inside\n"), "{text}");
+        let loaded = load(&path).unwrap();
+        assert!(!loaded.check_updates_on_startup);
+        assert_eq!(
+            loaded.extra.get("future_key").map(String::as_str),
+            Some("kept")
+        );
+        assert_eq!(
+            loaded.extra.get("with").map(String::as_str),
+            Some("equals=inside")
+        );
+        assert_eq!(loaded, settings);
     }
 
     #[test]
