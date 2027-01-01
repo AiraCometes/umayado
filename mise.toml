@@ -19,7 +19,7 @@ mr-boxington = { version = "2.6.0", lazy = true }
 "github:rust-fuzz/cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = [
   "cargo-fuzz",
 ] }
-"cargo:kani-verifier" = { version = "0.68.0", lazy = true, lazy_bins = [
+"cargo:kani-verifier" = { version = "0.69.0", lazy = true, lazy_bins = [
   "cargo-kani",
   "kani",
 ] }
