@@ -3395,11 +3395,11 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .child(menus::popup_scrim_el())
             .child(menus::popup_panel_el(s, &resolved));
     }
-    if s.dialog.is_some() {
-        root = root.child(dialogs::dialog_el(s, &resolved));
-    }
     if let ActiveScreen::Settings(section) = s.screen {
         root = root.child(settings_screen_el(s, &resolved, section));
+    }
+    if s.dialog.is_some() {
+        root = root.child(dialogs::dialog_el(s, &resolved));
     }
 
     root.on_drop_files(|state: &mut UiState, files: &[PathBuf], tx: &mut Tx| {
@@ -5670,6 +5670,18 @@ fn workbench_header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     .on_press(|state: &mut UiState| {
         state.set_screen(ActiveScreen::Settings(SettingsSection::Appearance));
     });
+    let licenses = flat_button(
+        "licenses-trigger",
+        "出典とライセンス",
+        t.bg_chrome,
+        t.ink_primary,
+        &t,
+        resolved,
+        text_style(CONTROL_FONT),
+    )
+    .on_press(|state: &mut UiState, tx: &mut Tx| {
+        state.open_license_dialog(Some("licenses-trigger".to_owned()), tx);
+    });
     let mut header = row()
         .key("workbench-header")
         .w_full()
@@ -5704,6 +5716,7 @@ fn workbench_header_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .color(color(t.ink_secondary)),
         )
         .child(spacer())
+        .child(licenses)
         .child(settings)
 }
 
@@ -6433,6 +6446,20 @@ fn settings_sidebar_el(resolved: &ResolvedTheme, section: SettingsSection) -> El
             .on_press(|state: &mut UiState| {
                 state.set_screen(ActiveScreen::Settings(SettingsSection::Models));
             }),
+        )
+        .child(
+            col().w_full().pt(14.0).child(
+                secondary_button(
+                    "settings-licenses-trigger",
+                    "出典とライセンス",
+                    &t,
+                    resolved,
+                    text_style(CONTROL_FONT),
+                )
+                .on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.open_license_dialog(Some("settings-licenses-trigger".to_owned()), tx);
+                }),
+            ),
         )
 }
 

@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 use umayado_core::Task;
 
-use crate::gguf::Header;
+use crate::gguf::{Header, Sidecar};
 
 /// The SHA-256 of a whole model file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,9 +100,35 @@ impl From<&PathBuf> for ModelSource {
     }
 }
 
+/// Where a model came from and the terms it is distributed under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelAttribution {
+    pub license: Option<String>,
+    pub source_url: Option<String>,
+    pub repo_url: Option<String>,
+    pub runtime: String,
+    pub format: String,
+}
+
+impl ModelAttribution {
+    fn from_parts(header: &Header, sidecar: Option<Sidecar>) -> Self {
+        let sidecar = sidecar.unwrap_or_default();
+        Self {
+            license: sidecar.license.or_else(|| header.license.clone()),
+            source_url: sidecar.source_url.or_else(|| header.source_url.clone()),
+            repo_url: header.repo_url.clone(),
+            runtime: sidecar
+                .runtime
+                .unwrap_or_else(|| String::from("speech-cpp")),
+            format: sidecar.format.unwrap_or_else(|| String::from("gguf")),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     header: Header,
+    attribution: ModelAttribution,
     name: String,
     path: PathBuf,
 }
@@ -116,11 +142,20 @@ impl Entry {
                 "モデルの名前（general.name）がありません",
             )
         })?;
-        Ok(Self {
+        let mut entry = Self {
+            attribution: ModelAttribution::from_parts(&header, None),
             header,
             name,
             path: path.to_path_buf(),
-        })
+        };
+        entry.attribution = ModelAttribution::from_parts(&entry.header, gguf::read_sidecar(path));
+        Ok(entry)
+    }
+
+    /// The license, source and runtime recorded for this model.
+    #[must_use]
+    pub fn attribution(&self) -> &ModelAttribution {
+        &self.attribution
     }
 
     /// `organization/name@version:weights`, without the parts the file does not
@@ -754,6 +789,303 @@ mod promises {
                 assert!(candidates.iter().all(Option::is_some));
                 assert!(candidates.iter().any(|other| *other != candidates[0]));
             }
+        }
+    }
+}
+
+/// A small JSON reader for model sidecars and bundled attribution data.
+pub mod json {
+    const MAX_DEPTH: usize = 32;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Value {
+        Null,
+        Bool(bool),
+        Number(f64),
+        String(String),
+        Array(Vec<Self>),
+        Object(Vec<(String, Self)>),
+    }
+
+    impl Value {
+        #[must_use]
+        pub fn get(&self, key: &str) -> Option<&Self> {
+            match self {
+                Self::Object(entries) => entries
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::String(text) => Some(text),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_f64(&self) -> Option<f64> {
+            match self {
+                Self::Number(value) => Some(*value),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Self::Bool(value) => Some(*value),
+                _ => None,
+            }
+        }
+
+        #[must_use]
+        pub fn as_array(&self) -> Option<&[Self]> {
+            match self {
+                Self::Array(items) => Some(items),
+                _ => None,
+            }
+        }
+    }
+
+    /// Parses one complete JSON value, or returns `None` when the text is not JSON.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Value> {
+        let mut parser = Parser {
+            bytes: text.as_bytes(),
+            at: 0,
+        };
+        let value = parser.value(0)?;
+        parser.whitespace();
+        (parser.at == parser.bytes.len()).then_some(value)
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+
+    impl Parser<'_> {
+        fn value(&mut self, depth: usize) -> Option<Value> {
+            if depth > MAX_DEPTH {
+                return None;
+            }
+            self.whitespace();
+            match *self.bytes.get(self.at)? {
+                b'n' => {
+                    self.literal("null")?;
+                    Some(Value::Null)
+                }
+                b't' => {
+                    self.literal("true")?;
+                    Some(Value::Bool(true))
+                }
+                b'f' => {
+                    self.literal("false")?;
+                    Some(Value::Bool(false))
+                }
+                b'"' => Some(Value::String(self.string()?)),
+                b'[' => self.array(depth),
+                b'{' => self.object(depth),
+                b'-' | b'0'..=b'9' => self.number(),
+                _ => None,
+            }
+        }
+
+        fn array(&mut self, depth: usize) -> Option<Value> {
+            self.at += 1;
+            self.whitespace();
+            let mut items = Vec::new();
+            if self.bytes.get(self.at) == Some(&b']') {
+                self.at += 1;
+                return Some(Value::Array(items));
+            }
+            loop {
+                items.push(self.value(depth + 1)?);
+                self.whitespace();
+                match self.bytes.get(self.at)? {
+                    b',' => {
+                        self.at += 1;
+                    }
+                    b']' => {
+                        self.at += 1;
+                        return Some(Value::Array(items));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        fn object(&mut self, depth: usize) -> Option<Value> {
+            self.at += 1;
+            self.whitespace();
+            let mut entries = Vec::new();
+            if self.bytes.get(self.at) == Some(&b'}') {
+                self.at += 1;
+                return Some(Value::Object(entries));
+            }
+            loop {
+                self.whitespace();
+                if self.bytes.get(self.at) != Some(&b'"') {
+                    return None;
+                }
+                let key = self.string()?;
+                self.whitespace();
+                if self.bytes.get(self.at) != Some(&b':') {
+                    return None;
+                }
+                self.at += 1;
+                let value = self.value(depth + 1)?;
+                entries.push((key, value));
+                self.whitespace();
+                match self.bytes.get(self.at)? {
+                    b',' => {
+                        self.at += 1;
+                    }
+                    b'}' => {
+                        self.at += 1;
+                        return Some(Value::Object(entries));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        fn string(&mut self) -> Option<String> {
+            self.at += 1;
+            let mut out = String::new();
+            let mut chunk = self.at;
+            loop {
+                let byte = *self.bytes.get(self.at)?;
+                match byte {
+                    b'"' => {
+                        out.push_str(std::str::from_utf8(&self.bytes[chunk..self.at]).ok()?);
+                        self.at += 1;
+                        return Some(out);
+                    }
+                    b'\\' => {
+                        out.push_str(std::str::from_utf8(&self.bytes[chunk..self.at]).ok()?);
+                        self.at += 1;
+                        let escaped = *self.bytes.get(self.at)?;
+                        self.at += 1;
+                        match escaped {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => out.push(self.unicode_escape()?),
+                            _ => return None,
+                        }
+                        chunk = self.at;
+                    }
+                    0..=0x1F => return None,
+                    _ => self.at += 1,
+                }
+            }
+        }
+
+        fn unicode_escape(&mut self) -> Option<char> {
+            let first = self.hex4()?;
+            let code = if (0xD800..=0xDBFF).contains(&first) {
+                if self.bytes.get(self.at) != Some(&b'\\')
+                    || self.bytes.get(self.at + 1) != Some(&b'u')
+                {
+                    return None;
+                }
+                self.at += 2;
+                let second = self.hex4()?;
+                if !(0xDC00..=0xDFFF).contains(&second) {
+                    return None;
+                }
+                0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+            } else if (0xDC00..=0xDFFF).contains(&first) {
+                return None;
+            } else {
+                first
+            };
+            char::from_u32(code)
+        }
+
+        fn hex4(&mut self) -> Option<u32> {
+            let bytes = self.bytes.get(self.at..self.at + 4)?;
+            let mut value = 0_u32;
+            for byte in bytes {
+                value = (value << 4) | hex_digit(*byte)?;
+            }
+            self.at += 4;
+            Some(value)
+        }
+
+        fn number(&mut self) -> Option<Value> {
+            let start = self.at;
+            if self.bytes.get(self.at) == Some(&b'-') {
+                self.at += 1;
+            }
+            match self.bytes.get(self.at)? {
+                b'0' => self.at += 1,
+                b'1'..=b'9' => {
+                    self.at += 1;
+                    while matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+                        self.at += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if self.bytes.get(self.at) == Some(&b'.') {
+                self.at += 1;
+                if !matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+                    return None;
+                }
+                while matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+                    self.at += 1;
+                }
+            }
+            if matches!(self.bytes.get(self.at), Some(b'e' | b'E')) {
+                self.at += 1;
+                if matches!(self.bytes.get(self.at), Some(b'+' | b'-')) {
+                    self.at += 1;
+                }
+                if !matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+                    return None;
+                }
+                while matches!(self.bytes.get(self.at), Some(b'0'..=b'9')) {
+                    self.at += 1;
+                }
+            }
+            let text = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
+            let number = text.parse::<f64>().ok()?;
+            number.is_finite().then_some(Value::Number(number))
+        }
+
+        fn literal(&mut self, word: &str) -> Option<()> {
+            if self.bytes.get(self.at..self.at + word.len())? != word.as_bytes() {
+                return None;
+            }
+            self.at += word.len();
+            Some(())
+        }
+
+        fn whitespace(&mut self) {
+            while matches!(self.bytes.get(self.at), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+                self.at += 1;
+            }
+        }
+    }
+
+    fn hex_digit(byte: u8) -> Option<u32> {
+        match byte {
+            b'0'..=b'9' => Some(u32::from(byte - b'0')),
+            b'a'..=b'f' => Some(u32::from(byte - b'a') + 10),
+            b'A'..=b'F' => Some(u32::from(byte - b'A') + 10),
+            _ => None,
         }
     }
 }

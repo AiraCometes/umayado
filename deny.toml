@@ -17,6 +17,8 @@ allow = [
   "Unicode-3.0",
   "Zlib",
   "MPL-2.0",
+  "BSD-3-Clause",
+  "OFL-1.1",
 ]
 confidence-threshold = 0.8
 
@@ -26,6 +28,7 @@ wildcards = "allow"
 skip = [
   { crate = "windows-link", version = "=0.2.1", reason = "libloading and windows-sys 0.61 still depend on windows-link 0.2 alongside windows 0.101" },
   { crate = "windows-sys", version = "=0.61.2", reason = "errno 0.3 and tempfile 3.27 still depend on windows-sys 0.61 alongside rustix 1.1.7" },
+  { crate = "syn", version = "=3.0.11", reason = "rune pulls syn 3 through wasm-bindgen for wasm targets only; the Windows build uses syn 2" },
 ]
 
 [bans.workspace-dependencies]
@@ -35,8 +38,8 @@ unused = "deny"
 
 [[bans.deny]]
 crate = "umayado-decode"
-wrappers = ["umayado"]
-reason = "umayado-decode is only depended on by the umayado composition root in this workspace"
+wrappers = ["umayado", "umayado-gui"]
+reason = "umayado-decode is only depended on by the umayado CLI and umayado-gui composition roots"
 
 [[bans.deny]]
 crate = "umayado-engine"

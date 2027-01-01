@@ -1,5 +1,8 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
+use std::path::Path;
+
+use crate::json;
 
 const UINT32: u32 = 4;
 const STRING: u32 = 8;
@@ -7,6 +10,8 @@ const ARRAY: u32 = 9;
 const DEFAULT_ALIGNMENT: u32 = 32;
 const MAX_DIMENSIONS: u32 = 8;
 const MAX_KEPT_TEXT: u64 = 1024;
+const SIDECAR_MAX_BYTES: u64 = 256 * 1024;
+const SHA256_NAME_LEN: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Header {
@@ -15,6 +20,165 @@ pub(crate) struct Header {
     pub version: Option<String>,
     pub file_type: Option<u32>,
     pub task: Option<String>,
+    pub license: Option<String>,
+    pub source_url: Option<String>,
+    pub repo_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sidecar {
+    pub license: Option<String>,
+    pub source_url: Option<String>,
+    pub runtime: Option<String>,
+    pub format: Option<String>,
+}
+
+struct SidecarDocument {
+    sidecar: Sidecar,
+    file_name: Option<String>,
+}
+
+pub(crate) fn read_sidecar(model: &Path) -> Option<Sidecar> {
+    let parent = model.parent()?;
+    let file_name = model.file_name()?.to_str()?;
+    let beside = parent.join(format!("{file_name}.meta.json"));
+    if beside.is_file() {
+        let document = read_sidecar_document(&beside)?;
+        if document
+            .file_name
+            .as_deref()
+            .is_some_and(|claimed| claimed != file_name)
+        {
+            return None;
+        }
+        return Some(document.sidecar);
+    }
+    if let Some(folder) = parent
+        .file_name()
+        .and_then(|folder| folder.to_str())
+        .filter(|folder| is_sha256_name(folder))
+    {
+        let hashed = parent.join(format!("{folder}.json"));
+        if hashed.is_file() {
+            let document = read_sidecar_document(&hashed)?;
+            match document.file_name.as_deref() {
+                Some(claimed) if claimed == file_name => return Some(document.sidecar),
+                Some(_) => return None,
+                None if sole_gguf(parent) => return Some(document.sidecar),
+                None => return None,
+            }
+        }
+    }
+    let mut matched = None;
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !is_sha256_name(stem) || !path.is_file() {
+            continue;
+        }
+        let Some(document) = read_sidecar_document(&path) else {
+            continue;
+        };
+        if document.file_name.as_deref() != Some(file_name) {
+            continue;
+        }
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some(document.sidecar);
+    }
+    matched
+}
+
+fn sole_gguf(parent: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+            && path.is_file()
+        {
+            if found {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn read_sidecar_document(path: &Path) -> Option<SidecarDocument> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(SIDECAR_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > SIDECAR_MAX_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_sidecar_document(text)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_sidecar_str(text: &str) -> Option<Sidecar> {
+    parse_sidecar_document(text).map(|document| document.sidecar)
+}
+
+fn parse_sidecar_document(text: &str) -> Option<SidecarDocument> {
+    let value = json::parse(text)?;
+    if value.get("schema")?.as_f64()? != 1.0 {
+        return None;
+    }
+    let sidecar = Sidecar {
+        license: sidecar_text(&value, "license")?,
+        source_url: sidecar_text(&value, "source")?,
+        runtime: sidecar_text(&value, "runtime")?,
+        format: sidecar_text(&value, "format")?,
+    };
+    let file_name = match value.get("file") {
+        None | Some(json::Value::Null) => None,
+        Some(file @ json::Value::Object(_)) => sidecar_text(file, "name")?,
+        Some(_) => return None,
+    };
+    let provenance_file = match value.get("provenance") {
+        None | Some(json::Value::Null) => None,
+        Some(provenance @ json::Value::Object(_)) => sidecar_text(provenance, "file")?,
+        Some(_) => return None,
+    };
+    let file_name = match (file_name, provenance_file) {
+        (Some(file), Some(provenance)) if file != provenance => return None,
+        (Some(file), _) => Some(file),
+        (None, Some(provenance)) => Some(provenance),
+        (None, None) => None,
+    };
+    Some(SidecarDocument { sidecar, file_name })
+}
+
+fn sidecar_text(value: &json::Value, key: &str) -> Option<Option<String>> {
+    match value.get(key) {
+        None | Some(json::Value::Null) => Some(None),
+        Some(json::Value::String(text)) => {
+            if text.len() as u64 > MAX_KEPT_TEXT || text.chars().any(char::is_control) {
+                return None;
+            }
+            Some((!text.trim().is_empty()).then(|| text.clone()))
+        }
+        Some(_) => None,
+    }
+}
+
+fn is_sha256_name(text: &str) -> bool {
+    text.len() == SHA256_NAME_LEN && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(crate) fn read_header(file: &File) -> io::Result<Header> {
@@ -67,6 +231,9 @@ impl<R: Read + Seek> Reader<R> {
                 ("general.organization", STRING) => header.organization = self.label()?,
                 ("general.version", STRING) => header.version = self.label()?,
                 ("speech.task", STRING) => header.task = self.label()?,
+                ("general.license", STRING) => header.license = self.label()?,
+                ("general.source.url", STRING) => header.source_url = self.label()?,
+                ("general.source.repo_url", STRING) => header.repo_url = self.label()?,
                 ("general.file_type", UINT32) => header.file_type = Some(self.u32()?),
                 ("general.alignment", UINT32) => alignment = self.u32()?,
                 _ => self.skip_value(kind)?,
@@ -236,6 +403,9 @@ mod tests {
             version: Some(String::from("v1")),
             file_type: Some(7),
             task: Some(String::from("recognition")),
+            license: Some(String::from("MIT")),
+            source_url: Some(String::from("https://example.test/model")),
+            repo_url: Some(String::from("https://example.test/repo")),
         }
     }
 
@@ -247,12 +417,15 @@ mod tests {
     fn valid_header_bytes() -> ValidHeader {
         let mut bytes = b"GGUF\x03\0\0\0".to_vec();
         bytes.extend(1_u64.to_le_bytes());
-        bytes.extend(8_u64.to_le_bytes());
+        bytes.extend(11_u64.to_le_bytes());
         for (key, value) in [
             ("general.organization", "org"),
             ("general.name", "asr"),
             ("general.version", "v1"),
             ("speech.task", "recognition"),
+            ("general.license", "MIT"),
+            ("general.source.url", "https://example.test/model"),
+            ("general.source.repo_url", "https://example.test/repo"),
         ] {
             push_kv_string(&mut bytes, key, value);
         }
@@ -341,6 +514,9 @@ mod tests {
             header.organization.as_deref(),
             header.version.as_deref(),
             header.task.as_deref(),
+            header.license.as_deref(),
+            header.source_url.as_deref(),
+            header.repo_url.as_deref(),
         ]
         .into_iter()
         .flatten()

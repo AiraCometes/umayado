@@ -1,7 +1,11 @@
+use std::fs;
+use std::path::Path;
+
 use rune::{
     Align, Color, Cursor, El, Key, KeyEvent, PhysicalInput, Side, TextEdit, TextStyle, Tx, col, el,
     row, spacer, text, text_input,
 };
+use umayado_models::json::{self, Value as JsonValue};
 use umayado_ui_model::session::LabelId;
 use umayado_ui_model::shelf::{
     LabelDeletePlan, LabelDialogState, LabelErrorTarget, plan_label_delete,
@@ -20,6 +24,342 @@ pub(crate) enum DialogKind {
     AdjustTime,
     RenameSession { id: SessionId },
     ExportConflict { id: SessionId, path: PathBuf },
+    Licenses(Box<LicenseDialogState>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LicensePage {
+    App,
+    Runtime,
+    Models,
+}
+
+pub(crate) struct LicenseDialogState {
+    pub(crate) page: LicensePage,
+    pub(crate) bundle: Option<LicenseBundle>,
+    pub(crate) bundle_note: Option<String>,
+    pub(crate) models: Result<Vec<LicenseModelRow>, String>,
+    pub(crate) selected_license: String,
+    pub(crate) selected_variant: usize,
+    pub(crate) selected_notice: usize,
+    pub(crate) selected_model_license: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LicenseBundle {
+    pub(crate) target: String,
+    pub(crate) umayado_license: String,
+    pub(crate) umayado_text: String,
+    pub(crate) shipped_crate_count: usize,
+    pub(crate) crates: Vec<LicenseCrate>,
+    pub(crate) license_texts: Vec<LicenseTextGroup>,
+    pub(crate) notices: Vec<LicenseNotice>,
+    pub(crate) speech_cpp: Vec<SpeechComponent>,
+    pub(crate) model_licenses: Vec<NamedText>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LicenseCrate {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) source: String,
+    pub(crate) license_expression: String,
+    pub(crate) resolved_licenses: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LicenseTextGroup {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) texts: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LicenseNotice {
+    pub(crate) title: String,
+    pub(crate) source: String,
+    pub(crate) file: String,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SpeechComponent {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) license: String,
+    pub(crate) source: String,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NamedText {
+    pub(crate) id: String,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LicenseModelRow {
+    pub(crate) id: String,
+    pub(crate) task: String,
+    pub(crate) runtime: String,
+    pub(crate) format: String,
+    pub(crate) license: Option<String>,
+    pub(crate) source_url: Option<String>,
+    pub(crate) repo_url: Option<String>,
+}
+
+const UMAYADO_LICENSE_SELECTION: &str = "__umayado__";
+const UNKNOWN_TEXT: &str = "不明";
+
+fn json_text(value: &JsonValue, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(str::to_owned)
+}
+
+fn json_texts(value: Option<&JsonValue>) -> Option<Vec<String>> {
+    value?
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn parse_license_bundle(text: &str) -> Option<LicenseBundle> {
+    let value = json::parse(text)?;
+    if value.get("schema")?.as_f64()? != 1.0 {
+        return None;
+    }
+    let umayado = value.get("umayado")?;
+    let crates = value
+        .get("crates")?
+        .as_array()?
+        .iter()
+        .map(|crate_value| {
+            Some(LicenseCrate {
+                name: json_text(crate_value, "name")?,
+                version: json_text(crate_value, "version")?,
+                source: json_text(crate_value, "source").unwrap_or_default(),
+                license_expression: json_text(crate_value, "license_expression")
+                    .unwrap_or_default(),
+                resolved_licenses: json_texts(crate_value.get("resolved_licenses"))?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let license_texts = value
+        .get("license_texts")?
+        .as_array()?
+        .iter()
+        .map(|group| {
+            let id = json_text(group, "id")?;
+            let name = json_text(group, "name").unwrap_or_else(|| id.clone());
+            let texts = group
+                .get("texts")?
+                .as_array()?
+                .iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .and_then(JsonValue::as_str)
+                        .or_else(|| item.as_str())
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>();
+            (!texts.is_empty()).then_some(LicenseTextGroup { id, name, texts })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let notices = value
+        .get("notices")?
+        .as_array()?
+        .iter()
+        .map(|notice| {
+            Some(LicenseNotice {
+                title: json_text(notice, "title")?,
+                source: json_text(notice, "source").unwrap_or_default(),
+                file: json_text(notice, "file").unwrap_or_default(),
+                text: json_text(notice, "text")?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let speech_cpp = value
+        .get("speech_cpp")?
+        .as_array()?
+        .iter()
+        .map(|component| {
+            Some(SpeechComponent {
+                name: json_text(component, "name")?,
+                version: json_text(component, "version")?,
+                license: json_text(component, "license")?,
+                source: json_text(component, "source")?,
+                text: json_text(component, "text")?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let model_licenses = value
+        .get("model_license_texts")?
+        .as_array()?
+        .iter()
+        .map(|model| {
+            Some(NamedText {
+                id: json_text(model, "license")?,
+                text: json_text(model, "text")?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(LicenseBundle {
+        target: json_text(&value, "target").unwrap_or_default(),
+        umayado_license: json_text(umayado, "license")?,
+        umayado_text: json_text(umayado, "text")?,
+        shipped_crate_count: value
+            .get("shipped_crate_count")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(crates.len() as f64) as usize,
+        crates,
+        license_texts,
+        notices,
+        speech_cpp,
+        model_licenses,
+    })
+}
+
+fn read_limited_text(path: &Path, max_bytes: u64) -> Option<String> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn load_license_bundle() -> (Option<LicenseBundle>, Option<String>) {
+    let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|folder| folder.join("licenses.json")))
+    else {
+        return (
+            None,
+            Some(String::from("同梱の licenses.json を探せませんでした。")),
+        );
+    };
+    if !path.is_file() {
+        return (
+            None,
+            Some(String::from(
+                "同梱の licenses.json が見つかりません。開発ビルドでは mise run licenses で生成し、実行ファイルの隣に置くと依存クレート一覧とライセンス本文を表示します。",
+            )),
+        );
+    }
+    let Some(text) = read_limited_text(&path, 4 * 1024 * 1024) else {
+        return (
+            None,
+            Some(String::from(
+                "licenses.json を読み込めませんでした。依存クレートの案内だけを表示します。",
+            )),
+        );
+    };
+    match parse_license_bundle(&text) {
+        Some(bundle) if !bundle.crates.is_empty() => (Some(bundle), None),
+        _ => (
+            None,
+            Some(String::from(
+                "licenses.json の内容を読めませんでした。依存クレートの案内だけを表示します。",
+            )),
+        ),
+    }
+}
+
+fn model_task_text(entry: &Entry) -> String {
+    entry
+        .task()
+        .map(|task| task.japanese().to_owned())
+        .or_else(|| entry.task_name().map(str::to_owned))
+        .unwrap_or_else(|| String::from(UNKNOWN_TEXT))
+}
+
+fn scan_license_models(folder: &Path) -> Result<Vec<LicenseModelRow>, String> {
+    let catalog = Catalog::scan(folder).map_err(|error| error.to_string())?;
+    Ok(catalog
+        .models
+        .iter()
+        .map(|entry| {
+            let attribution = entry.attribution();
+            LicenseModelRow {
+                id: entry.id(),
+                task: model_task_text(entry),
+                runtime: attribution.runtime.clone(),
+                format: attribution.format.clone(),
+                license: attribution.license.clone(),
+                source_url: attribution.source_url.clone(),
+                repo_url: attribution.repo_url.clone(),
+            }
+        })
+        .collect())
+}
+
+fn normalized_model_license(license: Option<&str>) -> Option<String> {
+    let license = license?.trim();
+    if license.is_empty() {
+        return None;
+    }
+    if license.eq_ignore_ascii_case("LicenseRef-OpenMDW-1.1") {
+        return Some(String::from("OpenMDW-1.1"));
+    }
+    Some(license.to_owned())
+}
+
+fn fallback_speech_components() -> Vec<SpeechComponent> {
+    vec![
+        SpeechComponent {
+            name: String::from("speech.cpp"),
+            version: String::from("0.20.3"),
+            license: String::from("MIT"),
+            source: String::from("https://github.com/nyosegawa/speech.cpp"),
+            text: include_str!("../../../../licenses/speech-cpp/LICENSE")
+                .trim()
+                .to_owned(),
+        },
+        SpeechComponent {
+            name: String::from("ggml"),
+            version: String::from("submodule 2e0321200c448d94b3528ff69e432125967a8430"),
+            license: String::from("MIT"),
+            source: String::from("https://github.com/nyosegawa/ggml"),
+            text: include_str!("../../../../licenses/speech-cpp/ggml-LICENSE")
+                .trim()
+                .to_owned(),
+        },
+    ]
+}
+
+fn fallback_model_licenses() -> Vec<NamedText> {
+    vec![
+        NamedText {
+            id: String::from("Apache-2.0"),
+            text: include_str!("../../../../licenses/models/Apache-2.0.txt")
+                .trim()
+                .to_owned(),
+        },
+        NamedText {
+            id: String::from("MIT"),
+            text: include_str!("../../../../licenses/models/MIT.txt")
+                .trim()
+                .to_owned(),
+        },
+        NamedText {
+            id: String::from("CC-BY-4.0"),
+            text: include_str!("../../../../licenses/models/CC-BY-4.0.txt")
+                .trim()
+                .to_owned(),
+        },
+        NamedText {
+            id: String::from("OpenMDW-1.1"),
+            text: include_str!("../../../../licenses/models/OpenMDW-1.1.txt")
+                .trim()
+                .to_owned(),
+        },
+    ]
+}
+
+fn known_or_unknown(value: Option<&str>) -> String {
+    match value.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => text.to_owned(),
+        None => String::from(UNKNOWN_TEXT),
+    }
 }
 
 pub(crate) struct DialogState {
@@ -1364,6 +1704,109 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
                 .label("セッションの名前を変更")
                 .child(card)
         }
+        DialogKind::Licenses(state) => {
+            let tabs = row()
+                .key("licenses-tabs")
+                .w_full()
+                .gap(6.0)
+                .px(20.0)
+                .pb(10.0)
+                .child(
+                    license_tab(
+                        "licenses-tab-app",
+                        "アプリ本体",
+                        state.page == LicensePage::App,
+                        &t,
+                        resolved,
+                    )
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.set_license_page(LicensePage::App, tx);
+                    }),
+                )
+                .child(
+                    license_tab(
+                        "licenses-tab-runtime",
+                        "推論ランタイム",
+                        state.page == LicensePage::Runtime,
+                        &t,
+                        resolved,
+                    )
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.set_license_page(LicensePage::Runtime, tx);
+                    }),
+                )
+                .child(
+                    license_tab(
+                        "licenses-tab-models",
+                        "導入済みモデル",
+                        state.page == LicensePage::Models,
+                        &t,
+                        resolved,
+                    )
+                    .on_press(|state: &mut UiState, tx: &mut Tx| {
+                        state.set_license_page(LicensePage::Models, tx);
+                    }),
+                );
+            let page = match state.page {
+                LicensePage::App => licenses_app_page_el(s, state, resolved),
+                LicensePage::Runtime => licenses_runtime_page_el(state, resolved),
+                LicensePage::Models => licenses_models_page_el(s, state, resolved),
+            };
+            let body = col()
+                .key("licenses-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(20.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(page);
+            let close = dialog_button("licenses-close", "閉じる", false, &t, resolved)
+                .on_press(|state: &mut UiState, tx: &mut Tx| state.dismiss_dialog(tx));
+            let footer = row()
+                .key("licenses-footer")
+                .w_full()
+                .px(20.0)
+                .pt(12.0)
+                .pb(16.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text("アプリ本体・推論ランタイム・導入済みモデルの出典とライセンスを確認できます。")
+                        .font(TextStyle::new(11.5, 400.0).lh(16.0))
+                        .color(color(t.ink_secondary))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(close);
+            let card = col()
+                .key("licenses-dialog")
+                .w(800.0)
+                .h(620.0)
+                .shrink()
+                .fill(color(t.bg_base))
+                .border(1.0, color(t.border_strong))
+                .radius(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(15.0)
+                        .pb(10.0)
+                        .items_center()
+                        .child(
+                            text("出典とライセンス")
+                                .font(TextStyle::new(15.0, 600.0).lh(22.0))
+                                .color(color(t.ink_primary)),
+                        ),
+                )
+                .child(tabs)
+                .child(body)
+                .child(footer);
+            outer.role("dialog").label("出典とライセンス").child(card)
+        }
         DialogKind::ExportConflict { id, path } => {
             let id = id.clone();
             let path = path.clone();
@@ -1447,7 +1890,684 @@ pub(crate) fn dialog_el(s: &UiState, resolved: &ResolvedTheme) -> El {
     }
 }
 
+fn license_tab(
+    key: &str,
+    label: &str,
+    selected: bool,
+    t: &SemanticTokens,
+    resolved: &ResolvedTheme,
+) -> El {
+    let base = if selected {
+        t.accent_surface
+    } else {
+        t.bg_chrome
+    };
+    let hover = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Hover).fill
+    };
+    let press = if selected {
+        t.accent_surface
+    } else {
+        resolved.flat(t.bg_chrome, Interaction::Active).fill
+    };
+    el().key(key)
+        .role("tab")
+        .label(label.to_owned())
+        .checked(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(12.0)
+        .py(6.0)
+        .radius(4.0)
+        .fill(color(base))
+        .border(
+            1.0,
+            color(if selected {
+                t.accent_primary
+            } else {
+                t.border_subtle
+            }),
+        )
+        .hover_fill(color(hover))
+        .press_fill(color(press))
+        .focus_ring(2.0, 1.0, color(t.focus_ring))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, if selected { 600.0 } else { 500.0 }).lh(18.0))
+                .color(color(t.ink_primary)),
+        )
+}
+
+fn license_text_panel(key: &str, body_key: &str, body: &str, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    col()
+        .key(key)
+        .w_full()
+        .max_h(110.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(4.0)
+        .fill(color(t.bg_surface))
+        .border(1.0, color(t.border_subtle))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            text(body.to_owned())
+                .key(body_key.to_owned())
+                .font(TextStyle::new(11.0, 400.0).lh(16.0).mono())
+                .color(color(t.ink_primary))
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn licenses_app_page_el(_s: &UiState, state: &LicenseDialogState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let (license_name, umayado_text) = match state.bundle.as_ref() {
+        Some(bundle) => (bundle.umayado_license.clone(), bundle.umayado_text.clone()),
+        None => (
+            String::from("MIT"),
+            include_str!("../../../../LICENSE").trim().to_owned(),
+        ),
+    };
+    let summary = match state.bundle.as_ref() {
+        Some(bundle) => format!(
+            "同梱クレート {} 件（{}）",
+            bundle.shipped_crate_count, bundle.target
+        ),
+        None => String::from("依存クレート一覧は未生成"),
+    };
+    let mut page = col()
+        .key("licenses-page-app")
+        .w_full()
+        .gap(10.0)
+        .child(section_label("アプリ本体", &t))
+        .child(
+            row()
+                .key("licenses-umayado-summary")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text("Umayado 0.1.0")
+                        .font(TextStyle::new(13.0, 600.0).lh(19.0))
+                        .color(color(t.ink_primary)),
+                )
+                .child(
+                    text(format!("— {license_name}"))
+                        .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                        .color(color(t.ink_secondary)),
+                )
+                .child(spacer())
+                .child(
+                    text(summary)
+                        .key("licenses-crate-count")
+                        .font(TextStyle::new(11.5, 500.0).lh(17.0))
+                        .color(color(t.ink_secondary)),
+                ),
+        );
+    if let Some(bundle) = state.bundle.as_ref() {
+        let mut selectors = row()
+            .key("licenses-text-selectors")
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(
+                dialog_chip(
+                    "licenses-text-umayado",
+                    "Umayado",
+                    state.selected_license == UMAYADO_LICENSE_SELECTION,
+                    &t,
+                    resolved,
+                )
+                .on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.select_license_text(String::from(UMAYADO_LICENSE_SELECTION), tx);
+                }),
+            );
+        for group in &bundle.license_texts {
+            let id = group.id.clone();
+            let key = format!("licenses-text-{}", group.id);
+            selectors = selectors.child(
+                dialog_chip(
+                    &key,
+                    &group.id,
+                    state.selected_license == group.id,
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.select_license_text(id.clone(), tx);
+                }),
+            );
+        }
+        page = page.child(selectors);
+        let selected = if state.selected_license == UMAYADO_LICENSE_SELECTION {
+            None
+        } else {
+            bundle
+                .license_texts
+                .iter()
+                .find(|group| group.id == state.selected_license)
+                .or_else(|| bundle.license_texts.first())
+        };
+        let (heading, body, count) = match selected {
+            Some(group) => {
+                let count = group.texts.len();
+                let index = state.selected_variant.min(count.saturating_sub(1));
+                let body = group.texts.get(index).cloned().unwrap_or_default();
+                (
+                    format!("{}（{} / {} 件の著作権表示）", group.name, index + 1, count),
+                    body,
+                    count,
+                )
+            }
+            None => (
+                format!("Umayado — {license_name}"),
+                bundle.umayado_text.clone(),
+                1,
+            ),
+        };
+        let mut text_head = row()
+            .key("licenses-text-head")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(heading)
+                    .key("licenses-text-heading")
+                    .font(TextStyle::new(11.5, 600.0).lh(17.0))
+                    .color(color(t.ink_secondary))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if count > 1 {
+            let index = state.selected_variant.min(count - 1);
+            let prev_disabled = index == 0;
+            let next_disabled = index + 1 == count;
+            let mut prev = dialog_small_button(
+                "licenses-text-prev",
+                "前の著作権表示",
+                "←",
+                prev_disabled,
+                false,
+                &t,
+            );
+            if !prev_disabled {
+                prev = prev.on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.step_license_variant(-1, tx);
+                });
+            }
+            let mut next = dialog_small_button(
+                "licenses-text-next",
+                "次の著作権表示",
+                "→",
+                next_disabled,
+                false,
+                &t,
+            );
+            if !next_disabled {
+                next = next.on_press(|state: &mut UiState, tx: &mut Tx| {
+                    state.step_license_variant(1, tx);
+                });
+            }
+            text_head = text_head.child(prev).child(next);
+        }
+        page = page
+            .child(text_head)
+            .child(license_text_panel(
+                "licenses-text-panel",
+                "licenses-text-body",
+                &body,
+                resolved,
+            ))
+            .child(section_label(
+                &format!("依存クレート（{} 件）", bundle.crates.len()),
+                &t,
+            ));
+        let mut crates = col().key("licenses-crate-list").w_full().gap(2.0);
+        for (index, item) in bundle.crates.iter().enumerate() {
+            let resolved = if item.resolved_licenses.is_empty() {
+                item.license_expression.clone()
+            } else {
+                item.resolved_licenses.join(", ")
+            };
+            crates = crates.child(
+                text(format!(
+                    "{} {} — {} [{}]",
+                    item.name, item.version, resolved, item.source
+                ))
+                .key(format!("licenses-crate-{index}"))
+                .font(TextStyle::new(11.5, 400.0).lh(17.0))
+                .color(color(t.ink_primary))
+                .w_full()
+                .wrap(),
+            );
+        }
+        page = page.child(crates);
+        if !bundle.notices.is_empty() {
+            page = page.child(section_label("第三者通知", &t));
+            let mut notices = row()
+                .key("licenses-notice-selectors")
+                .w_full()
+                .gap(6.0)
+                .items_center();
+            for (index, notice) in bundle.notices.iter().enumerate() {
+                let key = format!("licenses-notice-{index}");
+                notices = notices.child(
+                    dialog_chip(
+                        &key,
+                        &notice.title,
+                        state.selected_notice == index,
+                        &t,
+                        resolved,
+                    )
+                    .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                        state.select_notice(index, tx);
+                    }),
+                );
+            }
+            page = page.child(notices);
+            if let Some(notice) = bundle
+                .notices
+                .get(state.selected_notice)
+                .or_else(|| bundle.notices.first())
+            {
+                page = page
+                    .child(
+                        text(format!(
+                            "{}（{}）— {}",
+                            notice.title, notice.file, notice.source
+                        ))
+                        .key("licenses-notice-title")
+                        .font(TextStyle::new(11.5, 600.0).lh(17.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .wrap(),
+                    )
+                    .child(license_text_panel(
+                        "licenses-notice-panel",
+                        "licenses-notice-body",
+                        &notice.text,
+                        resolved,
+                    ));
+            }
+        }
+    } else {
+        page = page
+            .child(
+                text(
+                    state
+                        .bundle_note
+                        .clone()
+                        .unwrap_or_else(|| String::from("同梱の licenses.json が見つかりません。")),
+                )
+                .key("licenses-bundle-missing")
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+            )
+            .child(section_label("Umayado 本体のライセンス本文", &t))
+            .child(license_text_panel(
+                "licenses-umayado-text-panel",
+                "licenses-umayado-text",
+                &umayado_text,
+                resolved,
+            ));
+    }
+    page
+}
+
+fn licenses_runtime_page_el(state: &LicenseDialogState, resolved: &ResolvedTheme) -> El {
+    let t = resolved.tokens;
+    let fallback = fallback_speech_components();
+    let components: &[SpeechComponent] = state
+        .bundle
+        .as_ref()
+        .map(|bundle| bundle.speech_cpp.as_slice())
+        .filter(|components| !components.is_empty())
+        .unwrap_or(&fallback);
+    let mut page = col()
+        .key("licenses-page-runtime")
+        .w_full()
+        .gap(10.0)
+        .child(section_label("推論ランタイム", &t))
+        .child(
+            text("音声認識・音声区間検出・話者分離は、同梱の speech.cpp と ggml が担当します。")
+                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        );
+    for (index, component) in components.iter().enumerate() {
+        let panel_key = format!("licenses-runtime-text-panel-{index}");
+        let body_key = format!("licenses-runtime-body-{index}");
+        page = page.child(
+            col()
+                .key(format!("licenses-runtime-{index}"))
+                .w_full()
+                .gap(4.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(4.0)
+                .fill(color(t.bg_surface))
+                .border(1.0, color(t.border_subtle))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(format!("{} {}", component.name, component.version))
+                                .key(format!("licenses-runtime-title-{index}"))
+                                .font(TextStyle::new(12.5, 600.0).lh(18.0))
+                                .color(color(t.ink_primary))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            text(component.license.clone())
+                                .font(TextStyle::new(11.5, 600.0).lh(17.0))
+                                .color(color(t.accent_primary)),
+                        ),
+                )
+                .child(
+                    text(format!("出典: {}", component.source))
+                        .key(format!("licenses-runtime-source-{index}"))
+                        .font(TextStyle::new(11.5, 400.0).lh(17.0))
+                        .color(color(t.ink_secondary))
+                        .w_full()
+                        .wrap(),
+                )
+                .child(license_text_panel(
+                    &panel_key,
+                    &body_key,
+                    &component.text,
+                    resolved,
+                )),
+        );
+    }
+    page
+}
+
+fn licenses_models_page_el(
+    s: &UiState,
+    state: &LicenseDialogState,
+    resolved: &ResolvedTheme,
+) -> El {
+    let t = resolved.tokens;
+    let mut page = col()
+        .key("licenses-page-models")
+        .w_full()
+        .gap(10.0)
+        .child(section_label("導入済みモデル", &t))
+        .child(
+            text(format!("モデルフォルダー: {}", s.models_folder.display()))
+                .key("licenses-models-folder")
+                .font(TextStyle::new(11.5, 400.0).lh(17.0))
+                .color(color(t.ink_secondary))
+                .w_full()
+                .wrap(),
+        );
+    match &state.models {
+        Err(error) => {
+            page = page.child(
+                text(format!("モデルを読み込めません: {error}"))
+                    .key("licenses-models-error")
+                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                    .color(color(t.danger))
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        Ok(rows) if rows.is_empty() => {
+            page = page.child(
+                text("モデルが見つかりません。")
+                    .key("licenses-models-empty")
+                    .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                    .color(color(t.ink_secondary)),
+            );
+        }
+        Ok(rows) => {
+            let mut list = col().key("licenses-models-list").w_full().gap(5.0);
+            for (index, row_data) in rows.iter().enumerate() {
+                let license = known_or_unknown(row_data.license.as_deref());
+                let source = known_or_unknown(row_data.source_url.as_deref());
+                let repo = known_or_unknown(row_data.repo_url.as_deref());
+                list = list.child(
+                    col()
+                        .key(format!("licenses-model-{index}"))
+                        .w_full()
+                        .gap(2.0)
+                        .px(10.0)
+                        .py(5.0)
+                        .radius(4.0)
+                        .fill(color(t.bg_surface))
+                        .border(1.0, color(t.border_subtle))
+                        .child(
+                            text(row_data.id.clone())
+                                .key(format!("licenses-model-{index}-id"))
+                                .font(TextStyle::new(12.5, 600.0).lh(17.0))
+                                .color(color(t.ink_primary))
+                                .w_full()
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(12.0)
+                                .items_center()
+                                .child(
+                                    text(format!("タスク: {}", row_data.task))
+                                        .key(format!("licenses-model-{index}-task"))
+                                        .font(TextStyle::new(11.5, 400.0).lh(16.0))
+                                        .color(color(t.ink_secondary)),
+                                )
+                                .child(
+                                    text(format!(
+                                        "ランタイム / 形式: {} / {}",
+                                        row_data.runtime, row_data.format
+                                    ))
+                                    .key(format!("licenses-model-{index}-format"))
+                                    .font(TextStyle::new(11.5, 400.0).lh(16.0))
+                                    .color(color(t.ink_secondary)),
+                                ),
+                        )
+                        .child(
+                            text(format!("ライセンス: {license}"))
+                                .key(format!("licenses-model-{index}-license"))
+                                .font(TextStyle::new(11.5, 500.0).lh(16.0))
+                                .color(color(t.ink_primary))
+                                .w_full()
+                                .wrap(),
+                        )
+                        .child(
+                            text(format!("出典: {source}"))
+                                .key(format!("licenses-model-{index}-source"))
+                                .font(TextStyle::new(11.5, 400.0).lh(16.0))
+                                .color(color(t.ink_secondary))
+                                .w_full()
+                                .wrap(),
+                        )
+                        .child(
+                            text(format!("リポジトリ: {repo}"))
+                                .key(format!("licenses-model-{index}-repo"))
+                                .font(TextStyle::new(11.5, 400.0).lh(16.0))
+                                .color(color(t.ink_secondary))
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            }
+            page = page.child(list);
+        }
+    }
+    let fallback = fallback_model_licenses();
+    let model_texts: &[NamedText] = state
+        .bundle
+        .as_ref()
+        .map(|bundle| bundle.model_licenses.as_slice())
+        .filter(|texts| !texts.is_empty())
+        .unwrap_or(&fallback);
+    if !model_texts.is_empty() {
+        page = page.child(section_label("モデルのライセンス本文", &t));
+        let mut selectors = row()
+            .key("licenses-model-license-selectors")
+            .w_full()
+            .gap(6.0)
+            .items_center();
+        for text_item in model_texts {
+            let id = text_item.id.clone();
+            let key = format!("licenses-model-license-{}", text_item.id);
+            selectors = selectors.child(
+                dialog_chip(
+                    &key,
+                    &text_item.id,
+                    state.selected_model_license == text_item.id,
+                    &t,
+                    resolved,
+                )
+                .on_press(move |state: &mut UiState, tx: &mut Tx| {
+                    state.select_model_license(id.clone(), tx);
+                }),
+            );
+        }
+        page = page.child(selectors);
+        let selected = model_texts
+            .iter()
+            .find(|item| item.id == state.selected_model_license)
+            .or_else(|| model_texts.first());
+        if let Some(selected) = selected {
+            page = page.child(license_text_panel(
+                "licenses-model-license-panel",
+                "licenses-model-license-body",
+                &selected.text,
+                resolved,
+            ));
+        }
+    }
+    page
+}
+
 impl UiState {
+    pub(crate) fn open_license_dialog(&mut self, opener: Option<String>, tx: &mut Tx) {
+        self.popup_menu = None;
+        self.session_filter_menu_open = false;
+        self.filter_menu_open = false;
+        let (bundle, bundle_note) = load_license_bundle();
+        let models = scan_license_models(&self.models_folder);
+        let fallback = fallback_model_licenses();
+        let model_texts: &[NamedText] = bundle
+            .as_ref()
+            .map(|bundle| bundle.model_licenses.as_slice())
+            .filter(|texts| !texts.is_empty())
+            .unwrap_or(&fallback);
+        let selected_model_license = models
+            .as_ref()
+            .ok()
+            .and_then(|rows| {
+                rows.iter()
+                    .filter_map(|row| normalized_model_license(row.license.as_deref()))
+                    .find(|license| model_texts.iter().any(|item| &item.id == license))
+            })
+            .unwrap_or_else(|| String::from("MIT"));
+        self.dialog = Some(DialogState {
+            kind: DialogKind::Licenses(Box::new(LicenseDialogState {
+                page: LicensePage::App,
+                bundle,
+                bundle_note,
+                models,
+                selected_license: String::from(UMAYADO_LICENSE_SELECTION),
+                selected_variant: 0,
+                selected_notice: 0,
+                selected_model_license,
+            })),
+            opener,
+        });
+        tx.focus_when_shown("licenses-tab-app", true);
+        tx.instant();
+    }
+
+    pub(crate) fn set_license_page(&mut self, page: LicensePage, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Licenses(state),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            state.page = page;
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn select_license_text(&mut self, id: String, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Licenses(state),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            state.selected_license = id;
+            state.selected_variant = 0;
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn step_license_variant(&mut self, delta: i32, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Licenses(state),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            let count = state
+                .bundle
+                .as_ref()
+                .and_then(|bundle| {
+                    bundle
+                        .license_texts
+                        .iter()
+                        .find(|group| group.id == state.selected_license)
+                })
+                .map(|group| group.texts.len())
+                .unwrap_or(0);
+            if count == 0 {
+                return;
+            }
+            let current = state.selected_variant.min(count - 1);
+            state.selected_variant = if delta < 0 {
+                current.saturating_sub(1)
+            } else {
+                (current + 1).min(count - 1)
+            };
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn select_notice(&mut self, index: usize, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Licenses(state),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            state.selected_notice = index;
+            tx.instant();
+        }
+    }
+
+    pub(crate) fn select_model_license(&mut self, id: String, tx: &mut Tx) {
+        if let Some(DialogState {
+            kind: DialogKind::Licenses(state),
+            ..
+        }) = self.dialog.as_mut()
+        {
+            state.selected_model_license = id;
+            tx.instant();
+        }
+    }
+
     pub(crate) fn open_delete_dialog(&mut self, id: &SessionId, opener: String, tx: &mut Tx) {
         self.popup_menu = None;
         self.session_filter_menu_open = false;
@@ -1512,7 +2632,11 @@ impl UiState {
 
     fn restore_dialog_focus(&mut self, opener: Option<&str>, tx: &mut Tx) {
         if let Some(opener) = opener {
-            if opener == "session-filter-trigger" || opener == "strip-label-button" {
+            if opener == "session-filter-trigger"
+                || opener == "strip-label-button"
+                || opener == "settings-licenses-trigger"
+                || opener == "licenses-trigger"
+            {
                 tx.focus_when_shown(opener, true);
                 return;
             }
@@ -1895,5 +3019,80 @@ impl UiState {
         self.flow.forget(&sidebar::session_widget_key(id));
         self.bump_shelf();
         self.sync_shelf_focus();
+    }
+}
+
+#[cfg(test)]
+mod license_tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{
+        "schema": 1,
+        "target": "x86_64-pc-windows-msvc",
+        "umayado": {"license": "MIT", "text": "MIT text"},
+        "shipped_crate_count": 1,
+        "crates": [{
+            "name": "demo",
+            "version": "1.0.0",
+            "source": "crates.io",
+            "license_expression": "MIT OR Apache-2.0",
+            "resolved_licenses": ["MIT"]
+        }],
+        "license_texts": [{
+            "id": "MIT",
+            "name": "MIT License",
+            "texts": [{"text": "MIT text"}]
+        }],
+        "notices": [{
+            "title": "rune",
+            "source": "https://example.test/rune",
+            "file": "THIRD_PARTY_NOTICES.md",
+            "text": "notice text"
+        }],
+        "speech_cpp": [{
+            "name": "speech.cpp",
+            "version": "0.20.3",
+            "license": "MIT",
+            "source": "https://github.com/nyosegawa/speech.cpp",
+            "text": "MIT text"
+        }],
+        "model_license_texts": [{"license": "MIT", "text": "MIT text"}]
+    }"#;
+
+    #[test]
+    fn a_bundle_reads_crates_texts_notices_speech_and_models() {
+        let bundle = parse_license_bundle(SAMPLE).unwrap();
+        assert_eq!(bundle.shipped_crate_count, 1);
+        assert_eq!(bundle.crates.len(), 1);
+        assert_eq!(bundle.crates[0].name, "demo");
+        assert_eq!(bundle.crates[0].resolved_licenses, ["MIT"]);
+        assert_eq!(bundle.license_texts[0].texts, ["MIT text"]);
+        assert_eq!(bundle.notices[0].title, "rune");
+        assert_eq!(bundle.speech_cpp[0].version, "0.20.3");
+        assert_eq!(bundle.model_licenses[0].id, "MIT");
+    }
+
+    #[test]
+    fn malformed_or_unknown_schema_bundles_are_refused() {
+        for text in [
+            "",
+            "{oops",
+            r#"{"schema":2,"crates":[]}"#,
+            r#"{"schema":1,"crates":[],"license_texts":[]}"#,
+        ] {
+            assert!(parse_license_bundle(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn missing_fields_display_unknown_and_openmdw_is_normalized_for_lookup() {
+        assert_eq!(known_or_unknown(None), "不明");
+        assert_eq!(known_or_unknown(Some("  ")), "不明");
+        assert_eq!(known_or_unknown(Some(" MIT ")), "MIT");
+        assert_eq!(
+            normalized_model_license(Some("LicenseRef-OpenMDW-1.1")),
+            Some(String::from("OpenMDW-1.1"))
+        );
+        assert_eq!(normalized_model_license(None), None);
     }
 }
