@@ -1,9 +1,10 @@
-//! Signed in-app update checks against the GitHub release assets.
+//! Signed in-app update checks against the GitHub release API and assets.
 //!
-//! The app fetches `SHA256SUMS`, `SHA256SUMS.sig` and `latest.json` over the
-//! existing OS `curl` transport. `SHA256SUMS` is authenticated with Ed25519 and
-//! `latest.json` is authenticated by its SHA-256 entry in `SHA256SUMS` before
-//! its version, notes or release URL are trusted.
+//! The app fetches release metadata from the official GitHub Releases API.
+//! When a newer version is published it fetches `SHA256SUMS` and
+//! `SHA256SUMS.sig` from the release's tag download URL over the existing OS
+//! `curl` transport, verifies the OpenSSH SSHSIG signature, and trusts the
+//! ZIP checksum listed inside the verified file.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -12,44 +13,40 @@ use sha2::{Digest, Sha256};
 use umayado_models::json;
 
 use crate::signing::{TrustedKeys, embedded_trusted_keys};
-use crate::transport::{TransportConfig, TransportError, fetch_small};
+use crate::transport::{TransportConfig, TransportError, fetch_small, fetch_small_with_headers};
 
-/// Production download base URL for the latest GitHub release assets.
-pub const RELEASE_BASE_URL: &str =
-    "https://github.com/AiraCometes/umayado/releases/latest/download";
+/// Production GitHub Releases API endpoint for the latest release.
+pub const RELEASE_API_URL: &str =
+    "https://api.github.com/repos/AiraCometes/umayado/releases/latest";
+/// Production download base URL for release assets by tag.
+pub const RELEASE_DOWNLOAD_BASE_URL: &str =
+    "https://github.com/AiraCometes/umayado/releases/download";
 /// The Windows archive asset name and its checksum entry in `SHA256SUMS`.
 pub const RELEASE_ASSET_NAME: &str = "umayado-windows-x64.zip";
 pub const SHA256SUMS_NAME: &str = "SHA256SUMS";
 pub const SHA256SUMS_SIG_NAME: &str = "SHA256SUMS.sig";
-pub const LATEST_JSON_NAME: &str = "latest.json";
 
+const PRODUCTION_RELEASE_PAGE_PREFIX: &str = "https://github.com/AiraCometes/umayado/releases/tag/";
 const MAX_SUMS_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
-const MAX_LATEST_JSON_BYTES: u64 = 256 * 1024;
+const MAX_RELEASE_JSON_BYTES: u64 = 256 * 1024;
 const UPDATE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const GITHUB_API_HEADERS: &[(&str, &str)] = &[
+    ("Accept", "application/vnd.github+json"),
+    ("X-GitHub-Api-Version", "2022-11-28"),
+];
 
 /// Why an update check or verification failed.
 #[derive(Debug)]
 pub enum UpdateError {
     NoTrustedKeys,
     InvalidPublicKey(String),
-    InvalidSignatureLength {
-        actual: usize,
-    },
+    InvalidSignatureFormat(String),
+    InvalidSignatureLength { actual: usize },
     InvalidSignature,
     InvalidSums(String),
-    MissingChecksum {
-        name: String,
-    },
-    ChecksumMismatch {
-        name: String,
-        expected: String,
-        actual: String,
-    },
-    InvalidLatestJson(String),
-    UnexpectedAsset {
-        asset_name: String,
-    },
+    MissingChecksum { name: String },
+    InvalidReleaseJson(String),
     MalformedVersion(String),
     Transport(TransportError),
 }
@@ -59,6 +56,9 @@ impl std::fmt::Display for UpdateError {
         match self {
             Self::NoTrustedKeys => write!(formatter, "信頼する公開鍵が設定されていません"),
             Self::InvalidPublicKey(reason) => write!(formatter, "公開鍵を読めません: {reason}"),
+            Self::InvalidSignatureFormat(reason) => {
+                write!(formatter, "署名の形式を読めません: {reason}")
+            }
             Self::InvalidSignatureLength { actual } => {
                 write!(formatter, "署名の長さが正しくありません（{actual} バイト）")
             }
@@ -67,19 +67,8 @@ impl std::fmt::Display for UpdateError {
             Self::MissingChecksum { name } => {
                 write!(formatter, "SHA256SUMS に {name} がありません")
             }
-            Self::ChecksumMismatch {
-                name,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "{name} の SHA-256 が一致しません（期待 {expected}、実際 {actual}）"
-            ),
-            Self::InvalidLatestJson(reason) => {
-                write!(formatter, "latest.json を読めません: {reason}")
-            }
-            Self::UnexpectedAsset { asset_name } => {
-                write!(formatter, "想定外の配布ファイル名です: {asset_name}")
+            Self::InvalidReleaseJson(reason) => {
+                write!(formatter, "リリース情報を読めません: {reason}")
             }
             Self::MalformedVersion(version) => write!(formatter, "版の表記を読めません: {version}"),
             Self::Transport(error) => write!(formatter, "{error}"),
@@ -134,14 +123,13 @@ fn parse_component(text: &str) -> Option<u64> {
     text.parse::<u64>().ok()
 }
 
-/// The fields trusted from `latest.json` after its checksum is verified.
+/// The fields trusted from the GitHub Releases API response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseManifest {
     pub version: String,
     pub tag: String,
     pub published_at: String,
     pub release_url: String,
-    pub asset_name: String,
     pub notes: String,
 }
 
@@ -242,87 +230,73 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     text
 }
 
-/// Parses and authenticates `latest.json` against a verified `SHA256SUMS` list.
-///
-/// # Errors
-///
-/// Returns missing/mismatched checksum, malformed JSON, invalid field or
-/// unexpected asset errors.
-pub fn parse_verified_latest(
-    sums: &[ChecksumEntry],
-    latest_bytes: &[u8],
-) -> Result<(ReleaseManifest, String), UpdateError> {
-    let expected = checksum_for(sums, LATEST_JSON_NAME)?;
-    let actual = sha256_hex(latest_bytes);
-    if !actual.eq_ignore_ascii_case(expected) {
-        return Err(UpdateError::ChecksumMismatch {
-            name: LATEST_JSON_NAME.to_owned(),
-            expected: expected.to_owned(),
-            actual,
-        });
-    }
-    let manifest = parse_latest_json(latest_bytes)?;
-    let zip_sha256 = checksum_for(sums, RELEASE_ASSET_NAME)?.to_owned();
-    if manifest.asset_name != RELEASE_ASSET_NAME {
-        return Err(UpdateError::UnexpectedAsset {
-            asset_name: manifest.asset_name,
-        });
-    }
-    Ok((manifest, zip_sha256))
+fn invalid_release_json(reason: impl Into<String>) -> UpdateError {
+    UpdateError::InvalidReleaseJson(reason.into())
 }
 
-/// Parses `latest.json` fields without trusting it; call [`parse_verified_latest`]
-/// after authenticating `SHA256SUMS`.
+/// Parses a GitHub Releases API isolated-release response.
 ///
 /// # Errors
 ///
-/// Returns `InvalidLatestJson` when the JSON shape or a field is invalid.
-pub fn parse_latest_json(bytes: &[u8]) -> Result<ReleaseManifest, UpdateError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| UpdateError::InvalidLatestJson(String::from("not UTF-8")))?;
-    let value = json::parse(text)
-        .ok_or_else(|| UpdateError::InvalidLatestJson(String::from("invalid JSON")))?;
+/// Returns `InvalidReleaseJson` for a malformed response, draft/prerelease
+/// release, missing field, or non-https `html_url`, or `MalformedVersion` when
+/// `tag_name` is not `vX.Y.Z`.
+pub fn parse_github_release_json(bytes: &[u8]) -> Result<ReleaseManifest, UpdateError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid_release_json("not UTF-8"))?;
+    let value = json::parse(text).ok_or_else(|| invalid_release_json("invalid JSON"))?;
     if !matches!(value, json::Value::Object(_)) {
-        return Err(UpdateError::InvalidLatestJson(String::from(
-            "root is not an object",
-        )));
+        return Err(invalid_release_json("root is not an object"));
+    }
+    for flag in ["draft", "prerelease"] {
+        if let Some(field) = value.get(flag) {
+            let enabled = field
+                .as_bool()
+                .ok_or_else(|| invalid_release_json(format!("{flag} must be boolean")))?;
+            if enabled {
+                return Err(invalid_release_json(format!("release is {flag}")));
+            }
+        }
     }
     let text_field = |key: &str, allow_empty: bool| -> Result<String, UpdateError> {
         let field = value
             .get(key)
             .and_then(json::Value::as_str)
-            .ok_or_else(|| UpdateError::InvalidLatestJson(format!("missing string field {key}")))?;
+            .ok_or_else(|| invalid_release_json(format!("missing string field {key}")))?;
         if !allow_empty && field.is_empty() {
-            return Err(UpdateError::InvalidLatestJson(format!("empty field {key}")));
+            return Err(invalid_release_json(format!("empty field {key}")));
         }
         Ok(field.to_owned())
     };
-    let version = text_field("version", false)?;
-    if Version::parse(&version).is_none() {
-        return Err(UpdateError::MalformedVersion(version));
+    let tag = text_field("tag_name", false)?;
+    let version = tag
+        .strip_prefix('v')
+        .ok_or_else(|| invalid_release_json("tag_name must start with v"))?;
+    if Version::parse(version).is_none() {
+        return Err(UpdateError::MalformedVersion(version.to_owned()));
     }
-    let tag = text_field("tag", false)?;
     let published_at = text_field("published_at", false)?;
-    let release_url = text_field("release_url", false)?;
+    let release_url = text_field("html_url", false)?;
     if !release_url.starts_with("https://") {
-        return Err(UpdateError::InvalidLatestJson(String::from(
-            "release_url must be https://",
-        )));
+        return Err(invalid_release_json("html_url must be https://"));
     }
-    let asset_name = text_field("asset_name", false)?;
-    let notes = text_field("notes", true)?;
+    let notes = match value.get("body") {
+        None | Some(json::Value::Null) => String::new(),
+        Some(field) => field
+            .as_str()
+            .ok_or_else(|| invalid_release_json("body must be a string or null"))?
+            .to_owned(),
+    };
     Ok(ReleaseManifest {
-        version,
+        version: version.to_owned(),
         tag,
         published_at,
         release_url,
-        asset_name,
         notes,
     })
 }
 
-/// Verifies the release files completely offline: Ed25519 signature over
-/// `SHA256SUMS`, authenticated `latest.json`, listed ZIP checksum and semver.
+/// Verifies the release files completely offline: Ed25519 SSHSIG signature over
+/// `SHA256SUMS`, listed ZIP checksum and semver.
 ///
 /// # Errors
 ///
@@ -330,7 +304,7 @@ pub fn parse_latest_json(bytes: &[u8]) -> Result<ReleaseManifest, UpdateError> {
 pub fn verified_update_from_bytes(
     sums_bytes: &[u8],
     signature: &[u8],
-    latest_bytes: &[u8],
+    release_json_bytes: &[u8],
     trusted_keys: &TrustedKeys,
     current_version: &str,
 ) -> Result<UpdateStatus, UpdateError> {
@@ -338,7 +312,8 @@ pub fn verified_update_from_bytes(
     let sums_text = std::str::from_utf8(sums_bytes)
         .map_err(|_| UpdateError::InvalidSums(String::from("not UTF-8")))?;
     let sums = parse_sha256sums(sums_text)?;
-    let (manifest, zip_sha256) = parse_verified_latest(&sums, latest_bytes)?;
+    let zip_sha256 = checksum_for(&sums, RELEASE_ASSET_NAME)?.to_owned();
+    let manifest = parse_github_release_json(release_json_bytes)?;
     let current = Version::parse(current_version)
         .ok_or_else(|| UpdateError::MalformedVersion(current_version.to_owned()))?;
     let candidate = manifest
@@ -357,37 +332,56 @@ fn join_url(base_url: &str, name: &str) -> String {
     format!("{}/{name}", base_url.trim_end_matches('/'))
 }
 
-/// Fetches `SHA256SUMS`, `SHA256SUMS.sig` and `latest.json` from `base_url`
-/// using the OS `curl` transport, then verifies and compares versions.
+/// Fetches release metadata from `api_url`, then for a newer version fetches
+/// and verifies `<download_base_url>/<tag>/SHA256SUMS` and `SHA256SUMS.sig`
+/// using the OS `curl` transport.
 ///
 /// # Errors
 ///
 /// Returns transport, signature, checksum, manifest or version errors.
 pub fn check_for_update(
-    base_url: &str,
+    api_url: &str,
+    download_base_url: &str,
     current_version: &str,
     trusted_keys: &TrustedKeys,
     config: &TransportConfig,
 ) -> Result<UpdateStatus, UpdateError> {
+    let release_json = fetch_small_with_headers(
+        config,
+        api_url,
+        GITHUB_API_HEADERS,
+        MAX_RELEASE_JSON_BYTES,
+        UPDATE_FETCH_TIMEOUT,
+    )?;
+    let manifest = parse_github_release_json(&release_json)?;
+    let current = Version::parse(current_version)
+        .ok_or_else(|| UpdateError::MalformedVersion(current_version.to_owned()))?;
+    let candidate = manifest
+        .parsed_version()
+        .ok_or_else(|| UpdateError::MalformedVersion(manifest.version.clone()))?;
+    if !candidate.is_newer_than(current) {
+        return Ok(UpdateStatus::UpToDate);
+    }
+    let tag_base = join_url(download_base_url, &manifest.tag);
     let sums = fetch_small(
         config,
-        &join_url(base_url, SHA256SUMS_NAME),
+        &join_url(&tag_base, SHA256SUMS_NAME),
         MAX_SUMS_BYTES,
         UPDATE_FETCH_TIMEOUT,
     )?;
     let signature = fetch_small(
         config,
-        &join_url(base_url, SHA256SUMS_SIG_NAME),
+        &join_url(&tag_base, SHA256SUMS_SIG_NAME),
         MAX_SIGNATURE_BYTES,
         UPDATE_FETCH_TIMEOUT,
     )?;
-    let latest = fetch_small(
-        config,
-        &join_url(base_url, LATEST_JSON_NAME),
-        MAX_LATEST_JSON_BYTES,
-        UPDATE_FETCH_TIMEOUT,
-    )?;
-    verified_update_from_bytes(&sums, &signature, &latest, trusted_keys, current_version)
+    verified_update_from_bytes(
+        &sums,
+        &signature,
+        &release_json,
+        trusted_keys,
+        current_version,
+    )
 }
 
 /// Checks the production GitHub release using the embedded public keys.
@@ -400,71 +394,51 @@ pub fn check_production_update(
     config: &TransportConfig,
 ) -> Result<UpdateStatus, UpdateError> {
     let keys = embedded_trusted_keys()?;
-    check_for_update(RELEASE_BASE_URL, current_version, &keys, config)
+    let status = check_for_update(
+        RELEASE_API_URL,
+        RELEASE_DOWNLOAD_BASE_URL,
+        current_version,
+        &keys,
+        config,
+    )?;
+    if let UpdateStatus::Available(update) = &status
+        && !update
+            .manifest
+            .release_url
+            .starts_with(PRODUCTION_RELEASE_PAGE_PREFIX)
+    {
+        return Err(invalid_release_json(
+            "html_url is not the production release page",
+        ));
+    }
+    Ok(status)
 }
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::Signer;
-
     use super::*;
+    use crate::signing::RELEASE_SIGNATURE_NAMESPACE;
     use crate::signing::parse_trusted_keys;
+    use crate::signing::test_support::{key_line, sign_sshsig};
 
-    fn signing_fixture(seed: u8) -> (ed25519_dalek::SigningKey, String) {
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        let key = signing.verifying_key().to_bytes();
-        let mut blob = Vec::with_capacity(51);
-        blob.extend_from_slice(&11_u32.to_be_bytes());
-        blob.extend_from_slice(b"ssh-ed25519");
-        blob.extend_from_slice(&32_u32.to_be_bytes());
-        blob.extend_from_slice(&key);
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut encoded = String::new();
-        for chunk in blob.chunks(3) {
-            let a = chunk[0];
-            let b = chunk.get(1).copied().unwrap_or(0);
-            let c = chunk.get(2).copied().unwrap_or(0);
-            let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-            encoded.push(TABLE[((n >> 18) & 63) as usize] as char);
-            encoded.push(TABLE[((n >> 12) & 63) as usize] as char);
-            encoded.push(if chunk.len() > 1 {
-                TABLE[((n >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            encoded.push(if chunk.len() > 2 {
-                TABLE[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        (signing, format!("ssh-ed25519 {encoded} test"))
-    }
-
-    fn latest_json(version: &str, notes: &str) -> Vec<u8> {
+    fn release_json(version: &str, notes: &str) -> Vec<u8> {
         format!(
-            "{{\"version\":\"{version}\",\"tag\":\"v{version}\",\"published_at\":\"2026-01-01T00:00:00Z\",\"release_url\":\"https://github.com/AiraCometes/umayado/releases/tag/v{version}\",\"asset_name\":\"umayado-windows-x64.zip\",\"notes\":\"{}\"}}",
+            "{{\"tag_name\":\"v{version}\",\"html_url\":\"https://github.com/AiraCometes/umayado/releases/tag/v{version}\",\"published_at\":\"2026-01-01T00:00:00Z\",\"body\":\"{}\",\"draft\":false,\"prerelease\":false}}",
             notes.replace('\n', "\\n")
         )
         .into_bytes()
     }
 
-    fn sums_for(latest: &[u8], zip_body: &[u8]) -> Vec<u8> {
-        format!(
-            "{}  latest.json\n{} *umayado-windows-x64.zip\n",
-            sha256_hex(latest),
-            sha256_hex(zip_body)
-        )
-        .into_bytes()
+    fn sums_for(zip_body: &[u8]) -> Vec<u8> {
+        format!("{} *umayado-windows-x64.zip\n", sha256_hex(zip_body)).into_bytes()
     }
 
     fn release_fixture(seed: u8, version: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>, String) {
-        let (signing, line) = signing_fixture(seed);
-        let latest = latest_json(version, "変更点\n- 修正");
-        let sums = sums_for(&latest, b"zip-bytes");
-        let signature = signing.sign(&sums).to_bytes().to_vec();
-        (sums, signature, latest, line)
+        let (signing, line) = key_line(seed);
+        let release = release_json(version, "変更点\n- 修正");
+        let sums = sums_for(b"zip-bytes");
+        let signature = sign_sshsig(&signing, RELEASE_SIGNATURE_NAMESPACE, "sha512", &sums);
+        (sums, signature, release, line)
     }
 
     #[test]
@@ -489,19 +463,19 @@ mod tests {
     #[test]
     fn sha256sums_accepts_two_space_and_star_forms_and_rejects_malformed() {
         let entries = parse_sha256sums(&format!(
-            "{}  latest.json\n{} *umayado-windows-x64.zip\n\n",
+            "{}  SHA256SUMS\n{} *umayado-windows-x64.zip\n\n",
             "a".repeat(64),
             "B".repeat(64)
         ))
         .unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].name, "latest.json");
+        assert_eq!(entries[0].name, "SHA256SUMS");
         assert_eq!(entries[1].sha256, "b".repeat(64));
         for bad in [
-            "short  latest.json",
-            &format!("{} latest.json", "a".repeat(64)),
+            "short  SHA256SUMS",
+            &format!("{} SHA256SUMS", "a".repeat(64)),
             &format!("{}  ", "z".repeat(64)),
-            &format!("{}  latest.json", "🕴".repeat(16)),
+            &format!("{}  SHA256SUMS", "🕴".repeat(16)),
         ] {
             assert!(matches!(
                 parse_sha256sums(bad),
@@ -511,119 +485,123 @@ mod tests {
     }
 
     #[test]
-    fn verified_release_requires_signature_manifest_hash_and_listed_zip() {
-        let (signing, line) = signing_fixture(7);
+    fn verified_release_requires_signature_listed_zip_and_newer_version() {
+        let (signing, line) = key_line(7);
         let keys = parse_trusted_keys(&line).unwrap();
-        let latest = latest_json("0.2.0", "説明");
-        let sums = sums_for(&latest, b"zip");
-        let sig = signing.sign(&sums).to_bytes().to_vec();
-        let status = verified_update_from_bytes(&sums, &sig, &latest, &keys, "0.1.0").unwrap();
+        let release = release_json("0.2.0", "説明");
+        let sums = sums_for(b"zip");
+        let sig = sign_sshsig(&signing, RELEASE_SIGNATURE_NAMESPACE, "sha512", &sums);
+        let status = verified_update_from_bytes(&sums, &sig, &release, &keys, "0.1.0").unwrap();
         assert!(matches!(status, UpdateStatus::Available(_)));
         if let UpdateStatus::Available(update) = status {
             assert_eq!(update.manifest.version, "0.2.0");
+            assert_eq!(update.manifest.tag, "v0.2.0");
             assert_eq!(update.manifest.notes, "説明");
             assert_eq!(update.zip_sha256, sha256_hex(b"zip"));
         }
 
-        // Equal and older versions are not offered.
         assert_eq!(
-            verified_update_from_bytes(&sums, &sig, &latest, &keys, "0.2.0").unwrap(),
+            verified_update_from_bytes(&sums, &sig, &release, &keys, "0.2.0").unwrap(),
             UpdateStatus::UpToDate
         );
         assert_eq!(
-            verified_update_from_bytes(&sums, &sig, &latest, &keys, "0.3.0").unwrap(),
+            verified_update_from_bytes(&sums, &sig, &release, &keys, "0.3.0").unwrap(),
             UpdateStatus::UpToDate
         );
 
-        // Tampered body and wrong key are rejected.
         let mut tampered = sums.clone();
         tampered.push(b'#');
         assert!(matches!(
-            verified_update_from_bytes(&tampered, &sig, &latest, &keys, "0.1.0"),
+            verified_update_from_bytes(&tampered, &sig, &release, &keys, "0.1.0"),
             Err(UpdateError::InvalidSignature)
         ));
-        let (other, other_line) = signing_fixture(8);
+        let (other, other_line) = key_line(8);
+        let other_sig = sign_sshsig(&other, RELEASE_SIGNATURE_NAMESPACE, "sha512", &sums);
+        assert!(matches!(
+            verified_update_from_bytes(&sums, &other_sig, &release, &keys, "0.1.0"),
+            Err(UpdateError::InvalidSignature)
+        ));
         let other_keys = parse_trusted_keys(&other_line).unwrap();
         assert!(matches!(
-            verified_update_from_bytes(
-                &sums,
-                &other.sign(&sums).to_bytes(),
-                &latest,
-                &keys,
-                "0.1.0"
-            ),
-            Err(UpdateError::InvalidSignature)
-        ));
-        assert!(matches!(
-            verified_update_from_bytes(&sums, &sig, &latest, &other_keys, "0.1.0"),
+            verified_update_from_bytes(&sums, &sig, &release, &other_keys, "0.1.0"),
             Err(UpdateError::InvalidSignature)
         ));
 
-        // latest.json not listed or modified fails checksum authentication.
-        let missing_latest =
-            format!("{}  umayado-windows-x64.zip\n", sha256_hex(b"zip")).into_bytes();
-        let sig_missing = signing.sign(&missing_latest).to_bytes().to_vec();
+        let missing_zip =
+            b"0000000000000000000000000000000000000000000000000000000000000000  other.txt\n"
+                .to_vec();
+        let sig_missing = sign_sshsig(
+            &signing,
+            RELEASE_SIGNATURE_NAMESPACE,
+            "sha512",
+            &missing_zip,
+        );
         assert!(matches!(
-            verified_update_from_bytes(&missing_latest, &sig_missing, &latest, &keys, "0.1.0"),
-            Err(UpdateError::MissingChecksum { .. })
-        ));
-        let mut changed_latest = latest.clone();
-        changed_latest.push(b' ');
-        assert!(matches!(
-            verified_update_from_bytes(&sums, &sig, &changed_latest, &keys, "0.1.0"),
-            Err(UpdateError::ChecksumMismatch { .. })
-        ));
-
-        // Missing ZIP entry is rejected.
-        let missing_zip = format!("{}  latest.json\n", sha256_hex(&latest)).into_bytes();
-        let sig_zip = signing.sign(&missing_zip).to_bytes().to_vec();
-        assert!(matches!(
-            verified_update_from_bytes(&missing_zip, &sig_zip, &latest, &keys, "0.1.0"),
+            verified_update_from_bytes(&missing_zip, &sig_missing, &release, &keys, "0.1.0"),
             Err(UpdateError::MissingChecksum { .. })
         ));
     }
 
     #[test]
-    fn empty_keys_bad_signature_length_and_unexpected_asset_fail_closed() {
-        let (signing, line) = signing_fixture(9);
+    fn empty_keys_bad_signature_and_wrong_asset_fail_closed() {
+        let (signing, line) = key_line(9);
         let keys = parse_trusted_keys(&line).unwrap();
-        let latest = latest_json("0.2.0", "");
-        let sums = sums_for(&latest, b"zip");
-        let sig = signing.sign(&sums).to_bytes().to_vec();
+        let release = release_json("0.2.0", "");
+        let sums = sums_for(b"zip");
+        let sig = sign_sshsig(&signing, RELEASE_SIGNATURE_NAMESPACE, "sha512", &sums);
         let empty = parse_trusted_keys("# no keys\n").unwrap();
         assert!(matches!(
-            verified_update_from_bytes(&sums, &sig, &latest, &empty, "0.1.0"),
+            verified_update_from_bytes(&sums, &sig, &release, &empty, "0.1.0"),
             Err(UpdateError::NoTrustedKeys)
         ));
         assert!(matches!(
-            verified_update_from_bytes(&sums, &sig[..10], &latest, &keys, "0.1.0"),
-            Err(UpdateError::InvalidSignatureLength { actual: 10 })
+            verified_update_from_bytes(&sums, b"not armor", &release, &keys, "0.1.0"),
+            Err(UpdateError::InvalidSignatureFormat(_))
         ));
-        let wrong_asset = String::from_utf8(latest)
-            .unwrap()
-            .replace("umayado-windows-x64.zip", "other.zip");
-        let wrong_latest = wrong_asset.into_bytes();
-        let wrong_sums = sums_for(&wrong_latest, b"zip");
-        let wrong_sig = signing.sign(&wrong_sums).to_bytes().to_vec();
+        let other_asset_sums =
+            b"0000000000000000000000000000000000000000000000000000000000000000  other.zip\n"
+                .to_vec();
+        let other_asset_sig = sign_sshsig(
+            &signing,
+            RELEASE_SIGNATURE_NAMESPACE,
+            "sha512",
+            &other_asset_sums,
+        );
         assert!(matches!(
-            verified_update_from_bytes(&wrong_sums, &wrong_sig, &wrong_latest, &keys, "0.1.0"),
-            Err(UpdateError::UnexpectedAsset { .. })
+            verified_update_from_bytes(
+                &other_asset_sums,
+                &other_asset_sig,
+                &release,
+                &keys,
+                "0.1.0"
+            ),
+            Err(UpdateError::MissingChecksum { .. })
         ));
     }
 
     #[test]
-    fn latest_json_requires_every_field_and_https_release_url() {
-        let manifest = parse_latest_json(&latest_json("0.2.0", "a\nb")).unwrap();
+    fn github_release_json_validates_tag_flags_body_and_https_url() {
+        let manifest = parse_github_release_json(&release_json("0.2.0", "a\nb")).unwrap();
         assert_eq!(manifest.version, "0.2.0");
+        assert_eq!(manifest.tag, "v0.2.0");
         assert_eq!(manifest.notes, "a\nb");
+
+        let null_body = br#"{"tag_name":"v0.2.0","html_url":"https://github.com/AiraCometes/umayado/releases/tag/v0.2.0","published_at":"2026-01-01T00:00:00Z","body":null,"draft":false,"prerelease":false}"#;
+        assert_eq!(parse_github_release_json(null_body).unwrap().notes, "");
+        let missing_body = br#"{"tag_name":"v0.2.0","html_url":"https://github.com/AiraCometes/umayado/releases/tag/v0.2.0","published_at":"2026-01-01T00:00:00Z"}"#;
+        assert_eq!(parse_github_release_json(missing_body).unwrap().notes, "");
         for bad in [
             "{}",
             "[]",
-            r#"{"version":"0.2.0"}"#,
-            r#"{"version":"bad","tag":"v","published_at":"p","release_url":"https://e.test","asset_name":"a","notes":""}"#,
-            r#"{"version":"0.2.0","tag":"v","published_at":"p","release_url":"http://e.test","asset_name":"a","notes":""}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://e.test","published_at":"p","draft":true}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://e.test","published_at":"p","prerelease":true}"#,
+            r#"{"tag_name":"0.2.0","html_url":"https://e.test","published_at":"p"}"#,
+            r#"{"tag_name":"vbad","html_url":"https://e.test","published_at":"p"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"http://e.test","published_at":"p"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://e.test","published_at":""}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://e.test","published_at":"p","body":42}"#,
         ] {
-            assert!(parse_latest_json(bad.as_bytes()).is_err(), "{bad}");
+            assert!(parse_github_release_json(bad.as_bytes()).is_err(), "{bad}");
         }
     }
 
@@ -639,8 +617,11 @@ mod tests {
             bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128)
         ) {
             let _ = parse_sha256sums(&text);
-            let _ = parse_latest_json(&bytes);
+            let _ = parse_github_release_json(&bytes);
             let _ = Version::parse(&text);
+            if let Ok(keys) = embedded_trusted_keys() {
+                let _ = keys.verify(&bytes, &bytes);
+            }
         }
 
         #[test]
@@ -648,13 +629,15 @@ mod tests {
             seed: u8,
             suffix in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..16)
         ) {
-            let (sums, signature, latest, line) = release_fixture(seed, "0.9.0");
+            let (sums, signature, release, line) = release_fixture(seed, "0.9.0");
             let keys = parse_trusted_keys(&line).unwrap();
-            proptest::prop_assert!(verified_update_from_bytes(&sums, &signature, &latest, &keys, "0.1.0").is_ok());
+            proptest::prop_assert!(
+                verified_update_from_bytes(&sums, &signature, &release, &keys, "0.1.0").is_ok()
+            );
             let mut tampered = sums.clone();
             tampered.extend_from_slice(&suffix);
             proptest::prop_assert!(matches!(
-                verified_update_from_bytes(&tampered, &signature, &latest, &keys, "0.1.0"),
+                verified_update_from_bytes(&tampered, &signature, &release, &keys, "0.1.0"),
                 Err(UpdateError::InvalidSignature)
             ));
         }
@@ -670,59 +653,66 @@ mod tests {
         use std::thread;
         use std::time::Duration;
 
-        let (sums, signature, latest, line) = release_fixture(11, "0.2.0");
-        let keys = parse_trusted_keys(&line).unwrap();
-        let files = [
-            ("/download/SHA256SUMS", sums.clone()),
-            ("/download/SHA256SUMS.sig", signature.clone()),
-            ("/download/latest.json", latest.clone()),
-        ];
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
-        let files = Arc::new(files);
-        let handle = thread::spawn(move || {
-            while !stop_thread.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buffer = [0_u8; 4096];
-                        let Ok(count) = stream.read(&mut buffer) else {
-                            continue;
-                        };
-                        let request = String::from_utf8_lossy(&buffer[..count]).into_owned();
-                        let path = request
-                            .lines()
-                            .next()
-                            .and_then(|line| line.split_whitespace().nth(1))
-                            .unwrap_or_default();
-                        let (status, body) = files
-                            .iter()
-                            .find(|(name, _)| *name == path)
-                            .map_or(("404 Not Found", Vec::new()), |(_, body)| {
-                                ("200 OK", body.clone())
-                            });
-                        let head = format!(
-                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(&body);
-                        let _ = stream.flush();
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
+        fn start_server(
+            files: Vec<(String, Vec<u8>)>,
+        ) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let files = Arc::new(files);
+            let handle = thread::spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buffer = [0_u8; 4096];
+                            let Ok(count) = stream.read(&mut buffer) else {
+                                continue;
+                            };
+                            let request = String::from_utf8_lossy(&buffer[..count]).into_owned();
+                            let path = request
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or_default();
+                            let (status, body) = files
+                                .iter()
+                                .find(|(name, _)| name == path)
+                                .map_or(("404 Not Found", Vec::new()), |(_, body)| {
+                                    ("200 OK", body.clone())
+                                });
+                            let head = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
                 }
-            }
-        });
-        let base = format!("http://127.0.0.1:{port}/download");
+            });
+            (format!("http://127.0.0.1:{port}"), stop, handle)
+        }
+
+        let (sums, signature, release, line) = release_fixture(11, "0.2.0");
+        let keys = parse_trusted_keys(&line).unwrap();
+        let files = vec![
+            ("/releases/latest".to_owned(), release.clone()),
+            ("/v0.2.0/SHA256SUMS".to_owned(), sums),
+            ("/v0.2.0/SHA256SUMS.sig".to_owned(), signature),
+        ];
+        let (base, stop, handle) = start_server(files);
         let status = check_for_update(
+            &format!("{base}/releases/latest"),
             &base,
             "0.1.0",
             &keys,
@@ -730,6 +720,21 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(status, UpdateStatus::Available(_)));
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        // Up-to-date releases return before fetching SHA256SUMS, so a server
+        // that serves only the release JSON must still succeed.
+        let (base, stop, handle) = start_server(vec![("/releases/latest".to_owned(), release)]);
+        let status = check_for_update(
+            &format!("{base}/releases/latest"),
+            &base,
+            "0.2.0",
+            &keys,
+            &TransportConfig::allow_http_for_test(),
+        )
+        .unwrap();
+        assert_eq!(status, UpdateStatus::UpToDate);
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
     }
