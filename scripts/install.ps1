@@ -49,7 +49,8 @@ if ($ModuleParts.Count -eq 0 -or $ModuleParts[0].TrimEnd('\') -ine $SystemModule
 # Keep this list in sync with .github/release/signing.pub. An empty list fails
 # closed with NoTrustedKeys before anything is downloaded into an install dir.
 $EmbeddedPublicKeys = @(
-    # ssh-ed25519 <base64> umayado-release
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJg3UoSFJuE3wbrkC+wqcLJ8wwLJ8jUgmOLQV9CQSmcF umayado-release-ssh'
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK77HjnkWTDiQjFaDK0jqh6/tuWcfzsZA4U4g5VeQGQS umayado-release-app'
 )
 
 try {

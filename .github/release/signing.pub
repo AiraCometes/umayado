@@ -19,4 +19,5 @@
 # releases remain trusted, and update scripts/install.ps1 to the same list.
 #
 # Active keys (one OpenSSH public key per line):
-# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... umayado-release
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJg3UoSFJuE3wbrkC+wqcLJ8wwLJ8jUgmOLQV9CQSmcF umayado-release-ssh
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK77HjnkWTDiQjFaDK0jqh6/tuWcfzsZA4U4g5VeQGQS umayado-release-app
